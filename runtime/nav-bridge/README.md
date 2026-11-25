@@ -376,13 +376,16 @@ it (no queryable, no `robot_model_sha256` in `nav/status`, everything else as us
 nav-bridge: ERROR: <cause>; no robot model served (no dviz/<robot_id>/model, no robot_model_sha256 in nav/status), data is still published
 ```
 
-The causes: the file is missing, not a regular file, unreadable, empty or over 4 MiB; its
-extension is not `.stl`, `.obj` or `.glb`; `robot_model_sha256` is missing or not 64
-lowercase hex digits. `nav/status` keeps `robot_model` (the name), so Studio can fall back
-to its built-in model of that name. Without `robot_model_file` nothing is printed and
-nothing is served. A model field of the wrong JSON type (a colour value over 255, a pose
-that is a string) is a config error like any other: the bridge runs disabled (see "Never
-failing the dataflow"); the generator only writes well-typed values.
+The causes: one of the four model fields has the wrong JSON type (a colour value over
+255, a pose that is a string, a number for the file or the sha; the cause names the field,
+e.g. ``robot_model_color: invalid value: integer `256`, expected u8``, and is reported even
+without a file); the file is missing, not a regular file, unreadable, empty or over 4 MiB;
+its extension is not `.stl`, `.obj` or `.glb`; `robot_model_sha256` is missing or not 64
+lowercase hex digits. The rest of the config is used as usual: only the model is off.
+(Every other field is strict: a wrong type there, a duplicate key or bad JSON fails the
+whole config, see "Never failing the dataflow".) `nav/status` keeps `robot_model` (the
+name), so Studio can fall back to its built-in model of that name. Without
+`robot_model_file` nothing is printed and nothing is served.
 
 Upgrade order: none needed. A Studio that does not know the model query ignores the new
 status field; a bridge without it sends no sha, and Studio draws its built-in model.

@@ -153,7 +153,8 @@ fn declare_commands(session: &zenoh::Session, key: &str, lanes: SharedLanes) -> 
 /// The model queryable on `key`, answering every query with `asset`'s reply, built once
 /// here (the replies share its bytes). The callback only queues the query for the reply
 /// thread ([`ReplyQueue`]), so it never waits on a slow reader; a query that finds the
-/// queue full is dropped, which ends it without a reply.
+/// queue full is dropped, which ends it without a reply. `Err` (no model) when the reply
+/// thread cannot be started or the queryable cannot be declared.
 fn declare_model(session: &zenoh::Session, key: &str, asset: &ModelAsset) -> Result<ModelServer, String> {
     let key_expr = KeyExpr::try_from(key.to_owned()).map_err(|e| format!("zenoh queryable {key}: {e}"))?;
     let reply = ZBytes::from(asset.reply());
@@ -162,7 +163,8 @@ fn declare_model(session: &zenoh::Session, key: &str, asset: &ModelAsset) -> Res
         // On the queryable's own key, which every query that reached it intersects (a
         // query's key may have wildcards).
         let _ = query.reply(reply_key.clone(), reply.clone()).wait();
-    });
+    })
+    .map_err(|e| format!("model reply thread: {e}"))?;
     let offered = queue.clone();
     let declared = session
         .declare_queryable(key_expr)
@@ -262,7 +264,7 @@ impl Bridge {
                 Ok(server) => {
                     println!(
                         "nav-bridge: robot model {} ({}, {} bytes, sha256 {}) on {key}",
-                        cfg.robot_model_file.as_deref().unwrap_or_default(),
+                        cfg.robot_model_file.value().and_then(Option::as_deref).unwrap_or_default(),
                         asset.media_type,
                         asset.bytes.len(),
                         asset.sha256
@@ -719,8 +721,8 @@ mod tests {
         let nav = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut cfg = BridgeConfig { listen: vec![format!("tcp/127.0.0.1:{port}")], ..BridgeConfig::default() };
         cfg.cmd.forward = nav.local_addr().unwrap().to_string();
-        cfg.robot_model_file = Some(missing.display().to_string());
-        cfg.robot_model_sha256 = Some("ab".repeat(32));
+        cfg.robot_model_file = Some(missing.display().to_string()).into();
+        cfg.robot_model_sha256 = Some("ab".repeat(32)).into();
 
         let mut err = Vec::new();
         assert_eq!(crate::model::model_or_none(&cfg, &mut err), None);
@@ -747,6 +749,65 @@ mod tests {
         assert_eq!(status.robot_model_sha256, None);
         assert_eq!(status.robot_model.as_deref(), Some("tracer_mini"));
         assert!(bridge.wait(Instant::now() + Duration::from_secs(2)), "bridge did not stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ruling R10: a model field of the wrong JSON type is a model error, not a config
+    /// error. The config loads, the model is off with exactly one ERROR line naming the
+    /// field, and the bridge publishes and answers commands as usual.
+    #[test]
+    fn wrong_typed_model_fields_keep_the_bridge_running() {
+        let dir = std::env::temp_dir().join(format!("navbridge-run-typed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("tracer_mini.stl");
+        std::fs::write(&stl, b"solid t\nendsolid t\n").unwrap();
+        // nav_command stand-in: an ephemeral port nobody sends to (no query reaches this bridge)
+        let nav = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cases = [
+            ("robot_model_color", serde_json::json!([0, 0, 0, 256]), "invalid value"),
+            ("robot_model_pose", serde_json::json!("x"), "invalid type"),
+            ("robot_model_sha256", serde_json::json!(5), "invalid type"),
+            ("robot_model_file", serde_json::json!(5), "invalid type"),
+        ];
+        for (field, bad, why) in cases {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let mut json = serde_json::json!({
+                "listen": [format!("tcp/127.0.0.1:{port}")],
+                "cmd": {"forward": nav.local_addr().unwrap().to_string()},
+                "robot_model_file": stl.display().to_string(),
+                "robot_model_sha256": "ab".repeat(32),
+            });
+            json[field] = bad;
+            let path = dir.join(format!("{field}.json"));
+            std::fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+            let cfg = crate::config::load_config(&path).unwrap_or_else(|e| panic!("{field}: config refused: {e}"));
+
+            let mut err = Vec::new();
+            assert_eq!(crate::model::model_or_none(&cfg, &mut err), None, "{field}");
+            let text = String::from_utf8(err).unwrap();
+            assert_eq!(text.lines().count(), 1, "{field}: {text}");
+            assert!(text.starts_with(&format!("nav-bridge: ERROR: {field}: {why}")), "{field}: {text}");
+            assert!(text.contains("data is still published"), "{field}: {text}");
+
+            let out = BytesRecorder::default();
+            let session = open_session(&cfg).unwrap();
+            let mut bridge =
+                Bridge::start_with(cfg, LogSources::default(), session, Box::new(out.clone())).expect("starts");
+            assert!(bridge.model.is_none(), "{field}: no model queryable");
+            assert!(bridge.queryable.is_some(), "{field}: the command channel is there");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while out.last("robot/pose").is_none() && Instant::now() < deadline {
+                bridge.on_event(NodeEvent::Input { id: "pose".into(), data: Some(odom()) }, &mut Vec::new());
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(out.last("robot/pose").is_some(), "{field}: data is published");
+            let (m, _) = dviz_protocol::parse_message(&out.last("nav/status").expect("nav/status")).unwrap();
+            let status: dviz_protocol::NavStatus = serde_json::from_value(m.data).unwrap();
+            assert_eq!(status.robot_model_sha256, None, "{field}");
+            assert_eq!(status.robot_model.as_deref(), Some("tracer_mini"), "{field}");
+            assert!(bridge.wait(Instant::now() + Duration::from_secs(2)), "{field}: bridge did not stop");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

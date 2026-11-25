@@ -733,10 +733,10 @@ fn model_query_returns_bytes_and_header() {
     let nav = fake_nav();
     let (dir, path, bytes) = fake_stl("query");
     let mut cfg = cmd_cfg(port, nav.addr, false, None);
-    cfg.robot_model_file = Some(path.display().to_string());
-    cfg.robot_model_sha256 = Some(MODEL_SHA.into());
-    cfg.robot_model_color = [10, 20, 30, 200];
-    cfg.robot_model_pose = PoseCfg { xyz: [0.1, -0.2, 0.3], rpy: [0.0, 0.05, 1.5] };
+    cfg.robot_model_file = Some(path.display().to_string()).into();
+    cfg.robot_model_sha256 = Some(MODEL_SHA.into()).into();
+    cfg.robot_model_color = [10, 20, 30, 200].into();
+    cfg.robot_model_pose = PoseCfg { xyz: [0.1, -0.2, 0.3], rpy: [0.0, 0.05, 1.5] }.into();
     let mut bridge = start_node(cfg);
     let session = client(port);
     assert!(ready(&session), "the bridge never answered a command query");
@@ -779,8 +779,8 @@ fn no_model_no_queryable() {
         let nav = fake_nav();
         let mut cfg = cmd_cfg(port, nav.addr, false, None);
         if let Some(path) = &missing {
-            cfg.robot_model_file = Some(path.display().to_string());
-            cfg.robot_model_sha256 = Some(MODEL_SHA.into());
+            cfg.robot_model_file = Some(path.display().to_string()).into();
+            cfg.robot_model_sha256 = Some(MODEL_SHA.into()).into();
         }
         let mut bridge = start_node(cfg);
         let session = client(port);

@@ -3,7 +3,7 @@
 //! with the same prebuilt reply (see `run.rs`, which owns the Zenoh side). The sha256 comes
 //! from the config: the bridge never hashes. No Zenoh here.
 
-use crate::config::{BridgeConfig, PoseCfg};
+use crate::config::{BridgeConfig, Lenient, PoseCfg};
 use dviz_protocol::{serialize_message, ModelPose, MvizMessage, RobotModelData, MODEL_MSG_TYPE};
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
@@ -58,18 +58,28 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A model field's value, or its type error as `<field>: <error>`.
+fn field<'a, T>(name: &str, value: &'a Lenient<T>) -> Result<&'a T, String> {
+    value.0.as_ref().map_err(|e| format!("{name}: {e}"))
+}
+
 /// The model named in `cfg`: `Ok(None)` when `robot_model_file` is not set. An `Err`
-/// (one line, naming the file or the field) when its extension is not `.stl`, `.obj` or
-/// `.glb`, `robot_model_sha256` is missing or not 64 lowercase hex digits (the bridge does
-/// not hash, so without it Studio could not cache the model), or the file is missing, not
-/// a regular file, unreadable, empty or over [`MODEL_MAX_BYTES`]. A relative path is
-/// relative to the working directory (Dora's: the dataflow's directory).
+/// (one line, naming the field or the file) when one of the four model fields has the
+/// wrong JSON type (whether or not a file is set), the file's extension is not `.stl`,
+/// `.obj` or `.glb`, `robot_model_sha256` is missing or not 64 lowercase hex digits (the
+/// bridge does not hash, so without it Studio could not cache the model), or the file is
+/// missing, not a regular file, unreadable, empty or over [`MODEL_MAX_BYTES`]. A relative
+/// path is relative to the working directory (Dora's: the dataflow's directory).
 pub fn load_model(cfg: &BridgeConfig) -> Result<Option<ModelAsset>, String> {
-    let Some(file) = &cfg.robot_model_file else { return Ok(None) };
+    let file = field("robot_model_file", &cfg.robot_model_file)?;
+    let sha = field("robot_model_sha256", &cfg.robot_model_sha256)?;
+    let color = *field("robot_model_color", &cfg.robot_model_color)?;
+    let pose = *field("robot_model_pose", &cfg.robot_model_pose)?;
+    let Some(file) = file else { return Ok(None) };
     let path = Path::new(file);
     let bad = |why: &str| format!("robot_model_file {file:?}: {why}");
     let media_type = media_type(path).ok_or_else(|| bad("not a .stl, .obj or .glb file"))?;
-    let sha256 = match &cfg.robot_model_sha256 {
+    let sha256 = match sha {
         None => return Err(format!("robot_model_sha256 is missing (robot_model_file {file:?} is set)")),
         Some(sha) if !is_sha256_hex(sha) => {
             return Err(format!("robot_model_sha256 {}: not 64 lowercase hex digits", shown_cut(sha)))
@@ -95,7 +105,7 @@ pub fn load_model(cfg: &BridgeConfig) -> Result<Option<ModelAsset>, String> {
     if bytes.is_empty() {
         return Err(bad("empty"));
     }
-    Ok(Some(ModelAsset { bytes, media_type, sha256, color: cfg.robot_model_color, pose: cfg.robot_model_pose }))
+    Ok(Some(ModelAsset { bytes, media_type, sha256, color, pose }))
 }
 
 /// The model to serve, from [`load_model`]. An error is one
@@ -147,17 +157,18 @@ impl<T: Send + 'static> ReplyQueue<T> {
     /// The queue (at most `capacity` items waiting) and its thread, which calls `answer`
     /// on each item in turn; a panic in `answer` loses that item only. The thread ends
     /// once the queue is closed (or dropped) and the items already queued are answered.
-    pub fn spawn(capacity: usize, mut answer: impl FnMut(T) + Send + 'static) -> (Arc<ReplyQueue<T>>, JoinHandle<()>) {
+    /// `Err` when the thread cannot be started.
+    pub fn spawn(
+        capacity: usize,
+        mut answer: impl FnMut(T) + Send + 'static,
+    ) -> std::io::Result<(Arc<ReplyQueue<T>>, JoinHandle<()>)> {
         let (tx, rx) = sync_channel::<T>(capacity);
-        let thread = std::thread::Builder::new()
-            .name("nav-bridge-model".into())
-            .spawn(move || {
-                for item in rx {
-                    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| answer(item)));
-                }
-            })
-            .expect("spawn nav-bridge model thread");
-        (Arc::new(ReplyQueue { slot: Mutex::new(Some(tx)) }), thread)
+        let thread = std::thread::Builder::new().name("nav-bridge-model".into()).spawn(move || {
+            for item in rx {
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| answer(item)));
+            }
+        })?;
+        Ok((Arc::new(ReplyQueue { slot: Mutex::new(Some(tx)) }), thread))
     }
 
     /// Queues `item` and returns true; never blocks. False when the queue is full or
@@ -205,8 +216,8 @@ mod tests {
 
     fn cfg_for(path: &Path, sha: Option<&str>) -> BridgeConfig {
         BridgeConfig {
-            robot_model_file: Some(path.display().to_string()),
-            robot_model_sha256: sha.map(str::to_owned),
+            robot_model_file: Some(path.display().to_string()).into(),
+            robot_model_sha256: sha.map(str::to_owned).into(),
             ..BridgeConfig::default()
         }
     }
@@ -264,8 +275,8 @@ mod tests {
         let bytes: Vec<u8> = (0..1024u32).map(|i| (i * 7 % 256) as u8).collect();
         std::fs::write(&stl, &bytes).unwrap();
         let mut cfg = cfg_for(&stl, Some(SHA));
-        cfg.robot_model_color = [10, 20, 30, 200];
-        cfg.robot_model_pose = PoseCfg { xyz: [0.1, -0.2, 0.3], rpy: [0.0, 0.05, 1.5] };
+        cfg.robot_model_color = [10, 20, 30, 200].into();
+        cfg.robot_model_pose = PoseCfg { xyz: [0.1, -0.2, 0.3], rpy: [0.0, 0.05, 1.5] }.into();
         let asset = load_model(&cfg).unwrap().expect("a model");
         let want = ModelAsset {
             bytes,
@@ -306,6 +317,40 @@ mod tests {
         let junk = format!("{}\n{}", "x".repeat(500), "y");
         let err = load_model(&cfg_for(&stl, Some(&junk))).unwrap_err();
         assert!(err.len() < 300 && !err.contains('\n'), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Ruling R10: a model field of the wrong type is an error naming the field, checked
+    /// before anything else and also without a file (a typo is reported, not ignored).
+    #[test]
+    fn wrong_typed_model_field_is_an_error_naming_it() {
+        let dir = temp_dir("typed");
+        let stl = dir.join("m.stl");
+        std::fs::write(&stl, b"solid m\n").unwrap();
+        let typed = |json: &str| serde_json::from_str::<BridgeConfig>(json).unwrap();
+        let file = stl.display().to_string();
+        // A usable file and sha, then `extra`.
+        let with_file =
+            |extra: &str| format!(r#"{{"robot_model_file": "{file}", "robot_model_sha256": "{SHA}"{extra}}}"#);
+        for (json, want) in [
+            (
+                with_file(r#", "robot_model_color": [1, 2, 3, 256]"#),
+                "robot_model_color: invalid value: integer `256`, expected u8",
+            ),
+            (with_file(r#", "robot_model_pose": "x""#), "robot_model_pose: invalid type: string \"x\""),
+            (
+                format!(r#"{{"robot_model_file": "{file}", "robot_model_sha256": 5}}"#),
+                "robot_model_sha256: invalid type: integer `5`, expected a string",
+            ),
+            (r#"{"robot_model_file": 5}"#.to_owned(), "robot_model_file: invalid type: integer `5`, expected a string"),
+            (r#"{"robot_model_color": "grey"}"#.to_owned(), "robot_model_color: invalid type: string \"grey\""),
+        ] {
+            let err = load_model(&typed(&json)).unwrap_err();
+            assert!(err.starts_with(want), "{json}: {err}");
+            let mut out = Vec::new();
+            assert_eq!(model_or_none(&typed(&json), &mut out), None);
+            assert_eq!(String::from_utf8(out).unwrap().matches("nav-bridge: ERROR: ").count(), 1, "{json}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -373,7 +418,8 @@ mod tests {
                 let _ = release_rx.recv(); // stuck, like a reply to a stalled reader
             }
             let _ = done_tx.send(n);
-        });
+        })
+        .unwrap();
         assert!(queue.offer(0));
         started_rx.recv_timeout(Duration::from_secs(2)).expect("the thread took item 0");
         assert!(queue.offer(1) && queue.offer(2), "2 wait besides the one in progress");
@@ -404,7 +450,8 @@ mod tests {
                 panic!("test: reply failed");
             }
             let _ = done_tx.send(n);
-        });
+        })
+        .unwrap();
         assert!(queue.offer(1) && queue.offer(2));
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)), Ok(2));
         queue.close();

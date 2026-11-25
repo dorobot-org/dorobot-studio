@@ -1,6 +1,7 @@
 //! `config/tracer.json`: every field has a default.
 
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -149,6 +150,44 @@ impl CmdConfig {
     }
 }
 
+/// Longest type error kept by [`Lenient`], in characters.
+const LENIENT_ERROR_MAX: usize = 160;
+
+/// A config value whose wrong JSON type is kept as an error instead of failing the
+/// whole config: it reads any JSON value, then converts it to `T`. For the model fields,
+/// whose problems must only turn the model off (see `model.rs`), never the bridge. A
+/// missing field takes the config's default, `Ok`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lenient<T>(pub Result<T, String>);
+
+impl<T> Lenient<T> {
+    /// The value, if it had the right type.
+    pub fn value(&self) -> Option<&T> {
+        self.0.as_ref().ok()
+    }
+}
+
+impl<T> From<T> for Lenient<T> {
+    fn from(value: T) -> Self {
+        Lenient(Ok(value))
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Lenient<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Lenient(serde_json::from_value(value).map_err(|e| {
+            let text = e.to_string();
+            let cut: String = text.chars().take(LENIENT_ERROR_MAX).collect();
+            if cut.len() < text.len() {
+                format!("{cut}...")
+            } else {
+                cut
+            }
+        })))
+    }
+}
+
 /// A pose in `base_footprint`: translation in metres; roll, pitch, yaw in radians,
 /// R = Rz(yaw) * Ry(pitch) * Rx(roll). Missing parts are 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
@@ -183,15 +222,16 @@ pub struct BridgeConfig {
     /// Body model Studio draws, sent in `nav/status`
     pub robot_model: Option<String>,
     /// The body model file (STL, OBJ or GLB, at most 4 MiB) served to Studio on
-    /// `dviz/<robot_id>/model`; see `model.rs`
-    pub robot_model_file: Option<String>,
+    /// `dviz/<robot_id>/model`; see `model.rs`. The four model fields are [`Lenient`]:
+    /// a wrong type turns the model off, not the bridge.
+    pub robot_model_file: Lenient<Option<String>>,
     /// Its sha256 (64 lowercase hex digits), computed by whoever writes the config: the
     /// bridge only passes it on (in the reply and in `nav/status`)
-    pub robot_model_sha256: Option<String>,
+    pub robot_model_sha256: Lenient<Option<String>>,
     /// The model's colour (RGBA)
-    pub robot_model_color: [u8; 4],
+    pub robot_model_color: Lenient<[u8; 4]>,
     /// The model's pose in `base_footprint`
-    pub robot_model_pose: PoseCfg,
+    pub robot_model_pose: Lenient<PoseCfg>,
     pub log_forward_per_node_hz: f32,
     pub cmd: CmdConfig,
 }
@@ -227,10 +267,10 @@ impl Default for BridgeConfig {
             colors: Colors::default(),
             radii: Radii::default(),
             robot_model: Some("tracer_mini".into()),
-            robot_model_file: None,
-            robot_model_sha256: None,
-            robot_model_color: [64, 64, 64, 255],
-            robot_model_pose: PoseCfg::default(),
+            robot_model_file: None.into(),
+            robot_model_sha256: None.into(),
+            robot_model_color: [64, 64, 64, 255].into(),
+            robot_model_pose: PoseCfg::default().into(),
             log_forward_per_node_hz: 5.0,
             cmd: CmdConfig::default(),
         }
@@ -362,13 +402,13 @@ mod tests {
     #[test]
     fn model_fields_default_and_generated_keys() {
         let c: BridgeConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(c.robot_model_file, None);
-        assert_eq!(c.robot_model_sha256, None);
-        assert_eq!(c.robot_model_color, [64, 64, 64, 255]);
-        assert_eq!(c.robot_model_pose, PoseCfg { xyz: [0.0; 3], rpy: [0.0; 3] });
+        assert_eq!(c.robot_model_file, Lenient(Ok(None)));
+        assert_eq!(c.robot_model_sha256, Lenient(Ok(None)));
+        assert_eq!(c.robot_model_color, Lenient(Ok([64, 64, 64, 255])));
+        assert_eq!(c.robot_model_pose, Lenient(Ok(PoseCfg { xyz: [0.0; 3], rpy: [0.0; 3] })));
         let shipped = load_config(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/config/tracer.json"))).unwrap();
-        assert_eq!(shipped.robot_model_file, None, "the shipped example names no model file");
-        assert_eq!(shipped.robot_model_sha256, None);
+        assert_eq!(shipped.robot_model_file, Lenient(Ok(None)), "the shipped example names no model file");
+        assert_eq!(shipped.robot_model_sha256, Lenient(Ok(None)));
 
         let sha = "f13235431306a6b36264f9a3a56f24191c177c85bec0a1403a64e5c6ab8e065c";
         let generated = format!(
@@ -381,27 +421,59 @@ mod tests {
         let c: BridgeConfig = serde_json::from_str(&generated).unwrap();
         assert_eq!(c.robot_model.as_deref(), Some("tracer_mini"));
         assert_eq!(
-            c.robot_model_file.as_deref(),
-            Some("/home/nvidia/DORA_NAV/robots/tracer_mini/model/tracer_mini.stl")
+            c.robot_model_file,
+            Lenient(Ok(Some("/home/nvidia/DORA_NAV/robots/tracer_mini/model/tracer_mini.stl".into())))
         );
-        assert_eq!(c.robot_model_sha256.as_deref(), Some(sha));
-        assert_eq!(c.robot_model_color, [64, 64, 64, 255]);
-        assert_eq!(c.robot_model_pose, PoseCfg::default());
+        assert_eq!(c.robot_model_sha256, Lenient(Ok(Some(sha.into()))));
+        assert_eq!(c.robot_model_color, Lenient(Ok([64, 64, 64, 255])));
+        assert_eq!(c.robot_model_pose, Lenient(Ok(PoseCfg::default())));
 
         let c: BridgeConfig = serde_json::from_str(
             r#"{"robot_model_color": [1, 2, 3, 4], "robot_model_pose": {"xyz": [0.5, -0.25, 0.125]}}"#,
         )
         .unwrap();
-        assert_eq!(c.robot_model_color, [1, 2, 3, 4]);
-        assert_eq!(c.robot_model_pose, PoseCfg { xyz: [0.5, -0.25, 0.125], rpy: [0.0; 3] });
+        assert_eq!(c.robot_model_color, Lenient(Ok([1, 2, 3, 4])));
+        assert_eq!(c.robot_model_pose, Lenient(Ok(PoseCfg { xyz: [0.5, -0.25, 0.125], rpy: [0.0; 3] })));
 
         // A profile without a model: the generator writes only `"robot_model": null`.
         let c: BridgeConfig = serde_json::from_str(r#"{"robot_model": null}"#).unwrap();
         assert_eq!(c.robot_model, None);
-        assert_eq!(c.robot_model_file, None);
+        assert_eq!(c.robot_model_file, Lenient(Ok(None)));
         let c: BridgeConfig =
             serde_json::from_str(r#"{"robot_model_file": null, "robot_model_sha256": null}"#).unwrap();
-        assert_eq!((c.robot_model_file, c.robot_model_sha256), (None, None));
+        assert_eq!((c.robot_model_file, c.robot_model_sha256), (Lenient(Ok(None)), Lenient(Ok(None))));
+    }
+
+    /// Ruling R10: a model field of the wrong type is kept as that field's error and the
+    /// rest of the config loads; any other field of the wrong type, a duplicate key or bad
+    /// JSON still fails the config.
+    #[test]
+    fn model_field_type_errors_are_kept_not_fatal() {
+        let c: BridgeConfig = serde_json::from_str(
+            r#"{"robot_id": "x", "robot_model_color": [0, 0, 0, 256], "robot_model_pose": "x",
+                "robot_model_sha256": 5, "robot_model_file": {"a": 1}, "rates_hz": {"pose": 3}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.robot_id, "x");
+        assert_eq!(c.rates_hz.pose, 3.0);
+        let color = c.robot_model_color.0.clone().unwrap_err();
+        assert!(color.starts_with("invalid value: integer `256`, expected u8"), "{color}");
+        let pose = c.robot_model_pose.0.clone().unwrap_err();
+        assert!(pose.starts_with("invalid type: string \"x\""), "{pose}");
+        assert!(c.robot_model_sha256.0.clone().unwrap_err().starts_with("invalid type: integer `5`"));
+        assert!(c.robot_model_file.0.clone().unwrap_err().starts_with("invalid type: map"));
+        assert_eq!(c.robot_model_file.value(), None);
+        // A long junk value is cut: the error stays one short line.
+        let junk = format!(r#"{{"robot_model_pose": "{}\n{}"}}"#, "x".repeat(1000), "y");
+        let c: BridgeConfig = serde_json::from_str(&junk).unwrap();
+        let pose = c.robot_model_pose.0.unwrap_err();
+        assert!(pose.chars().count() <= LENIENT_ERROR_MAX + 3 && !pose.contains('\n'), "{pose}");
+        // Everything else is as strict as before.
+        assert!(serde_json::from_str::<BridgeConfig>(r#"{"cmd": {}, "cmd": {}}"#).is_err(), "duplicate key");
+        let dup = r#"{"robot_model_color": [1, 2, 3, 4], "robot_model_color": [1, 2, 3, 4]}"#;
+        assert!(serde_json::from_str::<BridgeConfig>(dup).is_err(), "duplicate model key");
+        assert!(serde_json::from_str::<BridgeConfig>(r#"{"colors": {"plan": [0, 0, 0, 256]}}"#).is_err());
+        assert!(serde_json::from_str::<BridgeConfig>(r#"{"robot_model_color": [1, 2,"#).is_err(), "bad JSON");
     }
 
     #[test]
