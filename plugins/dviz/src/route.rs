@@ -3,11 +3,13 @@
 use crate::nav_scene::{nav_layer, NavLayer, NavScene};
 use dviz_protocol::{
     nav_entities, parse_message, GraphEdge, GraphNode, GraphUpdate, LogData, LogEntry, LogLevel,
-    MvizMessage, NodeDefinition,
+    ModelPose, MvizMessage, NodeDefinition,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    mem,
+    fmt, mem,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// Most robot ids kept per connection; later ones are ignored. A bound on
@@ -40,16 +42,39 @@ pub trait Sink: Send {
 /// is below the robot pose.
 pub(crate) const MODEL_REF: &str = "model_ref";
 
+/// Studio's own message type, never taken from the wire: a body model
+/// fetched from the robot's bridge (`SinkAction::ModelData`), drawn at its
+/// entity below the robot pose. `data` holds `media_type`, `color` (RGBA)
+/// and `pose` (a `ModelPose`: the model in `base_footprint`); the binary
+/// payload is the model file.
+pub(crate) const MODEL_DATA: &str = "model_data";
+
+/// After a model query fails or times out, no new query for that sha for
+/// this long.
+pub(crate) const MODEL_RETRY: Duration = Duration::from_secs(30);
+/// Most fetched models kept (each at most 4 MiB); the oldest goes first.
+pub(crate) const MODEL_CACHE_MAX: usize = 8;
+
 /// Sink work that does not come with a received payload. `SessionState`
 /// queues it; the session's worker hands it to the sink before the next
 /// message, so the UI thread never calls the sink.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum SinkAction {
     /// `Sink::clear` of this entity.
     Clear(String),
     /// `Sink::log` of a `MODEL_REF` message for the body model `name` at
     /// `entity` (`<pose>/model`).
     Model { entity: String, name: String },
+    /// `Sink::log` of a `MODEL_DATA` message: the body model fetched from
+    /// the robot's bridge, at `entity` (`<pose>/model`), placed at `pose`
+    /// (xyz in metres, roll-pitch-yaw in radians) below the robot pose.
+    ModelData {
+        entity: String,
+        bytes: Arc<Vec<u8>>,
+        media_type: String,
+        color: [u8; 4],
+        pose: ([f64; 3], [f64; 3]),
+    },
 }
 
 impl SinkAction {
@@ -66,17 +91,222 @@ impl SinkAction {
                 };
                 sink.log(entity, &model_ref, None)
             }
+            SinkAction::ModelData {
+                entity,
+                bytes,
+                media_type,
+                color,
+                pose: (xyz, rpy),
+            } => {
+                let pose = ModelPose {
+                    xyz: *xyz,
+                    rpy: *rpy,
+                };
+                let model_data = MvizMessage {
+                    msg_type: MODEL_DATA.to_string(),
+                    timestamp: None,
+                    data: serde_json::json!({
+                        "media_type": media_type,
+                        "color": color,
+                        "pose": pose,
+                    }),
+                    format: None,
+                    count: None,
+                };
+                sink.log(entity, &model_data, Some(bytes))
+            }
+        }
+    }
+
+    /// A body model, embedded or fetched.
+    fn is_model(&self) -> bool {
+        matches!(
+            self,
+            SinkAction::Model { .. } | SinkAction::ModelData { .. }
+        )
+    }
+}
+
+/// Shows the length of the model file, not its bytes.
+impl fmt::Debug for SinkAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SinkAction::Clear(entity) => f.debug_tuple("Clear").field(entity).finish(),
+            SinkAction::Model { entity, name } => f
+                .debug_struct("Model")
+                .field("entity", entity)
+                .field("name", name)
+                .finish(),
+            SinkAction::ModelData {
+                entity,
+                bytes,
+                media_type,
+                color,
+                pose,
+            } => f
+                .debug_struct("ModelData")
+                .field("entity", entity)
+                .field("bytes", &format_args!("{} bytes", bytes.len()))
+                .field("media_type", media_type)
+                .field("color", color)
+                .field("pose", pose)
+                .finish(),
         }
     }
 }
 
-/// The robot body model of the current connection, from the first status
-/// that named one.
+/// A body model fetched from a robot's bridge: what the reply's
+/// `RobotModelData` and file say, without the sha it is cached under.
+#[derive(Clone, PartialEq)]
+pub(crate) struct FetchedModel {
+    pub bytes: Arc<Vec<u8>>,
+    /// `model/stl`, `model/obj` or `model/gltf-binary`.
+    pub media_type: String,
+    pub color: [u8; 4],
+    /// xyz in metres, roll-pitch-yaw in radians, in `base_footprint`.
+    pub pose: ([f64; 3], [f64; 3]),
+}
+
+/// Shows the length of the model file, not its bytes.
+impl fmt::Debug for FetchedModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchedModel")
+            .field("bytes", &format_args!("{} bytes", self.bytes.len()))
+            .field("media_type", &self.media_type)
+            .field("color", &self.color)
+            .field("pose", &self.pose)
+            .finish()
+    }
+}
+
+/// A model query for the session to send: `<prefix>/<robot>/model`, whose
+/// reply must carry `sha`. `epoch` is the cache's connection count when it
+/// was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelQuery {
+    pub robot: String,
+    pub sha: String,
+    pub epoch: u64,
+}
+
+/// The body models fetched from bridges, by sha256, and which queries run
+/// or failed lately. Kept across connections (`DvizSession::connect` carries
+/// it into a cleared state), so a robot seen before needs no query.
+#[derive(Debug, Default)]
+pub(crate) struct ModelCache {
+    /// At most `MODEL_CACHE_MAX`, oldest first.
+    models: VecDeque<(String, FetchedModel)>,
+    /// The shas a query runs for: at most one each, also across
+    /// connections, until it ends (a closed session ends it too).
+    in_flight: BTreeSet<String>,
+    /// When the latest query for each sha failed or timed out; none again
+    /// before `MODEL_RETRY` has passed.
+    failed: BTreeMap<String, Instant>,
+    /// Connections started so far. A query of an earlier one that ends
+    /// without a model was cut off by the reconnect, not refused.
+    epoch: u64,
+}
+
+impl ModelCache {
+    fn get(&self, sha: &str) -> Option<&FetchedModel> {
+        self.models
+            .iter()
+            .find(|(cached, _)| cached == sha)
+            .map(|(_, model)| model)
+    }
+
+    /// Whether the model with `sha` is cached.
+    pub(crate) fn contains(&self, sha: &str) -> bool {
+        self.get(sha).is_some()
+    }
+
+    /// A query for `sha` at `robot`, unless the model is cached, a query
+    /// for it runs, or the latest one failed less than `MODEL_RETRY` before
+    /// `now`. The query counts as running from here on.
+    fn start(&mut self, robot: &str, sha: &str, now: Instant) -> Option<ModelQuery> {
+        let failed_lately = self
+            .failed
+            .get(sha)
+            .is_some_and(|failed| now.saturating_duration_since(*failed) < MODEL_RETRY);
+        if self.contains(sha) || self.in_flight.contains(sha) || failed_lately {
+            return None;
+        }
+        self.failed.remove(sha);
+        self.in_flight.insert(sha.to_string());
+        Some(ModelQuery {
+            robot: robot.to_string(),
+            sha: sha.to_string(),
+            epoch: self.epoch,
+        })
+    }
+
+    /// `query` has ended, with `model` or without one. True if it failed
+    /// and counts as a failure (it was not cut off by a reconnect).
+    fn finish(&mut self, query: &ModelQuery, model: Option<FetchedModel>, now: Instant) -> bool {
+        self.in_flight.remove(&query.sha);
+        let Some(model) = model else {
+            if query.epoch != self.epoch {
+                return false;
+            }
+            self.failed
+                .retain(|_, failed| now.saturating_duration_since(*failed) < MODEL_RETRY);
+            self.failed.insert(query.sha.clone(), now);
+            return true;
+        };
+        self.models.retain(|(cached, _)| *cached != query.sha);
+        self.models.push_back((query.sha.clone(), model));
+        while self.models.len() > MODEL_CACHE_MAX {
+            self.models.pop_front();
+        }
+        false
+    }
+
+    /// A query that was queued but never sent.
+    fn cancel(&mut self, query: &ModelQuery) {
+        self.in_flight.remove(&query.sha);
+    }
+}
+
+/// What is drawn of the current connection's body model.
+#[derive(Debug, Clone, PartialEq)]
+enum Drawn {
+    /// The embedded model the status names.
+    Embedded(String),
+    /// The model fetched from the bridge.
+    Fetched(FetchedModel),
+}
+
+/// The robot body model of the current connection, from the first status
+/// that named one or gave its sha.
+#[derive(Debug, Clone, PartialEq)]
 struct RobotModel {
     /// The robot pose entity the model is drawn below.
     pose: String,
-    name: String,
+    /// `NavStatus::robot_model`: the embedded model, drawn for an old
+    /// bridge (no sha) and while a fetch has failed.
+    name: Option<String>,
+    /// The robot id and the sha (`NavStatus::robot_model_sha256`) of the
+    /// model its bridge serves on `<prefix>/<robot>/model`.
+    fetch: Option<(String, String)>,
+    /// `None` until something can be drawn.
+    drawn: Option<Drawn>,
+}
+
+impl RobotModel {
+    /// The embedded model stands in, if the status named one and nothing is
+    /// drawn yet. True if it does now.
+    fn fall_back(&mut self) -> bool {
+        if self.drawn.is_some() {
+            return false;
+        }
+        self.drawn = self.name.clone().map(Drawn::Embedded);
+        self.drawn.is_some()
+    }
+}
+
+/// Whether `sha` is a sha256 as the status gives it: 64 lowercase hex digits.
+fn is_sha256(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Records `(entity, msg_type)` for every `log` and the entity of every
@@ -146,6 +376,13 @@ pub struct SessionState {
     /// connection started (at most `ROBOTS_MAX`): where E-STOP and Disarm
     /// go, and the one robot goal and pose commands need.
     pub robots: BTreeSet<String>,
+    /// Fetched body models; outlives the connection.
+    pub(crate) models: ModelCache,
+    /// Model queries for the session to send, oldest first.
+    model_queries: Vec<ModelQuery>,
+    /// The time the model back-off reads instead of `Instant::now`.
+    #[cfg(test)]
+    pub(crate) fake_now: Option<Instant>,
 }
 
 impl SessionState {
@@ -166,8 +403,7 @@ impl SessionState {
         } else if was_enabled && !enabled {
             if model_pose {
                 // Still queued, it would show up again after the clear.
-                self.sink_actions
-                    .retain(|action| !matches!(action, SinkAction::Model { .. }));
+                self.sink_actions.retain(|action| !action.is_model());
             }
             self.queue_clear(entity);
         }
@@ -195,51 +431,146 @@ impl SessionState {
 
     /// Starts a new connection: the next status that names a body model
     /// sends it again, and robots are known again only once they send their
-    /// status.
+    /// status. Fetched models stay cached; a model query that was queued but
+    /// not sent is dropped.
     pub(crate) fn start_connection(&mut self) {
         self.robot_model = None;
         self.robots.clear();
-        self.sink_actions
-            .retain(|action| !matches!(action, SinkAction::Model { .. }));
+        self.sink_actions.retain(|action| !action.is_model());
+        for query in mem::take(&mut self.model_queries) {
+            self.models.cancel(&query);
+        }
+        self.models.epoch += 1;
     }
 
-    /// Queues the body model for the sink, if a status named one and its
-    /// pose entity is on (a pose not seen yet counts as on). Also for a sink
-    /// that has not drawn it yet, such as a viewer opened since.
+    /// Queues the body model for the sink, if there is one to draw (see
+    /// `note_robot_model`) and its pose entity is on (a pose not seen yet
+    /// counts as on). Also for a sink that has not drawn it yet, such as a
+    /// viewer opened since.
     pub(crate) fn queue_model(&mut self) {
         let Some(model) = &self.robot_model else {
             return;
+        };
+        let entity = format!("{}/model", model.pose);
+        let action = match &model.drawn {
+            None => return,
+            Some(Drawn::Embedded(name)) => SinkAction::Model {
+                entity,
+                name: name.clone(),
+            },
+            Some(Drawn::Fetched(fetched)) => SinkAction::ModelData {
+                entity,
+                bytes: fetched.bytes.clone(),
+                media_type: fetched.media_type.clone(),
+                color: fetched.color,
+                pose: fetched.pose,
+            },
         };
         let pose_on = self
             .entities
             .get(&model.pose)
             .map_or_else(|| EntityInfo::new(&model.pose).enabled, |info| info.enabled);
-        let action = SinkAction::Model {
-            entity: format!("{}/model", model.pose),
-            name: model.name.clone(),
-        };
         if pose_on && !self.sink_actions.contains(&action) {
             self.sink_actions.push_back(action);
         }
     }
 
     /// Notes the body model the status just received on `status_entity`
-    /// names, once per connection, and queues it below that robot's pose.
-    fn note_robot_model(&mut self, status_entity: &str) {
-        if self.robot_model.is_some() {
-            return;
+    /// names, once per connection, and queues it below that robot's pose:
+    ///
+    /// - with a sha and a `robot` id: the model fetched from that robot's
+    ///   bridge, from the cache, or else once a model query (queued here for
+    ///   the session) has brought it; the embedded model only while that has
+    ///   failed;
+    /// - with a name only (an older bridge): the embedded model.
+    ///
+    /// Every status after that, while the fetched model is still missing,
+    /// queues a query again if the cache allows one (none runs, the last
+    /// failure is `MODEL_RETRY` old).
+    fn note_robot_model(&mut self, status_entity: &str, robot: Option<&str>) {
+        if self.robot_model.is_none() {
+            let Some(status) = self.nav.status.as_ref() else {
+                return;
+            };
+            let name = status.robot_model.clone();
+            let fetch = status
+                .robot_model_sha256
+                .as_deref()
+                .filter(|sha| is_sha256(sha))
+                .zip(robot)
+                .map(|(sha, robot)| (robot.to_string(), sha.to_string()));
+            if name.is_none() && fetch.is_none() {
+                return;
+            }
+            let pose_robot = status_entity
+                .strip_suffix(nav_entities::NAV_STATUS)
+                .unwrap_or_default();
+            let mut model = RobotModel {
+                pose: format!("{pose_robot}{}", nav_entities::ROBOT_POSE),
+                name,
+                fetch,
+                drawn: None,
+            };
+            if model.fetch.is_none() {
+                model.fall_back();
+            }
+            self.robot_model = Some(model);
+            self.queue_model();
         }
-        let Some(name) = self.nav.status.as_ref().and_then(|s| s.robot_model.clone()) else {
+        self.fetch_model();
+    }
+
+    /// Draws the fetched model once it is cached, or queues a query for it.
+    fn fetch_model(&mut self) {
+        let now = self.now();
+        let Some(model) = &mut self.robot_model else {
             return;
         };
-        let robot = status_entity
-            .strip_suffix(nav_entities::NAV_STATUS)
-            .unwrap_or_default();
-        self.robot_model = Some(RobotModel {
-            pose: format!("{robot}{}", nav_entities::ROBOT_POSE),
-            name,
-        });
-        self.queue_model();
+        let Some((robot, sha)) = &model.fetch else {
+            return;
+        };
+        if matches!(model.drawn, Some(Drawn::Fetched(_))) {
+            return;
+        }
+        if let Some(fetched) = self.models.get(sha) {
+            model.drawn = Some(Drawn::Fetched(fetched.clone()));
+            self.queue_model();
+        } else if let Some(query) = self.models.start(robot, sha, now) {
+            self.model_queries.push(query);
+        }
+    }
+
+    /// The model queries to send, oldest first, leaving none queued.
+    pub(crate) fn take_model_queries(&mut self) -> Vec<ModelQuery> {
+        mem::take(&mut self.model_queries)
+    }
+
+    /// `query` has ended: with the `model` its reply carried (cached, and
+    /// queued if it is this connection's model), or without one (no query
+    /// for that sha for `MODEL_RETRY`; the embedded model stands in).
+    pub(crate) fn model_fetched(&mut self, query: &ModelQuery, model: Option<FetchedModel>) {
+        let now = self.now();
+        let failed = self.models.finish(query, model, now);
+        let Some(robot_model) = &mut self.robot_model else {
+            return;
+        };
+        if robot_model.fetch.as_ref().map(|(_, sha)| sha) != Some(&query.sha) {
+            return;
+        }
+        if self.models.contains(&query.sha) {
+            self.fetch_model();
+        } else if failed && robot_model.fall_back() {
+            self.queue_model();
+        }
+    }
+
+    /// The time the model back-off counts from.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.fake_now {
+            return now;
+        }
+        Instant::now()
     }
 
     /// The queued sink work, oldest first, leaving none queued.
@@ -247,9 +578,9 @@ impl SessionState {
         mem::take(&mut self.sink_actions)
     }
 
-    /// Notes the robot whose status topic `topic` is, if it is one.
-    fn note_robot(&mut self, prefix: &str, topic: &str) {
-        let Some(robot) = status_robot(prefix, topic) else {
+    /// Notes `robot`, the robot whose status topic a payload came on.
+    fn note_robot(&mut self, robot: Option<&str>) {
+        let Some(robot) = robot else {
             return;
         };
         if self.robots.len() < ROBOTS_MAX && !self.robots.contains(robot) {
@@ -321,7 +652,8 @@ pub(crate) fn accept<'a>(
     state.received += 1;
     // Before parsing: any payload on a status topic names its robot, so an
     // E-STOP also reaches a robot whose status this Studio cannot read.
-    state.note_robot(prefix, topic);
+    let robot = status_robot(prefix, topic);
+    state.note_robot(robot);
     let Some((msg, binary)) = parse_message(payload) else {
         state.malformed += 1;
         return None;
@@ -358,7 +690,7 @@ pub(crate) fn accept<'a>(
                     Ok(true) => {}
                     // A status: not drawn, but it may name the body model.
                     Ok(false) => {
-                        state.note_robot_model(entity);
+                        state.note_robot_model(entity, robot);
                         return None;
                     }
                     Err(()) => {
@@ -367,9 +699,10 @@ pub(crate) fn accept<'a>(
                     }
                 }
             }
-            // Only the session makes a `MODEL_REF`; one from the wire is
-            // counted, not drawn.
-            return (enabled && msg.msg_type != MODEL_REF).then(|| Visual {
+            // Only the session makes a `MODEL_REF` or `MODEL_DATA`; one from
+            // the wire is counted, not drawn.
+            let studio_own = msg.msg_type == MODEL_REF || msg.msg_type == MODEL_DATA;
+            return (enabled && !studio_own).then(|| Visual {
                 entity: entity.to_string(),
                 msg,
                 binary,
@@ -735,6 +1068,266 @@ mod tests {
         assert_eq!(models(&sink, "robot/pose/model"), 1);
         route(&mut state, &mut sink, "dviz", "dviz/nav/status", &named);
         assert_eq!(models(&sink, "robot/pose/model"), 2);
+    }
+
+    // ---- body models fetched from the bridge ------------------------------
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const STATUS_TOPIC: &str = "dviz/tracer/nav/status";
+
+    /// A status that names the model `name` and gives its sha.
+    fn status_sha(name: Option<&str>, sha: Option<&str>) -> Vec<u8> {
+        let data = json!({"loc_ok": true, "loc_reason": "", "armed": false, "estop": false,
+                          "gate_reason": "", "robot_model": name, "robot_model_sha256": sha});
+        message("status", data, None)
+    }
+
+    fn fetched() -> FetchedModel {
+        FetchedModel {
+            bytes: Arc::new(vec![1, 2, 3, 4]),
+            media_type: "model/stl".into(),
+            color: [10, 20, 30, 255],
+            pose: ([0.1, -0.2, 0.3], [0.0, 0.0, 1.5]),
+        }
+    }
+
+    /// How often the sink was given the fetched body model at `entity`.
+    fn fetched_models(sink: &CountingSink, entity: &str) -> usize {
+        sink.calls
+            .iter()
+            .filter(|(e, kind)| e == entity && kind == MODEL_DATA)
+            .count()
+    }
+
+    fn send_status(state: &mut SessionState, sink: &mut CountingSink, times: usize) {
+        for _ in 0..times {
+            route(
+                state,
+                sink,
+                "dviz",
+                STATUS_TOPIC,
+                &status_sha(Some("tracer_mini"), Some(SHA)),
+            );
+        }
+    }
+
+    #[test]
+    fn status_with_new_sha_fetches_once() {
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        send_status(&mut state, &mut sink, 5);
+        let queries = state.take_model_queries();
+        assert_eq!(queries.len(), 1, "{queries:?}");
+        assert_eq!(queries[0].robot, "tracer");
+        assert_eq!(queries[0].sha, SHA);
+        // Nothing is drawn while the query runs, not even the embedded model.
+        assert_eq!(models(&sink, MODEL) + fetched_models(&sink, MODEL), 0);
+
+        // More statuses while it runs: no second query.
+        send_status(&mut state, &mut sink, 5);
+        assert!(state.take_model_queries().is_empty());
+
+        // The reply: the model goes to the sink with the next routing, once.
+        state.model_fetched(&queries[0], Some(fetched()));
+        send_status(&mut state, &mut sink, 5);
+        assert_eq!(fetched_models(&sink, MODEL), 1);
+        assert_eq!(models(&sink, MODEL), 0, "the embedded model was drawn too");
+        assert!(state.take_model_queries().is_empty());
+        assert_eq!(state.sink_errors, 0);
+    }
+
+    #[test]
+    fn model_data_carries_the_fetched_model() {
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        send_status(&mut state, &mut sink, 1);
+        let query = state.take_model_queries().pop().expect("a query");
+        state.model_fetched(&query, Some(fetched()));
+        let model = fetched();
+        assert_eq!(
+            Vec::from(state.take_sink_actions()),
+            [SinkAction::ModelData {
+                entity: MODEL.into(),
+                bytes: model.bytes,
+                media_type: model.media_type,
+                color: model.color,
+                pose: model.pose,
+            }]
+        );
+        // `model_data` is Studio's own message: one from the wire is not sent.
+        let wire = message(
+            "model_data",
+            json!({"media_type": "model/stl"}),
+            Some(&[0; 12]),
+        );
+        route(
+            &mut state,
+            &mut sink,
+            "dviz",
+            "dviz/tracer/robot/pose/model",
+            &wire,
+        );
+        assert_eq!(fetched_models(&sink, MODEL), 0);
+    }
+
+    #[test]
+    fn cached_sha_queues_model_without_query() {
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        send_status(&mut state, &mut sink, 1);
+        let query = state.take_model_queries().pop().expect("a query");
+        state.model_fetched(&query, Some(fetched()));
+        send_status(&mut state, &mut sink, 1);
+        assert_eq!(fetched_models(&sink, MODEL), 1);
+
+        // A new connection: the cached model is drawn again, with no query.
+        state.start_connection();
+        send_status(&mut state, &mut sink, 3);
+        assert!(state.take_model_queries().is_empty());
+        assert_eq!(fetched_models(&sink, MODEL), 2);
+
+        // A new viewer, or the pose switched off and on: the cached model again.
+        state.queue_model();
+        state.set_entity_enabled(POSE, false);
+        state.set_entity_enabled(POSE, true);
+        send_status(&mut state, &mut sink, 1);
+        assert_eq!(fetched_models(&sink, MODEL), 3);
+        assert_eq!(sink.clears, [POSE]);
+        assert!(state.take_model_queries().is_empty());
+    }
+
+    #[test]
+    fn old_bridge_uses_embedded_model() {
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        for _ in 0..3 {
+            let old = status_sha(Some("tracer_mini"), None);
+            route(&mut state, &mut sink, "dviz", STATUS_TOPIC, &old);
+        }
+        assert!(state.take_model_queries().is_empty());
+        assert_eq!(models(&sink, MODEL), 1);
+        assert_eq!(fetched_models(&sink, MODEL), 0);
+
+        // A sha that is not 64 lowercase hex digits counts as none.
+        for bad in ["abc", &SHA.to_uppercase(), &format!("{SHA}0"), "../x"] {
+            let mut state = SessionState::default();
+            let mut sink = CountingSink::default();
+            let status = status_sha(Some("tracer_mini"), Some(bad));
+            route(&mut state, &mut sink, "dviz", STATUS_TOPIC, &status);
+            assert!(state.take_model_queries().is_empty(), "{bad} was fetched");
+            assert_eq!(models(&sink, MODEL), 1, "{bad}");
+        }
+
+        // A robot without an id prefix has no model key: embedded model only.
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        let status = status_sha(Some("tracer_mini"), Some(SHA));
+        route(&mut state, &mut sink, "dviz", "dviz/nav/status", &status);
+        assert!(state.take_model_queries().is_empty());
+        assert_eq!(models(&sink, "robot/pose/model"), 1);
+    }
+
+    #[test]
+    fn model_query_timeout_retries_after_30s_once() {
+        let start = Instant::now();
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        state.fake_now = Some(start);
+        send_status(&mut state, &mut sink, 1);
+        let query = state.take_model_queries().pop().expect("a query");
+
+        // It times out 10 s later: the embedded model stands in, once.
+        let failed = start + Duration::from_secs(10);
+        state.fake_now = Some(failed);
+        state.model_fetched(&query, None);
+        send_status(&mut state, &mut sink, 3);
+        assert_eq!(models(&sink, MODEL), 1);
+        assert_eq!(fetched_models(&sink, MODEL), 0);
+
+        // No query for 30 s after the failure, however many statuses come.
+        for after in [0, 1_000, 15_000, 29_000, 29_999] {
+            state.fake_now = Some(failed + Duration::from_millis(after));
+            send_status(&mut state, &mut sink, 5);
+            assert!(
+                state.take_model_queries().is_empty(),
+                "queried {after} ms after"
+            );
+        }
+
+        // At 30 s: one query, also with many statuses; none more while it runs.
+        state.fake_now = Some(failed + MODEL_RETRY);
+        send_status(&mut state, &mut sink, 5);
+        let retries = state.take_model_queries();
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        state.fake_now = Some(failed + MODEL_RETRY + Duration::from_secs(5));
+        send_status(&mut state, &mut sink, 5);
+        assert!(state.take_model_queries().is_empty());
+
+        // Its reply replaces the embedded model.
+        state.model_fetched(&retries[0], Some(fetched()));
+        send_status(&mut state, &mut sink, 1);
+        assert_eq!(fetched_models(&sink, MODEL), 1);
+        assert_eq!(models(&sink, MODEL), 1);
+
+        // Without a name nothing stands in for a failed query.
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        let nameless = status_sha(None, Some(SHA));
+        route(&mut state, &mut sink, "dviz", STATUS_TOPIC, &nameless);
+        let query = state.take_model_queries().pop().expect("a query");
+        state.model_fetched(&query, None);
+        route(&mut state, &mut sink, "dviz", STATUS_TOPIC, &nameless);
+        assert!(sink.calls.is_empty(), "{:?}", sink.calls);
+    }
+
+    /// A query cut off by a reconnect has not failed: the new connection
+    /// asks again at once. Only one query per sha runs at a time.
+    #[test]
+    fn reconnect_during_a_query_asks_again_once_it_ends() {
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        send_status(&mut state, &mut sink, 1);
+        let first = state.take_model_queries().pop().expect("a query");
+
+        state.start_connection();
+        send_status(&mut state, &mut sink, 3);
+        assert!(
+            state.take_model_queries().is_empty(),
+            "a second query while the first runs"
+        );
+        // The old session closed under the first query.
+        state.model_fetched(&first, None);
+        assert_eq!(models(&sink, MODEL), 0, "fell back for a cut-off query");
+        send_status(&mut state, &mut sink, 3);
+        assert_eq!(state.take_model_queries().len(), 1);
+
+        // A query queued but never issued (the receiver stopped first) is
+        // released by the next connection.
+        state.start_connection();
+        send_status(&mut state, &mut sink, 1);
+        assert_eq!(state.take_model_queries().len(), 0, "the second still runs");
+        let mut state = SessionState::default();
+        send_status(&mut state, &mut sink, 1);
+        state.start_connection();
+        send_status(&mut state, &mut sink, 1);
+        assert_eq!(state.take_model_queries().len(), 1);
+    }
+
+    #[test]
+    fn model_cache_is_bounded() {
+        let mut state = SessionState::default();
+        let sha = |n: usize| format!("{n:064x}");
+        for n in 0..MODEL_CACHE_MAX + 2 {
+            let query = ModelQuery {
+                robot: "tracer".into(),
+                sha: sha(n),
+                epoch: 0,
+            };
+            state.model_fetched(&query, Some(fetched()));
+        }
+        assert!(!state.models.contains(&sha(0)));
+        assert!(!state.models.contains(&sha(1)));
+        assert!((2..MODEL_CACHE_MAX + 2).all(|n| state.models.contains(&sha(n))));
     }
 
     fn robots(state: &SessionState) -> Vec<&str> {

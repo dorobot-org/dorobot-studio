@@ -9,11 +9,11 @@
 use crate::map_view::{grid_rgba, nav2_to_rviz, rviz_costmap_color, COSTMAP_ALPHA};
 use crate::nav_scene::{nav_layer, NavLayer};
 use crate::robot_model;
-use crate::route::{Sink, MODEL_REF};
+use crate::route::{Sink, MODEL_DATA, MODEL_REF};
 use dviz_protocol::{
     binary_formats, nav_entities, parse_grid2d, parse_points_xyz_f32, Arrows3DData, Boxes3DData,
-    Grid2DHeader, GridKind, LineStrips3DData, MvizMessage, Points3DData, ScalarData, TextData,
-    Transform3DData,
+    Grid2DHeader, GridKind, LineStrips3DData, ModelPose, MvizMessage, Points3DData, ScalarData,
+    TextData, Transform3DData,
 };
 use rerun::sink::MemorySinkStorage;
 use rerun::{RecordingStream, RecordingStreamBuilder};
@@ -753,9 +753,37 @@ impl Sink for RerunSink {
                     }
                     return Ok(());
                 };
+                let asset = robot_model::asset(model)?;
+                // At the pose itself: no placement a fetched model logged here.
+                self.log_static(entity, &rerun::Transform3D::clear_fields())?;
                 // Static, below the pose: it moves with the pose, a viewer
                 // that connects later gets it, and a clear of the pose hides it.
-                self.log_static(entity, &robot_model::asset(model)?)
+                self.log_static(entity, &asset)
+            }
+            MODEL_DATA => {
+                let file = binary.ok_or("model_data needs the model file")?;
+                let media_type = msg
+                    .data
+                    .get("media_type")
+                    .and_then(|media_type| media_type.as_str())
+                    .ok_or("model_data needs a media_type")?;
+                let field = |name: &str| msg.data.get(name).cloned().unwrap_or_default();
+                let color: [u8; 4] = serde_json::from_value(field("color"))
+                    .map_err(|e| format!("bad model_data color: {e}"))?;
+                let pose: ModelPose = serde_json::from_value(field("pose"))
+                    .map_err(|e| format!("bad model_data pose: {e}"))?;
+                let asset = robot_model::fetched_asset(file, media_type, color)?;
+                let [x, y, z] = pose.xyz.map(|v| v as f32);
+                // Every other transform component cleared.
+                let placed = rerun::Transform3D::clear_fields()
+                    .with_translation([x, y, z])
+                    .with_quaternion(rerun::Quaternion::from_xyzw(robot_model::rpy_quaternion(
+                        pose.rpy,
+                    )));
+                // Static below the pose, as the embedded model; the
+                // transform places it in the pose's frame (base_footprint).
+                self.log_static(entity, &placed)?;
+                self.log_static(entity, &asset)
             }
             _ => Ok(()),
         }
@@ -1822,6 +1850,101 @@ mod tests {
             .filter(is_static)
             .collect();
         assert_eq!(bool_rows(&statics, "Clear:is_recursive"), [false]);
+    }
+
+    #[test]
+    fn model_data_logs_asset_with_pose() {
+        use crate::route::SinkAction;
+        use rerun::external::arrow::array::{StringArray, UInt8Array};
+        use std::sync::Arc;
+        let (mut sink, storage) = RerunSink::memory("test");
+        // Any file: the viewer reads it, the sink does not.
+        let bytes = Arc::new(b"o body\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".to_vec());
+        let yaw = std::f64::consts::FRAC_PI_2;
+        let model = SinkAction::ModelData {
+            entity: MODEL.into(),
+            bytes: bytes.clone(),
+            media_type: "model/obj".into(),
+            color: [200, 100, 50, 255],
+            pose: ([0.1, -0.2, 0.3], [0.0, 0.0, yaw]),
+        };
+        assert_eq!(model.apply(&mut sink), Ok(()));
+        sink.flush();
+        let batches = of_entity(&take_batches(&storage), MODEL);
+        assert!(batches.iter().all(is_static), "not static");
+
+        let blobs = rows(&batches, "Asset3D:blob");
+        assert_eq!(blobs.len(), 1);
+        let blob = blobs[0]
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .expect("a blob is bytes");
+        assert_eq!(blob.values().to_vec(), *bytes);
+        let media = rows(&batches, "Asset3D:media_type");
+        let media = media[0]
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("a media type is text");
+        assert_eq!(media.value(0), "model/obj");
+        assert_eq!(
+            u32_leaves(&batches, "Asset3D:albedo_factor"),
+            [packed([200, 100, 50, 255])]
+        );
+        assert_eq!(
+            f32_rows(&batches, "Transform3D:translation"),
+            [vec![0.1, -0.2, 0.3]]
+        );
+        // Yaw 90°: a quarter turn about z (x, y, z, w).
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let quaternion = f32_rows(&batches, "Transform3D:quaternion");
+        assert_eq!(quaternion.len(), 1, "{quaternion:?}");
+        for (got, want) in quaternion[0].iter().zip([0.0, 0.0, half, half]) {
+            assert!((got - want).abs() < 1e-6, "{quaternion:?}");
+        }
+
+        // Switching the pose off hides it, as the embedded model.
+        assert_eq!(sink.clear("tracer/robot/pose"), Ok(()));
+        sink.flush();
+        let statics: Vec<_> = of_entity(&take_batches(&storage), MODEL)
+            .into_iter()
+            .filter(is_static)
+            .collect();
+        assert_eq!(bool_rows(&statics, "Clear:is_recursive"), [false]);
+
+        // The embedded model drawn there later sits at the pose itself.
+        assert_eq!(model.apply(&mut sink), Ok(()));
+        let model_ref = msg("model_ref", json!({"name": "tracer_mini"}));
+        assert_eq!(sink.log(MODEL, &model_ref, None), Ok(()));
+        sink.flush();
+        let batches = of_entity(&take_batches(&storage), MODEL);
+        let translations = f32_rows(&batches, "Transform3D:translation");
+        assert_eq!(translations.last(), Some(&vec![]), "{translations:?}");
+        let quaternions = f32_rows(&batches, "Transform3D:quaternion");
+        assert_eq!(quaternions.last(), Some(&vec![]), "{quaternions:?}");
+
+        // Every media type the bridge serves; anything else is an error.
+        for media_type in ["model/stl", "model/gltf-binary"] {
+            let model = SinkAction::ModelData {
+                entity: MODEL.into(),
+                bytes: bytes.clone(),
+                media_type: media_type.into(),
+                color: [1, 2, 3, 4],
+                pose: ([0.0; 3], [0.0; 3]),
+            };
+            assert_eq!(model.apply(&mut sink), Ok(()), "{media_type}");
+        }
+        let png = SinkAction::ModelData {
+            entity: MODEL.into(),
+            bytes,
+            media_type: "image/png".into(),
+            color: [1, 2, 3, 4],
+            pose: ([0.0; 3], [0.0; 3]),
+        };
+        assert!(png.apply(&mut sink).is_err());
+        // Bad data never panics: no file, no fields.
+        let bare = msg("model_data", json!({}));
+        assert!(sink.log(MODEL, &bare, None).is_err());
+        assert!(sink.log(MODEL, &bare, Some(&[1, 2, 3])).is_err());
     }
 
     #[test]

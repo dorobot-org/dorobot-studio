@@ -948,3 +948,135 @@ fn model_resent_to_a_new_viewer() {
         Some("dviz-zenoh")
     );
 }
+
+/// `(entity, type, binary payload)` of one message a sink got.
+type LoggedPayload = (String, String, Option<Vec<u8>>);
+
+/// Records the entity, type and binary payload of every message it gets.
+#[derive(Clone, Default)]
+struct PayloadSink(Arc<Mutex<Vec<LoggedPayload>>>);
+
+impl PayloadSink {
+    /// The `(type, binary)` of every message logged at `entity`.
+    fn at(&self, entity: &str) -> Vec<(String, Option<Vec<u8>>)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(e, _, _)| e == entity)
+            .map(|(_, kind, binary)| (kind.clone(), binary.clone()))
+            .collect()
+    }
+}
+
+impl Sink for PayloadSink {
+    fn log(
+        &mut self,
+        entity: &str,
+        msg: &MvizMessage,
+        binary: Option<&[u8]>,
+    ) -> Result<(), String> {
+        self.0.lock().unwrap().push((
+            entity.to_string(),
+            msg.msg_type.clone(),
+            binary.map(<[u8]>::to_vec),
+        ));
+        Ok(())
+    }
+}
+
+/// A bridge that serves its body model: Studio queries it once, however many
+/// statuses name its sha, and hands the file to the sink below the pose.
+#[test]
+fn model_fetched_over_zenoh() {
+    use dviz_protocol::{ModelPose, RobotModelData};
+    let prefix = "dviz_test_model_fetch";
+    let sha = "ab".repeat(32);
+    // Larger than one Zenoh batch, so the reply comes in fragments.
+    let file: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+    let data = RobotModelData {
+        sha256: sha.clone(),
+        media_type: "model/stl".into(),
+        color: [64, 64, 64, 255],
+        pose: ModelPose::default(),
+    };
+    let header = MvizMessage {
+        msg_type: "model".into(),
+        timestamp: None,
+        data: serde_json::to_value(data).unwrap(),
+        format: None,
+        count: None,
+    };
+    let reply = serialize_message(&header, Some(&file));
+
+    let (peer, endpoint) = listening_peer();
+    let queries = Arc::new(AtomicU32::new(0));
+    let counted = queries.clone();
+    let _queryable = peer
+        .declare_queryable(format!("{prefix}/tracer/model"))
+        .callback(move |query| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            query
+                .reply(query.key_expr().clone(), reply.clone())
+                .wait()
+                .unwrap();
+        })
+        .wait()
+        .unwrap();
+
+    let session = DvizSession::new();
+    let sink = PayloadSink::default();
+    session.set_sink(Box::new(sink.clone()));
+    let options = SessionOptions {
+        prefix: prefix.into(),
+        ..connect_options("peer", &endpoint)
+    };
+    session.connect(options).unwrap();
+    assert!(
+        wait_until(SETTLE, || session.snapshot().connected),
+        "{:?}",
+        session.snapshot().last_error
+    );
+    let status = matched_publisher(&peer, format!("{prefix}/tracer/nav/status"));
+    let state = json!({"loc_ok": true, "loc_reason": "", "armed": false, "estop": false,
+                       "gate_reason": "", "robot_model": "tracer_mini",
+                       "robot_model_sha256": sha});
+    let status_payload = message("status", state, None);
+
+    // Statuses at 20 Hz; the model reaches the sink within 2 s of the first.
+    let first_status = Instant::now();
+    let fetched = wait_until(Duration::from_secs(2), || {
+        status.put(status_payload.clone()).wait().unwrap();
+        thread::sleep(Duration::from_millis(40));
+        !sink.at(MODEL).is_empty()
+    });
+    assert!(
+        fetched,
+        "no model within {:?}: {:?}",
+        first_status.elapsed(),
+        sink.at(MODEL)
+            .iter()
+            .map(|(kind, _)| kind)
+            .collect::<Vec<_>>()
+    );
+    // One more second of statuses: still one query, one model.
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until {
+        status.put(status_payload.clone()).wait().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    let models = sink.at(MODEL);
+    assert_eq!(
+        models.len(),
+        1,
+        "{:?}",
+        models.iter().map(|m| &m.0).collect::<Vec<_>>()
+    );
+    assert_eq!(models[0].0, "model_data");
+    assert!(
+        models[0].1.as_deref() == Some(&file[..]),
+        "not the served file"
+    );
+    assert_eq!(queries.load(Ordering::Relaxed), 1);
+    assert_eq!(session.snapshot().sink_errors, 0);
+}

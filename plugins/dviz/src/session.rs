@@ -13,11 +13,20 @@
 //! (`DvizSession::send_command`), each on a short-lived thread, and their
 //! replies land in the snapshot's `command`. The robots they go to are the
 //! ids seen on `<prefix>/<id>/nav/status` since the connection started.
+//!
+//! The robot body model goes the same way: when a status gives the sha of
+//! the model its bridge serves, the receiver sends one query for
+//! `<prefix>/<id>/model` on a short-lived thread, at a low priority; the
+//! reply lands in the state's model cache (by sha, kept across connections)
+//! and the model goes to the sink like any other queued sink work.
 
 use crate::nav_scene::NavScene;
-use crate::route::{self, EntityInfo, SessionState, Sink, SinkAction, Visual};
+use crate::route::{
+    self, EntityInfo, FetchedModel, ModelQuery, SessionState, Sink, SinkAction, Visual,
+};
 use dviz_protocol::{
-    cmd_key, parse_cmd_ack, CmdAck, CmdRequest, GraphEdge, GraphNode, LogEntry, MvizMessage,
+    cmd_key, model_key, parse_cmd_ack, parse_message, CmdAck, CmdRequest, GraphEdge, GraphNode,
+    LogEntry, MvizMessage, RobotModelData, MODEL_MSG_TYPE,
 };
 use std::{
     any::Any,
@@ -58,6 +67,15 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(50);
 /// How long a command query waits for the robot's reply.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a model query waits for the bridge's reply: a 4 MiB model over
+/// Wi-Fi can take seconds.
+const MODEL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest model file taken from a reply (the bridge serves at most this).
+const MODEL_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Largest model reply read: the file plus room for its JSON header.
+const MODEL_REPLY_MAX: usize = MODEL_MAX_BYTES + 64 * 1024;
+/// The model file types the bridge serves, as Rerun names them.
+const MODEL_MEDIA_TYPES: [&str; 3] = ["model/stl", "model/obj", "model/gltf-binary"];
 /// Longest token file read; a longer one is no token.
 const TOKEN_FILE_MAX: u64 = 4096;
 
@@ -274,11 +292,14 @@ pub struct DvizSession {
 }
 
 /// Lock order: `state` before `cmd` when both are held (only
-/// `send_command` holds both). Command reply callbacks take `cmd` alone, and
-/// nothing calls into Zenoh while holding `cmd`: Zenoh may drop a callback,
-/// which takes `cmd`, inside a call.
+/// `send_command` holds both). Command reply callbacks take `cmd` alone and
+/// model reply callbacks `state` alone, and nothing calls into Zenoh while
+/// holding either: Zenoh may drop a callback, which takes its lock, inside a
+/// call.
 struct Shared {
-    state: Mutex<SessionState>,
+    /// In its own `Arc` so that model reply callbacks hold a weak reference
+    /// to this alone.
+    state: Arc<Mutex<SessionState>>,
     sink: Mutex<Box<dyn Sink>>,
     link: Mutex<Link>,
     receivers_alive: AtomicU32,
@@ -352,7 +373,7 @@ impl DvizSession {
         process_started_unix_s();
         DvizSession {
             shared: Arc::new(Shared {
-                state: Mutex::new(SessionState::default()),
+                state: Arc::default(),
                 sink: Mutex::new(Box::new(DiscardSink)),
                 link: Mutex::new(Link::default()),
                 receivers_alive: AtomicU32::new(0),
@@ -371,7 +392,8 @@ impl DvizSession {
     /// last command; and what the sink shows of the old connection goes too
     /// (one clear per root, e.g. `tracer_sim`, which the new receiver hands
     /// to the sink before its first message). Robots are forgotten either
-    /// way, and the command token is read again.
+    /// way, fetched body models are kept, and the command token is read
+    /// again.
     pub fn connect(&self, options: SessionOptions) -> Result<(), String> {
         if let Err(error) = validate(&options) {
             lock(&self.shared.link).last_error = Some(error.clone());
@@ -385,17 +407,18 @@ impl DvizSession {
         let elsewhere = matches!(&control.options, Some(last) if *last != options);
         {
             let mut state = lock(&self.shared.state);
+            state.start_connection();
             if elsewhere {
                 // The robots are already out of the state; a robot whose
                 // status was not read is known from them alone.
                 state.robots = old_robots;
                 let roots = state.roots();
+                let models = mem::take(&mut state.models);
                 *state = SessionState::default();
+                state.models = models;
                 for root in &roots {
                     state.queue_clear(root);
                 }
-            } else {
-                state.start_connection();
             }
         }
         if elsewhere {
@@ -777,7 +800,7 @@ fn receive(shared: &Shared, options: &SessionOptions, stop: &AtomicBool) -> zeno
         let item = next
             .as_ref()
             .map(|(topic, payload)| (topic, payload.to_bytes()));
-        let (actions, visual) = {
+        let (actions, visual, queries) = {
             let mut state = lock(&shared.state);
             // Checked under the lock: once `connect` has stopped this
             // receiver, it may have cleared the state for other options.
@@ -790,10 +813,28 @@ fn receive(shared: &Shared, options: &SessionOptions, stop: &AtomicBool) -> zeno
                 Some((topic, bytes)) => route::accept(&mut state, &options.prefix, topic, bytes),
                 None => None,
             };
-            // After `accept`, which may queue the body model a status names.
+            // After `accept`, which may queue the body model a status names,
+            // or a query for it.
             let actions = state.take_sink_actions();
-            (actions, visual)
+            (actions, visual, state.take_model_queries())
         };
+        for query in queries {
+            let fetch = ModelFetch {
+                session: session.clone(),
+                key: model_key(&options.prefix, &query.robot),
+                reply: ModelReply {
+                    state: Arc::downgrade(&shared.state),
+                    query,
+                    delivered: AtomicBool::new(false),
+                },
+            };
+            // Not `run_elsewhere`: the query may wait for room on the link,
+            // which the receiver must not. Without a thread the fetch is
+            // dropped, which counts as a failed query.
+            let _ = thread::Builder::new()
+                .name("dviz-model".into())
+                .spawn(move || fetch.send());
+        }
         // The sink may be slow; the state lock is not held across it.
         apply(shared, stop, &actions, visual.as_ref());
     }
@@ -931,6 +972,133 @@ impl Drop for ReplyGuard {
             }
         });
     }
+}
+
+/// One body model query.
+struct ModelFetch {
+    session: zenoh::Session,
+    /// `<prefix>/<robot>/model`.
+    key: String,
+    reply: ModelReply,
+}
+
+impl ModelFetch {
+    /// Issues the query; returns once Zenoh has taken it, not on its reply.
+    /// At `Priority::DataLow`, which the reply inherits, so a model of
+    /// several MiB does not hold up command acks; with the default
+    /// congestion control, which may wait for room on a congested link, so
+    /// never on the receiver.
+    fn send(self) {
+        let ModelFetch {
+            session,
+            key,
+            reply,
+        } = self;
+        eprintln!(
+            "dviz: querying {key} for the robot body model {}",
+            short_sha(&reply.query.sha)
+        );
+        // Zenoh drops the callback, and `reply` with it, once the query has
+        // ended: after the final reply, at the timeout, or when the session
+        // closes. On an error it has already dropped it.
+        let _ = session
+            .get(key)
+            .priority(Priority::DataLow)
+            .timeout(MODEL_TIMEOUT)
+            .callback(move |answer| reply.reply(&answer))
+            .wait();
+    }
+}
+
+/// Owned by a model query's callback: hands the first valid reply to the
+/// state, or, dropped with the callback once the query has ended without
+/// one, the failure.
+struct ModelReply {
+    state: Weak<Mutex<SessionState>>,
+    query: ModelQuery,
+    /// A valid reply has been handed on.
+    delivered: AtomicBool,
+}
+
+impl ModelReply {
+    /// A reply from Zenoh: the first that carries the requested model is
+    /// handed on. Anything else (Zenoh's timeout error, an error reply, a
+    /// malformed or foreign reply) leaves it to the drop.
+    fn reply(&self, reply: &Reply) {
+        if self.delivered.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(sample) = reply.result() else {
+            return;
+        };
+        // Checked before the payload is copied.
+        if sample.payload().len() > MODEL_REPLY_MAX {
+            return;
+        }
+        let Some(model) = parse_model_reply(&sample.payload().to_bytes(), &self.query.sha) else {
+            return;
+        };
+        if !self.delivered.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "dviz: got the robot body model {} ({}, {} bytes)",
+                short_sha(&self.query.sha),
+                model.media_type,
+                model.bytes.len()
+            );
+            self.finish(Some(model));
+        }
+    }
+
+    fn finish(&self, model: Option<FetchedModel>) {
+        if let Some(state) = self.state.upgrade() {
+            lock(&state).model_fetched(&self.query, model);
+        }
+    }
+}
+
+impl Drop for ModelReply {
+    fn drop(&mut self) {
+        if !*self.delivered.get_mut() {
+            eprintln!(
+                "dviz: no robot body model {} from {} (no valid reply within {} s); \
+                 not asking again for {} s",
+                short_sha(&self.query.sha),
+                self.query.robot,
+                MODEL_TIMEOUT.as_secs(),
+                route::MODEL_RETRY.as_secs()
+            );
+            self.finish(None);
+        }
+    }
+}
+
+/// The first 12 hex digits of a sha, for messages.
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+/// The model in a model reply, if the reply is a `model` message whose data
+/// is a `RobotModelData` for `sha` with a known media type, followed by a
+/// file of 1 byte to `MODEL_MAX_BYTES`.
+fn parse_model_reply(payload: &[u8], sha: &str) -> Option<FetchedModel> {
+    if payload.len() > MODEL_REPLY_MAX {
+        return None;
+    }
+    let (msg, file) = parse_message(payload)?;
+    let file = file.filter(|file| !file.is_empty() && file.len() <= MODEL_MAX_BYTES)?;
+    if msg.msg_type != MODEL_MSG_TYPE {
+        return None;
+    }
+    let data: RobotModelData = serde_json::from_value(msg.data).ok()?;
+    if data.sha256 != sha || !MODEL_MEDIA_TYPES.contains(&data.media_type.as_str()) {
+        return None;
+    }
+    Some(FetchedModel {
+        bytes: Arc::new(file.to_vec()),
+        media_type: data.media_type,
+        color: data.color,
+        pose: (data.pose.xyz, data.pose.rpy),
+    })
 }
 
 /// Runs `job` on a short-lived thread named `name`, or right here if no
@@ -1993,6 +2161,124 @@ mod tests {
             "{:?}",
             session.snapshot().command
         );
+    }
+
+    // ---- robot body model ------------------------------------------------
+
+    use crate::route::{FetchedModel, ModelQuery};
+    use dviz_protocol::{ModelPose, RobotModelData};
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// The bridge's reply to a model query.
+    fn model_reply(sha: &str, media_type: &str, file: Option<&[u8]>) -> Vec<u8> {
+        let data = RobotModelData {
+            sha256: sha.into(),
+            media_type: media_type.into(),
+            color: [1, 2, 3, 4],
+            pose: ModelPose {
+                xyz: [0.5, 0.0, 0.1],
+                rpy: [0.0, 0.0, 1.0],
+            },
+        };
+        let header = MvizMessage {
+            msg_type: "model".into(),
+            timestamp: None,
+            data: serde_json::to_value(data).unwrap(),
+            format: None,
+            count: None,
+        };
+        serialize_message(&header, file)
+    }
+
+    #[test]
+    fn model_reply_accepted_only_for_the_requested_sha() {
+        let file: Vec<u8> = (0..1000u32).map(|n| n as u8).collect();
+        let model = parse_model_reply(&model_reply(SHA, "model/stl", Some(&file)), SHA)
+            .expect("a valid reply");
+        assert_eq!(
+            model,
+            FetchedModel {
+                bytes: Arc::new(file.clone()),
+                media_type: "model/stl".into(),
+                color: [1, 2, 3, 4],
+                pose: ([0.5, 0.0, 0.1], [0.0, 0.0, 1.0]),
+            }
+        );
+        for media_type in ["model/obj", "model/gltf-binary"] {
+            let reply = model_reply(SHA, media_type, Some(&file));
+            assert!(parse_model_reply(&reply, SHA).is_some(), "{media_type}");
+        }
+
+        let other_sha = SHA.replace('0', "f");
+        let not_a_model = {
+            let mut text =
+                String::from_utf8_lossy(&model_reply(SHA, "model/stl", None)).to_string();
+            text = text.replace(r#""type":"model""#, r#""type":"status""#);
+            [text.as_bytes(), b"\n", &file].concat()
+        };
+        let no_data = serialize_message(
+            &MvizMessage {
+                msg_type: "model".into(),
+                timestamp: None,
+                data: serde_json::json!({"sha256": SHA}),
+                format: None,
+                count: None,
+            },
+            Some(&file),
+        );
+        for (case, reply) in [
+            (
+                "other sha",
+                model_reply(&other_sha, "model/stl", Some(&file)),
+            ),
+            (
+                "unknown media type",
+                model_reply(SHA, "image/png", Some(&file)),
+            ),
+            ("no file", model_reply(SHA, "model/stl", None)),
+            ("not a model message", not_a_model),
+            ("data without the fields", no_data),
+            ("not JSON", b"{not json\n\x01\x02".to_vec()),
+            ("empty", Vec::new()),
+        ] {
+            assert_eq!(parse_model_reply(&reply, SHA), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn model_reply_is_capped_at_4_mib() {
+        let largest = vec![9u8; MODEL_MAX_BYTES];
+        let model = parse_model_reply(&model_reply(SHA, "model/stl", Some(&largest)), SHA)
+            .expect("4 MiB is accepted");
+        assert_eq!(model.bytes.len(), 4 * 1024 * 1024);
+        let over = vec![9u8; MODEL_MAX_BYTES + 1];
+        let reply = model_reply(SHA, "model/stl", Some(&over));
+        assert_eq!(parse_model_reply(&reply, SHA), None);
+        // Refused for the file, not for the reply's size.
+        assert!(reply.len() <= MODEL_REPLY_MAX);
+    }
+
+    #[test]
+    fn model_cache_survives_connecting_elsewhere() {
+        let listen = |prefix: &str| SessionOptions {
+            mode: "peer".into(),
+            connect_endpoints: Vec::new(),
+            listen_endpoints: vec![format!("tcp/127.0.0.1:{}", free_port())],
+            prefix: prefix.into(),
+        };
+        let session = DvizSession::new();
+        session.connect(listen("dviz_cache_a")).unwrap();
+        let query = ModelQuery {
+            robot: "tracer".into(),
+            sha: SHA.into(),
+            epoch: 0,
+        };
+        let model = parse_model_reply(&model_reply(SHA, "model/stl", Some(&[1; 84])), SHA);
+        lock(&session.shared.state).model_fetched(&query, model);
+        session.connect(listen("dviz_cache_b")).unwrap();
+        assert!(lock(&session.shared.state).models.contains(SHA));
+        session.disconnect();
     }
 
     #[test]

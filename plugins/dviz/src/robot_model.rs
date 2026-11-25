@@ -1,7 +1,9 @@
-//! The robot body models the Rerun view draws below the robot pose, embedded
-//! in the plugin. `assets/tracer_mini.stl` is made by
-//! `tools/make_tracer_model.py` from the tracer-mini-ros2 body mesh; see
-//! `assets/NOTICE-tracer-mini.md`. Compiled only with the `rerun` feature.
+//! The robot body models the Rerun view draws below the robot pose: the one
+//! fetched from the robot's bridge (`fetched_asset`), or, for a bridge that
+//! serves none, a model embedded in the plugin. `assets/tracer_mini.stl` is
+//! made by `tools/make_tracer_model.py` from the tracer-mini-ros2 body mesh;
+//! see `assets/NOTICE-tracer-mini.md`. Compiled only with the `rerun`
+//! feature.
 
 /// The Tracer Mini body: a binary STL in metres, x forward, its bounding box
 /// centred on (-0.11, 0) of `base_footprint` with its lowest point at z = 0.
@@ -75,6 +77,44 @@ pub(crate) fn stl_bounds(bytes: &[u8]) -> Result<StlBounds, String> {
     })
 }
 
+/// A model file fetched from the robot's bridge as a Rerun asset of
+/// `color`. The viewer reads the file; here only its media type is checked:
+/// `model/stl`, `model/obj` or `model/gltf-binary`.
+pub(crate) fn fetched_asset(
+    bytes: &[u8],
+    media_type: &str,
+    color: [u8; 4],
+) -> Result<rerun::Asset3D, String> {
+    let media_type = match media_type {
+        rerun::MediaType::STL => rerun::MediaType::stl(),
+        rerun::MediaType::OBJ => rerun::MediaType::obj(),
+        rerun::MediaType::GLB => rerun::MediaType::glb(),
+        other => return Err(format!("unsupported robot body model type {other:?}")),
+    };
+    if bytes.is_empty() {
+        return Err("empty robot body model".to_string());
+    }
+    let [r, g, b, a] = color;
+    Ok(
+        rerun::Asset3D::from_file_contents(bytes.to_vec(), Some(media_type))
+            .with_albedo_factor(rerun::datatypes::Rgba32::from_unmultiplied_rgba(r, g, b, a)),
+    )
+}
+
+/// The rotation roll-pitch-yaw `rpy` (radians, R = Rz(yaw) Ry(pitch)
+/// Rx(roll)) as a unit quaternion `[x, y, z, w]`.
+pub(crate) fn rpy_quaternion([roll, pitch, yaw]: [f64; 3]) -> [f32; 4] {
+    let (sr, cr) = (roll / 2.0).sin_cos();
+    let (sp, cp) = (pitch / 2.0).sin_cos();
+    let (sy, cy) = (yaw / 2.0).sin_cos();
+    [
+        (sr * cp * cy - cr * sp * sy) as f32,
+        (cr * sp * cy + sr * cp * sy) as f32,
+        (cr * cp * sy - sr * sp * cy) as f32,
+        (cr * cp * cy + sr * sp * sy) as f32,
+    ]
+}
+
 /// `bytes`, a binary STL, as a dark grey Rerun asset; an error, never a
 /// panic, if they are not a usable binary STL (see `stl_bounds`).
 pub(crate) fn asset(bytes: &[u8]) -> Result<rerun::Asset3D, String> {
@@ -108,6 +148,32 @@ mod tests {
         }
         assert!(asset(bytes).is_ok());
         assert_eq!(model("tracer"), None);
+    }
+
+    #[test]
+    fn rpy_quaternion_follows_zyx() {
+        use std::f64::consts::FRAC_PI_2;
+        let close =
+            |got: [f32; 4], want: [f32; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6);
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(rpy_quaternion([0.0; 3]), [0.0, 0.0, 0.0, 1.0]);
+        assert!(close(
+            rpy_quaternion([FRAC_PI_2, 0.0, 0.0]),
+            [half, 0.0, 0.0, half]
+        ));
+        assert!(close(
+            rpy_quaternion([0.0, FRAC_PI_2, 0.0]),
+            [0.0, half, 0.0, half]
+        ));
+        assert!(close(
+            rpy_quaternion([0.0, 0.0, FRAC_PI_2]),
+            [0.0, 0.0, half, half]
+        ));
+        // Roll then yaw (both 90°): Rz * Rx = (0.5, 0.5, 0.5, 0.5).
+        assert!(close(
+            rpy_quaternion([FRAC_PI_2, 0.0, FRAC_PI_2]),
+            [0.5, 0.5, 0.5, 0.5]
+        ));
     }
 
     #[test]
