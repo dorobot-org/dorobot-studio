@@ -189,6 +189,30 @@ pub(crate) struct ModelQuery {
     pub epoch: u64,
 }
 
+/// How a model query ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueryEnd {
+    /// With the model, now cached.
+    Fetched,
+    /// Without it (no valid reply in time, or the query could not go out):
+    /// no query for that sha for `MODEL_RETRY`.
+    Failed,
+    /// Cut off by a reconnect or Disconnect (its session closed): not a
+    /// failure, the next connection may ask again at once.
+    Cancelled,
+}
+
+/// Why `ModelCache::start` made no query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoQuery {
+    /// The model is cached.
+    Cached,
+    /// A query for it runs.
+    Running,
+    /// The latest query for it failed less than `MODEL_RETRY` ago.
+    BackingOff,
+}
+
 /// The body models fetched from bridges, by sha256, and which queries run
 /// or failed lately. Kept across connections (`DvizSession::connect` carries
 /// it into a cleared state), so a robot seen before needs no query.
@@ -202,8 +226,9 @@ pub(crate) struct ModelCache {
     /// When the latest query for each sha failed or timed out; none again
     /// before `MODEL_RETRY` has passed.
     failed: BTreeMap<String, Instant>,
-    /// Connections started so far. A query of an earlier one that ends
-    /// without a model was cut off by the reconnect, not refused.
+    /// Counts connections started and receiver sessions closed. A query
+    /// made before the latest of those that ends without a model was cut off
+    /// by the reconnect or Disconnect, not refused.
     epoch: u64,
 }
 
@@ -223,42 +248,52 @@ impl ModelCache {
     /// A query for `sha` at `robot`, unless the model is cached, a query
     /// for it runs, or the latest one failed less than `MODEL_RETRY` before
     /// `now`. The query counts as running from here on.
-    fn start(&mut self, robot: &str, sha: &str, now: Instant) -> Option<ModelQuery> {
+    fn start(&mut self, robot: &str, sha: &str, now: Instant) -> Result<ModelQuery, NoQuery> {
+        if self.contains(sha) {
+            return Err(NoQuery::Cached);
+        }
+        if self.in_flight.contains(sha) {
+            return Err(NoQuery::Running);
+        }
         let failed_lately = self
             .failed
             .get(sha)
             .is_some_and(|failed| now.saturating_duration_since(*failed) < MODEL_RETRY);
-        if self.contains(sha) || self.in_flight.contains(sha) || failed_lately {
-            return None;
+        if failed_lately {
+            return Err(NoQuery::BackingOff);
         }
         self.failed.remove(sha);
         self.in_flight.insert(sha.to_string());
-        Some(ModelQuery {
+        Ok(ModelQuery {
             robot: robot.to_string(),
             sha: sha.to_string(),
             epoch: self.epoch,
         })
     }
 
-    /// `query` has ended, with `model` or without one. True if it failed
-    /// and counts as a failure (it was not cut off by a reconnect).
-    fn finish(&mut self, query: &ModelQuery, model: Option<FetchedModel>, now: Instant) -> bool {
+    /// `query` has ended at `now`, with `model` or without one.
+    fn finish(
+        &mut self,
+        query: &ModelQuery,
+        model: Option<FetchedModel>,
+        now: Instant,
+    ) -> QueryEnd {
         self.in_flight.remove(&query.sha);
         let Some(model) = model else {
             if query.epoch != self.epoch {
-                return false;
+                return QueryEnd::Cancelled;
             }
             self.failed
                 .retain(|_, failed| now.saturating_duration_since(*failed) < MODEL_RETRY);
             self.failed.insert(query.sha.clone(), now);
-            return true;
+            return QueryEnd::Failed;
         };
         self.models.retain(|(cached, _)| *cached != query.sha);
         self.models.push_back((query.sha.clone(), model));
         while self.models.len() > MODEL_CACHE_MAX {
             self.models.pop_front();
         }
-        false
+        QueryEnd::Fetched
     }
 
     /// A query that was queued but never sent.
@@ -283,7 +318,7 @@ struct RobotModel {
     /// The robot pose entity the model is drawn below.
     pose: String,
     /// `NavStatus::robot_model`: the embedded model, drawn for an old
-    /// bridge (no sha) and while a fetch has failed.
+    /// bridge (no sha) and during the back-off after a failed query.
     name: Option<String>,
     /// The robot id and the sha (`NavStatus::robot_model_sha256`) of the
     /// model its bridge serves on `<prefix>/<robot>/model`.
@@ -486,7 +521,8 @@ impl SessionState {
     ///
     /// Every status after that, while the fetched model is still missing,
     /// queues a query again if the cache allows one (none runs, the last
-    /// failure is `MODEL_RETRY` old).
+    /// failure is `MODEL_RETRY` old); during the back-off, also one that
+    /// began before this connection, the embedded model stands in.
     fn note_robot_model(&mut self, status_entity: &str, robot: Option<&str>) {
         if self.robot_model.is_none() {
             let Some(status) = self.nav.status.as_ref() else {
@@ -535,8 +571,16 @@ impl SessionState {
         if let Some(fetched) = self.models.get(sha) {
             model.drawn = Some(Drawn::Fetched(fetched.clone()));
             self.queue_model();
-        } else if let Some(query) = self.models.start(robot, sha, now) {
-            self.model_queries.push(query);
+            return;
+        }
+        match self.models.start(robot, sha, now) {
+            Ok(query) => self.model_queries.push(query),
+            Err(NoQuery::BackingOff) => {
+                if model.fall_back() {
+                    self.queue_model();
+                }
+            }
+            Err(NoQuery::Cached | NoQuery::Running) => {}
         }
     }
 
@@ -546,22 +590,39 @@ impl SessionState {
     }
 
     /// `query` has ended: with the `model` its reply carried (cached, and
-    /// queued if it is this connection's model), or without one (no query
-    /// for that sha for `MODEL_RETRY`; the embedded model stands in).
-    pub(crate) fn model_fetched(&mut self, query: &ModelQuery, model: Option<FetchedModel>) {
+    /// queued if it is this connection's model), or without one (a failure:
+    /// no query for that sha for `MODEL_RETRY`, and the embedded model
+    /// stands in; or cut off by a reconnect or Disconnect: nothing changes,
+    /// the next status may ask again). Says which.
+    pub(crate) fn model_fetched(
+        &mut self,
+        query: &ModelQuery,
+        model: Option<FetchedModel>,
+    ) -> QueryEnd {
         let now = self.now();
-        let failed = self.models.finish(query, model, now);
+        let end = self.models.finish(query, model, now);
         let Some(robot_model) = &mut self.robot_model else {
-            return;
+            return end;
         };
         if robot_model.fetch.as_ref().map(|(_, sha)| sha) != Some(&query.sha) {
-            return;
+            return end;
         }
-        if self.models.contains(&query.sha) {
-            self.fetch_model();
-        } else if failed && robot_model.fall_back() {
-            self.queue_model();
+        match end {
+            QueryEnd::Fetched => self.fetch_model(),
+            QueryEnd::Failed => {
+                if robot_model.fall_back() {
+                    self.queue_model();
+                }
+            }
+            QueryEnd::Cancelled => {}
         }
+        end
+    }
+
+    /// The receiver's session is about to close: its model queries that end
+    /// from now on were cut off, not refused (see `QueryEnd::Cancelled`).
+    pub(crate) fn cut_off_model_queries(&mut self) {
+        self.models.epoch += 1;
     }
 
     /// The time the model back-off counts from.
@@ -1280,6 +1341,56 @@ mod tests {
         assert!(sink.calls.is_empty(), "{:?}", sink.calls);
     }
 
+    /// A new connection during the back-off draws the embedded model at once
+    /// and asks again only once the 30 s are over.
+    #[test]
+    fn reconnect_during_back_off_draws_the_embedded_model() {
+        let start = Instant::now();
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        state.fake_now = Some(start);
+        send_status(&mut state, &mut sink, 1);
+        let query = state.take_model_queries().pop().expect("a query");
+        assert_eq!(state.model_fetched(&query, None), QueryEnd::Failed);
+        send_status(&mut state, &mut sink, 1);
+        assert_eq!(models(&sink, MODEL), 1);
+
+        state.start_connection();
+        state.fake_now = Some(start + Duration::from_secs(5));
+        send_status(&mut state, &mut sink, 3);
+        assert_eq!(models(&sink, MODEL), 2, "nothing drawn during the back-off");
+        assert!(state.take_model_queries().is_empty());
+        state.fake_now = Some(start + MODEL_RETRY - Duration::from_millis(1));
+        send_status(&mut state, &mut sink, 3);
+        assert!(state.take_model_queries().is_empty());
+        assert_eq!(models(&sink, MODEL), 2, "the embedded model sent again");
+
+        state.fake_now = Some(start + MODEL_RETRY);
+        send_status(&mut state, &mut sink, 3);
+        let retry = state.take_model_queries();
+        assert_eq!(retry.len(), 1, "{retry:?}");
+        assert_eq!(
+            state.model_fetched(&retry[0], Some(fetched())),
+            QueryEnd::Fetched
+        );
+        send_status(&mut state, &mut sink, 1);
+        assert_eq!(fetched_models(&sink, MODEL), 1);
+
+        // Without a name nothing stands in, after a reconnect either.
+        let mut state = SessionState::default();
+        let mut sink = CountingSink::default();
+        state.fake_now = Some(start);
+        let nameless = status_sha(None, Some(SHA));
+        route(&mut state, &mut sink, "dviz", STATUS_TOPIC, &nameless);
+        let query = state.take_model_queries().pop().expect("a query");
+        state.model_fetched(&query, None);
+        state.start_connection();
+        state.fake_now = Some(start + Duration::from_secs(5));
+        route(&mut state, &mut sink, "dviz", STATUS_TOPIC, &nameless);
+        assert!(sink.calls.is_empty(), "{:?}", sink.calls);
+        assert!(state.take_model_queries().is_empty());
+    }
+
     /// A query cut off by a reconnect has not failed: the new connection
     /// asks again at once. Only one query per sha runs at a time.
     #[test]
@@ -1296,7 +1407,7 @@ mod tests {
             "a second query while the first runs"
         );
         // The old session closed under the first query.
-        state.model_fetched(&first, None);
+        assert_eq!(state.model_fetched(&first, None), QueryEnd::Cancelled);
         assert_eq!(models(&sink, MODEL), 0, "fell back for a cut-off query");
         send_status(&mut state, &mut sink, 3);
         assert_eq!(state.take_model_queries().len(), 1);

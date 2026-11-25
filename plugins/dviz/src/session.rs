@@ -22,7 +22,7 @@
 
 use crate::nav_scene::NavScene;
 use crate::route::{
-    self, EntityInfo, FetchedModel, ModelQuery, SessionState, Sink, SinkAction, Visual,
+    self, EntityInfo, FetchedModel, ModelQuery, QueryEnd, SessionState, Sink, SinkAction, Visual,
 };
 use dviz_protocol::{
     cmd_key, model_key, parse_cmd_ack, parse_message, CmdAck, CmdRequest, GraphEdge, GraphNode,
@@ -825,6 +825,7 @@ fn receive(shared: &Shared, options: &SessionOptions, stop: &AtomicBool) -> zeno
                 reply: ModelReply {
                     state: Arc::downgrade(&shared.state),
                     query,
+                    issued: false,
                     delivered: AtomicBool::new(false),
                 },
             };
@@ -844,6 +845,10 @@ fn receive(shared: &Shared, options: &SessionOptions, stop: &AtomicBool) -> zeno
     // Closed in any case, so a command thread still holding a handle never
     // has to close it.
     let undeclared = subscriber.undeclare().wait();
+    // Model queries the close cuts off have not failed: no back-off for them.
+    // Here, by the receiver itself right before the close, so every query of
+    // this session (also one taken just before the stop) is from before it.
+    lock(&shared.state).cut_off_model_queries();
     session.close().wait()?;
     undeclared
 }
@@ -992,8 +997,9 @@ impl ModelFetch {
         let ModelFetch {
             session,
             key,
-            reply,
+            mut reply,
         } = self;
+        reply.issued = true;
         eprintln!(
             "dviz: querying {key} for the robot body model {}",
             short_sha(&reply.query.sha)
@@ -1012,10 +1018,13 @@ impl ModelFetch {
 
 /// Owned by a model query's callback: hands the first valid reply to the
 /// state, or, dropped with the callback once the query has ended without
-/// one, the failure.
+/// one, the failure (or the cut-off, see `QueryEnd`). Dropped unsent when no
+/// thread could be started for the query.
 struct ModelReply {
     state: Weak<Mutex<SessionState>>,
     query: ModelQuery,
+    /// The query went to Zenoh.
+    issued: bool,
     /// A valid reply has been handed on.
     delivered: AtomicBool,
 }
@@ -1049,9 +1058,12 @@ impl ModelReply {
         }
     }
 
-    fn finish(&self, model: Option<FetchedModel>) {
-        if let Some(state) = self.state.upgrade() {
-            lock(&state).model_fetched(&self.query, model);
+    /// Hands the end of the query to the state; `Cancelled` once the
+    /// session is gone.
+    fn finish(&self, model: Option<FetchedModel>) -> QueryEnd {
+        match self.state.upgrade() {
+            Some(state) => lock(&state).model_fetched(&self.query, model),
+            None => QueryEnd::Cancelled,
         }
     }
 }
@@ -1059,15 +1071,32 @@ impl ModelReply {
 impl Drop for ModelReply {
     fn drop(&mut self) {
         if !*self.delivered.get_mut() {
-            eprintln!(
-                "dviz: no robot body model {} from {} (no valid reply within {} s); \
-                 not asking again for {} s",
-                short_sha(&self.query.sha),
-                self.query.robot,
-                MODEL_TIMEOUT.as_secs(),
-                route::MODEL_RETRY.as_secs()
-            );
-            self.finish(None);
+            let end = self.finish(None);
+            eprintln!("{}", model_query_end_line(&self.query, self.issued, end));
+        }
+    }
+}
+
+/// The stderr line for a model query that ended without the model: `issued`
+/// if it went to Zenoh, and how it `end`ed.
+fn model_query_end_line(query: &ModelQuery, issued: bool, end: QueryEnd) -> String {
+    let sha = short_sha(&query.sha);
+    let back_off = match end {
+        QueryEnd::Failed => format!("; not asking again for {} s", route::MODEL_RETRY.as_secs()),
+        QueryEnd::Fetched | QueryEnd::Cancelled => String::new(),
+    };
+    match (issued, end) {
+        (_, QueryEnd::Fetched) => format!("dviz: got the robot body model {sha}"),
+        (false, _) => {
+            format!("dviz: could not start the query for the robot body model {sha} (no thread){back_off}")
+        }
+        (true, QueryEnd::Failed) => format!(
+            "dviz: no robot body model {sha} from {} (no valid reply within {} s){back_off}",
+            query.robot,
+            MODEL_TIMEOUT.as_secs()
+        ),
+        (true, QueryEnd::Cancelled) => {
+            format!("dviz: model query for {sha} cancelled by reconnect or disconnect")
         }
     }
 }
@@ -2165,7 +2194,7 @@ mod tests {
 
     // ---- robot body model ------------------------------------------------
 
-    use crate::route::{FetchedModel, ModelQuery};
+    use crate::route::{FetchedModel, ModelQuery, QueryEnd};
     use dviz_protocol::{ModelPose, RobotModelData};
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -2257,6 +2286,34 @@ mod tests {
         assert_eq!(parse_model_reply(&reply, SHA), None);
         // Refused for the file, not for the reply's size.
         assert!(reply.len() <= MODEL_REPLY_MAX);
+    }
+
+    #[test]
+    fn model_query_end_is_reported_as_it_ended() {
+        let query = ModelQuery {
+            robot: "tracer".into(),
+            sha: SHA.into(),
+            epoch: 0,
+        };
+        assert_eq!(
+            model_query_end_line(&query, true, QueryEnd::Failed),
+            "dviz: no robot body model 0123456789ab from tracer (no valid reply within 10 s); \
+             not asking again for 30 s"
+        );
+        assert_eq!(
+            model_query_end_line(&query, true, QueryEnd::Cancelled),
+            "dviz: model query for 0123456789ab cancelled by reconnect or disconnect"
+        );
+        assert_eq!(
+            model_query_end_line(&query, false, QueryEnd::Failed),
+            "dviz: could not start the query for the robot body model 0123456789ab \
+             (no thread); not asking again for 30 s"
+        );
+        assert_eq!(
+            model_query_end_line(&query, false, QueryEnd::Cancelled),
+            "dviz: could not start the query for the robot body model 0123456789ab \
+             (no thread)"
+        );
     }
 
     #[test]

@@ -1080,3 +1080,97 @@ fn model_fetched_over_zenoh() {
     assert_eq!(queries.load(Ordering::Relaxed), 1);
     assert_eq!(session.snapshot().sink_errors, 0);
 }
+
+/// A model query cut off by Disconnect has not failed: connecting again
+/// within 30 s asks again at once, with no back-off.
+#[test]
+fn disconnect_during_a_model_query_does_not_back_off() {
+    use dviz_protocol::{ModelPose, RobotModelData};
+    let prefix = "dviz_test_model_disconnect";
+    let sha = "cd".repeat(32);
+    let file = vec![5u8; 1000];
+    let data = RobotModelData {
+        sha256: sha.clone(),
+        media_type: "model/stl".into(),
+        color: [64, 64, 64, 255],
+        pose: ModelPose::default(),
+    };
+    let header = MvizMessage {
+        msg_type: "model".into(),
+        timestamp: None,
+        data: serde_json::to_value(data).unwrap(),
+        format: None,
+        count: None,
+    };
+    let reply = serialize_message(&header, Some(&file));
+
+    // The first query is kept unanswered (a dropped query would end it with
+    // no reply); later ones get the model.
+    let (peer, endpoint) = listening_peer();
+    let queries = Arc::new(AtomicU32::new(0));
+    let held: Arc<Mutex<Vec<zenoh::query::Query>>> = Arc::default();
+    let (counted, holding) = (queries.clone(), held.clone());
+    let _queryable = peer
+        .declare_queryable(format!("{prefix}/tracer/model"))
+        .callback(move |query| {
+            if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+                holding.lock().unwrap().push(query);
+                return;
+            }
+            query
+                .reply(query.key_expr().clone(), reply.clone())
+                .wait()
+                .unwrap();
+        })
+        .wait()
+        .unwrap();
+
+    let session = DvizSession::new();
+    let sink = PayloadSink::default();
+    session.set_sink(Box::new(sink.clone()));
+    let options = SessionOptions {
+        prefix: prefix.into(),
+        ..connect_options("peer", &endpoint)
+    };
+    session.connect(options.clone()).unwrap();
+    assert!(wait_until(SETTLE, || session.snapshot().connected));
+    let status = matched_publisher(&peer, format!("{prefix}/tracer/nav/status"));
+    let state = json!({"loc_ok": true, "loc_reason": "", "armed": false, "estop": false,
+                       "gate_reason": "", "robot_model": "tracer_mini",
+                       "robot_model_sha256": sha});
+    let status_payload = message("status", state, None);
+    let send_until = |timeout: Duration, done: &dyn Fn() -> bool| {
+        wait_until(timeout, || {
+            status.put(status_payload.clone()).wait().unwrap();
+            thread::sleep(Duration::from_millis(40));
+            done()
+        })
+    };
+    assert!(send_until(SETTLE, &|| queries.load(Ordering::Relaxed) == 1));
+
+    // Disconnect while the query waits, then connect again at once.
+    session.disconnect();
+    assert!(wait_until(STOP_WAIT, || session.snapshot().receivers_alive == 0));
+    session.connect(options).unwrap();
+    assert!(wait_until(SETTLE, || session.snapshot().connected));
+    let fetched = send_until(Duration::from_secs(3), &|| {
+        sink.at(MODEL).iter().any(|(kind, _)| kind == "model_data")
+    });
+    assert!(
+        fetched,
+        "no new query after the disconnect: {} queries, sink got {:?}",
+        queries.load(Ordering::Relaxed),
+        sink.at(MODEL)
+            .iter()
+            .map(|(kind, _)| kind)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(queries.load(Ordering::Relaxed), 2);
+    let models = sink.at(MODEL);
+    assert!(
+        !models.iter().any(|(kind, _)| kind == "model_ref"),
+        "fell back as if the query had failed"
+    );
+    let (_, bytes) = models.last().unwrap();
+    assert!(bytes.as_deref() == Some(&file[..]));
+}
