@@ -3,11 +3,12 @@
 # dataflow `nav-sim-cmd` (nav_command on UDP 19998, bridge on tcp 7451, robot id tracer_sim).
 # The bridge's token is TOKEN_FILE: default $WORK/cmd_token, made (mode 600) at start, after the "already running" check,
 # only when it does not exist, so a running sim keeps its token. Or an existing token, e.g. ~/.config/dviz/cmd_token.
-#   env: DORA_NAV  BRIDGE  WORK  TOKEN_FILE  RENDER_ONLY=1 (render and check only, no dora call)
+#   env: DORA_NAV  DORA_NAV_SRC  BRIDGE  WORK  TOKEN_FILE  RENDER_ONLY=1 (render and check only, no dora call)
 #   then: bash check_cmds.sh (same WORK / TOKEN_FILE)        stop: dora stop --name nav-sim-cmd
 set -eu
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export DORA_NAV=${DORA_NAV:-$HOME/nvme/DORA_NAV}
+DORA_NAV_SRC=${DORA_NAV_SRC:-$DORA_NAV}   # checkout with tools/profile/render.py
 export BRIDGE=${BRIDGE:-$HOME/nvme/dora-lab/tmp/nav-bridge-target/release/dorobot-nav-bridge}
 WORK=${WORK:-$HOME/nvme/dora-lab/tmp/nav-sim-cmd}
 OWN_TOKEN=$WORK/cmd_token
@@ -23,10 +24,13 @@ done
 [ "$TOKEN_FILE" = "$OWN_TOKEN" ] || [ -r "$TOKEN_FILE" ] || die "TOKEN_FILE $TOKEN_FILE is missing or unreadable"
 
 mkdir -p "$WORK"
+GEN=$WORK/gen
+python3 "$DORA_NAV_SRC/tools/profile/render.py" --robot tracer_mini --site garage_20261121 --configs-only --out "$GEN" >&2 \
+  || die "profile render failed (DORA_NAV_SRC=$DORA_NAV_SRC has no tools/profile/render.py?)"
 YML=$WORK/nav_sim_cmd.yml
 CFG=$WORK/bridge_sim.json
 for pair in "nav_sim_cmd.yml.in:$YML" "bridge_sim.json.in:$CFG"; do
-  sed -e "s|@DORA_NAV@|$DORA_NAV|g" -e "s|@BRIDGE@|$BRIDGE|g" -e "s|@HERE@|$HERE|g" -e "s|@WORK@|$WORK|g" \
+  sed -e "s|@DORA_NAV_GEN@|$GEN|g" -e "s|@DORA_NAV@|$DORA_NAV|g" -e "s|@BRIDGE@|$BRIDGE|g" -e "s|@HERE@|$HERE|g" -e "s|@WORK@|$WORK|g" \
       -e "s|@TOKEN_FILE@|$TOKEN_FILE|g" "$HERE/${pair%%:*}" > "${pair##*:}"
   if grep -q '@[A-Z_]*@' "${pair##*:}"; then echo "run_sim: unreplaced tokens in ${pair##*:}" >&2; exit 1; fi
 done

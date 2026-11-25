@@ -1,5 +1,5 @@
 # Offline replay of the Tracer navigation chain on a recorded bag, with the Studio bridge on top (no robot, no CAN).
-# Template: run_replay.sh replaces the at-sign tokens (DORA_NAV, NAV_TEST, BAG, BRIDGE, HERE, DATAFLOW) and starts it as
+# Template: run_replay.sh replaces the at-sign tokens (DORA_NAV, DORA_NAV_GEN, NAV_TEST, BAG, BRIDGE, HERE, DATAFLOW) and starts it as
 # `nav-replay`. Wiring follows DORA_NAV/apps/tracer/tracer_nav.yml. Left out on purpose: tracer, navcmd (binds UDP
 # 127.0.0.1:9998), cmd_gate, goal_resume, livox. goal_once sends one goal when loc_trust says trusted; pure_pursuit is
 # only here for goal_status (its cmd_vel goes nowhere).
@@ -25,7 +25,7 @@ nodes:
     outputs: [odom, odom_imu, cloud_world, cloud_body]
   - id: hdl
     path: @DORA_NAV@/build/modules/localization/hdl_localization_dora/hdl_localization_dora_node
-    args: @DORA_NAV@/apps/tracer/hdl_tracer_live.json
+    args: @DORA_NAV_GEN@/hdl.json
     inputs:
       pointcloud: {source: player/pointcloud, queue_size: 4}
       imu: {source: player/imu, queue_size: 400}
@@ -71,7 +71,7 @@ nodes:
     outputs: [goal]
   - id: astar_planner
     path: @DORA_NAV@/build/modules/planner/global_planner/astar_planner_dora/astar_planner_dora_node
-    args: @DORA_NAV@/modules/planner/global_planner/astar_planner_dora/config/astar_planner_tracer.json
+    args: @DORA_NAV_GEN@/astar_planner.json
     inputs:
       pose: pose_fuser/map_base
       goal: goal_once/goal
@@ -81,7 +81,7 @@ nodes:
     outputs: [path, costmap]
   - id: pure_pursuit
     path: @DORA_NAV@/build/modules/planner/local_planner/pure_pursuit_dora/pure_pursuit_dora_node
-    args: @DORA_NAV@/modules/planner/local_planner/pure_pursuit_dora/config/pure_pursuit_tracer.json
+    args: @DORA_NAV_GEN@/pure_pursuit.json
     inputs:
       goal: goal_once/goal
       path: astar_planner/path
