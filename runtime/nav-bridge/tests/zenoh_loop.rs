@@ -8,16 +8,17 @@
 //!
 //! The command tests run the whole bridge (`run::Bridge`) with its queryable on
 //! `dviz/tracer/cmd`; `cmd.forward` always points at a fake nav_command on an ephemeral
-//! `127.0.0.1` UDP port, never at the robot's 9998.
+//! `127.0.0.1` UDP port, never at the robot's 9998. The model tests run it too, with the
+//! model queryable on `dviz/tracer/model`.
 
-use dorobot_nav_bridge::config::{BridgeConfig, CmdConfig, Rates};
+use dorobot_nav_bridge::config::{BridgeConfig, CmdConfig, PoseCfg, Rates};
 use dorobot_nav_bridge::logs::LogSources;
 use dorobot_nav_bridge::publish::{open_session, zenoh_publisher, Publish};
 use dorobot_nav_bridge::run::{Bridge as NodeBridge, NodeEvent};
 use dorobot_nav_bridge::worker::{encoded_count, spawn_worker, Inbox};
 use dviz_protocol::{
-    cmd_key, nav_entities, parse_cmd_ack, parse_grid2d, parse_message, parse_points_xyz_f32, CmdAck,
-    CmdResult, Grid2DHeader, GridKind, LineStrips3DData, NavStatus, Transform3DData,
+    cmd_key, model_key, nav_entities, parse_cmd_ack, parse_grid2d, parse_message, parse_points_xyz_f32, CmdAck,
+    CmdResult, Grid2DHeader, GridKind, LineStrips3DData, ModelPose, NavStatus, RobotModelData, Transform3DData,
 };
 use serde_json::json;
 use std::{
@@ -697,4 +698,100 @@ fn stop_closes_within_deadline() {
     let ack = ask(&session, r#"{"cmd":"estop","id":"zl-estop-4"}"#, Duration::from_secs(1));
     assert!(ack.is_none(), "answered after stop: {ack:?}");
     assert!(nav.rx.recv_timeout(Duration::from_millis(200)).is_err(), "estop forwarded after stop");
+}
+
+// ---- robot model (the whole bridge: queryable dviz/tracer/model, sha in nav/status) ----
+
+/// Any 64 lowercase hex digits: the bridge passes the config's sha on, it never hashes.
+const MODEL_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A 1 KiB fake STL (binary, newlines and zero bytes included) in a fresh temp dir;
+/// returns (dir, file, its bytes).
+fn fake_stl(name: &str) -> (PathBuf, PathBuf, Vec<u8>) {
+    let dir = std::env::temp_dir().join(format!("navbridge-zl-model-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fake.stl");
+    let bytes: Vec<u8> = (0..1024u32).map(|i| (i * 7 % 256) as u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    (dir, path, bytes)
+}
+
+/// One query on `dviz/tracer/model`: the first reply's payload, or `None` when the query
+/// ends without one (no queryable, or `timeout`).
+fn ask_model(session: &zenoh::Session, timeout: Duration) -> Option<Vec<u8>> {
+    let replies = session.get(model_key("dviz", "tracer")).timeout(timeout).wait().ok()?;
+    let reply = replies.recv().ok()?;
+    let sample = reply.result().ok()?;
+    Some(sample.payload().to_bytes().into_owned())
+}
+
+#[test]
+fn model_query_returns_bytes_and_header() {
+    let _serial = serial();
+    let port = free_port();
+    let nav = fake_nav();
+    let (dir, path, bytes) = fake_stl("query");
+    let mut cfg = cmd_cfg(port, nav.addr, false, None);
+    cfg.robot_model_file = Some(path.display().to_string());
+    cfg.robot_model_sha256 = Some(MODEL_SHA.into());
+    cfg.robot_model_color = [10, 20, 30, 200];
+    cfg.robot_model_pose = PoseCfg { xyz: [0.1, -0.2, 0.3], rpy: [0.0, 0.05, 1.5] };
+    let mut bridge = start_node(cfg);
+    let session = client(port);
+    assert!(ready(&session), "the bridge never answered a command query");
+
+    let want = RobotModelData {
+        sha256: MODEL_SHA.into(),
+        media_type: "model/stl".into(),
+        color: [10, 20, 30, 200],
+        pose: ModelPose { xyz: [0.1, -0.2, 0.3], rpy: [0.0, 0.05, 1.5] },
+    };
+    // Twice: every query gets the same reply.
+    for _ in 0..2 {
+        let reply = ask_model(&session, Duration::from_secs(3)).expect("no reply to the model query");
+        let (m, bin) = parse_message(&reply).expect("a dviz message");
+        assert_eq!(m.msg_type, "model");
+        assert_eq!(bin, Some(&bytes[..]), "the file, byte for byte");
+        let data: RobotModelData = serde_json::from_value(m.data).unwrap();
+        assert_eq!(data, want);
+    }
+
+    let sub = Subscriber::connect(port, Duration::ZERO);
+    assert!(wait_until(Duration::from_secs(3), || sub.has(nav_entities::NAV_STATUS)), "no nav/status");
+    let status = last_status(&sub);
+    assert_eq!(status.robot_model_sha256.as_deref(), Some(MODEL_SHA));
+    assert_eq!(status.robot_model.as_deref(), Some("tracer_mini"));
+    assert!(bridge.wait(Instant::now() + Duration::from_secs(2)), "bridge did not stop");
+    let ack = ask_model(&session, Duration::from_secs(1));
+    assert!(ack.is_none(), "a model reply after stop");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// No model file configured, or one that is missing: no queryable (the query ends
+/// without a reply), no sha in nav/status, and the bridge works as before.
+#[test]
+fn no_model_no_queryable() {
+    let _serial = serial();
+    let dir = std::env::temp_dir().join(format!("navbridge-zl-nomodel-{}", std::process::id()));
+    for missing in [None, Some(dir.join("missing.stl"))] {
+        let port = free_port();
+        let nav = fake_nav();
+        let mut cfg = cmd_cfg(port, nav.addr, false, None);
+        if let Some(path) = &missing {
+            cfg.robot_model_file = Some(path.display().to_string());
+            cfg.robot_model_sha256 = Some(MODEL_SHA.into());
+        }
+        let mut bridge = start_node(cfg);
+        let session = client(port);
+        assert!(ready(&session), "the bridge never answered a command query ({missing:?})");
+        let t = Instant::now();
+        let reply = ask_model(&session, Duration::from_secs(1));
+        assert!(reply.is_none(), "a model reply without a model ({missing:?})");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        let sub = Subscriber::connect(port, Duration::ZERO);
+        assert!(wait_until(Duration::from_secs(3), || sub.has(nav_entities::NAV_STATUS)), "no nav/status");
+        assert_eq!(last_status(&sub).robot_model_sha256, None, "{missing:?}");
+        assert!(bridge.wait(Instant::now() + Duration::from_secs(2)), "bridge did not stop");
+    }
 }

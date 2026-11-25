@@ -2,8 +2,9 @@
 
 Dora node that republishes DORA_NAV state to Dorobot Studio over Zenoh using the
 `dviz-protocol` wire format (topics `dviz/<robot_id>/<entity>`). It also forwards the
-Dora logs of every node of the dataflow and the dataflow graph, and takes Studio's
-navigation commands (see "Command channel").
+Dora logs of every node of the dataflow and the dataflow graph, takes Studio's
+navigation commands (see "Command channel") and serves the robot's body model to Studio
+(see "Robot model").
 
 This directory is its own Cargo workspace (own `Cargo.lock`, Dora 1.1 / Zenoh 1.10.2). It is
 not part of the Studio root workspace and is independent of `runtime/` (Dora 1.0.1).
@@ -92,8 +93,9 @@ and publishes. Inputs must be UInt8 arrays (bytes) or strings.
   multicast scouting off, no outgoing connections. Studio connects to
   `tcp/<robot address>:7450` in client mode with prefix `dviz`.
 - The bridge opens this session at start and holds it until it stops; the worker's
-  publishers and the command queryable on `dviz/<robot_id>/cmd` share it, so the command
-  channel keeps working if the worker thread dies.
+  publishers, the command queryable on `dviz/<robot_id>/cmd` and the model queryable on
+  `dviz/<robot_id>/model` share it, so the command channel and the model keep working if
+  the worker thread dies.
 - Drop-style congestion control: a slow or stalled Studio never blocks the bridge;
   messages are dropped instead. An entity nobody subscribes to is not encoded.
 
@@ -106,7 +108,7 @@ and publishes. Inputs must be UInt8 arrays (bytes) or strings.
 | `costmap/global` | `grid2d`, kind `costmap` | the planner's `costmap` input (32-byte header, then `width * height` Nav2 cost bytes, row 0 = min y; ~39 KB): at most `rates_hz.costmap` (1 Hz), the newest one kept if the cap held it back, and the last one again every 5 s for a Studio that connects later. A malformed one is counted and skipped |
 | `nav/goal` | `arrows3d` | on change and every 2 s; a goal without a yaw is a 0.5 m vertical vector |
 | `nav/trail` | `linestrips3d` | `rates_hz.trail`; cleared by a new goal id, kept when goal_resume resends the same goal as `<id>-r<n>` |
-| `nav/status` | `status` (`NavStatus`) | on change and `rates_hz.status`; `stale` lists the parts (`localization`, `gate`, `chassis`, `speed`) whose input has not arrived for 2 s (their fields keep the last value); the chassis part carries `chassis_control_mode` (1 CAN, 3 RC, -1 no feedback), `chassis_error_code` and `battery_v` from `tracer/state` |
+| `nav/status` | `status` (`NavStatus`) | on change and `rates_hz.status`; `stale` lists the parts (`localization`, `gate`, `chassis`, `speed`) whose input has not arrived for 2 s (their fields keep the last value); the chassis part carries `chassis_control_mode` (1 CAN, 3 RC, -1 no feedback), `chassis_error_code` and `battery_v` from `tracer/state`; `robot_model_sha256` when the bridge serves a model (see "Robot model") |
 | `logs` | `log` | node log lines, at most `log_forward_per_node_hz` per node (read once a second); the bridge's own warnings |
 | `nodes` | `node_definition`, one per node | every 5 s |
 | `graph` | `graph_update` | every 5 s, after the node definitions |
@@ -149,6 +151,7 @@ Every field has a default (the Tracer Mini values below).
 | `colors` | RViz-like: plan `[0,180,255,255]`, trail `[0,220,0,255]`, goal `[255,170,0,255]`, footprint `[220,220,220,255]`, scan `[255,0,0,255]`, map cloud `[180,180,180,255]` | layer colours (RGBA) |
 | `radii` | plan 0.025, trail 0.02, goal 0.04, footprint 0.01 | line and arrow radius in metres (`radius` in `linestrips3d` / `arrows3d`, for Rerun) |
 | `robot_model` | `"tracer_mini"` | sent in `nav/status`; the body model Studio draws (`null`: none) |
+| `robot_model_file`, `robot_model_sha256`, `robot_model_color`, `robot_model_pose` | none, none, `[64,64,64,255]`, no offset | the body model file the bridge serves to Studio; see "Robot model" |
 | `log_forward_per_node_hz` | 5 | node log lines per node per second (0: none) |
 | `cmd` | goals off, forward to `127.0.0.1:9998` | the command channel; see "Command channel" |
 
@@ -187,9 +190,10 @@ nothing.
 ### Stopping
 
 On Dora's Stop (or the end of the event stream) the worker leaves its loop at once; then,
-on a helper thread, the command queryable is undeclared (no new command comes in), the
-command lanes stop (commands already queued are still answered) and the Zenoh session
-closes. A Studio reader that is connected but stalled holds the undeclare and the close
+on a helper thread, the command and model queryables are undeclared (no new query comes
+in), the command lanes stop (commands already queued are still answered), then the model
+reply thread (queued model queries are still answered), and the Zenoh session closes. A
+Studio reader that is connected but stalled holds the undeclare and the close
 for seconds (zenoh-link-tcp lingers up to 10 s on unsent data), so the bridge waits at
 most 1 s for all of it and then ends the process with `_exit` after flushing stdout and
 stderr; the process is gone within about 1 s of Stop. If the worker thread dies, the
@@ -326,6 +330,62 @@ $CMD --connect tcp/127.0.0.1:7450 --robot tracer --cmd goal --x 1.0 --y 0.0 --ya
   one after another, but their replies are awaited one at a time, each for up to
   `reply_timeout_ms`; the second ack can come up to that much later. The sends do not
   wait.
+
+## Robot model
+
+Studio draws the robot's body from a model file the bridge serves, so Studio needs no
+per-robot files. DORA_NAV's profile generator (`tools/profile/render.py`) writes these
+fields into the `bridge.json` it generates, from the robot profile's `studio.model`, the
+sha256 included. The repository's `config/tracer.json` names no file: it stays the
+example, and Studio draws its built-in model for `robot_model`.
+
+```json
+"robot_model": "tracer_mini",
+"robot_model_file": "/home/nvidia/nvme/DORA_NAV/robots/tracer_mini/model/tracer_mini.stl",
+"robot_model_sha256": "<the file's sha256: 64 lowercase hex digits, as sha256sum prints it>",
+"robot_model_color": [64, 64, 64, 255],
+"robot_model_pose": {"xyz": [0, 0, 0], "rpy": [0, 0, 0]}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `robot_model_file` | none | STL, OBJ or GLB (by the extension, any case), at most 4 MiB (4194304 bytes). A relative path is relative to the working directory (under Dora: the dataflow's directory) |
+| `robot_model_sha256` | none | the file's sha256; required with a file. The bridge does not hash, it passes the value on (in the reply and in `nav/status`); Studio caches models by it |
+| `robot_model_color` | `[64, 64, 64, 255]` | RGBA |
+| `robot_model_pose` | all 0 | the model's pose in `base_footprint`: `xyz` in metres, `rpy` in radians, R = Rz(yaw) Ry(pitch) Rx(roll); a missing part is 0 |
+
+The bridge reads the file once at start (a changed file needs a restart, and a new sha)
+and prints `nav-bridge: robot model <file> (<media type>, <n> bytes, sha256 <sha>) on
+dviz/<robot_id>/model`. From then on:
+
+- every `nav/status` carries `robot_model_sha256`;
+- a Zenoh query on `dviz/<robot_id>/model` (no payload) gets one reply on that key: a
+  `model` message whose `data` is a `dviz_protocol::RobotModelData` (`sha256`,
+  `media_type` `model/stl`, `model/obj` or `model/gltf-binary`, `color`, `pose` `{xyz,
+  rpy}`), followed by the file as the binary payload (`dviz_protocol::parse_message`
+  splits them). The reply is built once at start; every query gets the same bytes;
+- the queryable's callback only queues the query (at most 4 waiting) for a reply thread,
+  so a slow or stalled Studio reader (a reply takes the query's congestion control) holds
+  up neither Zenoh nor the command channel. A query that finds the queue full ends
+  without a reply, and Studio asks again later.
+
+When the model cannot be served, the bridge prints one line on stderr and goes on without
+it (no queryable, no `robot_model_sha256` in `nav/status`, everything else as usual):
+
+```
+nav-bridge: ERROR: <cause>; no robot model served (no dviz/<robot_id>/model, no robot_model_sha256 in nav/status), data is still published
+```
+
+The causes: the file is missing, not a regular file, unreadable, empty or over 4 MiB; its
+extension is not `.stl`, `.obj` or `.glb`; `robot_model_sha256` is missing or not 64
+lowercase hex digits. `nav/status` keeps `robot_model` (the name), so Studio can fall back
+to its built-in model of that name. Without `robot_model_file` nothing is printed and
+nothing is served. A model field of the wrong JSON type (a colour value over 255, a pose
+that is a string) is a config error like any other: the bridge runs disabled (see "Never
+failing the dataflow"); the generator only writes well-typed values.
+
+Upgrade order: none needed. A Studio that does not know the model query ignores the new
+status field; a bridge without it sends no sha, and Studio draws its built-in model.
 
 ## Offline replay and probe
 

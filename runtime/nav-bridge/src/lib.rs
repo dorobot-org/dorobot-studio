@@ -9,6 +9,7 @@ pub mod formats;
 pub mod geom;
 pub mod logs;
 pub mod map;
+pub mod model;
 pub mod publish;
 pub mod rate;
 pub mod run;

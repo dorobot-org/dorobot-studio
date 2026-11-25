@@ -1,17 +1,19 @@
 //! The Dora side of the bridge, testable without Dora: `main` turns each Dora event
 //! into a [`NodeEvent`] for [`Bridge::on_event`], which only queues inputs (and keeps
 //! the latest gate state), and owns the process exit (see `main.rs`). The bridge owns
-//! the Zenoh session: the worker publishes on it, and Studio's commands arrive on it as
-//! queries on `dviz/<robot_id>/cmd` (see `forward.rs` for what happens to them).
+//! the Zenoh session: the worker publishes on it, Studio's commands arrive on it as
+//! queries on `dviz/<robot_id>/cmd` (see `forward.rs` for what happens to them), and
+//! Studio asks for the robot body model on `dviz/<robot_id>/model` (see `model.rs`).
 
 use crate::command::{expand_home, load_token, CmdPolicy, TokenBucket};
 use crate::config::{BridgeConfig, CmdConfig, InputFormat};
 use crate::forward::{CommandLanes, GateSlot, Job, Replier};
 use crate::logs::LogSources;
+use crate::model::{model_or_none, ModelAsset, ReplyQueue, MODEL_QUEUE};
 use crate::publish::{open_session, zenoh_publisher_on, Publish};
 use crate::worker::{spawn_worker_with_logs, Inbox};
 use dora_node_api::DoraArray;
-use dviz_protocol::{cmd_key, parse_cmd_request, CmdAck};
+use dviz_protocol::{cmd_key, model_key, parse_cmd_request, CmdAck};
 use std::ffi::OsString;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
@@ -20,6 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use zenoh::bytes::ZBytes;
+use zenoh::key_expr::KeyExpr;
 use zenoh::query::{Query, Queryable};
 use zenoh::Wait;
 
@@ -81,7 +85,8 @@ type SharedLanes = Arc<RwLock<Option<CommandLanes>>>;
 const GOAL_BURST: u32 = 2;
 
 /// The running bridge: inbox, worker thread and its stop flag; the Zenoh session it
-/// owns, with the command queryable, the command lanes and the latest gate state.
+/// owns, with the command queryable, the command lanes and the latest gate state, and
+/// the model queryable.
 pub struct Bridge {
     inbox: Arc<Inbox>,
     stop: Arc<AtomicBool>,
@@ -100,8 +105,19 @@ pub struct Bridge {
     gate: Arc<GateSlot>,
     /// Dora input ids whose format is `gate_state`.
     gate_inputs: Vec<String>,
-    /// Undeclares the queryable, stops the lanes and closes the session (see `wait`).
+    /// `dviz/<robot_id>/model`: none without a session or without a usable model.
+    model: Option<ModelServer>,
+    /// Undeclares the queryables, stops the lanes and the model thread and closes the
+    /// session (see `wait`).
     shutdown: Option<JoinHandle<()>>,
+}
+
+/// The model query: the queryable, whose callback only queues the query, and the
+/// thread that sends the prebuilt reply.
+struct ModelServer {
+    queryable: Queryable<()>,
+    queue: Arc<ReplyQueue<Query>>,
+    thread: JoinHandle<()>,
 }
 
 /// Answers one command query with the JSON [`CmdAck`], on the query's own key. Never
@@ -132,6 +148,36 @@ fn declare_commands(session: &zenoh::Session, key: &str, lanes: SharedLanes) -> 
         })
         .wait()
         .map_err(|e| format!("zenoh queryable {key}: {e}"))
+}
+
+/// The model queryable on `key`, answering every query with `asset`'s reply, built once
+/// here (the replies share its bytes). The callback only queues the query for the reply
+/// thread ([`ReplyQueue`]), so it never waits on a slow reader; a query that finds the
+/// queue full is dropped, which ends it without a reply.
+fn declare_model(session: &zenoh::Session, key: &str, asset: &ModelAsset) -> Result<ModelServer, String> {
+    let key_expr = KeyExpr::try_from(key.to_owned()).map_err(|e| format!("zenoh queryable {key}: {e}"))?;
+    let reply = ZBytes::from(asset.reply());
+    let reply_key = key_expr.clone();
+    let (queue, thread) = ReplyQueue::spawn(MODEL_QUEUE, move |query: Query| {
+        // On the queryable's own key, which every query that reached it intersects (a
+        // query's key may have wildcards).
+        let _ = query.reply(reply_key.clone(), reply.clone()).wait();
+    });
+    let offered = queue.clone();
+    let declared = session
+        .declare_queryable(key_expr)
+        .callback(move |query: Query| {
+            let _accepted = offered.offer(query);
+        })
+        .wait();
+    match declared {
+        Ok(queryable) => Ok(ModelServer { queryable, queue, thread }),
+        Err(e) => {
+            queue.close();
+            let _ = thread.join();
+            Err(format!("zenoh queryable {key}: {e}"))
+        }
+    }
 }
 
 /// The goal / initialpose policy from `cmd`, and the one start line saying whether those
@@ -178,10 +224,14 @@ impl Bridge {
     /// The bridge on an open `session`, publishing through `publisher` (tests inject
     /// one). In order: reads the command token (only with `cmd.goal_enabled`) and prints
     /// one line about goals / initial poses, plus one WARNING line on stderr for an odd
-    /// `reply_timeout_ms` or `max_goal_per_s` ([`CmdConfig::warning`]); starts the worker;
-    /// starts the command lanes; declares the queryable on `dviz/<robot_id>/cmd`. A
-    /// `cmd.forward` other than `127.0.0.1:<port>` is one ERROR line and no command
-    /// channel at all (no queryable, `cmd_goal_enabled` false), but data is still published.
+    /// `reply_timeout_ms` or `max_goal_per_s` ([`CmdConfig::warning`]); loads the robot
+    /// model file, if one is configured, and declares its queryable on
+    /// `dviz/<robot_id>/model` (one line on stdout); starts the worker; starts the command
+    /// lanes; declares the queryable on `dviz/<robot_id>/cmd`. A `cmd.forward` other than
+    /// `127.0.0.1:<port>` is one ERROR line and no command channel at all (no queryable,
+    /// `cmd_goal_enabled` false), but data is still published. Likewise a model that
+    /// cannot be served (see [`crate::model::load_model`]) is one ERROR line and no model
+    /// (no queryable, no `robot_model_sha256` in `nav/status`).
     pub fn start_with(
         cfg: BridgeConfig,
         sources: LogSources,
@@ -206,10 +256,34 @@ impl Bridge {
                 None
             }
         };
+        let model = model_or_none(&cfg, &mut std::io::stderr()).and_then(|asset| {
+            let key = model_key("dviz", &cfg.robot_id);
+            match declare_model(&session, &key, &asset) {
+                Ok(server) => {
+                    println!(
+                        "nav-bridge: robot model {} ({}, {} bytes, sha256 {}) on {key}",
+                        cfg.robot_model_file.as_deref().unwrap_or_default(),
+                        asset.media_type,
+                        asset.bytes.len(),
+                        asset.sha256
+                    );
+                    Some((server, asset.sha256))
+                }
+                Err(e) => {
+                    eprintln!(
+                        "nav-bridge: ERROR: {e}; no robot model served (no robot_model_sha256 in nav/status), data is \
+                         still published"
+                    );
+                    None
+                }
+            }
+        });
+        let (model, model_sha256) = model.unzip();
         let goal_open = commands.as_ref().is_some_and(|(_, policy)| policy.goal_channel_open());
         let key = cmd_key("dviz", &cfg.robot_id);
         let timeout = Duration::from_millis(cfg.cmd.reply_timeout_ms);
-        let mut bridge = Bridge::assemble(cfg, sources, publisher, goal_open);
+        let mut bridge = Bridge::assemble(cfg, sources, publisher, goal_open, model_sha256);
+        bridge.model = model;
         bridge.session = Some(session);
         if let (Some((target, policy)), Some(session)) = (commands, bridge.session.as_ref()) {
             let lanes = CommandLanes::spawn(policy, bridge.gate.clone(), target, timeout, Box::new(std::io::stdout()));
@@ -220,17 +294,31 @@ impl Bridge {
         Ok(bridge)
     }
 
-    /// Without Zenoh: the worker publishes through `publisher`; no command channel.
+    /// Without Zenoh: the worker publishes through `publisher`; no command channel, no model.
     pub fn with_publisher(cfg: BridgeConfig, sources: LogSources, publisher: Box<dyn Publish>) -> Bridge {
-        Bridge::assemble(cfg, sources, publisher, false)
+        Bridge::assemble(cfg, sources, publisher, false, None)
     }
 
-    fn assemble(cfg: BridgeConfig, sources: LogSources, publisher: Box<dyn Publish>, cmd_goal_enabled: bool) -> Bridge {
+    fn assemble(
+        cfg: BridgeConfig,
+        sources: LogSources,
+        publisher: Box<dyn Publish>,
+        cmd_goal_enabled: bool,
+        robot_model_sha256: Option<String>,
+    ) -> Bridge {
         let gate_inputs =
             cfg.inputs.iter().filter(|(_, f)| **f == InputFormat::GateState).map(|(id, _)| id.clone()).collect();
         let inbox = Inbox::new(INBOX_CAP);
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = spawn_worker_with_logs(cfg, inbox.clone(), publisher, stop.clone(), sources, cmd_goal_enabled);
+        let worker = spawn_worker_with_logs(
+            cfg,
+            inbox.clone(),
+            publisher,
+            stop.clone(),
+            sources,
+            cmd_goal_enabled,
+            robot_model_sha256,
+        );
         Bridge {
             inbox,
             stop,
@@ -244,6 +332,7 @@ impl Bridge {
             lanes: SharedLanes::default(),
             gate: Arc::new(GateSlot::new()),
             gate_inputs,
+            model: None,
             shutdown: None,
         }
     }
@@ -265,6 +354,7 @@ impl Bridge {
             lanes: SharedLanes::default(),
             gate: Arc::new(GateSlot::new()),
             gate_inputs: Vec::new(),
+            model: None,
             shutdown: None,
         }
     }
@@ -319,8 +409,9 @@ impl Bridge {
 
     /// Stops everything, in order, and waits until `deadline`; true if it all ended.
     /// First the worker (a dead, panicked one counts as ended); then, on a helper thread:
-    /// the queryable is undeclared, so no new command comes in; the command lanes stop
-    /// (commands already queued are still answered); the Zenoh session closes. Each of
+    /// the queryables are undeclared, so no new command or model query comes in; the
+    /// command lanes stop (commands already queued are still answered), then the model
+    /// thread (queued model queries are still answered); the Zenoh session closes. Each of
     /// those can block on Zenoh (a stalled Studio reader) or nav_command, so whatever is
     /// still running at `deadline` is left behind (`main` then ends the process).
     pub fn wait(&mut self, deadline: Instant) -> bool {
@@ -345,17 +436,26 @@ impl Bridge {
 
     /// Starts the command side's shutdown on a helper thread, once (see [`Bridge::wait`]).
     fn begin_shutdown(&mut self) {
-        if self.shutdown.is_some() || (self.session.is_none() && self.queryable.is_none()) {
+        if self.shutdown.is_some() || (self.session.is_none() && self.queryable.is_none() && self.model.is_none()) {
             return;
         }
         let (queryable, lanes, session) = (self.queryable.take(), self.lanes.clone(), self.session.take());
+        let model = self.model.take();
         let shut = move || {
             if let Some(queryable) = queryable {
                 let _ = queryable.undeclare().wait();
             }
+            let model_thread = model.map(|ModelServer { queryable, queue, thread }| {
+                let _ = queryable.undeclare().wait();
+                queue.close();
+                thread
+            });
             let taken = lanes.write().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(lanes) = taken {
                 lanes.stop();
+            }
+            if let Some(thread) = model_thread {
+                let _ = thread.join();
             }
             if let Some(session) = session {
                 let _ = session.close().wait();
@@ -580,6 +680,73 @@ mod tests {
         let (policy, line) = command_policy(&cmd(true, dir.join("missing").display().to_string()), None);
         assert!(!policy.goal_channel_open());
         assert!(line.contains("missing"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (entity, message) pairs in the order put.
+    type Puts = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// Records every put with its bytes; wants everything.
+    #[derive(Clone, Default)]
+    struct BytesRecorder(Puts);
+
+    impl Publish for BytesRecorder {
+        fn wants(&self, _: &str) -> bool {
+            true
+        }
+        fn put(&mut self, entity: &str, bytes: Vec<u8>) {
+            self.0.lock().unwrap().push((entity.to_owned(), bytes));
+        }
+    }
+
+    impl BytesRecorder {
+        fn last(&self, entity: &str) -> Option<Vec<u8>> {
+            self.0.lock().unwrap().iter().rev().find(|(e, _)| e == entity).map(|(_, b)| b.clone())
+        }
+    }
+
+    /// Review focus 3: a model file that is not there is one ERROR line and no model; the
+    /// bridge starts as usual and publishes, and its status has no sha (the name stays, so
+    /// Studio can fall back to its built-in model).
+    #[test]
+    fn missing_model_file_serves_nothing() {
+        let dir = std::env::temp_dir().join(format!("navbridge-run-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("tracer_mini.stl");
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // nav_command stand-in: an ephemeral port nobody sends to (no query reaches this bridge)
+        let nav = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut cfg = BridgeConfig { listen: vec![format!("tcp/127.0.0.1:{port}")], ..BridgeConfig::default() };
+        cfg.cmd.forward = nav.local_addr().unwrap().to_string();
+        cfg.robot_model_file = Some(missing.display().to_string());
+        cfg.robot_model_sha256 = Some("ab".repeat(32));
+
+        let mut err = Vec::new();
+        assert_eq!(crate::model::model_or_none(&cfg, &mut err), None);
+        let text = String::from_utf8(err).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.starts_with("nav-bridge: ERROR: robot_model_file "), "{text}");
+        assert!(text.contains(&missing.display().to_string()), "names the file: {text}");
+        assert!(text.contains("data is still published"), "{text}");
+
+        let out = BytesRecorder::default();
+        let session = open_session(&cfg).unwrap();
+        let mut bridge =
+            Bridge::start_with(cfg, LogSources::default(), session, Box::new(out.clone())).expect("starts");
+        assert!(bridge.model.is_none(), "no model queryable");
+        assert!(bridge.queryable.is_some(), "the command channel is there");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while out.last("robot/pose").is_none() && Instant::now() < deadline {
+            bridge.on_event(NodeEvent::Input { id: "pose".into(), data: Some(odom()) }, &mut Vec::new());
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(out.last("robot/pose").is_some(), "data is published");
+        let (m, _) = dviz_protocol::parse_message(&out.last("nav/status").expect("nav/status")).unwrap();
+        let status: dviz_protocol::NavStatus = serde_json::from_value(m.data).unwrap();
+        assert_eq!(status.robot_model_sha256, None);
+        assert_eq!(status.robot_model.as_deref(), Some("tracer_mini"));
+        assert!(bridge.wait(Instant::now() + Duration::from_secs(2)), "bridge did not stop");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

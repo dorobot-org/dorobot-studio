@@ -45,10 +45,15 @@ fn fresh(at: Option<Instant>, now: Instant) -> bool {
 }
 
 impl StatusBuilder {
-    /// `robot_model` (the body model Studio draws) and `cmd_goal_enabled` (goals and
-    /// initial poses accepted, decided once at start) are sent in every status.
-    pub fn new(robot_model: Option<String>, cmd_goal_enabled: bool) -> StatusBuilder {
-        let cur = NavStatus { robot_model, cmd_goal_enabled, ..NavStatus::default() };
+    /// `robot_model` (the body model Studio draws), `robot_model_sha256` (the model file
+    /// the bridge serves, if it serves one) and `cmd_goal_enabled` (goals and initial
+    /// poses accepted), all decided once at start, are sent in every status.
+    pub fn new(
+        robot_model: Option<String>,
+        robot_model_sha256: Option<String>,
+        cmd_goal_enabled: bool,
+    ) -> StatusBuilder {
+        let cur = NavStatus { robot_model, robot_model_sha256, cmd_goal_enabled, ..NavStatus::default() };
         StatusBuilder { cur, ..StatusBuilder::default() }
     }
 
@@ -151,23 +156,42 @@ mod tests {
     #[test]
     fn status_carries_robot_model() {
         let now = Instant::now();
-        let mut b = StatusBuilder::new(Some("tracer_mini".into()), false);
+        let mut b = StatusBuilder::new(Some("tracer_mini".into()), None, false);
         assert_eq!(b.build(now).0.robot_model.as_deref(), Some("tracer_mini"));
         feed(&mut b, now);
         assert_eq!(b.build(now).0.robot_model.as_deref(), Some("tracer_mini"));
         assert_eq!(StatusBuilder::default().build(now).0.robot_model, None);
     }
 
+    /// The served model's sha256, decided once at start: in every status, whatever else
+    /// changes; none when the bridge serves no model.
+    #[test]
+    fn status_carries_model_sha() {
+        let now = Instant::now();
+        let sha = "f13235431306a6b36264f9a3a56f24191c177c85bec0a1403a64e5c6ab8e065c";
+        let mut b = StatusBuilder::new(Some("tracer_mini".into()), Some(sha.into()), false);
+        assert_eq!(b.build(now).0.robot_model_sha256.as_deref(), Some(sha));
+        feed(&mut b, now);
+        b.on_goal_status("C1", "ACTIVE", "");
+        let (s, _) = b.build(now + Duration::from_secs(5));
+        assert_eq!(s.robot_model_sha256.as_deref(), Some(sha), "kept with every part stale");
+        assert_eq!(s.robot_model.as_deref(), Some("tracer_mini"));
+        let mut none = StatusBuilder::new(Some("tracer_mini".into()), None, true);
+        feed(&mut none, now);
+        assert_eq!(none.build(now).0.robot_model_sha256, None);
+        assert_eq!(StatusBuilder::default().build(now).0.robot_model_sha256, None);
+    }
+
     /// Goals / initial poses enabled on the robot, decided once at start: in every status.
     #[test]
     fn status_carries_cmd_goal_enabled() {
         let now = Instant::now();
-        let mut on = StatusBuilder::new(None, true);
+        let mut on = StatusBuilder::new(None, None, true);
         assert!(on.build(now).0.cmd_goal_enabled);
         feed(&mut on, now);
         on.on_goal_status("C1", "SUCCEEDED", "");
         assert!(on.build(now).0.cmd_goal_enabled);
-        let mut off = StatusBuilder::new(Some("tracer_mini".into()), false);
+        let mut off = StatusBuilder::new(Some("tracer_mini".into()), None, false);
         feed(&mut off, now);
         assert!(!off.build(now).0.cmd_goal_enabled);
     }

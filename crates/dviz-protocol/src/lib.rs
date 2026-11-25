@@ -23,6 +23,8 @@
 //! - `log` - System log entries from nodes
 //! - `grid2d` - 2D occupancy grids / costmaps (u8 binary payload)
 //! - `status` - Navigation status (JSON only)
+//! - `model` - Robot body model file: the reply to the `{prefix}/{robot_id}/model`
+//!   query (see [`model_key`]), the file as binary payload
 
 use serde::{Deserialize, Serialize};
 
@@ -573,6 +575,42 @@ pub struct NavStatus {
     /// Which robot body model Studio draws (`"tracer_mini"`); `None` draws none
     #[serde(default)]
     pub robot_model: Option<String>,
+    /// sha256 (64 lowercase hex digits) of the body model file the bridge serves on
+    /// `{prefix}/{robot_id}/model` (see [`model_key`]); `None`: the bridge serves none
+    #[serde(default)]
+    pub robot_model_sha256: Option<String>,
+}
+
+/// Last key segment of the robot model query: `{prefix}/{robot_id}/model`.
+pub const MODEL_ENTITY: &str = "model";
+/// `type` of the model query's reply.
+pub const MODEL_MSG_TYPE: &str = "model";
+
+/// Query key for the body model a robot's bridge serves. The reply is one message: a
+/// [`MODEL_MSG_TYPE`] header whose `data` is a [`RobotModelData`], then the file itself
+/// as the binary payload.
+pub fn model_key(prefix: &str, robot_id: &str) -> String {
+    format!("{prefix}/{robot_id}/{MODEL_ENTITY}")
+}
+
+/// `data` of the model reply
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RobotModelData {
+    /// sha256 of the file (the payload), as in [`NavStatus::robot_model_sha256`]
+    pub sha256: String,
+    /// `model/stl`, `model/obj` or `model/gltf-binary`
+    pub media_type: String,
+    /// RGBA
+    pub color: [u8; 4],
+    /// The model's pose in `base_footprint`
+    pub pose: ModelPose,
+}
+
+/// A pose: translation in metres; roll, pitch, yaw in radians, R = Rz(yaw) * Ry(pitch) * Rx(roll)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelPose {
+    pub xyz: [f64; 3],
+    pub rpy: [f64; 3],
 }
 
 /// Names of the [`NavStatus`] parts that can be stale
@@ -892,6 +930,55 @@ mod tests {
         let with = NavStatus { robot_model: Some("tracer_mini".into()), ..NavStatus::default() };
         let back: NavStatus = serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
         assert_eq!(back.robot_model.as_deref(), Some("tracer_mini"));
+    }
+
+    #[test]
+    fn nav_status_model_sha_defaults_none() {
+        // An older bridge does not send the field.
+        let status: NavStatus = serde_json::from_value(serde_json::json!({
+            "loc_ok": true, "loc_reason": "", "armed": false, "estop": false, "gate_reason": "",
+            "refine_state": null, "chassis_mode": null, "chassis_armed": null, "chassis_reason": null,
+            "goal_id": null, "goal_state": null, "goal_reason": null, "v": null, "w": null,
+            "robot_model": "tracer_mini",
+        }))
+        .unwrap();
+        assert_eq!(status.robot_model_sha256, None);
+        assert_eq!(NavStatus::default().robot_model_sha256, None);
+        let sha = "f13235431306a6b36264f9a3a56f24191c177c85bec0a1403a64e5c6ab8e065c";
+        let with = NavStatus { robot_model_sha256: Some(sha.into()), ..NavStatus::default() };
+        let back: NavStatus = serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
+        assert_eq!(back.robot_model_sha256.as_deref(), Some(sha));
+    }
+
+    /// The reply on `{prefix}/{robot_id}/model`: a `model` header, then the file.
+    #[test]
+    fn model_key_and_reply_round_trip() {
+        assert_eq!(model_key("dviz", "tracer"), "dviz/tracer/model");
+        let data = RobotModelData {
+            sha256: "ab".repeat(32),
+            media_type: "model/stl".into(),
+            color: [64, 64, 64, 255],
+            pose: ModelPose { xyz: [0.1, -0.2, 0.3], rpy: [0.0, 0.0, 1.5] },
+        };
+        let header = MvizMessage {
+            msg_type: MODEL_MSG_TYPE.into(),
+            timestamp: None,
+            data: serde_json::to_value(&data).unwrap(),
+            format: None,
+            count: None,
+        };
+        let file = b"solid x\n\0\xff binary".to_vec();
+        let bytes = serialize_message(&header, Some(&file));
+        let (m, bin) = parse_message(&bytes).unwrap();
+        assert_eq!(m.msg_type, "model");
+        assert_eq!(bin, Some(&file[..]));
+        let back: RobotModelData = serde_json::from_value(m.data.clone()).unwrap();
+        assert_eq!(back, data);
+        assert_eq!(
+            m.data,
+            serde_json::json!({"sha256": "ab".repeat(32), "media_type": "model/stl", "color": [64, 64, 64, 255],
+                               "pose": {"xyz": [0.1, -0.2, 0.3], "rpy": [0.0, 0.0, 1.5]}})
+        );
     }
 
     #[test]
