@@ -1,8 +1,12 @@
 # Offline replay of the Tracer navigation chain on a recorded bag, with the Studio bridge on top (no robot, no CAN).
-# Template: run_replay.sh replaces the at-sign tokens (DORA_NAV, DORA_NAV_GEN, NAV_TEST, BAG, BRIDGE, HERE, DATAFLOW) and starts it as
-# `nav-replay`. Wiring follows DORA_NAV/apps/tracer/tracer_nav.yml. Left out on purpose: tracer, navcmd (binds UDP
-# 127.0.0.1:9998), cmd_gate, goal_resume, livox. goal_once sends one goal when loc_trust says trusted; pure_pursuit is
-# only here for goal_status (its cmd_vel goes nowhere).
+# Template: run_replay.sh replaces the at-sign tokens (DORA_NAV, DORA_NAV_GEN, NAV_TEST, BAG, BRIDGE, HERE, DATAFLOW) and
+# starts it as `nav-replay`. Wiring follows the dataflow DORA_NAV renders for the Tracer (tools/profile/templates/
+# dataflow_common.yml, rendered to apps/tracer/tracer-nav.gen.yml). The node configs are a configs-only render of
+# robots/tracer_mini + sites/garage_20261121 (DORA_NAV_GEN = $WORK/gen): every node that reads a config gets it in
+# args, as in the rendered dataflow -- without, a node loads its module's neutral default (super_lio: identity
+# extrinsics). Left out on purpose: tracer, navcmd (binds UDP 127.0.0.1:9998), cmd_gate, goal_resume, livox.
+# goal_once sends one goal when loc_trust says trusted; pure_pursuit is only here for goal_status (its cmd_vel goes
+# nowhere).
 # Initial pose: none injected. loc_refine relocalizes by itself on the bag's start (the bag starts at the map origin,
 # P5), exactly as on the robot; navcmd/manual_initialpose inputs are dropped.
 nodes:
@@ -17,6 +21,7 @@ nodes:
     outputs: [pointcloud, imu]
   - id: super_lio
     path: @DORA_NAV@/build/modules/odometry/super_lio_dora/super_lio_dora_node
+    args: @DORA_NAV_GEN@/super_lio.yaml
     env:
       CLOUD_BODY: "1"
     inputs:
@@ -39,6 +44,7 @@ nodes:
     outputs: [map_odom, map_base]
   - id: loc_refine
     path: @DORA_NAV@/build/modules/localization/loc_refine_dora/loc_refine_dora_node
+    args: @DORA_NAV_GEN@/loc_refine.yaml
     env:
       MAP_PCD: /home/nvidia/nvme/tracer_slam/maps/garage_20261121/map.pcd
     inputs:
@@ -49,6 +55,7 @@ nodes:
     outputs: [initialpose, state, result]
   - id: loc_trust
     path: @DORA_NAV@/build/modules/localization/loc_trust_dora/loc_trust_dora_node
+    args: @DORA_NAV_GEN@/loc_trust.json
     inputs:
       initialpose: loc_refine/initialpose
       odom: {source: super_lio/odom, queue_size: 100}
@@ -58,6 +65,7 @@ nodes:
     outputs: [status]
   - id: cloud_to_scan
     path: @DORA_NAV@/build/modules/planner/nav_costmap/cloud_to_scan_dora_node
+    args: @DORA_NAV_GEN@/cloud_to_scan.json
     inputs:
       cloud: {source: super_lio/cloud_body, queue_size: 4}
     outputs: [scan]
