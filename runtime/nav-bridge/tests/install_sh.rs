@@ -1,7 +1,9 @@
 //! `install.sh <dest-dir> [<binary>]`: copies the bridge and `config/tracer.json` into
 //! a directory outside the dev checkout, each by an atomic rename (a running bridge
-//! keeps its file), and prints the lines for `~/.config/dora-nav/env`. Run against a
-//! temporary directory and a stand-in binary only.
+//! keeps its file), and prints the lines for `~/.config/dora-nav/env` (DORA_NAV's robot
+//! profile: `NAV_VIZ_BRIDGE` and `NAV_VIZ_CMD_GOAL_ENABLED=1`, never
+//! `NAV_VIZ_BRIDGE_CONFIG`, which would override the generated `gen/bridge.json`). Run
+//! against a temporary directory and a stand-in binary only.
 
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -50,7 +52,15 @@ fn installs_binary_and_config_and_prints_the_env_lines() {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/tracer.json");
     assert_eq!(std::fs::read(&cfg).unwrap(), std::fs::read(shipped).unwrap());
     assert!(stdout.contains(&format!("\nNAV_VIZ_BRIDGE={}\n", bin.display())), "{stdout}");
-    assert!(stdout.contains(&format!("\nNAV_VIZ_BRIDGE_CONFIG={}\n", cfg.display())), "{stdout}");
+    assert!(stdout.contains("\nNAV_VIZ_CMD_GOAL_ENABLED=1\n"), "{stdout}");
+    assert!(!stdout.contains("NAV_VIZ_BRIDGE_CONFIG="), "no NAV_VIZ_BRIDGE_CONFIG line: {stdout}");
+    // The block after the header can be pasted into the env file as it is: settings and
+    // `#` comments only; the comment says that ROBOT / SITE select the profile.
+    let block: Vec<&str> = stdout.lines().skip_while(|l| !l.starts_with("Put these lines in ~/.config/dora-nav/env")).skip(1).collect();
+    let settings: Vec<&str> = block.iter().copied().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(settings, [format!("NAV_VIZ_BRIDGE={}", bin.display()).as_str(), "NAV_VIZ_CMD_GOAL_ENABLED=1"], "{stdout}");
+    let notes = block.iter().filter(|l| l.starts_with('#')).copied().collect::<Vec<_>>().join("\n");
+    assert!(notes.contains("ROBOT=") && notes.contains("SITE=") && notes.contains("profile"), "{stdout}");
     let mut names: Vec<String> = std::fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
     assert_eq!(names, ["dorobot-nav-bridge", "tracer.json"], "no temporary files left");

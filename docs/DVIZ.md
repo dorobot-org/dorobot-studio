@@ -48,7 +48,7 @@ Mode、Endpoint 或 Prefix 和上次 Connect 不同（比如从仿真车换到�
 
 ## 连接车上的 DORA_NAV（Navigation 面板）
 
-车上的桥节点 `dorobot-nav-bridge`（`runtime/nav-bridge`）挂在 DORA_NAV 的数据流里，把导航数据整理成 dviz 协议，从 Orin 的 7450 端口发出（Zenoh，不开组播）。车上怎么启用见 `runtime/nav-bridge/README.md` 和 DORA_NAV `apps/tracer/README.md`：用 `runtime/nav-bridge/install.sh /home/nvidia/nvme/dora-lab/opt/nav-bridge` 装一份，把它打印的 `NAV_VIZ_BRIDGE` / `NAV_VIZ_BRIDGE_CONFIG` 两行写进 `~/.config/dora-nav/env`。桥接不上时 `autostart.sh` 会退回不带桥的数据流，车照常起来。
+车上的桥节点 `dorobot-nav-bridge`（`runtime/nav-bridge`）挂在 DORA_NAV 的数据流里，把导航数据整理成 dviz 协议，从 Orin 的 7450 端口发出（Zenoh，不开组播）。车上怎么启用见 `runtime/nav-bridge/README.md` 和 DORA_NAV `apps/tracer/README.md`：用 `runtime/nav-bridge/install.sh /home/nvidia/nvme/dora-lab/opt/nav-bridge` 装一份，把它打印的 `NAV_VIZ_BRIDGE=…` 和 `NAV_VIZ_CMD_GOAL_ENABLED=1` 写进 `~/.config/dora-nav/env`（`ROBOT=` / `SITE=` 选 DORA_NAV 的机器人档案和场地档案，可以不写）。桥的配置由 DORA_NAV 按档案生成（`apps/tracer/gen/bridge.json`），不要再写 `NAV_VIZ_BRIDGE_CONFIG`：写了它仍然优先。桥接不上时 `autostart.sh` 会退回不带桥的数据流，车照常起来。
 
 在 Studio 里：
 

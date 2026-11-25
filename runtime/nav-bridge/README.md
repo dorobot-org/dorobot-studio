@@ -34,12 +34,22 @@ the running node.
 `${CARGO_TARGET_DIR:-target}/release/dorobot-nav-bridge`) to `<dest-dir>/dorobot-nav-bridge`
 and `config/tracer.json` to `<dest-dir>/tracer.json`, each as a temporary file renamed over
 the old one (a bridge running from there keeps its file; the next start gets the new
-one), and prints the two lines for `~/.config/dora-nav/env`:
+one), and prints the lines for `~/.config/dora-nav/env` (plus `#` comments, so the block
+can be pasted as it is):
 
 ```
 NAV_VIZ_BRIDGE=<dest-dir>/dorobot-nav-bridge
-NAV_VIZ_BRIDGE_CONFIG=<dest-dir>/tracer.json
+NAV_VIZ_CMD_GOAL_ENABLED=1
 ```
+
+DORA_NAV renders the bridge's config from its robot and site profiles at every start of
+`dora-nav` (`apps/tracer/gen/bridge.json`: robot id, footprint, maps, robot model, and
+`cmd.goal_enabled` true only for `NAV_VIZ_CMD_GOAL_ENABLED=1`, exactly `1`). `ROBOT=` and
+`SITE=` in the same file select the profiles; `tracer_mini` and `garage_20261121` are the
+defaults. Do not set `NAV_VIZ_BRIDGE_CONFIG` (an older `install.sh` printed it): when set,
+it still overrides the generated `gen/bridge.json`. The installed `tracer.json` is an
+example only (no robot model, goal commands off), used only if `NAV_VIZ_BRIDGE_CONFIG`
+names it.
 
 The new copy runs from the next start of `dora-nav`. `install.sh` refuses a `<dest-dir>`
 with a character outside `[A-Za-z0-9_./+,:=%~-]` (the whitelist of DORA_NAV's
@@ -66,7 +76,7 @@ and the usage. Under Dora the bridge connects to Dora before it looks at its arg
 ```yaml
   - id: viz_bridge
     path: /home/nvidia/nvme/dora-lab/opt/nav-bridge/dorobot-nav-bridge   # the installed copy (install.sh)
-    args: /home/nvidia/nvme/dora-lab/opt/nav-bridge/tracer.json
+    args: /home/nvidia/nvme/DORA_NAV/apps/tracer/gen/bridge.json        # rendered by DORA_NAV from the robot profile
     env:
       NAV_VIZ_DATAFLOW: /path/to/the/dataflow.yml
     inputs:
@@ -155,7 +165,7 @@ Every field has a default (the Tracer Mini values below).
 | `log_forward_per_node_hz` | 5 | node log lines per node per second (0: none) |
 | `cmd` | goals off, forward to `127.0.0.1:9998` | the command channel; see "Command channel" |
 
-Upgrade order (costmap): a Studio from delivery ① does not know the `costmap/global` layer. It paints any costmap-kind grid as an opaque unknown-grey static quad at z = 0 over the Rerun map; the Displays toggle cannot clear static data and the bridge's 5 s resend brings it back (the 2D view is unaffected). Update Studio together with, or before, the bridge. Stop-gap when Studio cannot be updated: delete the `"costmap": "costmap"` entry from `inputs` in the installed `tracer.json` and restart the bridge (a Dora input id that is not in `inputs` is ignored, so the layer is not published).
+Upgrade order (costmap): a Studio from delivery ① does not know the `costmap/global` layer. It paints any costmap-kind grid as an opaque unknown-grey static quad at z = 0 over the Rerun map; the Displays toggle cannot clear static data and the bridge's 5 s resend brings it back (the 2D view is unaffected). Update Studio together with, or before, the bridge. Stop-gap when Studio cannot be updated: delete the `"costmap": "costmap"` entry from `inputs` in the bridge's config and restart the bridge (a Dora input id that is not in `inputs` is ignored, so the layer is not published). DORA_NAV regenerates `gen/bridge.json` at every start from its template `tools/profile/templates/bridge.json`, so the entry goes there.
 
 A missing or invalid map does not stop the bridge: the layer is not published, the
 problem is printed on stderr and sent as a WARN log entry naming the file.
@@ -248,12 +258,14 @@ or the datagram to nav_command.
 
 ### Turning goals and initial poses on
 
-Put the token file in place, set `goal_enabled` to `true` in the existing `cmd` entry of
-the installed `tracer.json` (it already has one: adding a second `"cmd"` key is a duplicate
-key, so the config fails to load and the bridge runs disabled, publishing nothing and
-answering no command), and restart dora-nav. `install.sh` overwrites the installed
-`tracer.json` with the repository's (`goal_enabled: false`), so do this again after every
-install. The bridge prints one line at start:
+Put the token file in place, set `NAV_VIZ_CMD_GOAL_ENABLED=1` (exactly `1`) in
+`~/.config/dora-nav/env` and restart dora-nav: DORA_NAV renders `goal_enabled: true` into
+the generated `gen/bridge.json` from it. When rendering by hand on the robot, pass
+`--env-file ~/.config/dora-nav/env` to `render.py`, or the file gets `goal_enabled: false`
+until the next start of dora-nav. Only a config given with `NAV_VIZ_BRIDGE_CONFIG` is
+edited by hand: set `goal_enabled` to `true` in its existing `cmd` entry (adding a second
+`"cmd"` key is a duplicate key, so the config fails to load and the bridge runs disabled,
+publishing nothing and answering no command). The bridge prints one line at start:
 
 - `nav-bridge: goal/initialpose commands enabled`, or
 - `nav-bridge: goal/initialpose commands closed: <reason>` (the switch is off; the token

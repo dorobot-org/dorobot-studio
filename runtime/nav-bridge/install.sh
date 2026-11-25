@@ -4,7 +4,11 @@
 # Copies <binary> (default: ${CARGO_TARGET_DIR:-<this dir>/target}/release/dorobot-nav-bridge) to
 # <dest-dir>/dorobot-nav-bridge and config/tracer.json to <dest-dir>/tracer.json, each as a temporary file renamed
 # over the old one: a bridge running from <dest-dir> keeps its file, the next start gets the new one. Then prints the
-# lines for ~/.config/dora-nav/env. Refuses (exit 1, nothing changed) a <dest-dir> with a character outside
+# lines for ~/.config/dora-nav/env: NAV_VIZ_BRIDGE and NAV_VIZ_CMD_GOAL_ENABLED=1, with a comment that ROBOT / SITE
+# select DORA_NAV's robot and site profile. The bridge's config is the one DORA_NAV renders from the profile
+# (apps/tracer/gen/bridge.json), so no NAV_VIZ_BRIDGE_CONFIG line: set, it would still override that file. The
+# installed tracer.json is only an example (no model, goal commands off), used only if NAV_VIZ_BRIDGE_CONFIG names it.
+# Refuses (exit 1, nothing changed) a <dest-dir> with a character outside
 # [A-Za-z0-9_./+,:=%~-] (the same set as viz_overlay.py's PATH_OK: Dora splits a node's args shell-style) and a binary whose `--help` does not run.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -49,7 +53,11 @@ put() { # put <source> <name> <mode>: copy to a temporary name in <dest>, then r
 put "$bin" dorobot-nav-bridge 755
 put "$config" tracer.json 644
 
-echo "installed $dest/dorobot-nav-bridge (from $bin) and $dest/tracer.json"
+echo "installed $dest/dorobot-nav-bridge (from $bin) and $dest/tracer.json (an example config, not used by default)"
 echo "Put these lines in ~/.config/dora-nav/env, then restart dora-nav (systemctl --user restart dora-nav):"
 echo "NAV_VIZ_BRIDGE=$dest/dorobot-nav-bridge"
-echo "NAV_VIZ_BRIDGE_CONFIG=$dest/tracer.json"
+echo "NAV_VIZ_CMD_GOAL_ENABLED=1"
+echo "# ROBOT=tracer_mini and SITE=garage_20261121 (the defaults) select DORA_NAV's robot and site profile; the bridge"
+echo "# config is the one it renders (apps/tracer/gen/bridge.json). No NAV_VIZ_BRIDGE_CONFIG line: it would override that."
+echo "# NAV_VIZ_CMD_GOAL_ENABLED=1 (exactly 1) opens Studio's goal / initial pose commands; they also need"
+echo "# ~/.config/dviz/cmd_token (mode 600)."
