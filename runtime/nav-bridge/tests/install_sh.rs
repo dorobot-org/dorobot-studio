@@ -1,8 +1,9 @@
-//! `install.sh <dest-dir> [<binary>]`: copies the bridge and `config/tracer.json` into
-//! a directory outside the dev checkout, each by an atomic rename (a running bridge
-//! keeps its file), and prints the lines for `~/.config/dora-nav/env` (DORA_NAV's robot
-//! profile: `NAV_VIZ_BRIDGE` and `NAV_VIZ_CMD_GOAL_ENABLED=1`, never
-//! `NAV_VIZ_BRIDGE_CONFIG`, which would override the generated `gen/bridge.json`). Run
+//! `install.sh [--apps-dir <apps_dir>] <dest-dir> [<binary>]`: copies the bridge and
+//! `config/tracer.json` into a directory outside the dev checkout, each by an atomic
+//! rename (a running bridge keeps its file), and prints the lines for
+//! `~/.config/dora-nav/env` (DORA_NAV's robot profile: `NAV_VIZ_BRIDGE` and
+//! `NAV_VIZ_CMD_GOAL_ENABLED=1`, never `NAV_VIZ_BRIDGE_CONFIG`, which would override the
+//! generated `apps/<apps_dir>/gen/bridge.json`; `apps_dir` default `tracer`). Run
 //! against a temporary directory and a stand-in binary only.
 
 use std::io::Read;
@@ -118,6 +119,55 @@ fn accepts_every_character_of_the_overlay_whitelist() {
     let out = install(&dest, &fake_bridge(&dir, "v1", 0));
     assert!(out.status.success(), "{out:?}");
     assert!(dest.join("dorobot-nav-bridge").is_file());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn install_args(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
+        .args(args)
+        .output()
+        .expect("run install.sh")
+}
+
+/// Without `--apps-dir` the notes name the Tracer's `apps/tracer` (as before); with
+/// `--apps-dir hunter` they name `apps/hunter/gen/bridge.json` and no Tracer default.
+/// The installed files are the same for every robot.
+#[test]
+fn apps_dir_names_the_robots_generated_config() {
+    let dir = tmpdir("apps");
+    let bin = fake_bridge(&dir, "v1", 0);
+    let out = install(&dir.join("t"), &bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.contains("apps/tracer/gen/bridge.json") && stdout.contains("ROBOT=tracer_mini"), "{stdout}");
+    let dest = dir.join("h");
+    let out = install_args(&["--apps-dir".as_ref(), "hunter".as_ref(), dest.as_os_str(), bin.as_os_str()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.contains("apps/hunter/gen/bridge.json"), "{stdout}");
+    assert!(!stdout.contains("apps/tracer") && !stdout.contains("tracer_mini"), "{stdout}");
+    let settings: Vec<&str> = stdout.lines().skip_while(|l| !l.starts_with("Put these lines")).skip(1).filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(settings, [format!("NAV_VIZ_BRIDGE={}", dest.join("dorobot-nav-bridge").display()).as_str(), "NAV_VIZ_CMD_GOAL_ENABLED=1"]);
+    assert!(dest.join("dorobot-nav-bridge").is_file() && dest.join("tracer.json").is_file());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `--apps-dir` takes a plain directory name under DORA_NAV's apps/; anything else (a
+/// path, `..`, a space, empty, missing) is refused and nothing is installed.
+#[test]
+fn refuses_an_apps_dir_that_is_not_a_plain_name() {
+    let dir = tmpdir("apps-bad");
+    let bin = fake_bridge(&dir, "v1", 0);
+    let dest = dir.join("opt");
+    for bad in ["", ".", "..", "a/b", "/abs", "my apps", "x;y"] {
+        let out = install_args(&["--apps-dir".as_ref(), bad.as_ref(), dest.as_os_str(), bin.as_os_str()]);
+        assert!(!out.status.success(), "{bad:?}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("install.sh: "), "{out:?}");
+        assert!(!dest.exists(), "{bad:?}: nothing installed");
+    }
+    let out = install_args(&["--apps-dir".as_ref()]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("usage"), "{out:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

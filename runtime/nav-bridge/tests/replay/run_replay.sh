@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Offline replay of the Tracer nav chain + Studio bridge on a bag (no robot). Renders nav_replay.yml.in and starts it
-# detached as dataflow `nav-replay`. Refuses while the live `tracer-nav` dataflow runs (it holds UDP 9998 and the CPU).
+# detached as dataflow `nav-replay`. Refuses while a live robot dataflow runs: any dataflow named `*-nav` (DORA_NAV's
+# robots name theirs <robot>-nav: tracer-nav, hunter-nav; it holds UDP 9998 and the CPU).
 #   env: DORA_NAV  DORA_NAV_SRC  NAV_TEST  BAG  BRIDGE  WORK  RENDER_ONLY=1 (render and check only, no dora call)
 #   then: dviz_probe --connect tcp/127.0.0.1:7450 --seconds 60 --expect expect.json
 #   stop: dora stop --name nav-replay
@@ -44,10 +45,13 @@ command -v ss >/dev/null 2>&1 || die "ss not found; cannot check the ports"
 list_dataflows() { dora list 2>&1; }
 if ! LIST=$(list_dataflows); then
   dora up >/dev/null 2>&1 || true   # the coordinator may just not be up yet
-  LIST=$(list_dataflows) || die "dora list fails even after dora up; cannot tell whether tracer-nav runs: $LIST"
+  LIST=$(list_dataflows) || die "dora list fails even after dora up; cannot tell whether a *-nav dataflow runs: $LIST"
 fi
 has_name() { printf '%s\n' "$LIST" | awk -v n="$1" '{for(i=1;i<=NF;i++) if($i==n) f=1} END{exit !f}'; }
-has_name tracer-nav && die "the live dataflow tracer-nav is running; stop it first (apps/tracer/autostop.sh), then run this again"
+# The first field of `dora list` that ends in -nav (a robot's live dataflow), if any.
+live_nav() { printf '%s\n' "$LIST" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[A-Za-z0-9_.]+(-[A-Za-z0-9_.]+)*-nav$/) {print $i; exit}}'; }
+LIVE=$(live_nav)
+[ -z "$LIVE" ] || die "the live dataflow $LIVE is running; stop it first (DORA_NAV apps/common/autostop.sh, or dora stop --name $LIVE), then run this again"
 has_name nav-replay && die "nav-replay is already running (dora stop --name nav-replay)"
 
 bound() { ss "$1" 2>/dev/null | awk -v p=":$2" '{for(i=1;i<=NF;i++) if(substr($i,length($i)-length(p)+1)==p) f=1} END{exit !f}'; }

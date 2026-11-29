@@ -28,9 +28,10 @@ the running node.
 ```bash
 ./install.sh /home/nvidia/nvme/dora-lab/opt/nav-bridge                      # target/release/dorobot-nav-bridge
 ./install.sh /home/nvidia/nvme/dora-lab/opt/nav-bridge /path/to/release/dorobot-nav-bridge
+./install.sh --apps-dir hunter /home/demo/opt/nav-bridge                     # a Hunter SE (apps/hunter)
 ```
 
-`install.sh <dest-dir> [<binary>]` copies the binary (default
+`install.sh [--apps-dir <apps_dir>] <dest-dir> [<binary>]` copies the binary (default
 `${CARGO_TARGET_DIR:-target}/release/dorobot-nav-bridge`) to `<dest-dir>/dorobot-nav-bridge`
 and `config/tracer.json` to `<dest-dir>/tracer.json`, each as a temporary file renamed over
 the old one (a bridge running from there keeps its file; the next start gets the new
@@ -43,19 +44,23 @@ NAV_VIZ_CMD_GOAL_ENABLED=1
 ```
 
 DORA_NAV renders the bridge's config from its robot and site profiles at every start of
-`dora-nav` (`apps/tracer/gen/bridge.json`: robot id, footprint, maps, robot model, and
-`cmd.goal_enabled` true only for `NAV_VIZ_CMD_GOAL_ENABLED=1`, exactly `1`). `ROBOT=` and
-`SITE=` in the same file select the profiles; `tracer_mini` and `garage_20261121` are the
-defaults. Do not set `NAV_VIZ_BRIDGE_CONFIG` (an older `install.sh` printed it): when set,
-it still overrides the generated `gen/bridge.json`. The installed `tracer.json` is an
-example only (no robot model, goal commands off), used only if `NAV_VIZ_BRIDGE_CONFIG`
-names it.
+`dora-nav`, into the robot's app directory: `apps/<apps_dir>/gen/bridge.json` (robot id,
+footprint, maps, robot model, and `cmd.goal_enabled` true only for
+`NAV_VIZ_CMD_GOAL_ENABLED=1`, exactly `1`). `<apps_dir>` is the profile's `apps_dir`:
+`tracer` for the Tracer, `hunter` for the Hunter SE. Pass it as `--apps-dir` (default
+`tracer`) so that the printed notes name the right file; the installed files are the same
+for every robot. `ROBOT=` and `SITE=` in the same env file select the profiles;
+`tracer_mini` and `garage_20261121` are the Tracer's defaults (another robot needs both).
+Do not set `NAV_VIZ_BRIDGE_CONFIG` (an older `install.sh` printed it): when set, it still
+overrides the generated `gen/bridge.json`. The installed `tracer.json` is an example only
+(no robot model, goal commands off), used only if `NAV_VIZ_BRIDGE_CONFIG` names it.
 
 The new copy runs from the next start of `dora-nav`. `install.sh` refuses a `<dest-dir>`
 with a character outside `[A-Za-z0-9_./+,:=%~-]` (the whitelist of DORA_NAV's
 `viz_overlay.py`; Dora splits a node's `args` shell-style, so whitespace, quotes,
-backslashes, `#`, `$`, `;` and non-ASCII characters are all out) and a binary whose
-`--help` fails.
+backslashes, `#`, `$`, `;` and non-ASCII characters are all out), an `--apps-dir` that is
+not a plain directory name (`[A-Za-z0-9_.-]`, not `.` or `..`) and a binary whose `--help`
+fails.
 
 The tests need no Dora daemon and no network beyond loopback: `tests/dora_node.rs` runs
 the real binary through dora-node-api's integration-testing mode (`DORA_TEST_WITH_INPUTS`,
@@ -406,7 +411,8 @@ status field; a bridge without it sends no sha, and Studio draws its built-in mo
 
 `tests/replay/` replays the mapping bag through the nav chain plus this bridge without the
 robot (`run_replay.sh`, template `nav_replay.yml.in`, one goal from `goal_once.py`; it
-refuses to start while the live `tracer-nav` dataflow runs). `examples/dviz_probe.rs`
+refuses to start while a robot's live dataflow runs: any dataflow named `*-nav`, e.g.
+`tracer-nav` or `hunter-nav`; `tests/sim/run_sim.sh` refuses the same). `examples/dviz_probe.rs`
 subscribes to `dviz/**`, prints a JSON summary and checks it against `tests/replay/expect.json`:
 
 ```bash

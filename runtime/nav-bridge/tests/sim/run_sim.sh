@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 2D-simulation test of the dviz command channel (no robot). Renders nav_sim_cmd.yml.in and starts it detached as
-# dataflow `nav-sim-cmd` (nav_command on UDP 19998, bridge on tcp 7451, robot id tracer_sim).
+# dataflow `nav-sim-cmd` (nav_command on UDP 19998, bridge on tcp 7451, robot id tracer_sim). Refuses while a live
+# robot dataflow runs: any dataflow named `*-nav` (DORA_NAV's robots name theirs <robot>-nav: tracer-nav, hunter-nav).
 # The bridge's token is TOKEN_FILE: default $WORK/cmd_token, made (mode 600) at start, after the "already running" check,
 # only when it does not exist, so a running sim keeps its token. Or an existing token, e.g. ~/.config/dviz/cmd_token.
 #   env: DORA_NAV  DORA_NAV_SRC  BRIDGE  WORK  TOKEN_FILE  RENDER_ONLY=1 (render and check only, no dora call)
@@ -54,6 +55,8 @@ if ! LIST=$(list_dataflows); then
   dora up >/dev/null 2>&1 || true
   LIST=$(list_dataflows) || die "dora list fails even after dora up: $LIST"
 fi
+LIVE=$(printf '%s\n' "$LIST" | awk '{for(i=1;i<=NF;i++) if($i ~ /^[A-Za-z0-9_.]+(-[A-Za-z0-9_.]+)*-nav$/) {print $i; exit}}')
+[ -z "$LIVE" ] || die "the live dataflow $LIVE is running; stop it first (DORA_NAV apps/common/autostop.sh, or dora stop --name $LIVE), then run this again"
 printf '%s\n' "$LIST" | awk -v n=nav-sim-cmd '{for(i=1;i<=NF;i++) if($i==n) f=1} END{exit !f}' \
   && die "nav-sim-cmd is already running (dora stop --name nav-sim-cmd)"
 # After that check, and never over an existing file: a running bridge read its token at its start.
