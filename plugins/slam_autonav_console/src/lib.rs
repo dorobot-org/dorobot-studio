@@ -62,7 +62,9 @@ struct Console {
     session: &'static DvizSession,
     cancellation: Option<NavCancellation>,
     page: Page,
-    nav_version: Option<(u64, u64)>,
+    nav_version: Option<(u64, u64, Option<String>)>,
+    nav_trajectory: Arc<[[f32; 3]]>,
+    nav_plan: Arc<[[f32; 3]]>,
     reflected_connection: Option<SessionOptions>,
     themed: Option<(f64, Page)>,
 }
@@ -80,16 +82,24 @@ impl Console {
                 View{width: Fill height: Fill flow: Overlay
                     mapping_page := mod.widgets.SlamMappingPage{}
                     navigation_page := View{width: Fill height: Fill visible: false flow: Down spacing: 4.0
-                        connection := mod.widgets.ux.Card{width: Fill height: Fit flow: Right spacing: 6.0 padding: 8.0
-                            nav_mode := TextInput{width: 75.0 height: 30.0 empty_text: "Mode"}
-                            nav_endpoint := TextInput{width: Fill height: 30.0 empty_text: "Robot endpoint or multicast discovery"}
-                            nav_prefix := TextInput{width: 90.0 height: 30.0 empty_text: "Topic prefix"}
-                            nav_connect := mod.widgets.ux.PrimaryButton{text: "Connect"}
-                            nav_disconnect := mod.widgets.ux.ToolButton{text: "Disconnect"}
-                            cancel_goal := mod.widgets.ux.ToolButton{text: "Cancel goal" visible: false}
+                        replay_notice := mod.widgets.ux.Card{
+                            width: Fill height: Fit flow: Down padding: 14.0 spacing: 9.0 visible: false
+                            replay_message := mod.widgets.DvizLabel{text: "Mapping replay is active."}
+                            use_live_navigation := mod.widgets.ux.PrimaryButton{text: "Switch to live navigation"}
                         }
-                        cancel_status := mod.widgets.DvizLabel{text: "" visible: false}
-                        nav_panel := View{width: Fill height: Fill}
+                        live_navigation := View{width: Fill height: Fill flow: Down spacing: 4.0
+                            connection := mod.widgets.ux.Card{width: Fill height: Fit flow: Right spacing: 6.0 padding: 8.0
+                                nav_mode := TextInput{width: 75.0 height: 30.0 empty_text: "Mode"}
+                                nav_endpoint := TextInput{width: Fill height: 30.0 empty_text: "Robot endpoint or multicast discovery"}
+                                nav_prefix := TextInput{width: 90.0 height: 30.0 empty_text: "Topic prefix"}
+                                nav_connect := mod.widgets.ux.PrimaryButton{text: "Connect"}
+                                nav_disconnect := mod.widgets.ux.ToolButton{text: "Disconnect"}
+                                cancel_goal := mod.widgets.ux.ToolButton{text: "Cancel goal" visible: false}
+                            }
+                            connection_error := mod.widgets.DvizLabel{text: "" visible: false}
+                            cancel_status := mod.widgets.DvizLabel{text: "" visible: false}
+                            nav_panel := View{width: Fill height: Fill}
+                        }
                     }
                 }
             }
@@ -120,6 +130,8 @@ impl Console {
             cancellation: NavCancellation::configured(),
             page: Page::Mapping,
             nav_version: None,
+            nav_trajectory: Arc::default(),
+            nav_plan: Arc::default(),
             reflected_connection: None,
             themed: None,
         }
@@ -137,7 +149,20 @@ impl Console {
         self.root
             .widget(cx, ids!(navigation_page))
             .set_visible(cx, page == Page::Navigation);
+        if page == Page::Navigation {
+            self.show_navigation_source(cx);
+        }
         self.root.redraw(cx);
+    }
+
+    fn show_navigation_source(&self, cx: &mut Cx) {
+        let replay = self.mapping.is_replay();
+        self.root
+            .widget(cx, ids!(replay_notice))
+            .set_visible(cx, replay);
+        self.root
+            .widget(cx, ids!(live_navigation))
+            .set_visible(cx, !replay);
     }
 
     fn suspend(&self, cx: &mut Cx) {
@@ -158,6 +183,10 @@ impl Console {
             &[
                 (ids!(sidebar), Themed::Bg),
                 (ids!(connection), Themed::Bg),
+                (ids!(connection_error), Themed::Text),
+                (ids!(replay_notice), Themed::Bg),
+                (ids!(replay_message), Themed::Text),
+                (ids!(use_live_navigation), Themed::Both),
                 (ids!(nav_connect), Themed::Both),
                 (ids!(nav_disconnect), Themed::Both),
                 (ids!(cancel_goal), Themed::Both),
@@ -190,11 +219,19 @@ impl Console {
             }
             cancel.set_enabled(cx, cancellation.can_cancel(&snapshot));
         }
-        let nav = snapshot.navigation_scene();
-        let version = nav.map(|nav| (snapshot.generation, nav.updated));
-        if version == self.nav_version {
+        let selected = snapshot.navigation_source();
+        let version = selected.map(|(robot, nav)| (snapshot.generation, nav.updated, robot));
+        let previous = self
+            .nav_version
+            .as_ref()
+            .map(|(generation, update, robot)| (*generation, *update, robot.as_deref()));
+        if version == previous {
             return;
         }
+        let nav = selected.map(|(_, nav)| nav);
+        let (trail, plan) = nav.map_or((&[][..], &[][..]), |nav| (&nav.trail[..], &nav.plan[..]));
+        refresh_path(&mut self.nav_trajectory, trail);
+        refresh_path(&mut self.nav_plan, plan);
         let scene = nav.map_or_else(CloudScene::default, |nav| CloudScene {
             map: nav.map_cloud.clone(),
             scan: if nav.cloud.is_empty() {
@@ -202,13 +239,14 @@ impl Console {
             } else {
                 nav.cloud.clone()
             },
-            trajectory: path_xyz(&nav.trail),
-            plan: path_xyz(&nav.plan),
+            trajectory: self.nav_trajectory.clone(),
+            plan: self.nav_plan.clone(),
             pose: nav.pose.as_ref().map(|p| [p.x as f32, p.y as f32, 0.1]),
             goal: nav.goal.map(|(p, _)| [p[0], p[1], 0.08]),
         });
         self.nav_cloud.show(cx, scene);
-        self.nav_version = version;
+        self.nav_version = version
+            .map(|(generation, update, robot)| (generation, update, robot.map(str::to_owned)));
     }
 
     fn reflect_connection(&mut self, cx: &mut Cx) {
@@ -259,19 +297,35 @@ impl Console {
                 .filter(|item| !item.is_empty())
                 .map(str::to_owned)
                 .collect();
-            let _ = self.session.connect(options);
+            let result = self.session.connect(options);
+            let message = result.err().unwrap_or_default();
+            if !message.is_empty() {
+                self.reflected_connection = None;
+                self.reflect_connection(cx);
+            }
+            self.show_connection_error(cx, &message);
             return true;
         }
         if self.root.button(cx, ids!(nav_disconnect)).clicked(actions) {
             self.session.disconnect();
+            self.show_connection_error(cx, "");
             return true;
         }
         false
     }
+
+    fn show_connection_error(&self, cx: &mut Cx, message: &str) {
+        update_label(cx, &self.root, ids!(connection_error), message);
+        self.root
+            .widget(cx, ids!(connection_error))
+            .set_visible(cx, !message.is_empty());
+    }
 }
 
-fn path_xyz(path: &[[f32; 2]]) -> Arc<[[f32; 3]]> {
-    path.iter().map(|p| [p[0], p[1], 0.06]).collect()
+fn refresh_path(buffer: &mut Arc<[[f32; 3]]>, path: &[[f32; 2]]) {
+    if buffer.len() != path.len() || buffer.iter().zip(path).any(|(a, b)| [a[0], a[1]] != *b) {
+        *buffer = path.iter().map(|p| [p[0], p[1], 0.06]).collect();
+    }
 }
 
 impl PluginPanel for Console {
@@ -284,6 +338,7 @@ impl PluginPanel for Console {
         self.theme(cx, light);
         match self.page {
             Page::Mapping => self.mapping.sync(cx),
+            Page::Navigation if self.mapping.is_replay() => {}
             Page::Navigation => {
                 self.reflect_connection(cx);
                 self.navigation.sync(cx, context);
@@ -309,6 +364,20 @@ impl PluginPanel for Console {
         }
         match self.page {
             Page::Mapping => self.mapping.handle_actions(cx, actions),
+            Page::Navigation if self.mapping.is_replay() => {
+                if self
+                    .root
+                    .button(cx, ids!(use_live_navigation))
+                    .clicked(actions)
+                {
+                    self.mapping.leave_replay(cx);
+                    self.show_navigation_source(cx);
+                    self.reflect_connection(cx);
+                    true
+                } else {
+                    false
+                }
+            }
             Page::Navigation => {
                 let connected = self.nav_connection_actions(cx, actions);
                 let viewport = self.nav_cloud.handle_actions(cx, actions);

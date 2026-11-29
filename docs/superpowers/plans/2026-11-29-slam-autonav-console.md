@@ -31,10 +31,10 @@
 
 **Interface** — `SlamAutonavConsolePlugin` implements `StudioPlugin` with one `slam_autonav_console` workspace. The panel owns an active Mapping or Navigation page.
 
-- [ ] Add the host test `slam_autonav_console_registers_alongside_dviz` with assertions for both plugin owners, distinct roots and `mapping_tab` / `navigation_tab` controls.
-- [ ] Run `cargo test --locked -p dorobot-flex --no-default-features --test plugins slam_autonav_console_registers_alongside_dviz` and confirm it fails because the workspace is absent.
-- [ ] Register the new crate and implement independent navigation between the workspace pages. Put the shared session handle in the new panel without connecting on creation.
-- [ ] Regenerate the local workspace lockfile and rerun `cargo test --locked -p dorobot-flex --no-default-features --test plugins`.
+- [x] Add the host test `slam_autonav_console_registers_alongside_dviz` with assertions for both plugin owners, distinct roots and `mapping_tab` / `navigation_tab` controls.
+- [x] Run `cargo test --locked -p dorobot-flex --no-default-features --test plugins slam_autonav_console_registers_alongside_dviz` and confirm it fails because the workspace is absent.
+- [x] Register the new crate and implement independent navigation between the workspace pages. Put the shared session handle in the new panel without connecting on creation.
+- [x] Regenerate the local workspace lockfile and rerun `cargo test --locked -p dorobot-flex --no-default-features --test plugins`.
 
 ### Task 2 — Embed navigation and point rendering
 
@@ -42,10 +42,10 @@
 
 **Interfaces** — A Makepad cloud widget accepts shared XYZ point buffers, pose and overlays. The nav panel exposes a constructor variant accepting a 3D widget in its layout so the new workspace can reuse the established command path and independent 2D view state.
 
-- [ ] Add a DViz scene test that retains XYZ data for `MapCloud` and `Cloud`, verifies Z is preserved, and verifies a malformed frame leaves the last valid cloud intact.
-- [ ] Retain validated buffers using `Arc` so a UI snapshot avoids copying point data. Use the existing sink separately.
-- [ ] Add a rendering test with two points at different Z values and verify camera projection and fit keep them on screen. Implement the color and depth pass, GPU point batching, orbit, top, fit and camera following.
-- [ ] Mount the cloud widget beside the existing 2D map and wire the new view’s layer controls. Test the registered panel with both views, then verify the app draws the fixture in a Linux desktop session.
+- [x] Add a DViz scene test that retains XYZ data for `MapCloud` and `Cloud`, verifies Z is preserved, and verifies a malformed frame leaves the last valid cloud intact.
+- [x] Retain validated buffers using `Arc` so a UI snapshot avoids copying point data. Use the existing sink separately.
+- [x] Add a rendering test with two points at different Z values and verify camera projection and fit keep them on screen. Implement the color and depth pass, GPU point batching, orbit, top, fit and camera following.
+- [x] Mount the cloud widget beside the existing 2D map and wire the new view’s layer controls. Test the registered panel with both views, then verify the app draws the fixture in a Linux desktop session.
 
 ### Task 3 — Publish and consume growing mapping data
 
@@ -53,16 +53,17 @@
 
 **Interfaces** — Mapping stream data carries robot, run, revision, sequence and frame. Delta payloads contain new voxel representatives. Snapshot queries return pages from a consistent revision and identify the sequence up to which each snapshot is current. Use the existing binary XYZ representation for point data. Mapping client yields retained scene snapshots for the viewport.
 
-- [ ] Write tests for distinct and duplicate voxels, a revision change when the point budget is reached and invalid input. Implement a bounded accumulator that coarsens the preview and retains later areas.
-- [ ] Write loopback tests for live updates, joining after the first update, recovering a gap and resetting between runs. Implement incremental publication and snapshot queries without pausing the Dora input stream.
-- [ ] Add a read-only Dora node consuming `cloud_world` and `odom`, and a deterministic replay source for Studio without hardware. Reset or reject mismatched revisions and frames in the desktop client.
-- [ ] Bind Mapping’s native viewport to map, scan, trajectory and grid controls and render source, stream age and point count. Add a replay test showing growth and a clean reset.
+- [x] Write tests for distinct and duplicate voxels, a revision change when the point budget is reached and invalid input. Implement a bounded accumulator that coarsens the preview and retains later areas.
+- [x] Write loopback tests for live updates, joining after the first update, recovering a gap and resetting between runs. Implement incremental publication and snapshot queries without pausing the Dora input stream.
+- [x] Add a read-only Dora node consuming `cloud_world` and `odom`, and a deterministic replay source for Studio without hardware. Reset or reject mismatched revisions and frames in the desktop client.
+- [x] Bind Mapping’s native viewport to map, scan, trajectory and grid controls and render source, stream age and point count. Add a replay test showing growth and a clean reset.
 
 ### Task 4 — Verify rollout behavior
 
 **Files** — Desktop host tests, DViz scene tests, the publisher’s tests and the new plugin’s integration notes.
 
-- [ ] Run the plugin, protocol and nav bridge test suites with their checked-in lockfiles.
-- [ ] Build `dorobot-flex` without default features. Open the native workspace, exercise both views, and switch back to DViz with the same nav session.
-- [ ] Run the desktop deterministic replay, check that geometry grows and measure the 55,000-point navigation workload. Run the Tracer integration bag from the approved spec when its DORA_NAV replay dependencies are available.
-- [ ] Document the opt-in mapping input wiring, connection settings and supported controls. Record any steps that require the robot or a graphics backend unavailable to the test session.
+- [x] Run the plugin, protocol and nav bridge test suites with their checked-in lockfiles.
+- [x] Build `dorobot-flex` without default features. Open the native workspace, exercise both views, and switch back to DViz with the same nav session.
+- [x] Run the desktop deterministic replay and check that geometry grows. Exercise the 55,000-point navigation workload in Studio and measure the native viewport with the standalone performance fixture.
+- [ ] Run the Tracer integration bag and measure odometry overhead on Orin when it is available for offline replay. The live navigation stack was active during this rollout check.
+- [x] Document the opt-in mapping input wiring, connection settings and supported controls. Record any steps that require the robot or a graphics backend unavailable to the test session.

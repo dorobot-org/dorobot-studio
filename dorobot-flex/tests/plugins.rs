@@ -278,6 +278,30 @@ fn slam_autonav_console_registers_alongside_dviz() {
     assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
     assert!(root.widget(&cx, ids!(navigation_page)).visible());
     assert!(!root.widget(&cx, ids!(mapping_page)).visible());
+    assert!(root.widget(&cx, ids!(replay_notice)).visible());
+    assert!(!root.widget(&cx, ids!(live_navigation)).visible());
+    let e_stop = root.button(&mut cx, ids!(estop));
+    let e_stop_actions = cx.capture_actions(|cx| {
+        cx.widget_action(e_stop.widget_uid(), ButtonAction::Pressed(KeyModifiers::default()))
+    });
+    assert!(!panel.handle_actions(&mut cx, &e_stop_actions, &mut backend));
+    let live = root.button(&mut cx, ids!(use_live_navigation));
+    let live_actions = cx.capture_actions(|cx| {
+        cx.widget_action(live.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &live_actions, &mut backend));
+    assert!(root.widget(&cx, ids!(live_navigation)).visible());
+    let mode = root.text_input(&mut cx, ids!(nav_mode));
+    let applied_mode = mode.text();
+    mode.set_text(&mut cx, "invalid-mode");
+    let connect = root.button(&mut cx, ids!(nav_connect));
+    let invalid_connect = cx.capture_actions(|cx| {
+        cx.widget_action(connect.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &invalid_connect, &mut backend));
+    assert_eq!(mode.text(), applied_mode);
+    let error = root.widget(&cx, ids!(connection_error));
+    assert!(error.visible() && error.text().contains("mode"));
     for light in [1.0, 0.0] {
         dorobot_flex::ui::frame::set_light_mode(light);
         panel.sync(&mut cx, &PanelContext {

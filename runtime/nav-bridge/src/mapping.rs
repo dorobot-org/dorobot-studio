@@ -27,6 +27,7 @@ const MAX_INITIAL_VOXEL_SIZE: f32 = 10_000_000.0;
 const QUERY_QUEUE: usize = 4;
 const RATE_WINDOW_MIN_SECONDS: f32 = 0.2;
 const PATH_MIN_DISTANCE_SQUARED: f32 = 0.01;
+const STALE_SOURCE_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +68,7 @@ impl Default for MappingConfig {
 /// One representative per voxel. When another voxel would exceed the budget,
 /// double the spacing and reinsert representatives in insertion order.
 pub struct VoxelMap {
+    initial_spacing: f32,
     spacing: f32,
     budget: usize,
     revision: u64,
@@ -82,6 +84,7 @@ impl VoxelMap {
             return Err(format!("voxel size must be {MIN_VOXEL_SIZE}..={MAX_INITIAL_VOXEL_SIZE} m and point budget 1..={MAX_MAP_POINTS}"));
         }
         Ok(Self {
+            initial_spacing: spacing,
             spacing,
             budget,
             revision: 0,
@@ -98,6 +101,13 @@ impl VoxelMap {
     }
     pub fn voxel_size(&self) -> f32 {
         self.spacing
+    }
+
+    fn reset(&mut self) {
+        self.spacing = self.initial_spacing;
+        self.revision += 1;
+        self.points.clear();
+        self.keys.clear();
     }
 
     pub fn insert(&mut self, point: [f32; 3]) -> Option<[f32; 3]> {
@@ -132,11 +142,29 @@ fn voxel_key(point: [f32; 3], spacing: f32) -> [i64; 3] {
 /// binary format has no frame label, so the accompanying pose must match the
 /// frame supplied by the launcher.
 pub fn parse_lio_pose(bytes: &[u8], frame: &str) -> Result<MapPose, String> {
-    #[derive(Deserialize)]
-    struct Header {
-        timestamp: f64,
-        frame_id: String,
+    let odom = formats::parse_json(bytes)?;
+    odom_stamp(&odom, frame)?;
+    parse_pose(&odom)
+}
+
+fn odom_frame(odom: &serde_json::Value) -> Option<&str> {
+    odom["header"]["frame_id"].as_str()
+}
+
+fn odom_stamp(odom: &serde_json::Value, frame: &str) -> Result<f64, String> {
+    if odom_frame(odom) != Some(frame) {
+        return Err(format!(
+            "odometry frame {:?} does not match {frame:?}",
+            odom_frame(odom)
+        ));
     }
+    odom["header"]["timestamp"]
+        .as_f64()
+        .filter(|stamp| stamp.is_finite())
+        .ok_or_else(|| "invalid odometry timestamp".into())
+}
+
+fn parse_pose(odom: &serde_json::Value) -> Result<MapPose, String> {
     #[derive(Deserialize)]
     struct Position {
         x: f32,
@@ -155,23 +183,10 @@ pub fn parse_lio_pose(bytes: &[u8], frame: &str) -> Result<MapPose, String> {
         position: Position,
         orientation: Orientation,
     }
-    #[derive(Deserialize)]
-    struct Odometry {
-        header: Header,
-        pose: Pose,
-    }
-
-    let odom: Odometry =
-        serde_json::from_slice(bytes).map_err(|err| format!("odometry JSON: {err}"))?;
-    if odom.header.frame_id != frame || !odom.header.timestamp.is_finite() {
-        return Err(format!(
-            "odometry frame {:?} does not match {frame:?}, or the timestamp is invalid",
-            odom.header.frame_id
-        ));
-    }
-    let Position { x, y, z } = odom.pose.position;
+    let pose = Pose::deserialize(&odom["pose"]).map_err(|err| format!("odometry pose: {err}"))?;
+    let Position { x, y, z } = pose.position;
     let position = [x, y, z];
-    let Orientation { x, y, z, w } = odom.pose.orientation;
+    let Orientation { x, y, z, w } = pose.orientation;
     let pose = MapPose {
         position,
         orientation: [x, y, z, w],
@@ -200,7 +215,7 @@ impl CommittedPreview {
         metadata.source_age_ms = metadata
             .source_age_ms
             .saturating_add(elapsed_ms(self.stamp));
-        if metadata.source_age_ms > 2_000 {
+        if metadata.source_age_ms >= STALE_SOURCE_MS {
             metadata.cloud_hz = 0.0;
             metadata.odom_hz = 0.0;
         }
@@ -250,6 +265,11 @@ pub struct MappingPublisher {
     path: Vec<[f32; 3]>,
     path_dirty: bool,
     pose: Option<MapPose>,
+    odom_stamp: Option<f64>,
+    scan_stamp: Option<f64>,
+    waiting_for_frame: bool,
+    recovered_frame_stamp: Option<f64>,
+    pending_cloud: Option<(f64, Vec<[f32; 4]>)>,
     clouds: u64,
     odoms: u64,
     last_commit: Instant,
@@ -337,6 +357,11 @@ impl MappingPublisher {
             path: Vec::new(),
             path_dirty: false,
             pose: None,
+            odom_stamp: None,
+            scan_stamp: None,
+            waiting_for_frame: false,
+            recovered_frame_stamp: None,
+            pending_cloud: None,
             clouds: 0,
             odoms: 0,
             last_commit: now,
@@ -353,18 +378,103 @@ impl MappingPublisher {
                 if !stamp.is_finite() {
                     return Err("nonfinite cloud timestamp".into());
                 }
-                self.ingest_cloud(points.into_iter().map(|[x, y, z, _]| [x, y, z]));
+                self.stage_cloud(stamp, points);
             }
-            "odom" => self.ingest_pose(parse_lio_pose(bytes, &self.identity.frame)?),
+            "odom" => self.ingest_odom(bytes)?,
             _ => return Err(format!("unknown mapping input {id}")),
         }
         Ok(())
     }
 
-    pub fn ingest_cloud(&mut self, points: impl IntoIterator<Item = [f32; 3]>) {
+    fn stage_cloud(&mut self, stamp: f64, points: Vec<[f32; 4]>) {
+        if self.scan_stamp.is_some_and(|current| stamp <= current)
+            || self
+                .recovered_frame_stamp
+                .is_some_and(|first| stamp < first)
+        {
+            return;
+        }
+        // A cloud has no frame label. Keep the latest unmatched scan until a
+        // same-frame pose reaches its source time, regardless of delivery order.
+        if self.pose.is_some() && self.odom_stamp.is_some_and(|odom| odom >= stamp) {
+            self.ingest_cloud(stamp, points);
+        } else if self
+            .pending_cloud
+            .as_ref()
+            .is_none_or(|(pending, _)| stamp > *pending)
+        {
+            self.pending_cloud = Some((stamp, points));
+        }
+    }
+
+    fn ingest_odom(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let odom = formats::parse_json(bytes)?;
+        if let Some(frame) = odom_frame(&odom).filter(|frame| *frame != self.identity.frame) {
+            if let Some(stamp) = odom["header"]["timestamp"]
+                .as_f64()
+                .filter(|stamp| stamp.is_finite())
+            {
+                if self
+                    .recovered_frame_stamp
+                    .is_some_and(|first| stamp < first)
+                {
+                    return Ok(());
+                }
+                self.odom_stamp = Some(
+                    self.odom_stamp
+                        .map_or(stamp, |previous| previous.max(stamp)),
+                );
+            }
+            self.pending_cloud = None;
+            if !self.waiting_for_frame {
+                self.waiting_for_frame = true;
+                self.map.reset();
+                self.scan.clear();
+                self.scan_stamp = None;
+                self.path.clear();
+                self.pose = None;
+                self.clouds = 0;
+                self.odoms = 0;
+                self.path_dirty = false;
+                self.publish_pending();
+            }
+            return Err(format!(
+                "odometry frame {frame:?} does not match {:?}",
+                self.identity.frame
+            ));
+        }
+        let stamp = odom_stamp(&odom, &self.identity.frame)?;
+        if self.odom_stamp.is_some_and(|current| stamp <= current) {
+            return Ok(());
+        }
+        let pose = parse_pose(&odom)?;
+        self.odom_stamp = Some(stamp);
+        if self.waiting_for_frame {
+            self.waiting_for_frame = false;
+            // An unlabelled scan between the mismatch and this pose could
+            // belong to either frame. Start a new preview at the verified pose.
+            self.recovered_frame_stamp = Some(stamp);
+            self.pending_cloud = self
+                .pending_cloud
+                .take()
+                .filter(|(pending, _)| *pending == stamp);
+        }
+        self.ingest_pose(pose);
+        if let Some((stamp, points)) = self.pending_cloud.take() {
+            self.stage_cloud(stamp, points);
+        }
+        Ok(())
+    }
+
+    fn ingest_cloud(&mut self, stamp: f64, points: Vec<[f32; 4]>) {
         let mut scan = Vec::new();
         let mut stride = 1;
-        for (index, point) in points.into_iter().filter(valid_point).enumerate() {
+        for (index, point) in points
+            .into_iter()
+            .map(|[x, y, z, _]| [x, y, z])
+            .filter(valid_point)
+            .enumerate()
+        {
             self.map.insert(point);
             if index % stride != 0 {
                 continue;
@@ -383,16 +493,14 @@ impl MappingPublisher {
             }
         }
         if !scan.is_empty() {
+            self.scan_stamp = Some(stamp);
             self.scan = scan;
             self.clouds += 1;
             self.last_source = Instant::now();
         }
     }
 
-    pub fn ingest_pose(&mut self, pose: MapPose) {
-        if !pose.is_valid() {
-            return;
-        }
+    fn ingest_pose(&mut self, pose: MapPose) {
         self.pose = Some(pose);
         self.odoms += 1;
         self.last_source = Instant::now();
@@ -419,12 +527,12 @@ impl MappingPublisher {
     /// Advances the sequence and makes it available to queries before sending
     /// the update. A missed update therefore remains recoverable.
     pub fn commit(&mut self) -> Option<MapPacket> {
-        if self.clouds == 0 && self.odoms == 0 {
-            return None;
-        }
         let revision = self.map.revision();
         let previous = &self.previous;
         let same_revision = previous.identity.revision == revision;
+        if self.clouds == 0 && self.odoms == 0 && same_revision {
+            return None;
+        }
         let previous_points = previous.map.len();
         let points = self.map.points();
         let snapshot_required =
@@ -446,7 +554,11 @@ impl MappingPublisher {
             odom_hz: self.odoms as f32 / window,
             voxel_size: self.map.voxel_size(),
             point_budget: self.map.budget,
-            source_age_ms: elapsed_ms(self.last_source),
+            source_age_ms: elapsed_ms(self.last_source).max(if self.waiting_for_frame {
+                STALE_SOURCE_MS
+            } else {
+                0
+            }),
         };
         self.identity.revision = revision;
         let sequence = previous.sequence + 1;
@@ -460,12 +572,12 @@ impl MappingPublisher {
             } else {
                 previous.map.clone()
             },
-            scan: if self.clouds > 0 {
+            scan: if self.clouds > 0 || self.waiting_for_frame {
                 Arc::from(self.scan.as_slice())
             } else {
                 previous.scan.clone()
             },
-            path: if self.path_dirty {
+            path: if self.path_dirty || self.waiting_for_frame {
                 Arc::from(self.path.as_slice())
             } else {
                 previous.path.clone()

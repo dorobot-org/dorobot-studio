@@ -21,6 +21,7 @@
 //! and the model goes to the sink like any other queued sink work.
 
 use crate::nav_scene::NavScene;
+use crate::nav_tools::{tool_availability, ToolInputs};
 use crate::route::{
     self, EntityInfo, FetchedModel, ModelQuery, QueryEnd, SessionState, Sink, SinkAction, Visual,
 };
@@ -160,9 +161,11 @@ pub struct SessionSnapshot {
     /// Whether the last connect read a command token (the token itself is
     /// never in the snapshot).
     pub has_token: bool,
-    /// The robot ids seen on `<prefix>/<id>/nav/status` this connection,
-    /// sorted; empty while disconnected.
+    /// Sorted robot IDs seen on named status topics since explicit Connect.
+    /// Automatic transport recovery preserves these targets for stop broadcasts.
     pub robots: Vec<String>,
+    /// Sorted named status sources seen in the active transport generation.
+    pub current_robots: Vec<String>,
 }
 
 impl SessionSnapshot {
@@ -174,22 +177,45 @@ impl SessionSnapshot {
         self.robot_nav.get(robot).map(Arc::as_ref)
     }
 
+    /// The sole named command target and its scoped status on the active link.
+    /// Callers must separately check status age and command capabilities.
+    pub fn command_navigation_scene(&self) -> Option<(&str, &NavScene)> {
+        let [robot] = self.current_robots.as_slice() else {
+            return None;
+        };
+        let scene = self.nav_for_robot(robot)?;
+        scene.status.as_ref()?;
+        Some((robot, scene))
+    }
+
     /// The scene when there is an unambiguous source. A robot with valid nav
     /// status on this link takes precedence over data-only sources. With no
     /// status, a sole namespaced or unscoped source can still be inspected.
     pub fn navigation_scene(&self) -> Option<&NavScene> {
+        self.navigation_source().map(|(_, scene)| scene)
+    }
+
+    /// The selected scene and its robot ID, if the source is namespaced.
+    pub fn navigation_source(&self) -> Option<(Option<&str>, &NavScene)> {
         if !self.connected {
             return None;
         }
-        let mut statuses = self.robot_nav.values().filter(|nav| nav.status.is_some());
-        if let Some(first) = statuses.next() {
-            return statuses.next().is_none().then_some(first.as_ref());
+        let mut statuses = self
+            .robot_nav
+            .iter()
+            .filter(|(_, nav)| nav.status.is_some());
+        if let Some((robot, scene)) = statuses.next() {
+            return statuses.next().is_none().then_some((Some(robot), scene));
         }
         if self.robot_nav.is_empty() {
-            return self.unscoped_nav.as_deref();
+            return self.unscoped_nav.as_deref().map(|scene| (None, scene));
         }
         if self.robot_nav.len() == 1 && self.unscoped_nav.is_none() {
-            return self.robot_nav.values().next().map(Arc::as_ref);
+            return self
+                .robot_nav
+                .iter()
+                .next()
+                .map(|(robot, scene)| (Some(robot.as_str()), scene.as_ref()));
         }
         None
     }
@@ -325,8 +351,8 @@ pub struct DvizSession {
     control: Mutex<Control>,
 }
 
-/// Lock order: `link` before `state` when clearing a disconnected native
-/// scene, and `state` before `cmd` when sending a command. Command reply
+/// Lock order: `link`, then `state`, then `cmd` when a caller needs more
+/// than one lock at a time. Command reply
 /// callbacks take `cmd` alone and model reply callbacks `state` alone.
 /// Nothing calls into Zenoh while holding these locks, because a Zenoh call
 /// may drop a callback that needs its lock.
@@ -558,27 +584,19 @@ impl DvizSession {
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
-        let (connected, listening_for, last_error, generation) = {
-            let link = lock(&self.shared.link);
-            (
-                link.connected,
-                link.listening_since.map(|since| since.elapsed()),
-                link.last_error.clone(),
-                link.generation,
-            )
-        };
         let receivers_alive = self.shared.receivers_alive.load(Ordering::Relaxed);
         let viewer = lock(&self.shared.viewer).clone();
+        let link = lock(&self.shared.link);
+        let state = lock(&self.shared.state);
         let (command, has_token) = {
             let cmd = lock(&self.shared.cmd);
             (cmd.last.clone(), cmd.token.is_some())
         };
-        let state = lock(&self.shared.state);
         SessionSnapshot {
-            connected,
-            listening_for,
-            last_error,
-            generation,
+            connected: link.connected,
+            listening_for: link.listening_since.map(|since| since.elapsed()),
+            last_error: link.last_error.clone(),
+            generation: link.generation,
             receivers_alive,
             logs: state.logs.iter().cloned().collect(),
             nodes: state.nodes.clone(),
@@ -595,6 +613,7 @@ impl DvizSession {
             command,
             has_token,
             robots: state.robots.iter().cloned().collect(),
+            current_robots: state.current_robots.iter().cloned().collect(),
         }
     }
 
@@ -615,13 +634,37 @@ impl DvizSession {
     /// - A robot's reply becomes `Ack`; a query that ends without a valid
     ///   one (3 s timeout) becomes `Timeout`.
     pub fn send_command(&self, command: NavCommand) -> String {
+        self.send(command, None)
+    }
+
+    /// Sends a native map tool's command only if its drawn robot and link are
+    /// still the active target and the current status permits the tool.
+    pub(crate) fn send_scoped_navigation_command(
+        &self,
+        command: NavCommand,
+        robot: &str,
+        generation: u64,
+    ) -> String {
+        self.send(command, Some((robot, generation)))
+    }
+
+    fn send(&self, command: NavCommand, expected: Option<(&str, u64)>) -> String {
         let shared = &self.shared;
-        // Lock order: state, then cmd. Both held, the robots and the
-        // session belong to the same connection.
+        let link = expected.map(|_| lock(&shared.link));
         let state = lock(&shared.state);
         let mut cmd = lock(&shared.cmd);
-        let robots: Vec<String> = state.robots.iter().cloned().collect();
+        let robots: Vec<String> = match expected {
+            Some((robot, _)) => vec![robot.to_owned()],
+            None => state.robots.iter().cloned().collect(),
+        };
+        let scoped = match (expected, link.as_deref()) {
+            (Some((robot, generation)), Some(link)) => {
+                scoped_command_allowed(link, &state, &cmd, command, robot, generation)
+            }
+            _ => Ok(()),
+        };
         drop(state);
+        drop(link);
         cmd.seq += 1;
         let id = command_id(cmd.seq, process_started_unix_s());
         let mut record = CommandRecord {
@@ -634,7 +677,7 @@ impl DvizSession {
             None => Err(NOT_CONNECTED),
             Some(_) if robots.is_empty() => Err(NO_ROBOT_SEEN),
             Some(_) if robots.len() > 1 && !command.stops() => Err(MORE_THAN_ONE_ROBOT),
-            Some((session, prefix)) => Ok((session.clone(), prefix.clone())),
+            Some((session, prefix)) => scoped.map(|()| (session.clone(), prefix.clone())),
         };
         let (session, prefix) = match target {
             Ok(target) => target,
@@ -665,6 +708,11 @@ impl DvizSession {
                 key: cmd_key(&prefix, &robot),
                 payload: payload.clone(),
                 stops: command.stops(),
+                scoped: expected.map(|(_, generation)| ScopedCommand {
+                    shared: Arc::downgrade(shared),
+                    command,
+                    generation,
+                }),
                 target: ReplyTarget {
                     cmd: Arc::downgrade(&shared.cmd),
                     id: id.clone(),
@@ -722,6 +770,39 @@ impl DvizSession {
         let mut state = lock(&self.shared.state);
         state.clear_native_navigation();
         mem::take(&mut state.robots)
+    }
+}
+
+fn scoped_command_allowed(
+    link: &Link,
+    state: &SessionState,
+    cmd: &CmdLink,
+    command: NavCommand,
+    robot: &str,
+    generation: u64,
+) -> Result<(), &'static str> {
+    if !link.connected || link.generation != generation || cmd.session.is_none() {
+        return Err("navigation connection changed");
+    }
+    match state.current_robots.len() {
+        0 => return Err(NO_ROBOT_SEEN),
+        1 if !state.current_robots.contains(robot) => return Err("navigation robot changed"),
+        _ => {}
+    }
+    let scene = state.robot_nav.get(robot);
+    let availability = tool_availability(&ToolInputs {
+        connected: link.connected,
+        robots: state.current_robots.len(),
+        has_token: cmd.token.is_some(),
+        status: scene.and_then(|scene| scene.status.as_ref()),
+        status_age: scene
+            .and_then(|scene| scene.status_at)
+            .map(|at| at.elapsed()),
+    });
+    match command {
+        NavCommand::InitialPose { .. } => availability.pose,
+        NavCommand::Goal { .. } => availability.goal,
+        _ => Err("invalid scoped navigation command"),
     }
 }
 
@@ -840,11 +921,11 @@ fn receive(shared: &Shared, options: &SessionOptions, stop: &AtomicBool) -> zeno
 
     let mut watch = LinkWatch::new(options);
     while !stop.load(Ordering::Relaxed) {
-        watch.check(shared, stop, &session);
+        watch.check(shared, stop, &session, &inbox);
         let (next, dropped, oversized) = inbox.next(POLL);
         let item = next
             .as_ref()
-            .map(|(topic, payload)| (topic, payload.to_bytes()));
+            .map(|sample| (sample, sample.payload.to_bytes()));
         let (actions, visual, queries) = {
             let mut state = lock(&shared.state);
             // Checked under the lock: once `connect` has stopped this
@@ -855,15 +936,9 @@ fn receive(shared: &Shared, options: &SessionOptions, stop: &AtomicBool) -> zeno
             state.dropped += dropped;
             state.malformed += oversized;
             let visual = match &item {
-                Some((topic, bytes)) => route::accept(
-                    &mut state,
-                    &options.prefix,
-                    topic,
-                    bytes,
-                    // Messages queued across a peer loss still reach the
-                    // legacy sink, but do not refill the cleared scene.
-                    watch.linked == Some(true),
-                ),
+                Some((sample, bytes)) => {
+                    sample.route(&mut state, &options.prefix, bytes, watch.native_generation)
+                }
                 None => None,
             };
             // After `accept`, which may queue the body model a status names,
@@ -943,7 +1018,24 @@ struct CommandQuery {
     /// The request JSON; it may hold the token, so it is never logged.
     payload: Vec<u8>,
     stops: bool,
+    scoped: Option<ScopedCommand>,
     target: ReplyTarget,
+}
+
+struct ScopedCommand {
+    shared: Weak<Shared>,
+    command: NavCommand,
+    generation: u64,
+}
+
+impl ScopedCommand {
+    fn still_allowed(&self, robot: &str) -> Result<(), &'static str> {
+        let shared = self.shared.upgrade().ok_or(NOT_CONNECTED)?;
+        let link = lock(&shared.link);
+        let state = lock(&shared.state);
+        let cmd = lock(&shared.cmd);
+        scoped_command_allowed(&link, &state, &cmd, self.command, robot, self.generation)
+    }
 }
 
 impl CommandQuery {
@@ -954,8 +1046,15 @@ impl CommandQuery {
             key,
             payload,
             stops,
+            scoped,
             target,
         } = self;
+        if let Some(scoped) = scoped {
+            if let Err(reason) = scoped.still_allowed(&target.robot) {
+                target.update(|outcome| *outcome = CommandOutcome::NotConnected(reason));
+                return;
+            }
+        }
         let guard = ReplyGuard(target.clone());
         let mut get = session.get(key).payload(payload).timeout(COMMAND_TIMEOUT);
         if stops {
@@ -1290,6 +1389,7 @@ struct LinkWatch<'a> {
     options: &'a SessionOptions,
     /// The state last reported; `None` before the first check.
     linked: Option<bool>,
+    native_generation: Option<u64>,
     unlinked_since: Instant,
     error_shown: bool,
     next_check: Instant,
@@ -1301,13 +1401,20 @@ impl<'a> LinkWatch<'a> {
         Self {
             options,
             linked: None,
+            native_generation: None,
             unlinked_since: now,
             error_shown: false,
             next_check: now,
         }
     }
 
-    fn check(&mut self, shared: &Shared, stop: &AtomicBool, session: &zenoh::Session) {
+    fn check(
+        &mut self,
+        shared: &Shared,
+        stop: &AtomicBool,
+        session: &zenoh::Session,
+        inbox: &Inbox,
+    ) {
         let now = Instant::now();
         if now < self.next_check {
             return;
@@ -1322,11 +1429,15 @@ impl<'a> LinkWatch<'a> {
                     link.listening_since = None;
                     link.last_error = None;
                     link.generation += 1;
+                    self.native_generation = Some(link.generation);
+                    inbox.set_native_generation(self.native_generation);
                 });
             } else {
                 self.unlinked_since = now;
                 self.error_shown = false;
                 report(shared, stop, |link| {
+                    self.native_generation = None;
+                    inbox.set_native_generation(None);
                     if self.linked == Some(true) {
                         lock(&shared.state).clear_native_navigation();
                     }
@@ -1410,11 +1521,37 @@ struct Inbox {
 
 #[derive(Default)]
 struct Pending {
-    queue: VecDeque<(String, ZBytes)>,
+    queue: VecDeque<QueuedSample>,
+    native_generation: Option<u64>,
     /// Payload bytes in `queue`.
     bytes: usize,
     dropped: u64,
     oversized: u64,
+}
+
+struct QueuedSample {
+    topic: String,
+    payload: ZBytes,
+    generation: Option<u64>,
+    received_at: Instant,
+}
+
+impl QueuedSample {
+    fn route<'a>(
+        &self,
+        state: &mut SessionState,
+        prefix: &str,
+        payload: &'a [u8],
+        active_generation: Option<u64>,
+    ) -> Option<Visual<'a>> {
+        // Earlier samples still reach the legacy sink, while native scenes
+        // only accept samples queued during the active link generation.
+        let received_at = self
+            .generation
+            .filter(|generation| Some(*generation) == active_generation)
+            .map(|_| self.received_at);
+        route::accept(state, prefix, &self.topic, payload, received_at)
+    }
 }
 
 impl Default for Inbox {
@@ -1430,6 +1567,10 @@ impl Inbox {
             ready: Condvar::new(),
             bytes_cap,
         }
+    }
+
+    fn set_native_generation(&self, generation: Option<u64>) {
+        lock(&self.pending).native_generation = generation;
     }
 
     /// Runs in the Zenoh callback: queue only.
@@ -1449,12 +1590,18 @@ impl Inbox {
     fn queue(&self, topic: String, payload: ZBytes) {
         let mut pending = lock(&self.pending);
         pending.bytes += payload.len();
-        pending.queue.push_back((topic, payload));
+        let generation = pending.native_generation;
+        pending.queue.push_back(QueuedSample {
+            topic,
+            payload,
+            generation,
+            received_at: Instant::now(),
+        });
         while pending.queue.len() > RING_CAP || pending.bytes > self.bytes_cap {
-            let Some((_, oldest)) = pending.queue.pop_front() else {
+            let Some(oldest) = pending.queue.pop_front() else {
                 break;
             };
-            pending.bytes -= oldest.len();
+            pending.bytes -= oldest.payload.len();
             pending.dropped += 1;
         }
         drop(pending);
@@ -1463,7 +1610,7 @@ impl Inbox {
 
     /// The oldest queued payload (waiting up to `timeout` for one), plus the
     /// dropped and oversized counts since the last call.
-    fn next(&self, timeout: Duration) -> (Option<(String, ZBytes)>, u64, u64) {
+    fn next(&self, timeout: Duration) -> (Option<QueuedSample>, u64, u64) {
         let mut pending = lock(&self.pending);
         if pending.queue.is_empty() {
             pending = self
@@ -1473,8 +1620,8 @@ impl Inbox {
                 .0;
         }
         let next = pending.queue.pop_front();
-        if let Some((_, payload)) = &next {
-            pending.bytes -= payload.len();
+        if let Some(sample) = &next {
+            pending.bytes -= sample.payload.len();
         }
         (
             next,
@@ -1661,7 +1808,7 @@ mod tests {
         assert!(dropped > 0);
         assert_eq!(dropped, (PUSHED - KEPT) as u64);
         assert_eq!(oversized, 0);
-        let (_, oldest) = oldest.expect("the newest payloads stay queued");
+        let oldest = oldest.expect("the newest payloads stay queued").payload;
         assert_eq!(oldest.to_bytes()[0], KEPT as u8, "the oldest went first");
         assert_eq!(lock(&inbox.pending).bytes, CAP - CHUNK);
     }
@@ -1726,7 +1873,7 @@ mod tests {
             msg_type: "status".into(),
             timestamp: Some(0.5),
             data: serde_json::json!({"loc_ok": true, "loc_reason": "", "armed": true,
-                                     "estop": false, "gate_reason": ""}),
+                                     "estop": false, "gate_reason": "", "cmd_goal_enabled": true}),
             format: None,
             count: None,
         };
@@ -1774,6 +1921,10 @@ mod tests {
 
     fn fake_robots(robots: &[&str], queryables: Queryables) -> FakeRobots {
         let endpoint = format!("tcp/127.0.0.1:{}", free_port());
+        fake_robots_at(robots, queryables, endpoint)
+    }
+
+    fn fake_robots_at(robots: &[&str], queryables: Queryables, endpoint: String) -> FakeRobots {
         let mut config = zenoh::Config::default();
         config.insert_json5("mode", r#""peer""#).unwrap();
         config
@@ -1945,6 +2096,129 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn queued_samples_cannot_refresh_native_status_across_link_generations() {
+        let inbox = Inbox::default();
+        let topic = "dviz/tracer/nav/status";
+        inbox.set_native_generation(Some(7));
+        inbox.queue(topic.into(), status_payload().into());
+        inbox.set_native_generation(None);
+        inbox.queue(topic.into(), status_payload().into());
+        inbox.set_native_generation(Some(8));
+        inbox.queue(topic.into(), status_payload().into());
+
+        let mut state = SessionState::default();
+        for _ in 0..2 {
+            let (sample, _, _) = inbox.next(Duration::ZERO);
+            let sample = sample.unwrap();
+            let bytes = sample.payload.to_bytes();
+            sample.route(&mut state, "dviz", &bytes, Some(8));
+            assert!(
+                state.nav.status_at.is_some(),
+                "legacy status is still delivered"
+            );
+            assert!(state.robot_nav.is_empty());
+            assert!(state.current_robots.is_empty());
+        }
+        let (sample, _, _) = inbox.next(Duration::ZERO);
+        let sample = sample.unwrap();
+        let bytes = sample.payload.to_bytes();
+        sample.route(&mut state, "dviz", &bytes, Some(8));
+        assert_eq!(
+            state.robot_nav["tracer"].status_at,
+            Some(sample.received_at)
+        );
+        assert_eq!(state.current_robots.iter().collect::<Vec<_>>(), ["tracer"]);
+    }
+
+    #[test]
+    fn scoped_goal_rechecks_the_robot_and_generation_at_dispatch() {
+        let robots = fake_robots(&["tracer"], Queryables::Answer);
+        let home = TempHome::new();
+        let session = connected_session(&robots, &["tracer"], home.token("scoped-token"));
+        assert!(wait_for(SETTLE, || session
+            .snapshot()
+            .command_navigation_scene()
+            .is_some()));
+        let snapshot = session.snapshot();
+        let old_generation = snapshot.generation - 1;
+        for (target, generation) in [("another", snapshot.generation), ("tracer", old_generation)] {
+            let id = session.send_scoped_navigation_command(GOAL, target, generation);
+            assert!(matches!(
+                outcomes(&record(&session, &id).unwrap()).as_slice(),
+                [("", CommandOutcome::NotConnected(_))]
+            ));
+        }
+        assert!(robots.requests.lock().unwrap().is_empty());
+
+        let id = session.send_scoped_navigation_command(GOAL, "tracer", snapshot.generation);
+        assert!(wait_for(SETTLE, || record(&session, &id)
+            .is_some_and(|record| acked_ok(&record))));
+        assert_eq!(robots.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn scoped_goals_discover_the_new_robot_after_a_link_reconnect() {
+        let first = fake_robots(&["robot_a"], Queryables::Answer);
+        let home = TempHome::new();
+        let session = connected_session(&first, &["robot_a"], home.token("scoped-token"));
+        assert!(wait_for(SETTLE, || session
+            .snapshot()
+            .command_navigation_scene()
+            .is_some()));
+        let old_generation = session.snapshot().generation;
+        let endpoint = first.endpoint.clone();
+        drop(first);
+        assert!(wait_for(SETTLE, || !session.snapshot().connected));
+
+        let second = fake_robots_at(&["robot_b"], Queryables::Answer, endpoint);
+        assert!(wait_for(SETTLE, || {
+            let snapshot = session.snapshot();
+            snapshot.generation > old_generation && snapshot.nav_for_robot("robot_b").is_some()
+        }));
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.robots, ["robot_a", "robot_b"]);
+        assert_eq!(
+            snapshot.command_navigation_scene().map(|(robot, _)| robot),
+            Some("robot_b")
+        );
+        let id = session.send_scoped_navigation_command(GOAL, "robot_b", snapshot.generation);
+        assert!(wait_for(SETTLE, || record(&session, &id)
+            .is_some_and(|record| acked_ok(&record))));
+        assert_eq!(
+            second
+                .requests()
+                .iter()
+                .map(|(robot, _)| robot.as_str())
+                .collect::<Vec<_>>(),
+            ["robot_b"]
+        );
+
+        route::accept(
+            &mut lock(&session.shared.state),
+            "dviz",
+            "dviz/robot_c/nav/status",
+            b"{",
+            Some(Instant::now()),
+        );
+        assert!(session.snapshot().command_navigation_scene().is_none());
+        let id = session.send_scoped_navigation_command(GOAL, "robot_b", snapshot.generation);
+        assert_eq!(
+            outcomes(&record(&session, &id).unwrap()),
+            [("", &CommandOutcome::NotConnected(MORE_THAN_ONE_ROBOT))]
+        );
+        let id = session.send_command(NavCommand::Estop);
+        assert_eq!(
+            record(&session, &id)
+                .unwrap()
+                .replies
+                .iter()
+                .map(|(robot, _)| robot.as_str())
+                .collect::<Vec<_>>(),
+            ["robot_a", "robot_b", "robot_c"]
+        );
     }
 
     #[test]

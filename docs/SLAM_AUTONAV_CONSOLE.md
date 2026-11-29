@@ -6,7 +6,7 @@ Open **SLAM & AutoNav** from Studio’s plugin sidebar. The workspace contains M
 cargo run --locked -p dorobot-flex --no-default-features -- --demo
 ```
 
-In **Mapping**, select **Play demo replay** to see a synthetic corridor build up in the embedded 3D view. Use **Follow**, **Orbit**, **Top** and **Fit** to change the camera. The Map, Scan, Path and Grid toggles and point-size slider change the display for this viewport.
+In **Mapping**, select **Play demo replay** to see a synthetic corridor build up in the embedded 3D view. Use **Follow**, **Orbit**, **Top** and **Fit** to change the camera. The Map, Scan, Path and Grid toggles and point-size slider change the display for this viewport. If you open Navigation during replay, select **Switch to live navigation** to leave replay and access live controls.
 
 ## Watch a live Super-LIO run
 

@@ -430,6 +430,9 @@ configuration identity, and `robot_id` to the ID selected in Studio. A launcher 
 set `MAPPING_PREVIEW_RUN_ID` or `run_id` in the JSON. Use a fresh ID per run. The Dora
 dataflow ID is used by default. The observer consumes `super_lio/cloud_world`
 (registered, packed XYZI) and `super_lio/odom` (JSON position and quaternion).
+The preview admits a registered scan after configured-frame odometry reaches its
+source timestamp. An explicit frame mismatch clears the preview and waits for a
+newer pose in the configured frame before rebuilding it.
 
 The example listens on loopback. For a remote Studio desktop, set `listen` to the
 robot’s appropriate interface and TCP port. In Studio, open **SLAM & AutoNav Console**,

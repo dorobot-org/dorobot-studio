@@ -261,14 +261,30 @@ pub fn status_is_stale(age: Option<Duration>) -> bool {
 }
 
 /// Which tools `snapshot` allows, and why not ([`tool_availability`]).
-fn snapshot_availability(snapshot: &SessionSnapshot, nav: Option<&NavScene>) -> Availability {
+fn snapshot_availability(snapshot: &SessionSnapshot) -> Availability {
+    scene_availability(snapshot, snapshot.robots.len(), Some(&snapshot.nav))
+}
+
+fn scene_availability(
+    snapshot: &SessionSnapshot,
+    robots: usize,
+    nav: Option<&NavScene>,
+) -> Availability {
     tool_availability(&ToolInputs {
         connected: snapshot.connected,
-        robots: snapshot.robots.len(),
+        robots,
         has_token: snapshot.has_token,
         status: nav.and_then(|nav| nav.status.as_ref()),
         status_age: nav.and_then(|nav| nav.status_at).map(|at| at.elapsed()),
     })
+}
+
+fn embedded_availability(snapshot: &SessionSnapshot) -> Availability {
+    scene_availability(
+        snapshot,
+        snapshot.current_robots.len(),
+        snapshot.command_navigation_scene().map(|(_, scene)| scene),
+    )
 }
 
 /// The reason line: a tool's `hint` for [`HINT_FOR`] after it was given,
@@ -303,8 +319,9 @@ pub struct DvizNavPanel {
     root: WidgetRef,
     session: &'static DvizSession,
     viewport: Option<WidgetRef>,
-    /// The active connection on which the embedded map's tools were drawn.
-    navigation_generation: Option<u64>,
+    /// The active connection and source whose scene the embedded map drew.
+    navigation_source: Option<(u64, Option<String>)>,
+    command_target: Option<(u64, String)>,
     /// The layers switched on in the legend.
     layers: NavLayers,
     /// `(light, reload generation)` the panel was last themed for.
@@ -420,7 +437,8 @@ impl DvizNavPanel {
             root: WidgetRef::script_from_value(vm, value),
             session,
             viewport,
-            navigation_generation: None,
+            navigation_source: None,
+            command_target: None,
             layers: NavLayers::default(),
             themed: None,
             follow_button: None,
@@ -482,20 +500,33 @@ impl DvizNavPanel {
     fn refresh(&mut self, cx: &mut Cx) {
         let snapshot = self.session.snapshot();
         let embedded = self.viewport.is_some();
+        let source = snapshot.navigation_source();
         let scene = if embedded {
-            snapshot.navigation_scene()
+            source.map(|(_, scene)| scene)
         } else {
             Some(&snapshot.nav)
         };
-        let availability = snapshot_availability(&snapshot, scene);
+        let availability = if embedded {
+            embedded_availability(&snapshot)
+        } else {
+            snapshot_availability(&snapshot)
+        };
+        if embedded {
+            self.command_target = snapshot
+                .command_navigation_scene()
+                .map(|(robot, _)| (snapshot.generation, robot.to_owned()));
+        }
         self.availability = Some(availability);
         let empty = NavScene::default();
         let nav = scene.unwrap_or(&empty);
         let map = self.root.dviz_map2_d(cx, ids!(map));
-        if embedded && self.navigation_generation != Some(snapshot.generation) {
-            map.set_tool(cx, None);
-            map.set_scene(cx, &empty);
-            self.navigation_generation = Some(snapshot.generation);
+        if embedded {
+            let key = source.map(|(robot, _)| (snapshot.generation, robot.map(str::to_owned)));
+            if self.navigation_source != key {
+                map.set_tool(cx, None);
+                map.set_scene(cx, &empty);
+                self.navigation_source = key;
+            }
         }
         map.set_scene(cx, nav);
         let age = nav.status_at.map(|at| at.elapsed());
@@ -659,20 +690,11 @@ impl PluginPanel for DvizNavPanel {
         }
         let map = self.root.dviz_map2_d(cx, ids!(map));
         if let Some(command) = map.sent(actions) {
-            let can_send = if self.viewport.is_some() {
-                let snapshot = self.session.snapshot();
-                let available = snapshot_availability(&snapshot, snapshot.navigation_scene());
-                self.navigation_generation == Some(snapshot.generation)
-                    && match command {
-                        NavCommand::InitialPose { .. } => available.allows(ToolKind::PoseEstimate),
-                        NavCommand::Goal { .. } => available.allows(ToolKind::Goal),
-                        _ => false,
-                    }
-            } else {
-                true
-            };
-            if can_send {
+            if self.viewport.is_none() {
                 self.session.send_command(command);
+            } else if let Some((generation, robot)) = &self.command_target {
+                self.session
+                    .send_scoped_navigation_command(command, robot, *generation);
             }
             handled = true;
         }
@@ -718,6 +740,34 @@ impl PluginPanel for DvizNavPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_tools_require_status_from_the_command_target() {
+        use std::sync::Arc;
+
+        let mut snapshot = DvizSession::new().snapshot();
+        snapshot.connected = true;
+        snapshot.has_token = true;
+        snapshot.robots.push("tracer".into());
+        snapshot.current_robots.push("tracer".into());
+        let fresh = Arc::new(NavScene {
+            status: Some(NavStatus {
+                armed: true,
+                loc_ok: true,
+                cmd_goal_enabled: true,
+                ..NavStatus::default()
+            }),
+            status_at: Some(Instant::now()),
+            ..NavScene::default()
+        });
+        snapshot.unscoped_nav = Some(fresh.clone());
+        assert!(snapshot.navigation_scene().is_some());
+        assert!(!embedded_availability(&snapshot).allows(ToolKind::PoseEstimate));
+        assert!(!embedded_availability(&snapshot).allows(ToolKind::Goal));
+        snapshot.robot_nav.insert("tracer".into(), fresh);
+        assert!(embedded_availability(&snapshot).allows(ToolKind::PoseEstimate));
+        assert!(embedded_availability(&snapshot).allows(ToolKind::Goal));
+    }
 
     fn example() -> NavStatus {
         NavStatus {
@@ -986,7 +1036,7 @@ mod tests {
     fn availability_from_the_snapshot() {
         let mut snapshot = SessionSnapshot::default();
         assert_eq!(
-            availability_text(&snapshot_availability(&snapshot, Some(&snapshot.nav))),
+            availability_text(&snapshot_availability(&snapshot)),
             "Pose / goal tools off: not connected"
         );
         snapshot.connected = true;
@@ -1000,13 +1050,13 @@ mod tests {
         });
         snapshot.nav.status_at = Some(Instant::now());
         assert_eq!(
-            availability_text(&snapshot_availability(&snapshot, Some(&snapshot.nav))),
+            availability_text(&snapshot_availability(&snapshot)),
             "Goals will be refused: robot not armed (arm it on the robot)"
         );
-        assert!(snapshot_availability(&snapshot, Some(&snapshot.nav)).allows(ToolKind::Goal));
+        assert!(snapshot_availability(&snapshot).allows(ToolKind::Goal));
         snapshot.robots.push("tracer_sim".into());
         assert_eq!(
-            availability_text(&snapshot_availability(&snapshot, Some(&snapshot.nav))),
+            availability_text(&snapshot_availability(&snapshot)),
             "Pose / goal tools off: more than one robot on this connection"
         );
     }

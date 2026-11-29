@@ -60,6 +60,153 @@ fn scene(client: &MappingClient, run: &str, sequence: u64) -> Arc<MappingSnapsho
     client.snapshot().unwrap()
 }
 
+fn cloud_bytes(stamp: f64, points: impl IntoIterator<Item = [f32; 3]>) -> Vec<u8> {
+    let mut bytes = stamp.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&[0; 4]);
+    let mut count = 0_u32;
+    for [x, y, z] in points {
+        for value in [x, y, z, 0.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        count += 1;
+    }
+    bytes[8..12].copy_from_slice(&count.to_le_bytes());
+    bytes
+}
+
+fn odom_bytes(stamp: f64, frame: &str, [x, y, z]: [f32; 3]) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "header": {"timestamp": stamp, "frame_id": frame},
+        "pose": {
+            "position": {"x": x, "y": y, "z": z},
+            "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0}
+        }
+    }))
+    .unwrap()
+}
+
+fn verified_cloud(
+    publisher: &mut MappingPublisher,
+    stamp: f64,
+    points: impl IntoIterator<Item = [f32; 3]>,
+) {
+    publisher
+        .ingest_source("odom", &odom_bytes(stamp, "odom", [0.0; 3]))
+        .unwrap();
+    publisher
+        .ingest_source("cloud_world", &cloud_bytes(stamp, points))
+        .unwrap();
+}
+
+#[test]
+fn frame_mismatch_quarantines_cloud_and_restarts_with_verified_geometry() {
+    let endpoint = endpoint();
+    let mut publisher = MappingPublisher::listen(MappingConfig {
+        robot_id: "frame-test".into(),
+        run_id: "frame-run".into(),
+        frame: "lio".into(),
+        listen: endpoint.clone(),
+        ..MappingConfig::default()
+    })
+    .unwrap();
+    let client = MappingClient::connect(&endpoint, "frame-test").unwrap();
+
+    let first = [1.0, 2.0, 3.0];
+    publisher
+        .ingest_source("cloud_world", &cloud_bytes(1.0, [first]))
+        .unwrap();
+    assert!(
+        publisher.commit().is_none(),
+        "cloud appeared before odometry confirmed its frame"
+    );
+    publisher
+        .ingest_source("odom", &odom_bytes(1.1, "lio", first))
+        .unwrap();
+    publisher.publish_pending();
+    let running = scene(&client, "frame-run", 1);
+    assert_eq!(&*running.map, &[first]);
+
+    let wrong = [90.0, 50.0, 60.0];
+    publisher
+        .ingest_source("cloud_world", &cloud_bytes(2.0, [wrong]))
+        .unwrap();
+    assert!(
+        publisher.commit().is_none(),
+        "future cloud appeared before matching odometry"
+    );
+    assert!(publisher
+        .ingest_source("odom", &odom_bytes(2.0, "other", wrong))
+        .is_err());
+    publisher
+        .ingest_source("cloud_world", &cloud_bytes(2.5, [wrong]))
+        .unwrap();
+    publisher
+        .ingest_source("cloud_world", &cloud_bytes(4.0, [wrong]))
+        .unwrap();
+    publisher
+        .ingest_source("odom", &odom_bytes(1.5, "lio", first))
+        .unwrap();
+    assert!(
+        publisher.commit().is_none(),
+        "delayed odometry released quarantined data"
+    );
+    wait_until(|| {
+        client.status() == MappingStatus::Stale
+            && client.snapshot().is_some_and(|s| s.sequence == 2)
+    });
+    let cleared = client.snapshot().unwrap();
+    assert!(cleared.identity.revision > running.identity.revision);
+    assert!(cleared.map.is_empty() && cleared.scan.is_empty() && cleared.path.is_empty());
+    assert!(cleared.pose.is_none());
+
+    let recovered = [3.0, 4.0, 5.0];
+    publisher
+        .ingest_source("odom", &odom_bytes(3.0, "lio", recovered))
+        .unwrap();
+    publisher
+        .ingest_source("cloud_world", &cloud_bytes(3.0, [recovered]))
+        .unwrap();
+    publisher.publish_pending();
+    let snapshot = scene(&client, "frame-run", 3);
+    assert_eq!(&*snapshot.map, &[recovered]);
+    assert_eq!(&*snapshot.path, &[recovered]);
+
+    let next = [4.0, 5.0, 6.0];
+    publisher
+        .ingest_source("cloud_world", &cloud_bytes(4.0, [next]))
+        .unwrap();
+    publisher
+        .ingest_source("odom", &odom_bytes(2.0, "other", wrong))
+        .expect("delayed mismatch predates the verified frame");
+    publisher
+        .ingest_source("odom", &odom_bytes(4.0, "lio", next))
+        .unwrap();
+    publisher
+        .ingest_source("cloud_world", &cloud_bytes(3.5, [wrong]))
+        .unwrap();
+    publisher
+        .ingest_source("odom", &odom_bytes(3.5, "lio", wrong))
+        .unwrap();
+    publisher.publish_pending();
+    let snapshot = scene(&client, "frame-run", 4);
+    assert_eq!(snapshot.identity.revision, cleared.identity.revision);
+    assert_eq!(&*snapshot.map, &[recovered, next]);
+    assert_eq!(&*snapshot.scan, &[next]);
+    assert_eq!(snapshot.pose.unwrap().position, next);
+
+    assert!(publisher
+        .ingest_source("odom", &odom_bytes(5.0, "other", wrong))
+        .is_err());
+    wait_until(|| {
+        client.status() == MappingStatus::Stale
+            && client.snapshot().is_some_and(|s| s.sequence == 5)
+    });
+    let cleared_again = client.snapshot().unwrap();
+    assert!(cleared_again.identity.revision > snapshot.identity.revision);
+    assert!(cleared_again.map.is_empty() && cleared_again.pose.is_none());
+    publisher.close();
+}
+
 #[test]
 fn tcp_late_join_gap_revision_and_restart() {
     let endpoint = endpoint();
@@ -72,7 +219,11 @@ fn tcp_late_join_gap_revision_and_restart() {
         ..MappingConfig::default()
     };
     let mut publisher = MappingPublisher::listen(config.clone()).unwrap();
-    publisher.ingest_cloud((0..PAGE_POINTS + 1).map(|x| [x as f32, 0.0, 1.0]));
+    verified_cloud(
+        &mut publisher,
+        1.0,
+        (0..PAGE_POINTS + 1).map(|x| [x as f32, 0.0, 1.0]),
+    );
     publisher.publish_pending();
     let client = MappingClient::connect(&endpoint, "test-robot").unwrap();
     let first = scene(&client, "run-a", 1);
@@ -81,23 +232,23 @@ fn tcp_late_join_gap_revision_and_restart() {
     assert_eq!(first.map[PAGE_POINTS], [PAGE_POINTS as f32, 0.0, 1.0]);
     assert!(!first.scan.is_empty());
 
-    publisher.ingest_cloud([[1.0, 1.0, 1.0]]);
+    verified_cloud(&mut publisher, 2.0, [[1.0, 1.0, 1.0]]);
     publisher.publish_pending();
     assert_eq!(
         scene(&client, "run-a", 2).map.last(),
         Some(&[1.0, 1.0, 1.0])
     );
 
-    publisher.ingest_cloud([[2.0, 2.0, 2.0]]);
+    verified_cloud(&mut publisher, 3.0, [[2.0, 2.0, 2.0]]);
     let missed = publisher.commit().unwrap();
     assert_eq!(missed.sequence, 3);
-    publisher.ingest_cloud([[3.0, 3.0, 3.0]]);
+    verified_cloud(&mut publisher, 4.0, [[3.0, 3.0, 3.0]]);
     publisher.publish_pending();
     let recovered = scene(&client, "run-a", 4);
     assert!(recovered.map.contains(&[2.0, 2.0, 2.0]));
     assert_eq!(recovered.map.last(), Some(&[3.0, 3.0, 3.0]));
 
-    publisher.ingest_cloud([[4.0, 4.0, 4.0], [10_000.0, 0.0, 0.0]]);
+    verified_cloud(&mut publisher, 5.0, [[4.0, 4.0, 4.0], [10_000.0, 0.0, 0.0]]);
     publisher.publish_pending();
     let coarse = scene(&client, "run-a", 5);
     assert!(coarse.identity.revision > 0);
@@ -116,7 +267,7 @@ fn tcp_late_join_gap_revision_and_restart() {
                 .snapshot()
                 .is_some_and(|s| s.identity.run_id == "run-b" && s.map.is_empty())
     });
-    publisher.ingest_cloud([[7.0, 6.0, 5.0]]);
+    verified_cloud(&mut publisher, 1.0, [[7.0, 6.0, 5.0]]);
     publisher.publish_pending();
     assert_eq!(&*scene(&client, "run-b", 1).map, &[[7.0, 6.0, 5.0]]);
     publisher.close();

@@ -437,13 +437,20 @@ mod tests {
             .collect();
         let map = wire("points3d", json!({"color": [1, 2, 3, 255]}), Some(&xyz));
         let cloud = wire("points3d", json!({"positions": [[1.0, 3.0, 12.0]]}), None);
-        assert!(accept(&mut state, "dviz", "dviz/tracer/map/cloud", &map, true).is_none());
+        assert!(accept(
+            &mut state,
+            "dviz",
+            "dviz/tracer/map/cloud",
+            &map,
+            Some(Instant::now())
+        )
+        .is_none());
         assert!(accept(
             &mut state,
             "dviz",
             "dviz/tracer/sensors/cloud",
             &cloud,
-            true
+            Some(Instant::now())
         )
         .is_some());
 
@@ -466,7 +473,7 @@ mod tests {
                 json!({"positions": [[1.0, 3.0, 12.0]], "color": [1, 2, 3, 255]}),
                 None,
             );
-            accept(&mut state, "dviz", topic, &first, true);
+            accept(&mut state, "dviz", topic, &first, Some(Instant::now()));
             let before = state.nav.clone();
             assert_eq!(before.updated, 1);
             let nan: Vec<_> = [1.0f32, 2.0, f32::NAN]
@@ -480,7 +487,9 @@ mod tests {
                 header.count = Some(count);
                 header.format = Some(binary_formats::POINTS_XYZ_F32.to_string());
                 let invalid = serialize_message(&header, Some(payload));
-                assert!(accept(&mut state, "dviz", topic, &invalid, true).is_none());
+                assert!(
+                    accept(&mut state, "dviz", topic, &invalid, Some(Instant::now())).is_none()
+                );
                 assert!(Arc::ptr_eq(&state.nav.map_cloud, &before.map_cloud));
                 assert!(Arc::ptr_eq(&state.nav.cloud, &before.cloud));
                 assert_eq!(state.nav.colors[cloud.name()], [1, 2, 3, 255]);
@@ -494,7 +503,14 @@ mod tests {
     fn bad_points_are_malformed() {
         let mut state = SessionState::default();
         let good = wire("points3d", json!({"positions": [[1.0, 2.0, 0.0]]}), None);
-        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &good, true).is_some());
+        assert!(accept(
+            &mut state,
+            "dviz",
+            "dviz/tracer/sensors/scan",
+            &good,
+            Some(Instant::now())
+        )
+        .is_some());
         assert_eq!(state.nav.scan, vec![[1.0, 2.0]]);
         let updated = state.nav.updated;
 
@@ -504,7 +520,14 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let bad = wire("points3d", Value::Null, Some(&nan));
-        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &bad, true).is_none());
+        assert!(accept(
+            &mut state,
+            "dviz",
+            "dviz/tracer/sensors/scan",
+            &bad,
+            Some(Instant::now())
+        )
+        .is_none());
         assert_eq!(state.malformed, 1);
         assert_eq!(state.nav.scan, vec![[1.0, 2.0]]);
         assert_eq!(state.nav.updated, updated);
@@ -513,7 +536,14 @@ mod tests {
         let mut short = msg("points3d", Value::Null);
         short.count = Some(5);
         let bytes = serialize_message(&short, Some(&nan));
-        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &bytes, true).is_none());
+        assert!(accept(
+            &mut state,
+            "dviz",
+            "dviz/tracer/sensors/scan",
+            &bytes,
+            Some(Instant::now())
+        )
+        .is_none());
         assert_eq!(state.malformed, 2);
         assert_eq!(state.nav.scan, vec![[1.0, 2.0]]);
     }
@@ -523,14 +553,27 @@ mod tests {
         let mut state = SessionState::default();
         let cells = [0u8; 4];
         let ok = wire("grid2d", grid_header(2, 2, [0.0; 3]), Some(&cells));
-        assert!(accept(&mut state, "dviz", "dviz/map/grid", &ok, true).is_some());
+        assert!(accept(
+            &mut state,
+            "dviz",
+            "dviz/map/grid",
+            &ok,
+            Some(Instant::now())
+        )
+        .is_some());
         // 1e39 overflows f32 to infinity when parsed.
         let text = r#"{"type":"grid2d","data":{"width":2,"height":2,"resolution":0.05,"origin":[1e39,0,0],"kind":"occupancy"}}"#;
         let mut bad = text.as_bytes().to_vec();
         bad.push(b'\n');
         bad.extend_from_slice(&cells);
         let before = state.nav.updated;
-        let result = accept(&mut state, "dviz", "dviz/map/grid", &bad, true);
+        let result = accept(
+            &mut state,
+            "dviz",
+            "dviz/map/grid",
+            &bad,
+            Some(Instant::now()),
+        );
         let grid = state.nav.grid.as_ref().unwrap();
         assert_eq!(grid.generation, 1, "the scene must not change");
         assert_eq!(state.nav.updated, before);

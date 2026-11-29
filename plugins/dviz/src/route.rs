@@ -415,6 +415,8 @@ pub struct SessionState {
     /// connection started (at most `ROBOTS_MAX`): where E-STOP and Disarm
     /// go, and the one robot goal and pose commands need.
     pub robots: BTreeSet<String>,
+    /// Named status topics heard in the active transport generation.
+    pub(crate) current_robots: BTreeSet<String>,
     /// Fetched body models; outlives the connection.
     pub(crate) models: ModelCache,
     /// Model queries for the session to send, oldest first.
@@ -484,6 +486,7 @@ impl SessionState {
     }
 
     pub(crate) fn clear_native_navigation(&mut self) {
+        self.current_robots.clear();
         self.robot_nav.clear();
         self.unscoped_nav = None;
         self.nav.map_cloud = Arc::default();
@@ -496,6 +499,7 @@ impl SessionState {
         source: Option<&str>,
         layer: NavLayer,
         msg: &MvizMessage,
+        received_at: Instant,
     ) {
         let scene = match source {
             None => self.unscoped_nav.get_or_insert_with(Arc::default),
@@ -510,6 +514,9 @@ impl SessionState {
         let scene = Arc::make_mut(scene);
         scene.copy_layer_from(layer, &self.nav);
         scene.copy_layer_color(layer, msg);
+        if layer == NavLayer::Status {
+            scene.status_at = Some(received_at);
+        }
     }
 
     /// Queues the body model for the sink, if there is one to draw (see
@@ -674,12 +681,16 @@ impl SessionState {
     }
 
     /// Notes `robot`, the robot whose status topic a payload came on.
-    fn note_robot(&mut self, robot: Option<&str>) {
+    fn note_robot(&mut self, robot: Option<&str>, current: bool) {
         let Some(robot) = robot else {
             return;
         };
         if self.robots.len() < ROBOTS_MAX && !self.robots.contains(robot) {
             self.robots.insert(robot.to_string());
+        }
+        if current && self.current_robots.len() < ROBOTS_MAX && !self.current_robots.contains(robot)
+        {
+            self.current_robots.insert(robot.to_string());
         }
     }
 }
@@ -715,7 +726,7 @@ pub fn route(
     topic: &str,
     payload: &[u8],
 ) {
-    let visual = accept(state, prefix, topic, payload, true);
+    let visual = accept(state, prefix, topic, payload, Some(Instant::now()));
     for action in state.take_sink_actions() {
         if action.apply(sink).is_err() {
             state.sink_errors += 1;
@@ -746,13 +757,13 @@ pub(crate) fn accept<'a>(
     prefix: &str,
     topic: &str,
     payload: &'a [u8],
-    retain_navigation: bool,
+    native_received_at: Option<Instant>,
 ) -> Option<Visual<'a>> {
     state.received += 1;
     // Before parsing: any payload on a status topic names its robot, so an
     // E-STOP also reaches a robot whose status this Studio cannot read.
     let robot = status_robot(prefix, topic);
-    state.note_robot(robot);
+    state.note_robot(robot, native_received_at.is_some());
     let Some((msg, binary)) = parse_message(payload) else {
         state.malformed += 1;
         return None;
@@ -787,8 +798,8 @@ pub(crate) fn accept<'a>(
             if let Some((source, layer)) = nav_layer_source(entity) {
                 match state.nav.try_apply(layer, &msg, binary) {
                     Ok(draw) => {
-                        if retain_navigation && relative.is_some() {
-                            state.retain_navigation_layer(source, layer, &msg);
+                        if let (Some(received_at), Some(_)) = (native_received_at, relative) {
+                            state.retain_navigation_layer(source, layer, &msg, received_at);
                         }
                         // A status: not drawn, but it may name the body model.
                         if !draw {

@@ -67,6 +67,16 @@ impl MappingPanel {
         self.cloud.suspend(cx);
     }
 
+    pub(crate) fn is_replay(&self) -> bool {
+        matches!(self.source, Source::Replay { .. })
+    }
+
+    pub(crate) fn leave_replay(&mut self, cx: &mut Cx) {
+        if self.is_replay() {
+            self.select(cx, Source::Idle);
+        }
+    }
+
     pub(crate) fn sync(&mut self, cx: &mut Cx) {
         let light = frame::light_mode();
         self.cloud.theme(cx, light);
@@ -133,6 +143,7 @@ impl MappingPanel {
                     MappingStatus::Error => "Mapping connection failed",
                 };
                 if let Some(snapshot) = client.snapshot() {
+                    let run: String = snapshot.identity.run_id.chars().take(12).collect();
                     update_label(
                         cx,
                         &self.root,
@@ -145,8 +156,8 @@ impl MappingPanel {
                         ),
                     );
                     update_label(cx, &self.root, ids!(source_details), &format!(
-                        "{} · {}\nScan {:.1} Hz · Odometry {:.1} Hz\nVoxel {:.2} m · Updated {:.1} s ago",
-                        snapshot.metadata.profile, snapshot.identity.frame, snapshot.metadata.cloud_hz,
+                        "{} · {}\nRun {run} · Revision {}\nScan {:.1} Hz · Odometry {:.1} Hz\nVoxel {:.2} m · Updated {:.1} s ago",
+                        snapshot.metadata.profile, snapshot.identity.frame, snapshot.identity.revision, snapshot.metadata.cloud_hz,
                         snapshot.metadata.odom_hz, snapshot.metadata.voxel_size, snapshot.age().as_secs_f32(),
                     ));
                     let changed = self

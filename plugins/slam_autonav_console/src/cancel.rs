@@ -68,10 +68,7 @@ impl NavCancellation {
 }
 
 fn active_goal(snapshot: &SessionSnapshot) -> Option<(&str, &str)> {
-    let [robot] = snapshot.robots.as_slice() else {
-        return None;
-    };
-    let nav = snapshot.navigation_scene()?;
+    let (robot, nav) = snapshot.command_navigation_scene()?;
     if status_is_stale(nav.status_at.map(|stamp| stamp.elapsed())) {
         return None;
     }
