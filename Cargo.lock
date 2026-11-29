@@ -2022,6 +2022,7 @@ dependencies = [
  "dorobot-plugin-control",
  "dorobot-plugin-dviz",
  "dorobot-plugin-policy",
+ "dorobot-plugin-slam-autonav-console",
  "dorobot-studio-core",
  "dorobot-studio-plugin",
  "dorobot-ux",
@@ -2076,6 +2077,18 @@ dependencies = [
  "dorobot-studio-core",
  "dorobot-studio-plugin",
  "dorobot-ux",
+]
+
+[[package]]
+name = "dorobot-plugin-slam-autonav-console"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-plugin-dviz",
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "dviz-protocol",
+ "serde_json",
+ "zenoh",
 ]
 
 [[package]]

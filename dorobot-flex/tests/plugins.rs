@@ -220,11 +220,12 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 4, "侧栏应按插件分组，不逐个展开面板");
+    assert_eq!(children.len(), 5, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
     assert_eq!(children[3].1.text(), "3D visualization");
+    assert_eq!(children[4].1.text(), "SLAM & AutoNav Console");
 }
 
 #[test]
@@ -238,6 +239,38 @@ fn dviz_panel_is_registered_and_creates_independent_views() {
         .with_vm(|vm| registry.create_instance("dviz_view", vm))
         .unwrap();
     assert_ne!(first.root().widget_uid(), second.root().widget_uid());
+}
+
+#[test]
+fn slam_autonav_console_registers_alongside_dviz() {
+    let (mut cx, registry) = setup();
+    assert_eq!(registry.panel_owner("dviz_view"), Some("dorobot.dviz"));
+    assert_eq!(registry.panel_owner("dviz_nav"), Some("dorobot.dviz"));
+    assert_eq!(
+        registry.panel_owner("slam_autonav_console"),
+        Some("dorobot.slam_autonav_console"),
+    );
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("slam_autonav_console", vm))
+        .unwrap();
+    let independent = cx
+        .with_vm(|vm| registry.create_instance("slam_autonav_console", vm))
+        .unwrap();
+    let root = panel.root();
+    assert_ne!(root.widget_uid(), independent.root().widget_uid());
+    let mapping = root.button(&mut cx, ids!(mapping_tab));
+    let navigation = root.button(&mut cx, ids!(navigation_tab));
+    assert!(!mapping.is_empty());
+    assert!(!navigation.is_empty());
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            navigation.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    assert!(root.widget(&cx, ids!(navigation_page)).visible());
+    assert!(!root.widget(&cx, ids!(mapping_page)).visible());
 }
 
 #[test]
