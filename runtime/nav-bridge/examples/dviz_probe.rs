@@ -7,7 +7,9 @@
 //! ```
 //!
 //! The eleven nav entities are checked against the expectations. `logs`, `nodes` and `graph`
-//! are counted separately (`extra_topics`); they only add to the byte total.
+//! are counted separately (`extra_topics`); they only add to the byte total. The summary
+//! also carries `last_status`: the `data` of the last `nav/status` message (a `NavStatus`,
+//! e.g. its `chassis_rc`), or null when none came.
 
 use dviz_protocol::{nav_entities, parse_message};
 use serde::Deserialize;
@@ -29,6 +31,8 @@ pub struct Arrival {
     pub bytes: usize,
     /// Point count of a points message.
     pub points: Option<u32>,
+    /// `data` of a `nav/status` message.
+    pub status: Option<Value>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -44,6 +48,8 @@ pub struct Summary {
     pub entities: BTreeMap<String, Stat>,
     pub extra: BTreeMap<String, Stat>,
     pub total_bytes: usize,
+    /// `data` of the last `nav/status` that arrived.
+    pub last_status: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -66,15 +72,19 @@ pub fn summarize(arrivals: &[Arrival], seconds: f64) -> Summary {
     let mut entities = BTreeMap::new();
     let mut extra = BTreeMap::new();
     let mut total_bytes = 0;
+    let mut last_status = None;
     for a in arrivals {
         total_bytes += a.bytes;
+        if a.status.is_some() {
+            last_status = a.status.clone();
+        }
         let map = if nav_entities::ALL.contains(&a.entity.as_str()) { &mut entities } else { &mut extra };
         let s: &mut Stat = map.entry(a.entity.clone()).or_default();
         s.count += 1;
         s.bytes += a.bytes;
         s.max_points = s.max_points.max(a.points);
     }
-    Summary { seconds, entities, extra, total_bytes }
+    Summary { seconds, entities, extra, total_bytes, last_status }
 }
 
 fn hz(s: &Stat, seconds: f64) -> f64 {
@@ -140,6 +150,7 @@ pub fn summary_json(summary: &Summary) -> Value {
         "extra_topics": extra,
         "total_bytes": summary.total_bytes,
         "total_bytes_per_s": bps.round(),
+        "last_status": summary.last_status,
     })
 }
 
@@ -193,18 +204,23 @@ fn main() {
             let key = sample.key_expr().as_str().to_owned();
             let Some(entity) = entity_of(&key) else { return };
             let payload = sample.payload().to_bytes();
-            let points = parse_message(&payload).and_then(|(h, _)| {
+            let parsed = parse_message(&payload);
+            let points = parsed.as_ref().and_then(|(h, _)| {
                 (h.msg_type == "points3d").then(|| {
                     h.count.or_else(|| {
                         h.data.get("positions").and_then(Value::as_array).map(|a| a.len() as u32)
                     })
                 })?
             });
+            let status = parsed
+                .filter(|_| entity == nav_entities::NAV_STATUS)
+                .map(|(h, _)| h.data);
             let a = Arrival {
                 entity: entity.to_owned(),
                 t: start.elapsed().as_secs_f64(),
                 bytes: payload.len(),
                 points,
+                status,
             };
             sink.lock().unwrap_or_else(|e| e.into_inner()).push(a);
         })
@@ -239,7 +255,7 @@ mod tests {
     fn arr(entity: &str, rate_hz: f64, seconds: f64, bytes: usize, points: Option<u32>) -> Vec<Arrival> {
         let n = (rate_hz * seconds) as usize;
         (0..n)
-            .map(|i| Arrival { entity: entity.into(), t: i as f64 / rate_hz, bytes, points })
+            .map(|i| Arrival { entity: entity.into(), t: i as f64 / rate_hz, bytes, points, status: None })
             .collect()
     }
 
@@ -291,7 +307,7 @@ mod tests {
         let mut a = healthy(60.0);
         a.retain(|x| x.entity != "nav/plan");
         a.iter_mut().filter(|x| x.entity == "sensors/cloud").for_each(|x| x.points = Some(5001));
-        a.push(Arrival { entity: "map/cloud".into(), t: 1.0, bytes: 100_000_000, points: Some(50_000) });
+        a.push(Arrival { entity: "map/cloud".into(), t: 1.0, bytes: 100_000_000, points: Some(50_000), status: None });
         let v = evaluate(&summarize(&a, 60.0), &expect());
         assert!(v.iter().any(|m| m == "nav/plan: never received"), "{v:?}");
         assert!(v.iter().any(|m| m.contains("sensors/cloud: 5001 points")), "{v:?}");
@@ -299,11 +315,27 @@ mod tests {
         assert_eq!(v.len(), 3, "{v:?}");
     }
 
+    /// `last_status` is the data of the last nav/status (e.g. the chassis rc flag), null
+    /// without one.
+    #[test]
+    fn probe_summary_keeps_the_last_status() {
+        let mut a = healthy(10.0);
+        assert_eq!(summary_json(&summarize(&a, 10.0))["last_status"], Value::Null);
+        a.push(Arrival { entity: "nav/status".into(), t: 1.0, bytes: 10, points: None,
+                         status: Some(json!({"chassis_rc": true, "chassis_control_mode": 2})) });
+        a.push(Arrival { entity: "nav/status".into(), t: 2.0, bytes: 10, points: None,
+                         status: Some(json!({"chassis_rc": false, "chassis_control_mode": 1})) });
+        a.push(Arrival { entity: "robot/pose".into(), t: 3.0, bytes: 10, points: None, status: None });
+        let j = summary_json(&summarize(&a, 10.0));
+        assert_eq!(j["last_status"]["chassis_rc"], json!(false));
+        assert_eq!(j["last_status"]["chassis_control_mode"], json!(1));
+    }
+
     #[test]
     fn probe_counts_extra_topics_separately() {
         let mut a = healthy(10.0);
-        a.push(Arrival { entity: "logs".into(), t: 0.1, bytes: 10, points: None });
-        a.push(Arrival { entity: "graph".into(), t: 0.2, bytes: 20, points: None });
+        a.push(Arrival { entity: "logs".into(), t: 0.1, bytes: 10, points: None, status: None });
+        a.push(Arrival { entity: "graph".into(), t: 0.2, bytes: 20, points: None, status: None });
         let s = summarize(&a, 10.0);
         assert_eq!(s.extra.keys().collect::<Vec<_>>(), ["graph", "logs"]);
         assert!(!s.entities.contains_key("logs"));

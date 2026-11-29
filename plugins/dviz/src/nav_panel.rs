@@ -181,18 +181,21 @@ pub fn nav_status_text(status: Option<&NavStatus>, age: Option<Duration>) -> Str
     }
 }
 
-/// The chassis: the base's control mode, the node's arm state and its reason,
-/// e.g. "Chassis RC, disarmed (boot)", then the battery and a non-zero error
-/// code as parts of their own. Nothing without chassis fields.
+/// The chassis: who drives, the node's arm state and its reason, e.g. "Chassis
+/// RC, disarmed (rc_override)", then the battery and a non-zero error code as parts
+/// of their own. Nothing without chassis fields.
+///
+/// "RC" comes only from the vehicle-neutral `rc` flag of the chassis state. The raw
+/// `control_mode` means different things on different vehicles (2 is UART on the
+/// Tracer, the remote on the Hunter SE), so it is shown as a number ("mode 2"), with
+/// -1 as "no feedback" (the drivers' value before the base's first report).
 fn chassis_parts(status: &NavStatus) -> Vec<String> {
-    let control = status.chassis_control_mode.map(|mode| match mode {
-        -1 => "no feedback".to_string(),
-        0 => "standby".to_string(),
-        1 => "CAN".to_string(),
-        2 => "UART".to_string(),
-        3 => "RC".to_string(),
-        other => format!("mode {other}"),
-    });
+    let control = match (status.chassis_rc, status.chassis_control_mode) {
+        (Some(true), _) => Some("RC".to_string()),
+        (_, Some(-1)) => Some("no feedback".to_string()),
+        (_, Some(code)) => Some(format!("mode {code}")),
+        (_, None) => None,
+    };
     let arm = match (&status.chassis_mode, status.chassis_armed) {
         (Some(mode), _) => Some(flat(mode)),
         (None, Some(true)) => Some("armed".to_string()),
@@ -718,12 +721,13 @@ mod tests {
         );
     }
 
-    /// The chassis part from a real `tracer/state`: the base's control mode
-    /// (1 CAN, 3 RC, -1 no feedback), the node's arm state and reason, the
-    /// battery and a non-zero error code.
+    /// The chassis part from a real chassis state: "RC" from the vehicle-neutral
+    /// `rc` flag, otherwise the raw control mode as a number (-1: no feedback), the
+    /// node's arm state and reason, the battery and a non-zero error code.
     #[test]
     fn chassis_control_mode_battery_and_error() {
         let chassis = |control: Option<i32>,
+                       rc: Option<bool>,
                        mode: &str,
                        reason: &str,
                        battery: Option<f32>,
@@ -733,36 +737,68 @@ mod tests {
                 chassis_mode: Some(mode.into()),
                 chassis_reason: Some(reason.into()),
                 chassis_control_mode: control,
+                chassis_rc: rc,
                 battery_v: battery,
                 chassis_error_code: error,
                 ..NavStatus::default()
             };
             nav_status_text(Some(&status), Some(Duration::ZERO))
         };
-        // {"armed": false, "battery_v": 25.6, "control_mode": 3, "error_code": 4,
-        //  "mode": "disarmed", "reason": "boot", "vehicle_state": 2}
+        // Tracer: {"armed": false, "battery_v": 25.6, "control_mode": 3, "error_code": 4,
+        //  "mode": "disarmed", "reason": "boot", "rc": true, "vehicle_state": 2}
         assert_eq!(
-            chassis(Some(3), "disarmed", "boot", Some(25.6), Some(4)),
+            chassis(Some(3), Some(true), "disarmed", "boot", Some(25.6), Some(4)),
             "Localization OK · Gate disarmed · Chassis RC, disarmed (boot) · 25.6 V · error 0x4"
         );
         assert_eq!(
-            chassis(Some(1), "armed", "", Some(25.14), Some(0)),
-            "Localization OK · Gate disarmed · Chassis CAN, armed · 25.1 V"
+            chassis(Some(1), Some(false), "armed", "", Some(25.14), Some(0)),
+            "Localization OK · Gate disarmed · Chassis mode 1, armed · 25.1 V"
         );
-        // No feedback from the base: the node reports battery 0, error 0.
+        // No feedback from the base: the node reports battery 0, error 0 (and no rc).
         assert_eq!(
-            chassis(Some(-1), "disarmed", "boot", Some(0.0), Some(0)),
+            chassis(Some(-1), None, "disarmed", "boot", Some(0.0), Some(0)),
             "Localization OK · Gate disarmed · Chassis no feedback, disarmed (boot)"
         );
         assert_eq!(
-            chassis(Some(0), "disarmed", "rc_override", Some(24.0), None),
-            "Localization OK · Gate disarmed · Chassis standby, disarmed (rc_override) · 24.0 V"
+            chassis(Some(0), Some(false), "disarmed", "rc_override", Some(24.0), None),
+            "Localization OK · Gate disarmed · Chassis mode 0, disarmed (rc_override) · 24.0 V"
+        );
+        // Without rc nothing is read into the code (a driver that cannot tell, or
+        // an older bridge): the number only.
+        assert_eq!(
+            chassis(Some(3), None, "disarmed", "boot", Some(25.6), None),
+            "Localization OK · Gate disarmed · Chassis mode 3, disarmed (boot) · 25.6 V"
         );
         // An older bridge sends no control mode: as before.
         assert_eq!(
-            chassis(None, "disarmed", "boot", None, None),
+            chassis(None, None, "disarmed", "boot", None, None),
             "Localization OK · Gate disarmed · Chassis disarmed (boot)"
         );
+    }
+
+    /// The Hunter SE reports control_mode 2 while the remote has taken over (on the
+    /// Tracer 2 is UART): the panel says RC from `rc`, never UART.
+    #[test]
+    fn hunter_on_the_remote_shows_rc_not_uart() {
+        let status = NavStatus {
+            loc_ok: true,
+            chassis_mode: Some("disarmed".into()),
+            chassis_reason: Some("rc_override".into()),
+            chassis_control_mode: Some(2),
+            chassis_rc: Some(true),
+            battery_v: Some(26.5),
+            chassis_error_code: Some(0),
+            ..NavStatus::default()
+        };
+        let text = nav_status_text(Some(&status), Some(Duration::ZERO));
+        assert_eq!(
+            text,
+            "Localization OK · Gate disarmed · Chassis RC, disarmed (rc_override) · 26.5 V"
+        );
+        assert!(!text.contains("UART"));
+        // Back in command mode: rc false, the raw code.
+        let back = NavStatus { chassis_control_mode: Some(1), chassis_rc: Some(false), ..status };
+        assert!(nav_status_text(Some(&back), Some(Duration::ZERO)).contains("Chassis mode 1, disarmed"));
     }
 
     /// Not connected, the line says so and where to connect, instead of

@@ -548,9 +548,16 @@ pub struct NavStatus {
     pub chassis_mode: Option<String>,
     pub chassis_armed: Option<bool>,
     pub chassis_reason: Option<String>,
-    /// `tracer/state` control_mode: 0 standby, 1 CAN, 2 UART, 3 RC, -1 no feedback
+    /// The chassis state's raw `control_mode`. Its codes are the vehicle's own (the
+    /// Tracer: 0 standby, 1 CAN, 2 UART, 3 RC; the Hunter SE reports 2 under the remote);
+    /// -1 no feedback. Use [`NavStatus::chassis_rc`] for "on the remote".
     #[serde(default)]
     pub chassis_control_mode: Option<i32>,
+    /// The chassis state's `rc` (DORA_NAV docs/CHASSIS_CONTRACT.md, optional): true while
+    /// a person drives with the remote control. `None`: the driver cannot tell, or an
+    /// older bridge.
+    #[serde(default)]
+    pub chassis_rc: Option<bool>,
     /// `tracer/state` error_code (the base's error bits; 0 none)
     #[serde(default)]
     pub chassis_error_code: Option<i32>,
@@ -869,7 +876,8 @@ mod tests {
             "w": -0.2,
             "cmd_goal_enabled": true,
             "stale": ["gate", "speed"],
-            "chassis_control_mode": 3,
+            "chassis_control_mode": 2,
+            "chassis_rc": true,
             "chassis_error_code": 4,
             "battery_v": 25.6,
         });
@@ -878,7 +886,8 @@ mod tests {
         assert_eq!(status.goal_id.as_deref(), Some("g1"));
         assert_eq!(status.v, Some(0.1));
         assert_eq!(status.stale, [nav_status_parts::GATE, nav_status_parts::SPEED]);
-        assert_eq!(status.chassis_control_mode, Some(3));
+        assert_eq!(status.chassis_control_mode, Some(2));
+        assert_eq!(status.chassis_rc, Some(true));
         assert_eq!(status.chassis_error_code, Some(4));
         assert_eq!(status.battery_v, Some(25.6));
         let back: NavStatus = serde_json::from_value(serde_json::to_value(&status).unwrap()).unwrap();
@@ -887,13 +896,14 @@ mod tests {
         // cmd_goal_enabled, stale and the chassis feedback are optional on the wire
         // (an older bridge): false, nothing stale, none
         let mut legacy = json;
-        for key in ["cmd_goal_enabled", "stale", "chassis_control_mode", "chassis_error_code", "battery_v"] {
+        for key in ["cmd_goal_enabled", "stale", "chassis_control_mode", "chassis_rc", "chassis_error_code", "battery_v"] {
             legacy.as_object_mut().unwrap().remove(key);
         }
         let status: NavStatus = serde_json::from_value(legacy).unwrap();
         assert!(!status.cmd_goal_enabled);
         assert!(status.stale.is_empty());
         assert_eq!((status.chassis_control_mode, status.chassis_error_code, status.battery_v), (None, None, None));
+        assert_eq!(status.chassis_rc, None);
     }
 
     #[test]

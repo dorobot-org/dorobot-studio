@@ -76,13 +76,15 @@ impl StatusBuilder {
         self.gate_at = Some(now);
     }
 
-    /// `mode` is the chassis node's arm state; `control_mode` the base's (1 CAN,
-    /// 3 RC, -1 no feedback).
+    /// `mode` is the chassis node's arm state; `control_mode` the base's raw code (its
+    /// meaning is the vehicle's; -1 no feedback); `rc` (optional, vehicle-neutral) true
+    /// while a person drives with the remote control. Each is passed on as it is.
     pub fn on_chassis(&mut self, v: &Value, now: Instant) {
         self.cur.chassis_mode = s(v, "mode");
         self.cur.chassis_armed = b(v, "armed");
         self.cur.chassis_reason = s(v, "reason");
         self.cur.chassis_control_mode = i(v, "control_mode");
+        self.cur.chassis_rc = b(v, "rc");
         self.cur.chassis_error_code = i(v, "error_code");
         self.cur.battery_v = f(v, "battery_v");
         self.chassis_at = Some(now);
@@ -238,6 +240,7 @@ mod tests {
         );
         let (s, _) = b.build(now);
         assert_eq!(s.chassis_control_mode, Some(3));
+        assert_eq!(s.chassis_rc, None, "a state without rc: unknown");
         assert_eq!(s.chassis_error_code, Some(4));
         assert_eq!(s.battery_v, Some(25.6));
         assert_eq!(s.chassis_mode.as_deref(), Some("disarmed"));
@@ -247,6 +250,33 @@ mod tests {
         let (s, changed) = b.build(now);
         assert!(changed);
         assert_eq!((s.chassis_control_mode, s.chassis_error_code, s.battery_v), (None, None, None));
+    }
+
+    /// The vehicle-neutral `rc` of a chassis state is passed on as it is: a Hunter SE
+    /// on the remote (control_mode 2, rc true), then back (rc false); a change of rc
+    /// alone is a change of the status.
+    #[test]
+    fn chassis_rc_is_passed_on() {
+        let mut b = StatusBuilder::default();
+        let now = Instant::now();
+        b.on_chassis(
+            &json!({"armed": false, "battery_v": 26.5, "control_mode": 2, "error_code": 0, "estop": false,
+                    "mode": "disarmed", "reason": "rc_override", "rc": true, "vehicle_state": 0}),
+            now,
+        );
+        let (s, _) = b.build(now);
+        assert_eq!((s.chassis_control_mode, s.chassis_rc), (Some(2), Some(true)));
+        b.on_chassis(
+            &json!({"armed": false, "battery_v": 26.5, "control_mode": 2, "error_code": 0, "estop": false,
+                    "mode": "disarmed", "reason": "rc_override", "rc": false, "vehicle_state": 0}),
+            now,
+        );
+        let (s, changed) = b.build(now);
+        assert!(changed);
+        assert_eq!(s.chassis_rc, Some(false));
+        // Not a boolean: unknown, as for the other fields.
+        b.on_chassis(&json!({"mode": "disarmed", "rc": 1}), now);
+        assert_eq!(b.build(now).0.chassis_rc, None);
     }
 
     #[test]
