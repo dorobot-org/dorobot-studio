@@ -225,7 +225,7 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
     assert_eq!(children[3].1.text(), "3D visualization");
-    assert_eq!(children[4].1.text(), "SLAM & AutoNav Console");
+    assert_eq!(children[4].1.text(), "SLAM & AutoNav");
 }
 
 #[test]
@@ -262,15 +262,36 @@ fn slam_autonav_console_registers_alongside_dviz() {
     let navigation = root.button(&mut cx, ids!(navigation_tab));
     assert!(!mapping.is_empty());
     assert!(!navigation.is_empty());
+    let replay = root.button(&mut cx, ids!(start_replay));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(replay.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    let mut backend = MockBackend::new();
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    assert!(root.label(&mut cx, ids!(mapping_summary)).text().contains("map points"));
     let actions = cx.capture_actions(|cx| {
         cx.widget_action(
             navigation.widget_uid(),
             ButtonAction::Clicked(KeyModifiers::default()),
         )
     });
-    assert!(panel.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
     assert!(root.widget(&cx, ids!(navigation_page)).visible());
     assert!(!root.widget(&cx, ids!(mapping_page)).visible());
+    for light in [1.0, 0.0] {
+        dorobot_flex::ui::frame::set_light_mode(light);
+        panel.sync(&mut cx, &PanelContext {
+            backend: &backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        });
+    }
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
 }
 
 #[test]

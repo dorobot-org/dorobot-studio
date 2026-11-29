@@ -73,7 +73,15 @@ impl NavLayer {
 /// The layer `entity` is: exactly a navigation entity name, or one after
 /// dropping the first segment (the robot id).
 pub fn nav_layer(entity: &str) -> Option<NavLayer> {
-    NavLayer::from_name(entity).or_else(|| NavLayer::from_name(entity.split_once('/')?.1))
+    nav_layer_source(entity).map(|(_, layer)| layer)
+}
+
+pub(crate) fn nav_layer_source(entity: &str) -> Option<(Option<&str>, NavLayer)> {
+    if let Some(layer) = NavLayer::from_name(entity) {
+        return Some((None, layer));
+    }
+    let (robot, name) = entity.split_once('/')?;
+    Some((Some(robot), NavLayer::from_name(name)?))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +108,9 @@ pub struct NavScene {
     pub trail: Vec<[f32; 2]>,
     pub goal: Option<([f32; 2], [f32; 2])>,
     pub scan: Vec<[f32; 2]>,
+    pub map_cloud: Arc<[[f32; 3]]>,
+    pub cloud: Arc<[[f32; 3]]>,
+    pub scan_xyz: Arc<[[f32; 3]]>,
     pub status: Option<NavStatus>,
     pub status_at: Option<Instant>,
     pub colors: BTreeMap<&'static str, [u8; 4]>,
@@ -107,9 +118,8 @@ pub struct NavScene {
 }
 
 impl NavScene {
-    /// Updates the scene and returns whether the message should still go to
-    /// the sink: everything but `status`. A message that cannot be used
-    /// leaves the scene as it was and is passed on.
+    /// Updates the scene when the message is valid, and returns whether the
+    /// layer is visual. The router uses `try_apply` to drop invalid messages.
     pub fn apply(&mut self, layer: NavLayer, msg: &MvizMessage, binary: Option<&[u8]>) -> bool {
         self.try_apply(layer, msg, binary)
             .unwrap_or(layer != NavLayer::Status)
@@ -127,31 +137,64 @@ impl NavScene {
         if msg.msg_type != layer.msg_type() {
             return Err(());
         }
-        let color = msg
-            .data
-            .get("color")
-            .and_then(|c| serde_json::from_value::<[u8; 4]>(c.clone()).ok());
         match layer {
-            // Drawn from the viewer only; nothing to keep but the colour.
-            NavLayer::MapCloud | NavLayer::Cloud => {}
+            NavLayer::MapCloud => self.map_cloud = points_xyz(msg, binary)?,
+            NavLayer::Cloud => self.cloud = points_xyz(msg, binary)?,
             NavLayer::Grid | NavLayer::Costmap => self.set_grid(layer, &msg.data, binary)?,
             NavLayer::Pose => self.pose = Some(pose_of(&msg.data)?),
             NavLayer::Footprint => self.footprint = first_strip(&msg.data)?,
             NavLayer::Plan => self.plan = first_strip(&msg.data)?,
             NavLayer::Trail => self.trail = first_strip(&msg.data)?,
             NavLayer::Goal => self.goal = first_arrow(&msg.data)?,
-            NavLayer::Scan => self.scan = points_xy(msg, binary)?,
+            NavLayer::Scan => {
+                let points = points_xyz(msg, binary)?;
+                self.scan = points.iter().map(|&[x, y, _]| [x, y]).collect();
+                self.scan_xyz = points;
+            }
             NavLayer::Status => {
                 let status: NavStatus = serde_json::from_value(msg.data.clone()).map_err(|_| ())?;
                 self.status = Some(status);
                 self.status_at = Some(Instant::now());
             }
         }
+        self.copy_layer_color(layer, msg);
+        self.updated += 1;
+        Ok(layer != NavLayer::Status)
+    }
+
+    /// Copies the freshly validated layer into its source scene. Grid and
+    /// point buffers are shared with the legacy aggregate scene.
+    pub(crate) fn copy_layer_from(&mut self, layer: NavLayer, scene: &Self) {
+        match layer {
+            NavLayer::Grid => self.grid.clone_from(&scene.grid),
+            NavLayer::Costmap => self.costmap.clone_from(&scene.costmap),
+            NavLayer::MapCloud => self.map_cloud.clone_from(&scene.map_cloud),
+            NavLayer::Cloud => self.cloud.clone_from(&scene.cloud),
+            NavLayer::Pose => self.pose.clone_from(&scene.pose),
+            NavLayer::Footprint => self.footprint.clone_from(&scene.footprint),
+            NavLayer::Plan => self.plan.clone_from(&scene.plan),
+            NavLayer::Trail => self.trail.clone_from(&scene.trail),
+            NavLayer::Goal => self.goal = scene.goal,
+            NavLayer::Scan => {
+                self.scan.clone_from(&scene.scan);
+                self.scan_xyz.clone_from(&scene.scan_xyz);
+            }
+            NavLayer::Status => {
+                self.status.clone_from(&scene.status);
+                self.status_at = scene.status_at;
+            }
+        }
+        self.updated = scene.updated;
+    }
+
+    pub(crate) fn copy_layer_color(&mut self, layer: NavLayer, msg: &MvizMessage) {
+        let color = msg
+            .data
+            .get("color")
+            .and_then(|value| serde_json::from_value::<[u8; 4]>(value.clone()).ok());
         if let Some(color) = color {
             self.colors.insert(layer.name(), color);
         }
-        self.updated += 1;
-        Ok(layer != NavLayer::Status)
     }
 
     fn set_grid(&mut self, layer: NavLayer, data: &Value, binary: Option<&[u8]>) -> Result<(), ()> {
@@ -225,24 +268,30 @@ fn first_arrow(data: &Value) -> Result<Option<([f32; 2], [f32; 2])>, ()> {
     Ok(Some(([origin[0], origin[1]], [vector[0], vector[1]])))
 }
 
-/// The x, y of a `points3d`, from the binary `xyz_f32` or the JSON `positions`.
-fn points_xy(msg: &MvizMessage, binary: Option<&[u8]>) -> Result<Vec<[f32; 2]>, ()> {
-    let points = match binary {
-        Some(bytes) => {
-            if msg.format.as_deref() != Some(binary_formats::POINTS_XYZ_F32) {
-                return Err(());
-            }
-            parse_points_xyz_f32(bytes, msg.count.ok_or(())?).ok_or(())?
+/// Points from binary `xyz_f32` or inline JSON `positions`.
+fn points_xyz(msg: &MvizMessage, binary: Option<&[u8]>) -> Result<Arc<[[f32; 3]]>, ()> {
+    let points = if let Some(bytes) = binary {
+        let count = msg.count.ok_or(())?;
+        if msg.format.as_deref() != Some(binary_formats::POINTS_XYZ_F32)
+            || usize::try_from(count).ok().and_then(|n| n.checked_mul(12)) != Some(bytes.len())
+        {
+            return Err(());
         }
-        None => {
-            let data: Points3DData = serde_json::from_value(msg.data.clone()).map_err(|_| ())?;
-            data.positions.unwrap_or_default()
-        }
+        parse_points_xyz_f32(bytes, count).ok_or(())?
+    } else if msg.format.is_none() {
+        let data: Points3DData = serde_json::from_value(msg.data.clone()).map_err(|_| ())?;
+        data.positions.ok_or(())?
+    } else {
+        return Err(());
     };
-    points
+    if points
         .iter()
-        .map(|p| finite(p).map(|()| [p[0], p[1]]))
-        .collect()
+        .flatten()
+        .any(|coordinate| !coordinate.is_finite())
+    {
+        return Err(());
+    }
+    Ok(points.into())
 }
 
 #[cfg(test)]
@@ -373,16 +422,79 @@ mod tests {
         scan.format = Some(binary_formats::POINTS_XYZ_F32.to_string());
         assert!(scene.apply(NavLayer::Scan, &scan, Some(&xyz)));
         assert_eq!(scene.scan, vec![[1.0, 2.0], [4.0, 5.0]]);
+        assert_eq!(&*scene.scan_xyz, &[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
         let json_scan = msg("points3d", json!({"positions": [[7.0, 8.0, 9.0]]}));
         assert!(scene.apply(NavLayer::Scan, &json_scan, None));
         assert_eq!(scene.scan, vec![[7.0, 8.0]]);
     }
 
     #[test]
+    fn clouds_keep_height_and_share_buffers_with_snapshots() {
+        let mut state = SessionState::default();
+        let xyz: Vec<u8> = [2.0f32, 4.0, -7.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let map = wire("points3d", json!({"color": [1, 2, 3, 255]}), Some(&xyz));
+        let cloud = wire("points3d", json!({"positions": [[1.0, 3.0, 12.0]]}), None);
+        assert!(accept(&mut state, "dviz", "dviz/tracer/map/cloud", &map, true).is_none());
+        assert!(accept(
+            &mut state,
+            "dviz",
+            "dviz/tracer/sensors/cloud",
+            &cloud,
+            true
+        )
+        .is_some());
+
+        let scene = state.nav.clone();
+        assert_eq!(&*scene.map_cloud, &[[2.0, 4.0, -7.0]]);
+        assert_eq!(&*scene.cloud, &[[1.0, 3.0, 12.0]]);
+        assert!(Arc::ptr_eq(&scene.cloud, &state.nav.cloud));
+        assert!(Arc::ptr_eq(&scene.map_cloud, &state.nav.map_cloud));
+    }
+
+    #[test]
+    fn malformed_cloud_keeps_the_last_valid_buffer_and_color() {
+        for (topic, cloud) in [
+            ("dviz/tracer/map/cloud", NavLayer::MapCloud),
+            ("dviz/tracer/sensors/cloud", NavLayer::Cloud),
+        ] {
+            let mut state = SessionState::default();
+            let first = wire(
+                "points3d",
+                json!({"positions": [[1.0, 3.0, 12.0]], "color": [1, 2, 3, 255]}),
+                None,
+            );
+            accept(&mut state, "dviz", topic, &first, true);
+            let before = state.nav.clone();
+            assert_eq!(before.updated, 1);
+            let nan: Vec<_> = [1.0f32, 2.0, f32::NAN]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let long = [0; 13];
+            let short = [0; 11];
+            for (payload, count) in [(&nan[..], 1), (&long[..], 1), (&short[..], 1), (&[][..], 0)] {
+                let mut header = msg("points3d", json!({"color": [10, 20, 30, 255]}));
+                header.count = Some(count);
+                header.format = Some(binary_formats::POINTS_XYZ_F32.to_string());
+                let invalid = serialize_message(&header, Some(payload));
+                assert!(accept(&mut state, "dviz", topic, &invalid, true).is_none());
+                assert!(Arc::ptr_eq(&state.nav.map_cloud, &before.map_cloud));
+                assert!(Arc::ptr_eq(&state.nav.cloud, &before.cloud));
+                assert_eq!(state.nav.colors[cloud.name()], [1, 2, 3, 255]);
+                assert_eq!(state.nav.updated, before.updated);
+            }
+            assert_eq!(state.malformed, 4);
+        }
+    }
+
+    #[test]
     fn bad_points_are_malformed() {
         let mut state = SessionState::default();
         let good = wire("points3d", json!({"positions": [[1.0, 2.0, 0.0]]}), None);
-        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &good).is_some());
+        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &good, true).is_some());
         assert_eq!(state.nav.scan, vec![[1.0, 2.0]]);
         let updated = state.nav.updated;
 
@@ -392,7 +504,7 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let bad = wire("points3d", Value::Null, Some(&nan));
-        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &bad).is_none());
+        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &bad, true).is_none());
         assert_eq!(state.malformed, 1);
         assert_eq!(state.nav.scan, vec![[1.0, 2.0]]);
         assert_eq!(state.nav.updated, updated);
@@ -401,7 +513,7 @@ mod tests {
         let mut short = msg("points3d", Value::Null);
         short.count = Some(5);
         let bytes = serialize_message(&short, Some(&nan));
-        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &bytes).is_none());
+        assert!(accept(&mut state, "dviz", "dviz/tracer/sensors/scan", &bytes, true).is_none());
         assert_eq!(state.malformed, 2);
         assert_eq!(state.nav.scan, vec![[1.0, 2.0]]);
     }
@@ -411,14 +523,14 @@ mod tests {
         let mut state = SessionState::default();
         let cells = [0u8; 4];
         let ok = wire("grid2d", grid_header(2, 2, [0.0; 3]), Some(&cells));
-        assert!(accept(&mut state, "dviz", "dviz/map/grid", &ok).is_some());
+        assert!(accept(&mut state, "dviz", "dviz/map/grid", &ok, true).is_some());
         // 1e39 overflows f32 to infinity when parsed.
         let text = r#"{"type":"grid2d","data":{"width":2,"height":2,"resolution":0.05,"origin":[1e39,0,0],"kind":"occupancy"}}"#;
         let mut bad = text.as_bytes().to_vec();
         bad.push(b'\n');
         bad.extend_from_slice(&cells);
         let before = state.nav.updated;
-        let result = accept(&mut state, "dviz", "dviz/map/grid", &bad);
+        let result = accept(&mut state, "dviz", "dviz/map/grid", &bad, true);
         let grid = state.nav.grid.as_ref().unwrap();
         assert_eq!(grid.generation, 1, "the scene must not change");
         assert_eq!(state.nav.updated, before);

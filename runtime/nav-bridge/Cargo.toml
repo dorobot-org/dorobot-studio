@@ -2,6 +2,7 @@
 name = "dorobot-nav-bridge"
 version = "0.1.0"
 edition = "2021"
+default-run = "dorobot-nav-bridge"
 rust-version = "1.95"
 license = "MIT"
 description = "Dora node that publishes DORA_NAV state to Studio over Zenoh (dviz protocol)"

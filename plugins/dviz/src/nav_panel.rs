@@ -261,14 +261,13 @@ pub fn status_is_stale(age: Option<Duration>) -> bool {
 }
 
 /// Which tools `snapshot` allows, and why not ([`tool_availability`]).
-fn snapshot_availability(snapshot: &SessionSnapshot) -> Availability {
-    let nav = &snapshot.nav;
+fn snapshot_availability(snapshot: &SessionSnapshot, nav: Option<&NavScene>) -> Availability {
     tool_availability(&ToolInputs {
         connected: snapshot.connected,
         robots: snapshot.robots.len(),
         has_token: snapshot.has_token,
-        status: nav.status.as_ref(),
-        status_age: nav.status_at.map(|at| at.elapsed()),
+        status: nav.and_then(|nav| nav.status.as_ref()),
+        status_age: nav.and_then(|nav| nav.status_at).map(|at| at.elapsed()),
     })
 }
 
@@ -303,6 +302,9 @@ fn flat(text: &str) -> String {
 pub struct DvizNavPanel {
     root: WidgetRef,
     session: &'static DvizSession,
+    viewport: Option<WidgetRef>,
+    /// The active connection on which the embedded map's tools were drawn.
+    navigation_generation: Option<u64>,
     /// The layers switched on in the legend.
     layers: NavLayers,
     /// `(light, reload generation)` the panel was last themed for.
@@ -327,9 +329,36 @@ pub struct DvizNavPanel {
 
 impl DvizNavPanel {
     pub fn create(vm: &mut ScriptVm, session: &'static DvizSession) -> Self {
+        Self::create_inner(vm, session, None)
+    }
+
+    /// Hosts a native 3D widget beside the command-enabled 2D map.
+    pub fn create_with_viewport(
+        vm: &mut ScriptVm,
+        session: &'static DvizSession,
+        viewport: WidgetRef,
+    ) -> Self {
+        Self::create_inner(vm, session, Some(viewport))
+    }
+
+    fn create_inner(
+        vm: &mut ScriptVm,
+        session: &'static DvizSession,
+        viewport: Option<WidgetRef>,
+    ) -> Self {
+        let embedded = viewport.is_some();
+        let inspector_width = if embedded { 210.0 } else { 230.0 };
+        let status_lines = if embedded { 6u32 } else { 3u32 };
         let value = script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
+            let Diagnostics = View{width: Fill height: Fit flow: Down spacing: 12.0
+                status := mod.widgets.DvizNavStatus{width: Fill max_lines: #(status_lines) text: "Waiting for nav status"}
+                command := mod.widgets.DvizNavCommand{width: Fill text: ""}
+                tool_reason := mod.widgets.DvizNavCommand{width: Fill text: ""}
+            }
+            let top_diagnostics = if #(embedded) { View{visible: false} } else { Diagnostics{} }
+            let inspector_diagnostics = if #(embedded) { Diagnostics{} } else { View{visible: false} }
             View{width: Fill height: Fill flow: Down padding: 16.0 spacing: 12.0
                 heading := mod.widgets.DvizLabel{text: "Navigation"
                     draw_text +: {text_style: mod.widgets.ux.TEXT_TITLE{}}}
@@ -346,12 +375,12 @@ impl DvizNavPanel {
                     pose_tool := mod.widgets.ux.SegmentButton{text: "2D Pose Estimate"}
                     goal_tool := mod.widgets.ux.SegmentButton{text: "2D Goal Pose"}
                 }
-                status := mod.widgets.DvizNavStatus{width: Fill max_lines: 3 text: "Waiting for nav status"}
-                command := mod.widgets.DvizNavCommand{width: Fill text: ""}
-                tool_reason := mod.widgets.DvizNavCommand{width: Fill text: ""}
+                diagnostics := top_diagnostics
                 View{width: Fill height: Fill flow: Right spacing: 12.0
                     map := mod.widgets.DvizMap2D{}
-                    legend := mod.widgets.ux.Card{width: 230 height: Fit flow: Down padding: 12.0 spacing: 8.0
+                    viewport_mount := View{width: Fill height: Fill visible: #(embedded)}
+                    legend := mod.widgets.ux.Card{width: #(inspector_width) height: Fit flow: Down padding: 12.0 spacing: 8.0
+                        inspector_diagnostics := inspector_diagnostics
                         legend_label := mod.widgets.DvizLabel{text: "Layers"}
                         View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}
                             layer_map := mod.widgets.DvizCheckBox{text: "Map" active: true}
@@ -387,9 +416,11 @@ impl DvizNavPanel {
                 }
             }
         });
-        Self {
+        let panel = Self {
             root: WidgetRef::script_from_value(vm, value),
             session,
+            viewport,
+            navigation_generation: None,
             layers: NavLayers::default(),
             themed: None,
             follow_button: None,
@@ -400,6 +431,24 @@ impl DvizNavPanel {
             availability: None,
             hint: None,
             swatches: None,
+        };
+        panel.mount_viewport(vm.cx_mut());
+        panel
+    }
+
+    fn mount_viewport(&self, cx: &mut Cx) {
+        let Some(viewport) = &self.viewport else {
+            return;
+        };
+        let mount = self.root.widget(cx, ids!(viewport_mount));
+        let Some(mut view) = mount.borrow_mut::<View>() else {
+            return;
+        };
+        if view.children.is_empty() {
+            view.children.push((live_id!(viewport), viewport.clone()));
+            drop(view);
+            cx.widget_tree_mark_dirty(mount.widget_uid());
+            mount.redraw(cx);
         }
     }
 
@@ -432,17 +481,50 @@ impl DvizNavPanel {
     /// Everything from a fresh snapshot.
     fn refresh(&mut self, cx: &mut Cx) {
         let snapshot = self.session.snapshot();
-        let availability = snapshot_availability(&snapshot);
+        let embedded = self.viewport.is_some();
+        let scene = if embedded {
+            snapshot.navigation_scene()
+        } else {
+            Some(&snapshot.nav)
+        };
+        let availability = snapshot_availability(&snapshot, scene);
         self.availability = Some(availability);
-        let nav = snapshot.nav;
+        let empty = NavScene::default();
+        let nav = scene.unwrap_or(&empty);
         let map = self.root.dviz_map2_d(cx, ids!(map));
-        map.set_scene(cx, &nav);
+        if embedded && self.navigation_generation != Some(snapshot.generation) {
+            map.set_tool(cx, None);
+            map.set_scene(cx, &empty);
+            self.navigation_generation = Some(snapshot.generation);
+        }
+        map.set_scene(cx, nav);
         let age = nav.status_at.map(|at| at.elapsed());
-        let connection = connection_text(
-            snapshot.connected,
-            snapshot.listening_for,
-            snapshot.last_error.as_deref(),
-        );
+        let connection = if embedded {
+            match (
+                snapshot.connected,
+                snapshot.last_error.as_deref(),
+                snapshot.listening_for,
+            ) {
+                (true, _, _)
+                    if scene.is_none()
+                        && snapshot.robot_nav.len()
+                            + usize::from(snapshot.unscoped_nav.is_some())
+                            > 1 =>
+                {
+                    Some("Multiple navigation sources".into())
+                }
+                (true, _, _) => None,
+                (false, Some(error), _) => Some(flat(error)),
+                (false, None, Some(_)) => Some("Listening for a peer".into()),
+                (false, None, None) => Some("Disconnected".into()),
+            }
+        } else {
+            connection_text(
+                snapshot.connected,
+                snapshot.listening_for,
+                snapshot.last_error.as_deref(),
+            )
+        };
         // Not connected: said in the panel's ink, not greyed like a stale status.
         let stale = connection.is_none() && status_is_stale(age);
         let text = connection.unwrap_or_else(|| nav_status_text(nav.status.as_ref(), age));
@@ -486,7 +568,7 @@ impl DvizNavPanel {
             script_apply_eval!(cx, line, { draw_text +: { error: #(red) } });
             self.reason_error = Some(warning);
         }
-        self.sync_swatches(cx, &nav);
+        self.sync_swatches(cx, nav);
     }
 
     /// Shows the Follow button selected while the map follows the robot.
@@ -553,6 +635,7 @@ impl PluginPanel for DvizNavPanel {
 
     fn sync(&mut self, cx: &mut Cx, _: &PanelContext<'_>) {
         if let Some(light) = theme_due(cx, &mut self.themed) {
+            self.mount_viewport(cx);
             self.apply_theme(cx, light);
         }
         self.refresh(cx);
@@ -576,7 +659,21 @@ impl PluginPanel for DvizNavPanel {
         }
         let map = self.root.dviz_map2_d(cx, ids!(map));
         if let Some(command) = map.sent(actions) {
-            self.session.send_command(command);
+            let can_send = if self.viewport.is_some() {
+                let snapshot = self.session.snapshot();
+                let available = snapshot_availability(&snapshot, snapshot.navigation_scene());
+                self.navigation_generation == Some(snapshot.generation)
+                    && match command {
+                        NavCommand::InitialPose { .. } => available.allows(ToolKind::PoseEstimate),
+                        NavCommand::Goal { .. } => available.allows(ToolKind::Goal),
+                        _ => false,
+                    }
+            } else {
+                true
+            };
+            if can_send {
+                self.session.send_command(command);
+            }
             handled = true;
         }
         if let Some(hint) = map.hint(actions) {
@@ -889,7 +986,7 @@ mod tests {
     fn availability_from_the_snapshot() {
         let mut snapshot = SessionSnapshot::default();
         assert_eq!(
-            availability_text(&snapshot_availability(&snapshot)),
+            availability_text(&snapshot_availability(&snapshot, Some(&snapshot.nav))),
             "Pose / goal tools off: not connected"
         );
         snapshot.connected = true;
@@ -903,13 +1000,13 @@ mod tests {
         });
         snapshot.nav.status_at = Some(Instant::now());
         assert_eq!(
-            availability_text(&snapshot_availability(&snapshot)),
+            availability_text(&snapshot_availability(&snapshot, Some(&snapshot.nav))),
             "Goals will be refused: robot not armed (arm it on the robot)"
         );
-        assert!(snapshot_availability(&snapshot).allows(ToolKind::Goal));
+        assert!(snapshot_availability(&snapshot, Some(&snapshot.nav)).allows(ToolKind::Goal));
         snapshot.robots.push("tracer_sim".into());
         assert_eq!(
-            availability_text(&snapshot_availability(&snapshot)),
+            availability_text(&snapshot_availability(&snapshot, Some(&snapshot.nav))),
             "Pose / goal tools off: more than one robot on this connection"
         );
     }

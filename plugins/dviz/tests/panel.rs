@@ -41,6 +41,61 @@ fn new_panel(cx: &mut Cx, session: &'static DvizSession) -> DvizViewPanel {
     panel
 }
 
+#[test]
+fn navigation_hosts_a_viewport_and_keeps_its_own_map_layers() {
+    let (mut cx, session) = setup();
+    let (viewport, mut embedded, legacy) = cx.with_vm(|vm| {
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.*
+            Label{text: "Test viewport"}
+        });
+        let viewport = WidgetRef::script_from_value(vm, value);
+        let embedded = DvizNavPanel::create_with_viewport(vm, session, viewport.clone());
+        let legacy = DvizNavPanel::create(vm, session);
+        (viewport, embedded, legacy)
+    });
+    assert_no_script_errors(&mut cx);
+    assert_eq!(
+        embedded.root().widget(&mut cx, ids!(viewport)).widget_uid(),
+        viewport.widget_uid()
+    );
+    assert!(!embedded
+        .root()
+        .label(&cx, ids!(legend.inspector_diagnostics.status))
+        .is_empty());
+    let map = embedded.root().dviz_map2_d(&mut cx, ids!(map));
+    assert!(!map.is_empty());
+    let toggle = embedded.root().check_box(&mut cx, ids!(layer_scan));
+    let actions = cx
+        .capture_actions(|cx| cx.widget_action(toggle.widget_uid(), CheckBoxAction::Change(false)));
+    assert!(embedded.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    assert!(!map.layers().scan);
+    assert!(legacy.root().dviz_map2_d(&mut cx, ids!(map)).layers().scan);
+}
+
+#[test]
+fn visualization_reflects_shared_applied_connection_options_and_keeps_a_local_edit() {
+    let (mut cx, session) = setup();
+    let mut panel = new_panel(&mut cx, session);
+    sync(&mut cx, &mut panel);
+    fill(&mut cx, &panel, ids!(prefix), "local-draft");
+
+    let (_peer, endpoint) = listening_peer();
+    let options = SessionOptions {
+        mode: "client".into(),
+        connect_endpoints: vec![endpoint.clone()],
+        prefix: "shared-prefix".into(),
+        ..SessionOptions::default()
+    };
+    session.connect(options).unwrap();
+    sync(&mut cx, &mut panel);
+    let root = panel.root();
+    assert_eq!(root.text_input(&cx, ids!(mode)).text(), "client");
+    assert_eq!(root.text_input(&cx, ids!(endpoint)).text(), endpoint);
+    assert_eq!(root.text_input(&cx, ids!(prefix)).text(), "local-draft");
+    session.disconnect();
+}
+
 fn assert_no_script_errors(cx: &mut Cx) {
     cx.with_vm(|vm| {
         let errors = vm.take_errors();

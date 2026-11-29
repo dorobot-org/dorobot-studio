@@ -1,6 +1,6 @@
 //! Routing of one dviz payload into the session state and the visual sink.
 
-use crate::nav_scene::{nav_layer, NavLayer, NavScene};
+use crate::nav_scene::{nav_layer, nav_layer_source, NavLayer, NavScene};
 use dviz_protocol::{
     nav_entities, parse_message, GraphEdge, GraphNode, GraphUpdate, LogData, LogEntry, LogLevel,
     ModelPose, MvizMessage, NodeDefinition,
@@ -402,6 +402,10 @@ pub struct SessionState {
     pub received: u64,
     /// The latest navigation layers.
     pub nav: NavScene,
+    /// Validated navigation layers by robot, separate from the legacy aggregate.
+    pub(crate) robot_nav: BTreeMap<String, Arc<NavScene>>,
+    /// Navigation entities published without a robot segment.
+    pub(crate) unscoped_nav: Option<Arc<NavScene>>,
     /// Sink work waiting for the next routing, oldest first; at most one
     /// clear per entity and one body model.
     pub(crate) sink_actions: VecDeque<SinkAction>,
@@ -471,11 +475,41 @@ impl SessionState {
     pub(crate) fn start_connection(&mut self) {
         self.robot_model = None;
         self.robots.clear();
+        self.clear_native_navigation();
         self.sink_actions.retain(|action| !action.is_model());
         for query in mem::take(&mut self.model_queries) {
             self.models.cancel(&query);
         }
         self.models.epoch += 1;
+    }
+
+    pub(crate) fn clear_native_navigation(&mut self) {
+        self.robot_nav.clear();
+        self.unscoped_nav = None;
+        self.nav.map_cloud = Arc::default();
+        self.nav.cloud = Arc::default();
+        self.nav.scan_xyz = Arc::default();
+    }
+
+    fn retain_navigation_layer(
+        &mut self,
+        source: Option<&str>,
+        layer: NavLayer,
+        msg: &MvizMessage,
+    ) {
+        let scene = match source {
+            None => self.unscoped_nav.get_or_insert_with(Arc::default),
+            Some(robot) if valid_robot_id(robot) => {
+                if self.robot_nav.len() >= ROBOTS_MAX && !self.robot_nav.contains_key(robot) {
+                    return;
+                }
+                self.robot_nav.entry(robot.to_string()).or_default()
+            }
+            Some(_) => return,
+        };
+        let scene = Arc::make_mut(scene);
+        scene.copy_layer_from(layer, &self.nav);
+        scene.copy_layer_color(layer, msg);
     }
 
     /// Queues the body model for the sink, if there is one to draw (see
@@ -659,12 +693,15 @@ fn status_robot<'a>(prefix: &str, topic: &'a str) -> Option<&'a str> {
         .strip_prefix('/')?
         .strip_suffix(nav_entities::NAV_STATUS)?
         .strip_suffix('/')?;
-    let valid = !robot.is_empty()
+    valid_robot_id(robot).then_some(robot)
+}
+
+fn valid_robot_id(robot: &str) -> bool {
+    !robot.is_empty()
         && robot.len() <= ROBOT_ID_MAX
         && robot
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    valid.then_some(robot)
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Routes one payload received on `topic`: logs and graph messages update
@@ -678,7 +715,7 @@ pub fn route(
     topic: &str,
     payload: &[u8],
 ) {
-    let visual = accept(state, prefix, topic, payload);
+    let visual = accept(state, prefix, topic, payload, true);
     for action in state.take_sink_actions() {
         if action.apply(sink).is_err() {
             state.sink_errors += 1;
@@ -709,6 +746,7 @@ pub(crate) fn accept<'a>(
     prefix: &str,
     topic: &str,
     payload: &'a [u8],
+    retain_navigation: bool,
 ) -> Option<Visual<'a>> {
     state.received += 1;
     // Before parsing: any payload on a status topic names its robot, so an
@@ -733,10 +771,10 @@ pub(crate) fn accept<'a>(
             })
             .is_ok(),
         _ => {
-            let entity = topic
+            let relative = topic
                 .strip_prefix(prefix)
-                .and_then(|rest| rest.strip_prefix('/'))
-                .unwrap_or(topic);
+                .and_then(|rest| rest.strip_prefix('/'));
+            let entity = relative.unwrap_or(topic);
             let info = state
                 .entities
                 .entry(entity.to_string())
@@ -746,13 +784,17 @@ pub(crate) fn accept<'a>(
                 info.msg_type.clone_from(&msg.msg_type);
             }
             let enabled = info.enabled;
-            if let Some(layer) = nav_layer(entity) {
+            if let Some((source, layer)) = nav_layer_source(entity) {
                 match state.nav.try_apply(layer, &msg, binary) {
-                    Ok(true) => {}
-                    // A status: not drawn, but it may name the body model.
-                    Ok(false) => {
-                        state.note_robot_model(entity, robot);
-                        return None;
+                    Ok(draw) => {
+                        if retain_navigation && relative.is_some() {
+                            state.retain_navigation_layer(source, layer, &msg);
+                        }
+                        // A status: not drawn, but it may name the body model.
+                        if !draw {
+                            state.note_robot_model(entity, robot);
+                            return None;
+                        }
                     }
                     Err(()) => {
                         state.malformed += 1;

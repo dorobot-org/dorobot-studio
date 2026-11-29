@@ -29,6 +29,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod cmd;
+pub mod mapping;
 pub use cmd::*;
 
 /// Universal message header

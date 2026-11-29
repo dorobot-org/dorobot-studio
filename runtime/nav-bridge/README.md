@@ -14,7 +14,7 @@ not part of the Studio root workspace and is independent of `runtime/` (Dora 1.0
 ```bash
 cd runtime/nav-bridge
 export TMPDIR=$HOME/nvme/dora-lab/tmp     # on the Orin
-cargo build --release --locked            # target/release/dorobot-nav-bridge
+cargo build --release --locked            # target/release/{dorobot-nav-bridge,dorobot-map-preview}
 cargo test --locked
 cargo clippy --locked --all-targets
 ```
@@ -417,4 +417,38 @@ subscribes to `dviz/**`, prints a JSON summary and checks it against `tests/repl
 
 ```bash
 cargo run --release --locked --example dviz_probe -- --connect tcp/127.0.0.1:7450 --seconds 60 --expect tests/replay/expect.json
+```
+
+## Live Super-LIO mapping preview
+
+`cargo build --release --locked --bin dorobot-map-preview` builds the optional
+read-only mapping observer. Use the [Dora node template](config/mapping-observer.yml.in)
+in the generated mapping flow and supply the installed binary and a mapping
+[config file](config/mapping-preview.json.example) as absolute paths. Set `frame`
+to the run’s Super-LIO odometry `header.frame_id`, `profile` to the active mapping
+configuration identity, and `robot_id` to the ID selected in Studio. A launcher can
+set `MAPPING_PREVIEW_RUN_ID` or `run_id` in the JSON. Use a fresh ID per run. The Dora
+dataflow ID is used by default. The observer consumes `super_lio/cloud_world`
+(registered, packed XYZI) and `super_lio/odom` (JSON position and quaternion).
+
+The example listens on loopback. For a remote Studio desktop, set `listen` to the
+robot’s appropriate interface and TCP port. In Studio, open **SLAM & AutoNav Console**,
+choose **Mapping**, enter the reachable `tcp/<host>:<port>` endpoint and matching
+robot ID, then connect. Each endpoint and robot ID pair serves one mapping run at a
+time. The observer and Studio’s Mapping connection are independent of DViz navigation.
+
+The preview publishes at up to 5 Hz on `dviz-mapping/v1/<robot_id>/updates`.
+The `snapshot` query under the same prefix replies with pages sharing a single run,
+frame, revision and sequence. Both use the `xyz_f32` encoding. Studio subscribes
+before querying so it can apply newer contiguous updates after the snapshot. Gaps,
+run changes and coarsening trigger recovery. The map budget defaults to 100,000 points,
+the scan is limited to 5,000 points and the estimated trajectory to 4,096 points.
+When the voxel map fills, its spacing increases to allow growth in newly observed areas.
+Rates show valid inputs received by the observer. The preview is a display sample of the
+mapping run. The existing Super-LIO PCD export remains the saved map artifact.
+
+The TCP mapping tests need no robot or Dora daemon.
+
+```bash
+cargo test --locked --test mapping_loop
 ```

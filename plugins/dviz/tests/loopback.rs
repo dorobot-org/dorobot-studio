@@ -209,6 +209,63 @@ fn session_receives_over_loopback() {
     assert!(snapshot.last_error.is_none());
 }
 
+#[test]
+fn native_scenes_stay_with_their_robot_and_link_generation() {
+    let prefix = "dviz_test_native_scene_generations";
+    let (session, port) = listening_session(prefix);
+    assert_eq!(session.options(), listen_options(port, prefix));
+    let peer = publisher_peer(port);
+    assert!(wait_until(SETTLE, || session.snapshot().connected));
+
+    for (robot, z) in [("robot_a", 3.0), ("robot_b", 7.0)] {
+        let status = matched_publisher(&peer, format!("{prefix}/{robot}/nav/status"));
+        let data = serde_json::to_value(dviz_protocol::NavStatus::default()).unwrap();
+        status.put(message("status", data, None)).wait().unwrap();
+        let cloud = matched_publisher(&peer, format!("{prefix}/{robot}/sensors/cloud"));
+        cloud
+            .put(message(
+                "points3d",
+                json!({"positions": [[1.0, 2.0, z]]}),
+                None,
+            ))
+            .wait()
+            .unwrap();
+    }
+    assert!(wait_until(SETTLE, || session.snapshot().received >= 4));
+    let first = session.snapshot();
+    assert_eq!(first.malformed, 0);
+    assert_eq!(
+        &*first.nav_for_robot("robot_a").unwrap().cloud,
+        &[[1.0, 2.0, 3.0]]
+    );
+    assert_eq!(
+        &*first.nav_for_robot("robot_b").unwrap().cloud,
+        &[[1.0, 2.0, 7.0]]
+    );
+    assert!(first.navigation_scene().is_none());
+
+    peer.close().wait().unwrap();
+    assert!(wait_until(SETTLE, || !session.snapshot().connected));
+    let peer = publisher_peer(port);
+    assert!(wait_until(SETTLE, || session.snapshot().generation > first.generation));
+    assert!(session.snapshot().nav_for_robot("robot_b").is_none());
+
+    let cloud = matched_publisher(&peer, format!("{prefix}/robot_a/sensors/cloud"));
+    cloud.put(points()).wait().unwrap();
+    assert!(wait_until(SETTLE, || session
+        .snapshot()
+        .nav_for_robot("robot_a")
+        .is_some()));
+    let reconnected = session.snapshot();
+    assert_eq!(
+        &*reconnected.navigation_scene().unwrap().cloud,
+        &[[0.0, 1.0, 2.0]]
+    );
+    session.disconnect();
+    assert!(session.snapshot().nav_for_robot("robot_a").is_none());
+    assert_eq!(session.options(), listen_options(port, prefix));
+}
+
 /// Alone: open and listening, with no peer and no network. That is not a
 /// connection, and not an error either.
 #[test]

@@ -134,6 +134,8 @@ pub(crate) fn theme_due(cx: &Cx, themed: &mut Option<(f64, u64)>) -> Option<f64>
 pub struct DvizViewPanel {
     root: WidgetRef,
     session: &'static DvizSession,
+    /// The shared options last reflected in the connection form.
+    applied_options: SessionOptions,
     /// One row per entity, in the snapshot's (sorted) order.
     rows: Vec<EntityRow>,
     warn_only: bool,
@@ -207,16 +209,46 @@ impl DvizViewPanel {
                 }
             }
         });
-        Self {
+        let mut panel = Self {
             root: WidgetRef::script_from_value(vm, value),
             session,
+            applied_options: SessionOptions::default(),
             rows: Vec::new(),
             warn_only: false,
             themed: None,
             graph_view: false,
             selected: None,
             view_buttons: None,
+        };
+        panel.sync_applied_options(vm.cx_mut());
+        panel
+    }
+
+    fn sync_applied_options(&mut self, cx: &mut Cx) {
+        let options = self.session.options();
+        if options == self.applied_options {
+            return;
         }
+        let previous = &self.applied_options;
+        for (path, old, new) in [
+            (ids!(mode), previous.mode.clone(), options.mode.clone()),
+            (
+                ids!(endpoint),
+                previous.connect_endpoints.join(", "),
+                options.connect_endpoints.join(", "),
+            ),
+            (
+                ids!(prefix),
+                previous.prefix.clone(),
+                options.prefix.clone(),
+            ),
+        ] {
+            let input = self.root.text_input(cx, path);
+            if old != new && input.text() == old {
+                input.set_text(cx, &new);
+            }
+        }
+        self.applied_options = options;
     }
 
     /// The theme last put on the panel; the current one before the first.
@@ -353,16 +385,19 @@ impl PluginPanel for DvizViewPanel {
             // A style reload also reset the List / Graph buttons' selection.
             self.view_buttons = None;
         }
+        self.sync_applied_options(cx);
         self.refresh(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, _: &mut dyn Backend) -> bool {
         if self.root.button(cx, ids!(connect)).clicked(actions) {
-            let options = session_options(
+            let mut options = session_options(
                 &self.root.text_input(cx, ids!(mode)).text(),
                 &self.root.text_input(cx, ids!(endpoint)).text(),
                 &self.root.text_input(cx, ids!(prefix)).text(),
             );
+            // The legacy form does not edit listen endpoints.
+            options.listen_endpoints = self.session.options().listen_endpoints;
             // Returns at once; this error is also in the snapshot's
             // `last_error`, which the status line shows.
             let _ = self.session.connect(options);

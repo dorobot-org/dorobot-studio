@@ -150,6 +150,10 @@ pub struct SessionSnapshot {
     pub sink_errors: u64,
     pub received: u64,
     pub nav: NavScene,
+    /// The latest validated navigation layers for each named robot.
+    pub robot_nav: BTreeMap<String, Arc<NavScene>>,
+    /// The latest validated navigation layers on legacy unscoped topics.
+    pub unscoped_nav: Option<Arc<NavScene>>,
     pub viewer: ViewerState,
     /// The latest command sent, with its replies so far.
     pub command: Option<CommandRecord>,
@@ -159,6 +163,36 @@ pub struct SessionSnapshot {
     /// The robot ids seen on `<prefix>/<id>/nav/status` this connection,
     /// sorted; empty while disconnected.
     pub robots: Vec<String>,
+}
+
+impl SessionSnapshot {
+    /// Current scene for an explicitly chosen robot on the active connection.
+    pub fn nav_for_robot(&self, robot: &str) -> Option<&NavScene> {
+        if !self.connected {
+            return None;
+        }
+        self.robot_nav.get(robot).map(Arc::as_ref)
+    }
+
+    /// The scene when there is an unambiguous source. A robot with valid nav
+    /// status on this link takes precedence over data-only sources. With no
+    /// status, a sole namespaced or unscoped source can still be inspected.
+    pub fn navigation_scene(&self) -> Option<&NavScene> {
+        if !self.connected {
+            return None;
+        }
+        let mut statuses = self.robot_nav.values().filter(|nav| nav.status.is_some());
+        if let Some(first) = statuses.next() {
+            return statuses.next().is_none().then_some(first.as_ref());
+        }
+        if self.robot_nav.is_empty() {
+            return self.unscoped_nav.as_deref();
+        }
+        if self.robot_nav.len() == 1 && self.unscoped_nav.is_none() {
+            return self.robot_nav.values().next().map(Arc::as_ref);
+        }
+        None
+    }
 }
 
 /// A navigation command from the operator.
@@ -291,11 +325,11 @@ pub struct DvizSession {
     control: Mutex<Control>,
 }
 
-/// Lock order: `state` before `cmd` when both are held (only
-/// `send_command` holds both). Command reply callbacks take `cmd` alone and
-/// model reply callbacks `state` alone, and nothing calls into Zenoh while
-/// holding either: Zenoh may drop a callback, which takes its lock, inside a
-/// call.
+/// Lock order: `link` before `state` when clearing a disconnected native
+/// scene, and `state` before `cmd` when sending a command. Command reply
+/// callbacks take `cmd` alone and model reply callbacks `state` alone.
+/// Nothing calls into Zenoh while holding these locks, because a Zenoh call
+/// may drop a callback that needs its lock.
 struct Shared {
     /// In its own `Arc` so that model reply callbacks hold a weak reference
     /// to this alone.
@@ -451,6 +485,12 @@ impl DvizSession {
         self.stop_current(&mut lock(&self.control));
     }
 
+    /// Options from the most recent valid Connect, or defaults before the
+    /// first Connect. An explicit Disconnect keeps these settings.
+    pub fn options(&self) -> SessionOptions {
+        lock(&self.control).options.clone().unwrap_or_default()
+    }
+
     /// Where visual messages go from now on; the robot body model, if a
     /// status named one, is sent to it again. Does not wait for the previous
     /// sink to go away: dropping a Rerun stream flushes it, which can take
@@ -549,6 +589,8 @@ impl DvizSession {
             sink_errors: state.sink_errors,
             received: state.received,
             nav: state.nav.clone(),
+            robot_nav: state.robot_nav.clone(),
+            unscoped_nav: state.unscoped_nav.clone(),
             viewer,
             command,
             has_token,
@@ -677,7 +719,9 @@ impl DvizSession {
         drop(link);
         // A receiver checks the flag under the state lock before it routes,
         // so a stopped one cannot add robots again.
-        mem::take(&mut lock(&self.shared.state).robots)
+        let mut state = lock(&self.shared.state);
+        state.clear_native_navigation();
+        mem::take(&mut state.robots)
     }
 }
 
@@ -721,6 +765,7 @@ fn run(
         if let Err(error) = receive(shared, options, stop) {
             let error = describe(options, error);
             report(shared, stop, |link| {
+                lock(&shared.state).clear_native_navigation();
                 link.connected = false;
                 link.listening_since = None;
                 link.last_error = Some(error);
@@ -810,7 +855,15 @@ fn receive(shared: &Shared, options: &SessionOptions, stop: &AtomicBool) -> zeno
             state.dropped += dropped;
             state.malformed += oversized;
             let visual = match &item {
-                Some((topic, bytes)) => route::accept(&mut state, &options.prefix, topic, bytes),
+                Some((topic, bytes)) => route::accept(
+                    &mut state,
+                    &options.prefix,
+                    topic,
+                    bytes,
+                    // Messages queued across a peer loss still reach the
+                    // legacy sink, but do not refill the cleared scene.
+                    watch.linked == Some(true),
+                ),
                 None => None,
             };
             // After `accept`, which may queue the body model a status names,
@@ -1274,6 +1327,9 @@ impl<'a> LinkWatch<'a> {
                 self.unlinked_since = now;
                 self.error_shown = false;
                 report(shared, stop, |link| {
+                    if self.linked == Some(true) {
+                        lock(&shared.state).clear_native_navigation();
+                    }
                     link.connected = false;
                     link.listening_since = listening.then_some(now);
                 });
