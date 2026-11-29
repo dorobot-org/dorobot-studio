@@ -97,21 +97,17 @@ impl MapView {
     }
 }
 
-/// 取景范围：有地图用地图边界；没有地图用车、轨迹、规划的包围盒，至少 4 m × 4 m。
-/// 什么都没有时返回 None。
-///
-/// The robot is its pose and its footprint. The map's own rotation is not
-/// drawn (the bridge does not send rotated maps), so neither is it counted.
+/// Map bounds in the legacy view, or the robot and path bounds without a map.
 pub fn scene_bounds(scene: &NavScene) -> Option<([f64; 2], [f64; 2])> {
+    scene_bounds_for(scene, false)
+}
+
+pub(crate) fn scene_bounds_for(
+    scene: &NavScene,
+    rotate_grid: bool,
+) -> Option<([f64; 2], [f64; 2])> {
     if let Some(grid) = &scene.grid {
-        let header = &grid.header;
-        let resolution = f64::from(header.resolution);
-        let min = [f64::from(header.origin[0]), f64::from(header.origin[1])];
-        let max = [
-            min[0] + f64::from(header.width) * resolution,
-            min[1] + f64::from(header.height) * resolution,
-        ];
-        return Some((min, max));
+        return Some(GridPlacement::new(&grid.header, rotate_grid).bounds());
     }
     let lines = scene
         .footprint
@@ -141,6 +137,58 @@ pub fn scene_bounds(scene: &NavScene) -> Option<([f64; 2], [f64; 2])> {
         }
     }
     Some((min, max))
+}
+
+/// The grid's local rectangle placed in map metres. Its texture starts at
+/// the top-left while the grid message starts at the lower-left.
+pub(crate) struct GridPlacement {
+    origin: [f64; 2],
+    width: f64,
+    height: f64,
+    sin: f64,
+    cos: f64,
+}
+
+impl GridPlacement {
+    pub fn new(header: &Grid2DHeader, rotate_grid: bool) -> Self {
+        let [x, y, yaw] = header.origin.map(f64::from);
+        let (sin, cos) = if rotate_grid {
+            yaw.sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
+        let resolution = f64::from(header.resolution);
+        Self {
+            origin: [x, y],
+            width: f64::from(header.width) * resolution,
+            height: f64::from(header.height) * resolution,
+            sin,
+            cos,
+        }
+    }
+
+    pub fn bounds(&self) -> ([f64; 2], [f64; 2]) {
+        let [x, y] = self.origin;
+        let a = [self.width * self.cos, self.width * self.sin];
+        let b = [-self.height * self.sin, self.height * self.cos];
+        let bounds = |origin: f64, a: f64, b: f64| {
+            (
+                origin + a.min(0.0) + b.min(0.0),
+                origin + a.max(0.0) + b.max(0.0),
+            )
+        };
+        let (left, right) = bounds(x, a[0], b[0]);
+        let (bottom, top) = bounds(y, a[1], b[1]);
+        ([left, bottom], [right, top])
+    }
+
+    pub fn world_to_texture(&self, point: [f64; 2]) -> [f64; 2] {
+        let [x, y] = [point[0] - self.origin[0], point[1] - self.origin[1]];
+        [
+            (x * self.cos + y * self.sin) / self.width,
+            1.0 - (-x * self.sin + y * self.cos) / self.height,
+        ]
+    }
 }
 
 /// Which layers the 2D view draws.
@@ -261,6 +309,36 @@ pub fn grid_rgba(header: &Grid2DHeader, cells: &[u8]) -> Vec<u8> {
 /// Nav2 costmap in RViz's costmap palette (see `nav2_to_rviz`).
 pub fn costmap_rgba(header: &Grid2DHeader, cells: &[u8]) -> Vec<u8> {
     grid_pixels(header, cells, |c| rviz_costmap_color(nav2_to_rviz(c)))
+}
+
+pub(crate) fn console_grid_rgba(header: &Grid2DHeader, cells: &[u8]) -> Vec<u8> {
+    grid_pixels(header, cells, |cell| {
+        let grey = match cell {
+            255 => 202,
+            0..=100 => 255 - (u16::from(cell) * 237 / 100) as u8,
+            _ => 202,
+        };
+        [grey, grey, grey, 255]
+    })
+}
+
+pub(crate) fn console_costmap_rgba(header: &Grid2DHeader, cells: &[u8]) -> Vec<u8> {
+    grid_pixels(header, cells, |cell| match cell {
+        0 | 255 => [0, 0, 0, 0],
+        254 => [192, 13, 52, 230],
+        _ => [227, 46, 88, (24 + u16::from(cell) * 170 / 253) as u8],
+    })
+}
+
+pub(crate) fn console_layer_color(entity: &str) -> [u8; 4] {
+    match entity {
+        nav_entities::ROBOT_FOOTPRINT => [8, 145, 178, 255],
+        nav_entities::NAV_PLAN => [37, 99, 235, 255],
+        nav_entities::NAV_TRAIL => [237, 120, 43, 255],
+        nav_entities::NAV_GOAL => [16, 156, 87, 255],
+        nav_entities::SENSORS_SCAN => [236, 40, 78, 255],
+        _ => [202, 202, 202, 255],
+    }
 }
 
 /// Grid lines in screen coordinates: the multiples of `spacing_m` (map

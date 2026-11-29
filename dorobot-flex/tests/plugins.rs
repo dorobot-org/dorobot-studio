@@ -291,6 +291,18 @@ fn slam_autonav_console_registers_alongside_dviz() {
     });
     assert!(panel.handle_actions(&mut cx, &live_actions, &mut backend));
     assert!(root.widget(&cx, ids!(live_navigation)).visible());
+    let form = root.widget(&cx, ids!(connection));
+    assert!(!form.visible());
+    let settings = root.button(&mut cx, ids!(connection_settings));
+    assert!(!settings.is_empty());
+    let settings_actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            settings.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &settings_actions, &mut backend));
+    assert!(form.visible());
     let mode = root.text_input(&mut cx, ids!(nav_mode));
     let applied_mode = mode.text();
     mode.set_text(&mut cx, "invalid-mode");
@@ -302,6 +314,9 @@ fn slam_autonav_console_registers_alongside_dviz() {
     assert_eq!(mode.text(), applied_mode);
     let error = root.widget(&cx, ids!(connection_error));
     assert!(error.visible() && error.text().contains("mode"));
+    assert!(panel.handle_actions(&mut cx, &settings_actions, &mut backend));
+    assert!(!form.visible());
+    assert!(!error.visible());
     for light in [1.0, 0.0] {
         dorobot_flex::ui::frame::set_light_mode(light);
         panel.sync(&mut cx, &PanelContext {

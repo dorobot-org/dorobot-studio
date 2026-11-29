@@ -16,7 +16,8 @@
 //! map takes the key focus) cancels. See [`ToolState`].
 
 use crate::map_view::{
-    costmap_rgba, grid_lines, grid_rgba, layer_color, scene_bounds, MapView, NavLayers,
+    console_costmap_rgba, console_grid_rgba, console_layer_color, costmap_rgba, grid_lines,
+    grid_rgba, layer_color, scene_bounds, scene_bounds_for, GridPlacement, MapView, NavLayers,
 };
 use crate::nav_scene::{GridLayer, NavScene, Pose2D};
 use crate::nav_tools::{ToolKind, ToolOutcome, ToolState, POSE_PREVIEW_COLOR, TOOL_MIN_DRAG_PX};
@@ -28,6 +29,7 @@ use std::sync::Arc;
 
 /// The canvas under everything, in both themes.
 const CANVAS: [u8; 4] = [0x30, 0x30, 0x30, 255];
+const CONSOLE_CANVAS: [u8; 4] = [248, 250, 252, 255];
 /// The grid: a line every metre, this colour, this wide in pixels.
 const GRID_M: f64 = 1.0;
 const GRID_COLOR: [u8; 4] = [160, 160, 164, 128];
@@ -81,12 +83,19 @@ script_mod! {
         ..mod.draw.DrawQuad
         grid_tex: texture_2d(float)
         pixel: fn() {
+            let uv = vec2(
+                dot(self.pos, self.texture_u.xy) + self.texture_u.z,
+                dot(self.pos, self.texture_v.xy) + self.texture_v.z
+            )
+            if uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0 {
+                return #0000
+            }
             let size = self.grid_tex.size()
             // Commas: an argument that starts with "(" would otherwise call
             // the one before it.
             let cell = vec2(
-                (floor(self.pos.x * size.x) + 0.5) / max(size.x, 1.0),
-                (floor(self.pos.y * size.y) + 0.5) / max(size.y, 1.0)
+                (floor(uv.x * size.x) + 0.5) / max(size.x, 1.0),
+                (floor(uv.y * size.y) + 0.5) / max(size.y, 1.0)
             )
             let color = self.grid_tex.sample(cell)
             return vec4(color.rgb * color.a, color.a)
@@ -142,6 +151,7 @@ script_mod! {
     mod.widgets.DvizMap2D = set_type_default() do mod.widgets.DvizMap2DBase{
         width: Fill
         height: Fill
+        reference_style: false
         draw_ground: mod.draw.DrawColor{}
         draw_map: DrawMapGrid{}
         draw_costmap: DrawMapGrid{}
@@ -158,6 +168,10 @@ script_mod! {
 pub struct DrawMapGrid {
     #[deref]
     draw_super: DrawQuad,
+    #[live]
+    texture_u: Vec3f,
+    #[live]
+    texture_v: Vec3f,
 }
 
 #[derive(Script, ScriptHook)]
@@ -279,9 +293,9 @@ impl Default for MapCamera {
 
 impl MapCamera {
     /// Puts the view where fitting or following wants it for `scene`.
-    pub fn track(&mut self, scene: &NavScene) {
+    pub fn track(&mut self, scene: &NavScene, rotate_grid: bool) {
         if self.fitted {
-            if let Some((min, max)) = scene_bounds(scene) {
+            if let Some((min, max)) = scene_bounds_for(scene, rotate_grid) {
                 self.view.fit(min, max);
             }
         }
@@ -614,19 +628,28 @@ fn draw_picture(
     view: &MapView,
     rect: Rect,
     picture: &GridPicture,
+    rotate_grid: bool,
 ) {
     let header = &picture.header;
-    let resolution = f64::from(header.resolution);
-    let (x0, y0) = (f64::from(header.origin[0]), f64::from(header.origin[1]));
-    let (x1, y1) = (
-        x0 + f64::from(header.width) * resolution,
-        y0 + f64::from(header.height) * resolution,
-    );
-    // Texture row 0 is the largest y, at the top.
+    let grid = GridPlacement::new(header, rotate_grid);
+    let ([x0, y0], [x1, y1]) = grid.bounds();
     let pos = on_screen(view, rect, [x0, y1]);
     let size = on_screen(view, rect, [x1, y0]) - pos;
     if size.x <= 0.0 || size.y <= 0.0 || !meets(rect, pos, pos + size, 0.0) {
         return;
+    }
+    // Makepad clips the axis-aligned quad. Map its normalized pixel coordinates
+    // back into the rotated texture, and leave the corners outside it clear.
+    if rotate_grid && header.origin[2] != 0.0 {
+        let tl = grid.world_to_texture([x0, y1]);
+        let tr = grid.world_to_texture([x1, y1]);
+        let bl = grid.world_to_texture([x0, y0]);
+        let uv_axis = |i| vec3((tr[i] - tl[i]) as f32, (bl[i] - tl[i]) as f32, tl[i] as f32);
+        draw.texture_u = uv_axis(0);
+        draw.texture_v = uv_axis(1);
+    } else {
+        draw.texture_u = vec3(1.0, 0.0, 0.0);
+        draw.texture_v = vec3(0.0, 1.0, 0.0);
     }
     draw.draw_vars.set_texture(0, &picture.texture);
     draw.draw_abs(cx, Rect { pos, size });
@@ -731,6 +754,8 @@ pub struct DvizMap2D {
     draw_text: DrawText,
     #[rust]
     camera: MapCamera,
+    #[live]
+    reference_style: bool,
     #[rust]
     scene: NavScene,
     #[rust]
@@ -758,10 +783,20 @@ impl DvizMap2D {
     /// Keeps the map and costmap textures in step with `scene`
     /// ([`sync_picture`]).
     fn update_pictures(&mut self, cx: &mut Cx, scene: &NavScene) {
-        if sync_picture(cx, &mut self.grid, scene.grid.as_ref(), grid_rgba) {
+        let (map_palette, costmap_palette) = if self.reference_style {
+            (console_grid_rgba as _, console_costmap_rgba as _)
+        } else {
+            (grid_rgba as _, costmap_rgba as _)
+        };
+        if sync_picture(cx, &mut self.grid, scene.grid.as_ref(), map_palette) {
             self.texture_builds += 1;
         }
-        if sync_picture(cx, &mut self.costmap, scene.costmap.as_ref(), costmap_rgba) {
+        if sync_picture(
+            cx,
+            &mut self.costmap,
+            scene.costmap.as_ref(),
+            costmap_palette,
+        ) {
             self.costmap_builds += 1;
         }
     }
@@ -770,22 +805,50 @@ impl DvizMap2D {
     fn draw_step(&mut self, cx: &mut Cx2d, rect: Rect, step: MapDraw) {
         let view = self.camera.view;
         let scene = &self.scene;
+        let color = |entity| {
+            if self.reference_style {
+                console_layer_color(entity)
+            } else {
+                layer_color(scene, entity)
+            }
+        };
         match step {
             MapDraw::Canvas => {
-                self.draw_ground.color = rgba(CANVAS);
+                self.draw_ground.color = rgba(if self.reference_style {
+                    CONSOLE_CANVAS
+                } else {
+                    CANVAS
+                });
                 self.draw_ground.draw_abs(cx, rect);
             }
             MapDraw::Map => {
                 if let Some(picture) = &self.grid {
-                    draw_picture(&mut self.draw_map, cx, &view, rect, picture);
+                    draw_picture(
+                        &mut self.draw_map,
+                        cx,
+                        &view,
+                        rect,
+                        picture,
+                        self.reference_style,
+                    );
                 }
             }
             MapDraw::Costmap => {
                 if let Some(picture) = &self.costmap {
-                    draw_picture(&mut self.draw_costmap, cx, &view, rect, picture);
+                    draw_picture(
+                        &mut self.draw_costmap,
+                        cx,
+                        &view,
+                        rect,
+                        picture,
+                        self.reference_style,
+                    );
                 }
             }
             MapDraw::Grid => {
+                if self.reference_style {
+                    return;
+                }
                 self.draw_rule.color = rgba(GRID_COLOR);
                 let half = GRID_LINE_PX / 2.0;
                 for (a, b) in grid_lines(&view, GRID_M) {
@@ -802,7 +865,7 @@ impl DvizMap2D {
             MapDraw::Plan => {
                 let pen = Pen {
                     width: PLAN_PX,
-                    color: layer_color(scene, nav_entities::NAV_PLAN),
+                    color: color(nav_entities::NAV_PLAN),
                 };
                 let line = &mut self.draw_line;
                 polyline(line, cx, &view, rect, &scene.plan, false, pen);
@@ -810,13 +873,13 @@ impl DvizMap2D {
             MapDraw::Trail => {
                 let pen = Pen {
                     width: TRAIL_PX,
-                    color: layer_color(scene, nav_entities::NAV_TRAIL),
+                    color: color(nav_entities::NAV_TRAIL),
                 };
                 let line = &mut self.draw_line;
                 polyline(line, cx, &view, rect, &scene.trail, false, pen);
             }
             MapDraw::Scan => {
-                self.draw_dot.color = rgba(layer_color(scene, nav_entities::SENSORS_SCAN));
+                self.draw_dot.color = rgba(color(nav_entities::SENSORS_SCAN));
                 let half = dvec2(DOT_PX / 2.0, DOT_PX / 2.0);
                 for p in &scene.scan {
                     let at = on_screen(&view, rect, [f64::from(p[0]), f64::from(p[1])]);
@@ -838,7 +901,7 @@ impl DvizMap2D {
                 }
             }
             MapDraw::FootprintEdge => {
-                let normal = layer_color(scene, nav_entities::ROBOT_FOOTPRINT);
+                let normal = color(nav_entities::ROBOT_FOOTPRINT);
                 let pen = Pen {
                     width: FOOTPRINT_PX,
                     color: footprint_color(scene.status.as_ref(), normal),
@@ -853,7 +916,11 @@ impl DvizMap2D {
                     let arrow = arrow_strokes(from, on_screen(&view, rect, to) - from);
                     let pen = Pen {
                         width: MARK_PX,
-                        color: POSE_ARROW_COLOR,
+                        color: if self.reference_style {
+                            color(nav_entities::ROBOT_FOOTPRINT)
+                        } else {
+                            POSE_ARROW_COLOR
+                        },
                     };
                     strokes(&mut self.draw_line, cx, rect, &arrow, pen);
                 }
@@ -864,7 +931,7 @@ impl DvizMap2D {
                     let goal = goal_strokes(from, vector, view.px_per_m);
                     let pen = Pen {
                         width: MARK_PX,
-                        color: layer_color(scene, nav_entities::NAV_GOAL),
+                        color: color(nav_entities::NAV_GOAL),
                     };
                     strokes(&mut self.draw_line, cx, rect, &goal, pen);
                 }
@@ -895,10 +962,13 @@ impl DvizMap2D {
         }
     }
 
-    /// [`WAITING`] in the middle of `rect`, in the dark theme's ink: the
-    /// canvas is dark in both themes.
+    /// [`WAITING`] in the middle of `rect`, using the map canvas palette.
     fn waiting(&mut self, cx: &mut Cx2d, rect: Rect) {
-        self.draw_text.color = pal::INK_D;
+        self.draw_text.color = if self.reference_style {
+            rgba([102, 117, 141, 255])
+        } else {
+            pal::INK_D
+        };
         let laid = self
             .draw_text
             .layout(cx, 0.0, 0.0, None, false, Align::default(), WAITING);
@@ -913,7 +983,7 @@ impl DvizMap2D {
 
     /// Puts the view where the camera wants it and redraws.
     fn moved(&mut self, cx: &mut Cx) {
-        self.camera.track(&self.scene);
+        self.camera.track(&self.scene, self.reference_style);
         self.view.redraw(cx);
     }
 
@@ -1060,7 +1130,7 @@ impl Widget for DvizMap2D {
         let size = [rect.size.x, rect.size.y];
         if size[0] > 0.0 && size[1] > 0.0 && self.camera.view.size != size {
             self.camera.view.size = size;
-            self.camera.track(&self.scene);
+            self.camera.track(&self.scene, self.reference_style);
         }
         cx.push_clip_rect(rect);
         let mut steps = draw_plan(&self.scene, &self.layers);
@@ -1245,6 +1315,47 @@ mod tests {
     }
 
     #[test]
+    fn console_map_fits_rotated_grid_in_the_world_frame() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let map = cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            script_mod(vm);
+            let value = script_eval!(vm, {
+                mod.widgets.DvizMap2D{reference_style: true}
+            });
+            WidgetRef::script_from_value(vm, value).as_dviz_map2_d()
+        });
+        let scene = NavScene {
+            grid: Some(GridLayer {
+                header: Grid2DHeader {
+                    width: 6,
+                    height: 4,
+                    resolution: 0.5,
+                    origin: [4.0, -2.0, std::f32::consts::FRAC_PI_2],
+                    kind: GridKind::Occupancy,
+                },
+                cells: Arc::new(vec![0; 24]),
+                generation: 1,
+            }),
+            ..NavScene::default()
+        };
+        map.set_scene(&mut cx, &scene);
+        let view = map.view();
+        assert!(
+            (view.center[0] - 3.0).abs() < 1e-6 && (view.center[1] + 0.5).abs() < 1e-6,
+            "{view:?}"
+        );
+        for world in [[4.0, -2.0], [4.0, 1.0], [2.0, -2.0], [2.0, 1.0]] {
+            let screen = view.world_to_screen(world);
+            assert!(
+                (0.0..view.size[0]).contains(&screen[0])
+                    && (0.0..view.size[1]).contains(&screen[1])
+            );
+        }
+    }
+
+    #[test]
     fn a_wheel_notch_zooms_by_1_2() {
         assert!((wheel_factor(-WHEEL_NOTCH) - 1.2).abs() < 1e-12);
         assert!((wheel_factor(WHEEL_NOTCH) - 1.0 / 1.2).abs() < 1e-12);
@@ -1260,7 +1371,7 @@ mod tests {
     fn a_new_camera_fits_the_scene_until_zoomed() {
         let mut camera = MapCamera::default();
         let scene = robot_at(2.0, 3.0);
-        camera.track(&scene);
+        camera.track(&scene, false);
         let fitted = camera.view;
         let (min, max) = scene_bounds(&scene).unwrap();
         assert_eq!(
@@ -1270,10 +1381,10 @@ mod tests {
         camera.zoom([10.0, 10.0], 2.0);
         assert!(!camera.fitted);
         let zoomed = camera.view;
-        camera.track(&robot_at(30.0, 30.0));
+        camera.track(&robot_at(30.0, 30.0), false);
         assert_eq!(camera.view, zoomed, "a zoomed view stays where it is");
         camera.fit();
-        camera.track(&scene);
+        camera.track(&scene, false);
         assert_eq!(camera.view, fitted);
     }
 
@@ -1282,16 +1393,16 @@ mod tests {
         let mut camera = MapCamera::default();
         camera.set_follow(true);
         assert!(camera.follow && !camera.fitted);
-        camera.track(&robot_at(5.0, -1.0));
+        camera.track(&robot_at(5.0, -1.0), false);
         assert_eq!(camera.view.center, [5.0, -1.0]);
         camera.zoom([0.0, 0.0], 1.5);
-        camera.track(&robot_at(5.0, -1.0));
+        camera.track(&robot_at(5.0, -1.0), false);
         assert!(camera.follow);
         assert_eq!(camera.view.center, [5.0, -1.0]);
         camera.drag([40.0, 0.0]);
         assert!(!camera.follow && !camera.fitted);
         let dragged = camera.view;
-        camera.track(&robot_at(9.0, 9.0));
+        camera.track(&robot_at(9.0, 9.0), false);
         assert_eq!(camera.view, dragged);
         // Fitting stops following too.
         camera.set_follow(true);

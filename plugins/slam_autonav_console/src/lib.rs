@@ -88,16 +88,14 @@ impl Console {
                             use_live_navigation := mod.widgets.ux.PrimaryButton{text: "Switch to live navigation"}
                         }
                         live_navigation := View{width: Fill height: Fill flow: Down spacing: 4.0
-                            connection := mod.widgets.ux.Card{width: Fill height: Fit flow: Right spacing: 6.0 padding: 8.0
+                            connection := mod.widgets.ux.Card{width: Fill height: Fit flow: Right spacing: 6.0 padding: 8.0 visible: false
                                 nav_mode := TextInput{width: 75.0 height: 30.0 empty_text: "Mode"}
                                 nav_endpoint := TextInput{width: Fill height: 30.0 empty_text: "Robot endpoint or multicast discovery"}
                                 nav_prefix := TextInput{width: 90.0 height: 30.0 empty_text: "Topic prefix"}
                                 nav_connect := mod.widgets.ux.PrimaryButton{text: "Connect"}
                                 nav_disconnect := mod.widgets.ux.ToolButton{text: "Disconnect"}
-                                cancel_goal := mod.widgets.ux.ToolButton{text: "Cancel goal" visible: false}
                             }
                             connection_error := mod.widgets.DvizLabel{text: "" visible: false}
-                            cancel_status := mod.widgets.DvizLabel{text: "" visible: false}
                             nav_panel := View{width: Fill height: Fill}
                         }
                     }
@@ -108,17 +106,19 @@ impl Console {
         let viewport = script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
-            mod.widgets.SlamCloudPanel{}
+            mod.widgets.SlamNavigationCloudPanel{}
         });
         let viewport = WidgetRef::script_from_value(vm, viewport);
         let session = DvizSession::global();
         let navigation = DvizNavPanel::create_with_viewport(vm, session, viewport.clone());
-        root.widget(vm.cx(), ids!(nav_panel))
+        let mount = root.widget(vm.cx(), ids!(nav_panel));
+        mount
             .borrow_mut::<View>()
             .expect("SLAM console Navigation mount is a View")
             .children
             .push((live_id!(dviz), navigation.root()));
-        let cx = vm.cx();
+        let cx = vm.cx_mut();
+        cx.widget_tree_mark_dirty(mount.widget_uid());
         let mapping = MappingPanel::new(cx, root.widget(cx, ids!(mapping_page)));
 
         Self {
@@ -189,8 +189,6 @@ impl Console {
                 (ids!(use_live_navigation), Themed::Both),
                 (ids!(nav_connect), Themed::Both),
                 (ids!(nav_disconnect), Themed::Both),
-                (ids!(cancel_goal), Themed::Both),
-                (ids!(cancel_status), Themed::Text),
             ],
             light,
         );
@@ -205,19 +203,21 @@ impl Console {
 
     fn sync_nav_cloud(&mut self, cx: &mut Cx) {
         let snapshot = self.session.snapshot();
-        let cancel = self.root.button(cx, ids!(cancel_goal));
-        if let Some(cancellation) = &mut self.cancellation {
-            if let Some(result) = cancellation.poll() {
-                let message = result.err().unwrap_or_else(|| "Cancel accepted".into());
-                update_label(cx, &self.root, ids!(cancel_status), &message);
-            }
-            if !cancel.visible() {
-                cancel.set_visible(cx, true);
-                self.root
-                    .widget(cx, ids!(cancel_status))
-                    .set_visible(cx, true);
-            }
-            cancel.set_enabled(cx, cancellation.can_cancel(&snapshot));
+        let (enabled, result) = self
+            .cancellation
+            .as_mut()
+            .map_or((false, None), |cancellation| {
+                let result = cancellation.poll();
+                (cancellation.can_cancel(&snapshot), result)
+            });
+        let cancel = self.root.widget(cx, ids!(cancel_goal));
+        cancel.as_button().set_enabled(cx, enabled);
+        if cancel.disabled(cx) == enabled {
+            cancel.set_disabled(cx, !enabled);
+        }
+        if let Some(result) = result {
+            let message = result.err().unwrap_or_else(|| "Cancel accepted".into());
+            self.show_cancel_status(cx, &message);
         }
         let selected = snapshot.navigation_source();
         let version = selected.map(|(robot, nav)| (snapshot.generation, nav.updated, robot));
@@ -234,6 +234,7 @@ impl Console {
         refresh_path(&mut self.nav_plan, plan);
         let scene = nav.map_or_else(CloudScene::default, |nav| CloudScene {
             map: nav.map_cloud.clone(),
+            floor: nav.grid.clone(),
             scan: if nav.cloud.is_empty() {
                 nav.scan_xyz.clone()
             } else {
@@ -267,11 +268,21 @@ impl Console {
     }
 
     fn nav_connection_actions(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
+        if self.root.button(cx, ids!(connection_settings)).clicked(actions) {
+            let form = self.root.widget(cx, ids!(connection));
+            let show = !form.visible();
+            form.set_visible(cx, show);
+            if !show {
+                self.show_connection_error(cx, "");
+            }
+            self.root.redraw(cx);
+            return true;
+        }
         if self.root.button(cx, ids!(cancel_goal)).clicked(actions) {
             if let Some(cancellation) = &mut self.cancellation {
                 let result = cancellation.request(&self.session.snapshot());
                 let text = result.err().unwrap_or_else(|| "Cancel pending".into());
-                update_label(cx, &self.root, ids!(cancel_status), &text);
+                self.show_cancel_status(cx, &text);
             }
             return true;
         }
@@ -312,6 +323,13 @@ impl Console {
             return true;
         }
         false
+    }
+
+    fn show_cancel_status(&self, cx: &mut Cx, message: &str) {
+        update_label(cx, &self.root, ids!(cancel_status), message);
+        self.root
+            .widget(cx, ids!(cancel_status))
+            .set_visible(cx, !message.is_empty());
     }
 
     fn show_connection_error(&self, cx: &mut Cx, message: &str) {

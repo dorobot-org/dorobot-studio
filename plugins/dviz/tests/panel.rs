@@ -59,10 +59,34 @@ fn navigation_hosts_a_viewport_and_keeps_its_own_map_layers() {
         embedded.root().widget(&mut cx, ids!(viewport)).widget_uid(),
         viewport.widget_uid()
     );
-    assert!(!embedded
-        .root()
-        .label(&cx, ids!(legend.inspector_diagnostics.status))
-        .is_empty());
+    let root = embedded.root();
+    let columns = root.widget(&cx, ids!(navigation_columns));
+    let column_ids: Vec<_> = columns
+        .borrow::<View>()
+        .unwrap()
+        .children
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(
+        column_ids,
+        [
+            live_id!(occupancy_card),
+            live_id!(viewport_mount),
+            live_id!(navigation_steps),
+        ]
+    );
+    for step in [
+        ids!(map_step),
+        ids!(simulation_step),
+        ids!(navigation_step),
+        ids!(goal_step),
+    ] {
+        assert!(!root.widget(&cx, step).is_empty());
+    }
+    assert!(!root.button(&mut cx, ids!(footer.estop)).is_empty());
+    assert!(!root.button(&mut cx, ids!(goal_step.pose_tool)).is_empty());
+    assert!(!root.button(&mut cx, ids!(goal_step.goal_tool)).is_empty());
     let map = embedded.root().dviz_map2_d(&mut cx, ids!(map));
     assert!(!map.is_empty());
     let toggle = embedded.root().check_box(&mut cx, ids!(layer_scan));

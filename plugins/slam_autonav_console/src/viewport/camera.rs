@@ -46,6 +46,7 @@ impl Bounds {
 
 const FOV_Y: f32 = 44.0;
 const FIT_MARGIN: f32 = 1.15;
+const NAV_INITIAL_ORBIT_ZOOM: f32 = 0.73;
 
 pub(super) struct Camera {
     pub mode: CameraMode,
@@ -55,6 +56,7 @@ pub(super) struct Camera {
     yaw: f32,
     pitch: f32,
     zoom: f32,
+    reference_style: bool,
 }
 
 impl Default for Camera {
@@ -67,16 +69,37 @@ impl Default for Camera {
             yaw: -1.0,
             pitch: 0.65,
             zoom: 1.0,
+            reference_style: false,
         }
     }
 }
 
 impl Camera {
+    pub fn set_reference_style(&mut self, enabled: bool) {
+        if self.reference_style != enabled {
+            self.reference_style = enabled;
+            if enabled {
+                self.yaw = (-0.75_f32).atan2(-0.45);
+                self.pitch = 0.7_f32.atan2(0.75_f32.hypot(0.45));
+            } else {
+                self.yaw = -1.0;
+                self.pitch = 0.65;
+            }
+        }
+    }
+
     pub fn fit(&mut self, bounds: Bounds) {
         self.target = bounds.center();
         self.follow_offset = vec3(0.0, 0.0, 0.0);
         self.radius = bounds.radius();
         self.zoom = 1.0;
+    }
+
+    pub fn frame_scene(&mut self, bounds: Bounds) {
+        self.fit(bounds);
+        if self.reference_style && self.mode == CameraMode::Orbit {
+            self.zoom = NAV_INITIAL_ORBIT_ZOOM;
+        }
     }
 
     pub fn set_mode(&mut self, mode: CameraMode) {
@@ -233,6 +256,28 @@ mod tests {
                 assert!(p.x.abs() < 1.0 && p.y.abs() < 1.0 && (0.0..=1.0).contains(&p.z));
             }
             assert!(a.y < b.y && b.z < a.z);
+        }
+    }
+
+    #[test]
+    fn navigation_fit_restores_the_full_scene_after_the_close_initial_view() {
+        let min = vec3(-10.0, -10.0, 0.0);
+        let max = vec3(10.0, 10.0, 3.0);
+        let bounds = Bounds { min, max };
+        let mut camera = Camera::default();
+        camera.set_reference_style(true);
+        camera.frame_scene(bounds);
+        assert!(camera.zoom < 1.0);
+        camera.fit(bounds);
+        for aspect in [0.5, 1.0, 1.8] {
+            for x in [min.x, max.x] {
+                for y in [min.y, max.y] {
+                    for z in [min.z, max.z] {
+                        let p = project(&camera, vec3(x, y, z), aspect, bounds, None);
+                        assert!(p.x.abs() < 1.0 && p.y.abs() < 1.0);
+                    }
+                }
+            }
         }
     }
 

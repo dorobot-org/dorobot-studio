@@ -2,8 +2,11 @@
 //! so a camera change or a fresh scan can reuse an unchanged map on the GPU.
 
 mod camera;
+mod floor;
 
 use self::camera::{Bounds, Camera};
+use self::floor::{FloorPicture, FloorTransform, FLOOR_Z};
+use dorobot_plugin_dviz::GridLayer;
 use dorobot_studio_plugin::{
     makepad_platform::{event::finger::DigitId, retained_instances::RetainedInstances},
     *,
@@ -37,6 +40,7 @@ script_mod! {
         sprite: uniform(vec4f)
         height_style: uniform(vec4f)
         color: uniform(vec4f)
+        nav_palette: uniform(f32)
         corner: varying(vec2f)
         tint: varying(vec4f)
 
@@ -50,7 +54,10 @@ script_mod! {
             let height = clamp((p.z - self.height_style.x) * self.height_style.y, 0.0, 1.0)
             let low = mix(#x596bca, #x9ea8ed, min(height * 2.0, 1.0))
             let ramp = mix(low, #xf2bd88, max(height * 2.0 - 1.0, 0.0))
-            self.tint = mix(self.color, ramp, self.height_style.z)
+            let cyan = mix(#xaaf1f9, #x24ccf1, clamp(height * 3.0, 0.0, 1.0))
+            let blue = mix(cyan, #x648cf5, clamp(height * 3.0 - 1.0, 0.0, 1.0))
+            let lavender = mix(blue, #x9b84f2, clamp(height * 3.0 - 2.0, 0.0, 1.0))
+            self.tint = mix(self.color, mix(ramp, lavender, self.nav_palette), self.height_style.z)
         }
 
         fragment: fn() {
@@ -105,6 +112,34 @@ script_mod! {
         }
     }
 
+    mod.draw.DrawSlamCloudFloor = mod.std.set_type_default() do #(DrawSlamCloudFloor::script_shader(vm)){
+        backface_culling: false
+        depth_write: false
+        vertex_pos: vertex_position(vec4f)
+        fb0: fragment_output(0, vec4f)
+        draw_pass: uniform_buffer(draw.DrawPassUniforms)
+        geom: vertex_buffer(geom.QuadVertex, geom.QuadGeom)
+        occupancy: texture_2d(float)
+        elevation: uniform(f32)
+        uv: varying(vec2f)
+
+        vertex: fn() {
+            self.uv = self.geom.pos
+            let p = self.origin + self.x_axis * self.uv.x + self.y_axis * self.uv.y
+            self.vertex_pos = self.draw_pass.camera_projection *
+                (self.draw_pass.camera_view * vec4(p.x, p.y, self.elevation, 1.0))
+        }
+
+        fragment: fn() {
+            let cell = self.occupancy.sample_nearest(self.uv).x
+            if cell > 0.4 {
+                self.fb0 = #xd4d5d7
+            } else {
+                self.fb0 = mix(#xfefefe, #x343a40, cell * 2.55)
+            }
+        }
+    }
+
     mod.widgets.SlamCloudViewBase = #(SlamCloudView::register_widget(vm))
     mod.widgets.SlamCloudView = set_type_default() do mod.widgets.SlamCloudViewBase{
         width: Fill
@@ -114,6 +149,7 @@ script_mod! {
         draw_composite: mod.draw.DrawSlamCloudComposite{}
         draw_points: mod.draw.DrawSlamCloudPoints{}
         draw_lines: mod.draw.DrawSlamCloudLines{}
+        draw_floor: mod.draw.DrawSlamCloudFloor{}
     }
 }
 
@@ -144,6 +180,19 @@ struct DrawSlamCloudLines {
     end_point: Vec3f,
 }
 
+#[derive(Script, ScriptHook, Debug)]
+#[repr(C)]
+struct DrawSlamCloudFloor {
+    #[deref]
+    vars: DrawVars,
+    #[live]
+    origin: Vec2f,
+    #[live]
+    x_axis: Vec2f,
+    #[live]
+    y_axis: Vec2f,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct CloudScene {
     pub map: Arc<[[f32; 3]]>,
@@ -152,6 +201,7 @@ pub(crate) struct CloudScene {
     pub plan: Arc<[[f32; 3]]>,
     pub pose: Option<[f32; 3]>,
     pub goal: Option<[f32; 3]>,
+    pub floor: Option<GridLayer>,
 }
 
 impl CloudScene {
@@ -162,6 +212,7 @@ impl CloudScene {
             && self.plan.is_empty()
             && self.pose.is_none()
             && self.goal.is_none()
+            && self.floor.is_none()
     }
 
     fn same_buffers(&self, other: &Self) -> bool {
@@ -171,6 +222,11 @@ impl CloudScene {
             && Arc::ptr_eq(&self.plan, &other.plan)
             && self.pose == other.pose
             && self.goal == other.goal
+            && match (&self.floor, &other.floor) {
+                (Some(a), Some(b)) => a.header == b.header && Arc::ptr_eq(&a.cells, &b.cells),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -359,6 +415,7 @@ struct CloudTarget {
     dpi: f64,
     background: Vec4f,
     grid: Option<(Grid, RetainedInstances)>,
+    floor: Option<FloorPicture>,
 }
 
 impl CloudTarget {
@@ -387,6 +444,7 @@ impl CloudTarget {
             dpi: 0.0,
             background: Vec4f::default(),
             grid: None,
+            floor: None,
         }
     }
 
@@ -415,6 +473,11 @@ struct CloudDrag {
     pan: bool,
 }
 
+enum Framing {
+    Initial,
+    Fit,
+}
+
 #[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
 pub struct SlamCloudView {
     #[uid]
@@ -430,11 +493,15 @@ pub struct SlamCloudView {
     #[live]
     grid_color: Vec4f,
     #[live]
+    reference_style: bool,
+    #[live]
     draw_composite: DrawSlamCloudComposite,
     #[live]
     draw_points: DrawSlamCloudPoints,
     #[live]
     draw_lines: DrawSlamCloudLines,
+    #[live]
+    draw_floor: DrawSlamCloudFloor,
     #[rust]
     area: Area,
     #[rust]
@@ -447,8 +514,8 @@ pub struct SlamCloudView {
     layers: CloudLayers,
     #[rust(2.5)]
     point_size: f32,
-    #[rust(true)]
-    fit_pending: bool,
+    #[rust(Some(Framing::Initial))]
+    framing: Option<Framing>,
     #[rust]
     dirty: bool,
     #[rust]
@@ -462,15 +529,23 @@ impl SlamCloudView {
         if self.scene.same_buffers(&scene) || (self.scene.is_empty() && scene.is_empty()) {
             return;
         }
-        if scene.is_empty() {
-            self.fit_pending = true;
+        if scene.is_empty()
+            || (self.reference_style
+                && scene.floor.as_ref().is_some_and(|floor| {
+                    self.scene
+                        .floor
+                        .as_ref()
+                        .is_none_or(|previous| previous.header != floor.header)
+                }))
+        {
+            self.framing.get_or_insert(Framing::Initial);
         }
         self.scene = scene;
         self.invalidate(cx);
     }
 
     pub(crate) fn fit(&mut self, cx: &mut Cx) {
-        self.fit_pending = true;
+        self.framing = Some(Framing::Fit);
         self.invalidate(cx);
     }
 
@@ -504,6 +579,7 @@ impl SlamCloudView {
         self.area = Area::Empty;
         self.geometry = CloudGeometry::default();
         self.draw_composite.quad.draw_vars.empty_texture(0);
+        self.draw_floor.vars.empty_texture(0);
         if let Some(target) = self.target.take() {
             target.pass.withdraw(cx);
             target.pass.clear_depth_texture(cx);
@@ -614,17 +690,32 @@ impl Widget for SlamCloudView {
         let dpi = cx.current_dpi_factor();
         let target = self.target.get_or_insert_with(|| CloudTarget::new(cx));
         cx.make_child_pass(&target.pass);
+        let background = if self.reference_style {
+            vec4(0.984, 0.989, 0.994, 1.0)
+        } else {
+            self.background
+        };
         if self.dirty
             || target.size != rect.size
             || target.dpi != dpi
-            || target.background != self.background
+            || target.background != background
         {
             self.geometry.update(&self.scene);
-            let bounds = self.geometry.bounds(self.layers);
-            if self.fit_pending {
-                if let Some(bounds) = bounds {
-                    self.camera.fit(bounds);
-                    self.fit_pending = false;
+            self.camera.set_reference_style(self.reference_style);
+            let mut bounds = self.geometry.bounds(self.layers);
+            let floor = self.scene.floor.as_ref().filter(|_| self.reference_style);
+            let floor_transform = floor.and_then(|floor| FloorTransform::new(&floor.header));
+            if let Some(transform) = floor_transform {
+                transform.include_in(&mut bounds);
+            }
+            if self.layers.grid || floor.is_none() {
+                FloorPicture::sync(cx, &mut target.floor, floor, floor_transform);
+            }
+            if let Some(bounds) = bounds {
+                match self.framing.take() {
+                    Some(Framing::Initial) => self.camera.frame_scene(bounds),
+                    Some(Framing::Fit) => self.camera.fit(bounds),
+                    None => {}
                 }
             }
             let (view, projection) = self.camera.matrices(
@@ -632,23 +723,37 @@ impl Widget for SlamCloudView {
                 bounds,
                 self.geometry.pose.position.map(xyz),
             );
-            target.begin(cx, rect.size, dpi, self.background);
+            target.begin(cx, rect.size, dpi, background);
             target.pass.set_camera(cx, view, projection);
             let pixels = vec2(2.0 / rect.size.x as f32, 2.0 / rect.size.y as f32);
             if self.layers.grid {
-                let grid = Grid::covering(self.geometry.bounds(CloudLayers::default()));
-                if target
-                    .grid
-                    .as_ref()
-                    .is_none_or(|(previous, _)| *previous != grid)
-                {
-                    target.grid = Some((grid, grid.instances()));
-                }
-                if let Some((_, instances)) = &target.grid {
-                    self.draw_lines
-                        .draw(cx, Some(instances), pixels, 1.3, 0.0, self.grid_color);
+                if let Some(floor) = &target.floor {
+                    self.draw_floor.draw(cx, floor);
+                } else {
+                    let grid = Grid::covering(self.geometry.bounds(CloudLayers::default()));
+                    if target
+                        .grid
+                        .as_ref()
+                        .is_none_or(|(previous, _)| *previous != grid)
+                    {
+                        target.grid = Some((grid, grid.instances()));
+                    }
+                    if let Some((_, instances)) = &target.grid {
+                        let color = if self.reference_style {
+                            vec4(0.744, 0.811, 0.881, 0.45)
+                        } else {
+                            self.grid_color
+                        };
+                        self.draw_lines
+                            .draw(cx, Some(instances), pixels, 1.3, 0.0, color);
+                    }
                 }
             }
+            self.draw_points.vars.set_uniform(
+                cx,
+                id!(nav_palette),
+                &[f32::from(self.reference_style)],
+            );
             if self.layers.map {
                 let heights =
                     self.geometry.map.bounds.map(|range| {
@@ -658,7 +763,11 @@ impl Widget for SlamCloudView {
                     cx,
                     &self.geometry.map.instances,
                     pixels,
-                    self.point_size,
+                    if self.reference_style {
+                        self.point_size * 0.8
+                    } else {
+                        self.point_size
+                    },
                     0.0,
                     heights,
                     false,
@@ -674,7 +783,11 @@ impl Widget for SlamCloudView {
                     0.00002,
                     None,
                     false,
-                    [0.33, 0.91, 0.83, 1.0],
+                    if self.reference_style {
+                        [0.90, 0.15, 0.28, 1.0]
+                    } else {
+                        [0.33, 0.91, 0.83, 1.0]
+                    },
                 );
             }
             if self.layers.trajectory {
@@ -705,7 +818,11 @@ impl Widget for SlamCloudView {
                 0.00006,
                 None,
                 false,
-                [0.71, 0.92, 1.0, 1.0],
+                if self.reference_style {
+                    [0.03, 0.57, 0.70, 1.0]
+                } else {
+                    [0.71, 0.92, 1.0, 1.0]
+                },
             );
             self.draw_points.draw(
                 cx,
@@ -715,7 +832,11 @@ impl Widget for SlamCloudView {
                 0.00006,
                 None,
                 true,
-                [1.0, 0.73, 0.35, 1.0],
+                if self.reference_style {
+                    [0.09, 0.64, 0.27, 1.0]
+                } else {
+                    [1.0, 0.73, 0.35, 1.0]
+                },
             );
             target.end(cx);
             self.dirty = false;
@@ -780,6 +901,15 @@ impl DrawSlamCloudLines {
         if let Some(instances) = instances {
             cx.add_retained_instances(&mut self.vars, instances);
         }
+    }
+}
+
+impl DrawSlamCloudFloor {
+    fn draw(&mut self, cx: &mut CxDraw, floor: &FloorPicture) {
+        self.vars.set_uniform(cx, id!(elevation), &[FLOOR_Z]);
+        self.vars.set_texture(0, &floor.texture);
+        cx.add_retained_instances(&mut self.vars, &floor.instances);
+        self.vars.empty_texture(0);
     }
 }
 
@@ -851,6 +981,8 @@ mod tests {
                 ("points Metal", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.SlamCloudView.draw_points, "metal", false)})),
                 ("lines GLSL", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.SlamCloudView.draw_lines, "glsl", false)})),
                 ("lines Metal", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.SlamCloudView.draw_lines, "metal", false)})),
+                ("floor GLSL", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.SlamCloudView.draw_floor, "glsl", false)})),
+                ("floor Metal", script_eval!(vm, {mod.shader.test_compile_draw_source(mod.widgets.SlamCloudView.draw_floor, "metal", false)})),
             ];
             for (name, value) in shaders {
                 let source = vm.heap().string_with(value, |_, text| text.to_owned())
@@ -858,6 +990,9 @@ mod tests {
                 assert!(!source.is_empty() && !source.starts_with("ERRORS"), "{name}: {source}");
                 if name == "points GLSL" {
                     assert!(source.contains("discard;"), "transparent point fragments must leave depth untouched");
+                }
+                if name.starts_with("floor") {
+                    assert!(source.contains("occupancy"), "{name} must sample the floor texture: {source}");
                 }
             }
             let errors = vm.take_errors();

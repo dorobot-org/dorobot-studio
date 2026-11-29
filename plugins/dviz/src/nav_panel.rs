@@ -12,8 +12,10 @@
 //! network: commands are handed to [`DvizSession::send_command`], which
 //! returns at once. Connecting is done in the `dviz_view` panel.
 
+mod console_layout;
+
 use crate::{
-    map_view::layer_color,
+    map_view::{console_layer_color, layer_color},
     nav_tools::{
         availability_is_warning, availability_text, command_is_error, command_text,
         tool_availability, Availability, ToolInputs, ToolKind,
@@ -342,6 +344,7 @@ pub struct DvizNavPanel {
     hint: Option<(&'static str, Instant)>,
     /// The swatch colours last applied, in `SWATCHES` order.
     swatches: Option<Vec<[u8; 4]>>,
+    footer_connected: Option<bool>,
 }
 
 impl DvizNavPanel {
@@ -364,18 +367,12 @@ impl DvizNavPanel {
         viewport: Option<WidgetRef>,
     ) -> Self {
         let embedded = viewport.is_some();
-        let inspector_width = if embedded { 210.0 } else { 230.0 };
-        let status_lines = if embedded { 6u32 } else { 3u32 };
-        let value = script_eval!(vm, {
+        let value = if embedded {
+            console_layout::create(vm)
+        } else {
+            script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
-            let Diagnostics = View{width: Fill height: Fit flow: Down spacing: 12.0
-                status := mod.widgets.DvizNavStatus{width: Fill max_lines: #(status_lines) text: "Waiting for nav status"}
-                command := mod.widgets.DvizNavCommand{width: Fill text: ""}
-                tool_reason := mod.widgets.DvizNavCommand{width: Fill text: ""}
-            }
-            let top_diagnostics = if #(embedded) { View{visible: false} } else { Diagnostics{} }
-            let inspector_diagnostics = if #(embedded) { Diagnostics{} } else { View{visible: false} }
             View{width: Fill height: Fill flow: Down padding: 16.0 spacing: 12.0
                 heading := mod.widgets.DvizLabel{text: "Navigation"
                     draw_text +: {text_style: mod.widgets.ux.TEXT_TITLE{}}}
@@ -392,12 +389,14 @@ impl DvizNavPanel {
                     pose_tool := mod.widgets.ux.SegmentButton{text: "2D Pose Estimate"}
                     goal_tool := mod.widgets.ux.SegmentButton{text: "2D Goal Pose"}
                 }
-                diagnostics := top_diagnostics
+                diagnostics := View{width: Fill height: Fit flow: Down spacing: 12.0
+                    status := mod.widgets.DvizNavStatus{width: Fill max_lines: 3 text: "Waiting for nav status"}
+                    command := mod.widgets.DvizNavCommand{width: Fill text: ""}
+                    tool_reason := mod.widgets.DvizNavCommand{width: Fill text: ""}
+                }
                 View{width: Fill height: Fill flow: Right spacing: 12.0
                     map := mod.widgets.DvizMap2D{}
-                    viewport_mount := View{width: Fill height: Fill visible: #(embedded)}
-                    legend := mod.widgets.ux.Card{width: #(inspector_width) height: Fit flow: Down padding: 12.0 spacing: 8.0
-                        inspector_diagnostics := inspector_diagnostics
+                    legend := mod.widgets.ux.Card{width: 230.0 height: Fit flow: Down padding: 12.0 spacing: 8.0
                         legend_label := mod.widgets.DvizLabel{text: "Layers"}
                         View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}
                             layer_map := mod.widgets.DvizCheckBox{text: "Map" active: true}
@@ -432,14 +431,19 @@ impl DvizNavPanel {
                     }
                 }
             }
-        });
+            })
+        };
+        let layers = NavLayers {
+            costmap: !embedded,
+            ..NavLayers::default()
+        };
         let panel = Self {
             root: WidgetRef::script_from_value(vm, value),
             session,
             viewport,
             navigation_source: None,
             command_target: None,
-            layers: NavLayers::default(),
+            layers,
             themed: None,
             follow_button: None,
             stale: None,
@@ -449,8 +453,13 @@ impl DvizNavPanel {
             availability: None,
             hint: None,
             swatches: None,
+            footer_connected: None,
         };
         panel.mount_viewport(vm.cx_mut());
+        if embedded {
+            let cx = vm.cx_mut();
+            panel.root.dviz_map2_d(cx, ids!(map)).set_layers(cx, layers);
+        }
         panel
     }
 
@@ -481,6 +490,10 @@ impl DvizNavPanel {
     /// and the swatches back to their source, so those are set again too.
     fn apply_theme(&mut self, cx: &mut Cx, light: f64) {
         frame::apply_light(cx, &self.root, THEMED, light);
+        if self.viewport.is_some() {
+            frame::apply_light(cx, &self.root, console_layout::THEMED, light);
+            self.footer_connected = None;
+        }
         self.follow_button = None;
         self.tool_buttons = None;
         self.stale = None;
@@ -576,6 +589,9 @@ impl DvizNavPanel {
         let command = snapshot.command.as_ref();
         let text = command.map_or_else(String::new, |record| command_text(record, now));
         self.root.label(cx, ids!(command)).set_text(cx, &text);
+        if embedded {
+            self.root.widget(cx, ids!(command)).set_visible(cx, !text.is_empty());
+        }
         let error = command.is_some_and(command_is_error);
         if self.command_error != Some(error) {
             let mut line = self.root.widget(cx, ids!(command));
@@ -599,7 +615,74 @@ impl DvizNavPanel {
             script_apply_eval!(cx, line, { draw_text +: { error: #(red) } });
             self.reason_error = Some(warning);
         }
+        if embedded {
+            self.root.widget(cx, ids!(tool_reason)).set_visible(cx, !reason.is_empty());
+            self.sync_console(cx, &snapshot, source.and_then(|(name, _)| name), nav);
+        }
         self.sync_swatches(cx, nav);
+    }
+
+    fn sync_console(
+        &mut self,
+        cx: &mut Cx,
+        snapshot: &SessionSnapshot,
+        robot: Option<&str>,
+        nav: &NavScene,
+    ) {
+        let text = |cx: &mut Cx, path: &[LiveId], value: &str| {
+            let widget = self.root.widget(cx, path);
+            if widget.text() != value {
+                widget.set_text(cx, value);
+            }
+        };
+        let source = match (&nav.grid, robot) {
+            (Some(_), Some(name)) => format!("Map from {name}"),
+            (Some(_), None) => "Bridge occupancy map".into(),
+            (None, _) => "Waiting for map".into(),
+        };
+        let (extent, resolution) = nav.grid.as_ref().map_or_else(
+            || ("—".into(), "—".into()),
+            |grid| {
+                let header = &grid.header;
+                (
+                    format!(
+                        "{:.1} × {:.1} m",
+                        header.width as f32 * header.resolution,
+                        header.height as f32 * header.resolution
+                    ),
+                    format!("{:.2} m", header.resolution),
+                )
+            },
+        );
+        text(cx, ids!(map_source), &source);
+        text(cx, ids!(map_extent), &extent);
+        text(cx, ids!(map_resolution), &resolution);
+        text(cx, ids!(map_robot), robot.unwrap_or("—"));
+        text(cx, ids!(map_points), &nav.map_cloud.len().to_string());
+        let state = if !snapshot.connected {
+            "Offline"
+        } else if status_is_stale(nav.status_at.map(|stamp| stamp.elapsed())) {
+            "Waiting"
+        } else {
+            "Live"
+        };
+        text(cx, ids!(navigation_state), state);
+        let connection = if snapshot.connected {
+            "Backend connected"
+        } else {
+            "Backend disconnected"
+        };
+        text(cx, ids!(backend_status), connection);
+        if self.footer_connected != Some(snapshot.connected) {
+            self.footer_connected = Some(snapshot.connected);
+            let mut dot = self.root.widget(cx, ids!(backend_dot));
+            let color = if snapshot.connected {
+                vec4(0.06, 0.62, 0.34, 1.0)
+            } else {
+                vec4(0.61, 0.66, 0.72, 1.0)
+            };
+            script_apply_eval!(cx, dot, { draw_bg +: { color: #(color) } });
+        }
     }
 
     /// Shows the Follow button selected while the map follows the robot.
@@ -637,7 +720,13 @@ impl DvizNavPanel {
     fn sync_swatches(&mut self, cx: &mut Cx, nav: &NavScene) {
         let colors: Vec<[u8; 4]> = SWATCHES
             .iter()
-            .map(|(_, entity)| layer_color(nav, entity))
+            .map(|(_, entity)| {
+                if self.viewport.is_some() {
+                    console_layer_color(entity)
+                } else {
+                    layer_color(nav, entity)
+                }
+            })
             .collect();
         if self.swatches.as_ref() == Some(&colors) {
             return;

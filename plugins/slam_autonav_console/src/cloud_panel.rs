@@ -27,6 +27,44 @@ script_mod! {
             point_size := Slider{width: 115.0 min: 1.0 max: 7.0 default: 2.5 step: 0.5 text: "Point size"}
         }
     }
+
+    let TinyButton = mod.widgets.ux.ToolButton{height: 24.0 min_height: 24.0
+        padding: Inset{left: 2.0 right: 2.0 top: 0.0 bottom: 0.0}
+        draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{font_size: 9.0}}}
+    let TinySegment = mod.widgets.ux.SegmentButton{height: 24.0 min_height: 24.0
+        draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{font_size: 10.0}}}
+    let TinyCheck = mod.widgets.DvizCheckBox{padding: 0.0 spacing: 3.0
+        draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{font_size: 9.0}}}
+    mod.widgets.SlamNavigationCloudPanel = mod.widgets.ux.Card{
+        width: Fill height: Fill flow: Down spacing: 5.0 padding: 9.0
+        draw_bg +: {border_radius: 13.0}
+        view_tools := mod.widgets.ux.Card{width: Fill height: 32.0 flow: Right spacing: 2.0 padding: 5.0 align: Align{y: 0.5}
+            draw_bg +: {border_radius: 9.0}
+            title := mod.widgets.DvizLabel{text: "3D point cloud model" padding: 0.0
+                draw_text +: {text_style: mod.widgets.ux.TEXT_TITLE{font_size: 9.25}}}
+            mod.widgets.SolidView{width: Fit height: Fit padding: Inset{left: 3.0 right: 3.0 top: 3.0 bottom: 3.0}
+                draw_bg +: {color: #x0891AE}
+                Label{text: "Point cloud" padding: 0.0
+                    draw_text +: {get_color: fn() {return #xFFFFFF} text_style: mod.widgets.ux.TEXT_BODY{font_size: 9.0}}}
+            }
+            solid_model := TinyButton{text: "Solid model" enabled: false
+                draw_text +: {get_color: fn() {return mix(#x98A5B7, #x738094, self.light)}}}
+            show_map := TinyCheck{text: "Cloud" active: true}
+            show_grid := TinyCheck{text: "Grid floor" active: true}
+            View{width: Fill height: 1.0}
+            camera_fit := TinyButton{text: "Fit"}
+        }
+        cloud := mod.widgets.SlamCloudView{width: Fill height: Fill reference_style: true}
+        View{width: Fill height: 48.0 flow: Right spacing: 5.0 align: Align{y: 0.5}
+            camera_follow := TinySegment{text: "Follow"}
+            camera_orbit := TinySegment{text: "Orbit"}
+            camera_top := TinySegment{text: "Top"}
+            show_scan := TinyCheck{text: "Scan" active: true}
+            show_path := TinyCheck{text: "Path" active: true}
+            View{width: Fill height: 1.0}
+            point_size := Slider{width: 92.0 min: 1.0 max: 7.0 default: 2.5 step: 0.5 text: "Size"}
+        }
+    }
 }
 
 const CAMERAS: [(&[LiveId], CameraMode); 3] = [
@@ -91,6 +129,8 @@ impl CloudPanel {
             &self.root,
             &[
                 (ids!(title), Themed::Text),
+                (ids!(view_tools), Themed::Bg),
+                (ids!(solid_model), Themed::Both),
                 (ids!(camera_fit), Themed::Both),
                 (ids!(show_map), Themed::Both),
                 (ids!(show_scan), Themed::Both),
