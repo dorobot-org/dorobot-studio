@@ -2089,6 +2089,7 @@ dependencies = [
  "dorobot-studio-core",
  "dorobot-studio-plugin",
  "dorobot-ux",
+ "libc",
  "makepad-widgets",
  "serde_json",
  "tempfile",

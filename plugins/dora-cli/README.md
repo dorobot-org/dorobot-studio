@@ -45,16 +45,24 @@ param 列表与 `param get`。
 2. 顶部核对三行信息：CLI 路径、`--version`、coordinator 状态（`dora list` 的结果）。
    若显示 `not reachable`，按上文启动 `dora up` 与 `dora start`，点
    **Refresh coordinator**。
-3. **Topics**：点 **Refresh** 读取 `dora topic list`；点击一条 topic（形如
-   `node_id/output_id`），再点 **Echo** 或 **Hz (60 s)**。输出出现在中间卡片。
+3. **Topics**：点 **Refresh** 读取 `dora topic list`。`topic list` 的列是
+   `Node / Name / Subscribers`，面板把前两列拼成 `node_id/output_id`；Subscribers
+   列里的输入映射不会出现在列表里。每页 8 条，超过 8 条时用 **Prev/Next** 翻页，
+   状态行显示 `N / M` 与当前区间。
+   点击一条 topic，再点 **Echo** 或 **Hz (60 s)**。输出出现在中间卡片。
    - 同一时刻只保留一个流；启动新流会先杀掉旧流。
-   - **Stop** 立即取消并杀掉 CLI 子进程。
+   - **Stop** 立即取消并杀掉 CLI 子进程（含包装脚本派生的孙进程）。
 4. **Nodes**：点 **Refresh** 读取 `dora node list`；点击一个 node，会执行
    `dora node info <NODE>` 并自动刷新该 node 的 `dora param list <NODE>`。
-5. **Params**：点击一个 param，执行 `dora param get <NODE> <KEY>`，结果显示在下方。
+   列表同样分页；选中项按 **id 字符串**保存，刷新后不会因为下标变化而指向另一个
+   node。
+5. **Params**：`param list` 的 `Parameters for node ...:` 标题不会被当成参数；
+   只有 `key = value` 行的 key 会出现在列表里。点击一个 param 执行
+   `dora param get <NODE> <KEY>`，结果显示在下方。
 6. 底部命令行日志会记录最近命令、退出码与耗时；流结束时也会记录退出码与持续时间。
+   所有一次性命令在后台线程串行执行，面板 `sync` 只轮询结果，不会冻结 UI。
 
-## 实际命令（已用本机 `dora-cli 1.0.0-rc1 --help` 核对）
+## 实际命令（已用 `dora-cli 1.1.0 --help` 与真实 coordinator 输出核对）
 
 | 面板动作 | 实际 argv |
 |---|---|
@@ -80,11 +88,15 @@ param 列表与 `param get`。
 
 ## 查看结果与空态
 
-- 输出区最多保留 5000 行（有界环形缓冲），界面显示最新 400 行，单行 600 字符。
-- topic/node/param 列表从 CLI 的表格或 JSON 输出中尽力解析；解析不到时会直接显示
-  原始输出，避免“看起来为空”。
+- 输出区环形缓冲同时限制 **5000 行 / 16 MiB**；界面显示最新 400 行，显示单行 600
+  字符，读取时单行最多保留 8 KiB（超出部分丢弃并标记 `[line truncated]`），避免
+  相机/点云 payload 把 Studio 内存吃满。
+- topic/node/param 列表按各自的真实格式解析：topic 是 `Node + "/" + Name`（支持
+  tabwriter 空格对齐与 JSON Lines），node 取第一列，param 只认 `key = value` 的
+  key；解析不到时会直接显示原始输出，避免“看起来为空”。
 - 未启动 coordinator、`dora run` 隔离模式、CLI 不可执行、命令超时（一次性命令
-  5 秒）都会在面板中显示原因，而不是静默失败。
+  5 秒）都会在面板中显示原因，而不是静默失败。一次性命令在后台串行执行，等待
+  期间界面仍可操作；同一命令在队列中只保留一份。
 
 ## 只读边界
 

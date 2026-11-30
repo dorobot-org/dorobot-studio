@@ -9,7 +9,7 @@
 //! bounded ring, and `sync` copies only when the ring's revision changes. A
 //! second stream cancels the first before spawning.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, path::PathBuf};
 
 use dorobot_studio_core::{
     api::Backend,
@@ -18,10 +18,13 @@ use dorobot_studio_core::{
 use dorobot_studio_plugin::*;
 
 use crate::cli::{
-    parse_ids, CliOutput, DoraCli, IdKind, StreamSession, StreamStats, DEFAULT_RING_LINES,
-    HZ_DURATION_SECONDS,
+    parse_ids, CliCommand, CliOutput, CliResult, CliWorker, DoraCli, IdKind, StreamSession,
+    StreamStats, DEFAULT_RING_LINES, HZ_DURATION_SECONDS,
 };
 
+/// Rows rendered per page. The DSL uses fixed child widgets, so instead of a
+/// virtualised list the panel pages through the ids eight at a time and shows
+/// the hidden count / page indicator.
 const SLOTS: usize = 8;
 /// A Label with thousands of stream lines is unusable; the ring keeps 5 000,
 /// the panel renders the newest 400.
@@ -88,20 +91,31 @@ impl StreamKind {
 pub(crate) struct DoraCliPanel {
     root: WidgetRef,
     cli: Option<DoraCli>,
+    /// Test/host override for executable discovery. `None` resolves from
+    /// `DOROBOT_DORA_BIN`/`PATH` on connect.
+    program_override: Option<PathBuf>,
+    /// Serial background runner; one-shot commands never run on the UI thread.
+    worker: Option<CliWorker>,
+    /// Commands submitted and not yet answered, used to coalesce repeated
+    /// Refresh clicks while a coordinator is slow or hung.
+    pending: Vec<CliCommand>,
     cli_path: String,
     version: String,
     coordinator: String,
     topics: Vec<String>,
     topic_status: String,
-    selected_topic: Option<usize>,
+    selected_topic: Option<String>,
+    topic_page: usize,
     nodes: Vec<String>,
     node_status: String,
     node_info: String,
-    selected_node: Option<usize>,
+    selected_node: Option<String>,
+    node_page: usize,
     params: Vec<String>,
     param_status: String,
     param_value: String,
-    selected_param: Option<usize>,
+    selected_param: Option<String>,
+    param_page: usize,
     stream: Option<StreamSession>,
     stream_running: bool,
     stream_exit_reported: bool,
@@ -117,7 +131,7 @@ pub(crate) struct DoraCliPanel {
 }
 
 impl DoraCliPanel {
-    pub(crate) fn create(vm: &mut ScriptVm) -> Self {
+    pub(crate) fn create(vm: &mut ScriptVm, program_override: Option<PathBuf>) -> Self {
         let value = script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
@@ -152,6 +166,11 @@ impl DoraCliPanel {
                             topic_5 := mod.widgets.ux.QuietButton{width: Fill height: 30 min_height: 30 text: ""}
                             topic_6 := mod.widgets.ux.QuietButton{width: Fill height: 30 min_height: 30 text: ""}
                             topic_7 := mod.widgets.ux.QuietButton{width: Fill height: 30 min_height: 30 text: ""}
+                        }
+                        View{width: Fill height: Fit flow: Right spacing: 6.0 align: Align{y: 0.5}
+                            topic_prev := mod.widgets.ux.ToolButton{text: "Prev"}
+                            topic_page_label := Label{text: "" draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
+                            topic_next := mod.widgets.ux.ToolButton{text: "Next"}
                         }
                         topic_status := Label{width: Fill max_lines: 4 text: ""
                             draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
@@ -189,6 +208,11 @@ impl DoraCliPanel {
                                 node_6 := mod.widgets.ux.QuietButton{width: Fill height: 28 min_height: 28 text: ""}
                                 node_7 := mod.widgets.ux.QuietButton{width: Fill height: 28 min_height: 28 text: ""}
                             }
+                            View{width: Fill height: Fit flow: Right spacing: 6.0 align: Align{y: 0.5}
+                                node_prev := mod.widgets.ux.ToolButton{text: "Prev"}
+                                node_page_label := Label{text: "" draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
+                                node_next := mod.widgets.ux.ToolButton{text: "Next"}
+                            }
                             node_status := Label{width: Fill max_lines: 2 text: ""
                                 draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
                             node_info := Label{width: Fill max_lines: 8 text: ""
@@ -211,6 +235,11 @@ impl DoraCliPanel {
                                 param_6 := mod.widgets.ux.QuietButton{width: Fill height: 28 min_height: 28 text: ""}
                                 param_7 := mod.widgets.ux.QuietButton{width: Fill height: 28 min_height: 28 text: ""}
                             }
+                            View{width: Fill height: Fit flow: Right spacing: 6.0 align: Align{y: 0.5}
+                                param_prev := mod.widgets.ux.ToolButton{text: "Prev"}
+                                param_page_label := Label{text: "" draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
+                                param_next := mod.widgets.ux.ToolButton{text: "Next"}
+                            }
                             param_status := Label{width: Fill max_lines: 2 text: ""
                                 draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
                             param_value := Label{width: Fill max_lines: 6 text: ""
@@ -227,20 +256,26 @@ impl DoraCliPanel {
         Self {
             root: WidgetRef::script_from_value(vm, value),
             cli: None,
+            program_override,
+            worker: None,
+            pending: Vec::new(),
             cli_path: "CLI: resolving…".to_owned(),
             version: String::new(),
             coordinator: "Coordinator: checking…".to_owned(),
             topics: Vec::new(),
             topic_status: String::new(),
             selected_topic: None,
+            topic_page: 0,
             nodes: Vec::new(),
             node_status: String::new(),
             node_info: String::new(),
             selected_node: None,
+            node_page: 0,
             params: Vec::new(),
             param_status: String::new(),
             param_value: String::new(),
             selected_param: None,
+            param_page: 0,
             stream: None,
             stream_running: false,
             stream_exit_reported: true,
@@ -256,320 +291,444 @@ impl DoraCliPanel {
         }
     }
 
-    fn connect(&mut self, cx: &mut Cx) {
+    fn connect(&mut self, _cx: &mut Cx) {
+        // Drop the old worker first: its results can no longer be applied, and
+        // a reconnect must not reuse a queue that may still hold commands.
+        self.worker = None;
+        self.pending.clear();
         self.cli = None;
         self.version.clear();
         self.cli_path = "CLI: resolving…".to_owned();
-        match DoraCli::discover() {
+        self.coordinator = "Coordinator: checking…".to_owned();
+        self.reset_lists();
+        let discovered = match &self.program_override {
+            Some(program) => Ok(DoraCli::with_program(program.clone())),
+            None => DoraCli::discover(),
+        };
+        match discovered {
             Ok(cli) => {
                 self.cli_path = format!("CLI: {}", cli.program().display());
-                match cli.version() {
-                    Ok(output) => {
-                        self.record(&output);
-                        let line = output
-                            .stdout
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .unwrap_or("<no version output>");
-                        self.version = if output.success() {
-                            format!("version: {line}")
-                        } else {
-                            format!("version: {} · {line}", outcome_label(&output))
-                        };
-                    }
-                    Err(error) => self.version = format!("version: failed: {error}"),
-                }
+                self.version = "version: loading…".to_owned();
+                self.worker = Some(CliWorker::new(cli.clone()));
+                self.submit(CliCommand::Version);
+                self.submit(CliCommand::List);
                 self.cli = Some(cli);
             }
             Err(error) => {
                 self.cli_path = format!("CLI: not found ({error})");
-                self.version = format!("Set DOROBOT_DORA_BIN or put dora-cli on PATH.");
+                self.version = "Set DOROBOT_DORA_BIN or put dora-cli on PATH.".to_owned();
                 self.coordinator = "Coordinator: unknown — no dora CLI to query.".to_owned();
-                self.topics.clear();
-                self.selected_topic = None;
                 self.topic_status = "No CLI, so no topics.".to_owned();
-                self.nodes.clear();
-                self.selected_node = None;
                 self.node_status = "No CLI, so no nodes.".to_owned();
-                self.params.clear();
-                self.selected_param = None;
                 self.param_status = "No CLI, so no params.".to_owned();
-                self.dirty = true;
-                return;
             }
         }
-        self.refresh_coordinator(cx);
+        self.dirty = true;
     }
 
-    fn refresh_coordinator(&mut self, cx: &mut Cx) {
-        let Some(cli) = self.cli.clone() else {
+    fn reset_lists(&mut self) {
+        self.topics.clear();
+        self.selected_topic = None;
+        self.topic_page = 0;
+        self.topic_status.clear();
+        self.nodes.clear();
+        self.selected_node = None;
+        self.node_page = 0;
+        self.node_status.clear();
+        self.node_info.clear();
+        self.params.clear();
+        self.selected_param = None;
+        self.param_page = 0;
+        self.param_status.clear();
+        self.param_value.clear();
+    }
+
+    fn submit(&mut self, command: CliCommand) {
+        if self.pending.contains(&command) {
+            return;
+        }
+        let submitted = self
+            .worker
+            .as_mut()
+            .is_some_and(|worker| worker.submit(command.clone()));
+        if submitted {
+            self.pending.push(command);
+        } else {
+            self.notice = "CLI worker stopped; click Reconnect CLI.".to_owned();
+        }
+        self.dirty = true;
+    }
+
+    fn poll_cli(&mut self, cx: &mut Cx) {
+        let mut results = Vec::new();
+        if let Some(worker) = self.worker.as_mut() {
+            while let Some(result) = worker.try_recv() {
+                results.push(result);
+            }
+        }
+        for result in results {
+            if let Some(index) = self.pending.iter().position(|item| item == &result.command) {
+                self.pending.remove(index);
+            }
+            self.apply_result(cx, result);
+        }
+    }
+
+    fn apply_result(&mut self, _cx: &mut Cx, result: CliResult) {
+        let CliResult { command, output } = result;
+        match output {
+            Ok(output) => {
+                self.record(&output);
+                match command {
+                    CliCommand::Version => self.apply_version(&output),
+                    CliCommand::List => self.apply_list(&output),
+                    CliCommand::TopicList => self.apply_topic_list(&output),
+                    CliCommand::NodeList => self.apply_node_list(&output),
+                    CliCommand::NodeInfo(node) => self.apply_node_info(&node, &output),
+                    CliCommand::ParamList(node) => self.apply_param_list(&node, &output),
+                    CliCommand::ParamGet(node, key) => self.apply_param_get(&node, &key, &output),
+                }
+            }
+            Err(error) => {
+                self.push_history(format!("{} failed to start: {error}", command.label()));
+                match command {
+                    CliCommand::Version => self.version = format!("version: failed: {error}"),
+                    CliCommand::List => {
+                        self.coordinator =
+                            format!("Coordinator: `dora list` could not start: {error}");
+                        self.clear_topics_and_nodes_after_list_failure();
+                    }
+                    CliCommand::TopicList => {
+                        self.topics.clear();
+                        self.selected_topic = None;
+                        self.topic_page = 0;
+                        self.topic_status = format!("topic list failed to start: {error}");
+                    }
+                    CliCommand::NodeList => {
+                        self.clear_node_selection();
+                        self.node_status = format!("node list failed to start: {error}");
+                    }
+                    CliCommand::NodeInfo(node) => {
+                        if self.selected_node.as_deref() == Some(node.as_str()) {
+                            self.node_status = format!("node info {node} failed to start: {error}");
+                            self.node_info.clear();
+                        }
+                    }
+                    CliCommand::ParamList(node) => {
+                        if self.selected_node.as_deref() == Some(node.as_str()) {
+                            self.clear_params();
+                            self.param_status =
+                                format!("param list {node} failed to start: {error}");
+                        }
+                    }
+                    CliCommand::ParamGet(node, key) => {
+                        if self.param_selection(&node, &key) {
+                            self.param_status =
+                                format!("param get {node} {key} failed to start: {error}");
+                            self.param_value.clear();
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn apply_version(&mut self, output: &CliOutput) {
+        let line = output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("<no version output>");
+        self.version = if output.success() {
+            format!("version: {line}")
+        } else {
+            format!("version: {} · {line}", outcome_label(output))
+        };
+    }
+
+    fn apply_list(&mut self, output: &CliOutput) {
+        if output.success() {
+            let body = output.stdout.trim();
+            self.coordinator = if body.is_empty() {
+                "Coordinator: running · no dataflows listed. Launch the graph with `dora start <dataflow>.yaml`."
+                    .to_owned()
+            } else {
+                format!("Coordinator: running\n{}", clip(body, 600))
+            };
+            self.notice.clear();
+            self.request_topics();
+            self.request_nodes();
+        } else {
+            let reason = output
+                .first_error_line()
+                .unwrap_or("no output from the CLI");
+            self.coordinator = format!(
+                "Coordinator: not reachable — start it with `dora up`, then `dora start <dataflow>.yaml`.\n{reason}"
+            );
+            self.clear_topics_and_nodes_after_list_failure();
+            self.notice.clear();
+        }
+    }
+
+    fn clear_topics_and_nodes_after_list_failure(&mut self) {
+        self.topics.clear();
+        self.selected_topic = None;
+        self.topic_page = 0;
+        self.topic_status = "Coordinator not running; topic list is unavailable.".to_owned();
+        self.clear_node_selection();
+        self.node_status = "Coordinator not running; node list is unavailable.".to_owned();
+        self.param_status = "Select a node once the coordinator is running.".to_owned();
+    }
+
+    fn clear_node_selection(&mut self) {
+        self.nodes.clear();
+        self.selected_node = None;
+        self.node_page = 0;
+        self.node_info.clear();
+        self.clear_params();
+    }
+
+    fn clear_params(&mut self) {
+        self.params.clear();
+        self.selected_param = None;
+        self.param_page = 0;
+        self.param_value.clear();
+    }
+
+    fn request_topics(&mut self) {
+        self.topic_status = "Loading topics…".to_owned();
+        self.submit(CliCommand::TopicList);
+    }
+
+    fn request_nodes(&mut self) {
+        self.node_status = "Loading nodes…".to_owned();
+        self.submit(CliCommand::NodeList);
+    }
+
+    fn refresh_coordinator(&mut self, _cx: &mut Cx) {
+        if self.cli.is_none() {
             self.coordinator = "Coordinator: unknown — no dora CLI to query.".to_owned();
             self.dirty = true;
             return;
-        };
-        match cli.list() {
-            Ok(output) => {
-                self.record(&output);
-                if output.success() {
-                    let body = output.stdout.trim();
-                    self.coordinator = if body.is_empty() {
-                        "Coordinator: running · no dataflows listed. Launch the graph with `dora start <dataflow>.yaml`."
-                            .to_owned()
-                    } else {
-                        format!("Coordinator: running\n{}", clip(body, 600))
-                    };
-                    self.notice.clear();
-                    self.refresh_topics(cx, false);
-                    self.refresh_nodes(cx, false);
-                } else {
-                    let reason = output
-                        .first_error_line()
-                        .unwrap_or("no output from the CLI");
-                    self.coordinator = format!(
-                        "Coordinator: not reachable — start it with `dora up`, then `dora start <dataflow>.yaml`.\n{reason}"
-                    );
-                    self.topics.clear();
-                    self.selected_topic = None;
-                    self.topic_status =
-                        "Coordinator not running; topic list is unavailable.".to_owned();
-                    self.nodes.clear();
-                    self.selected_node = None;
-                    self.node_status =
-                        "Coordinator not running; node list is unavailable.".to_owned();
-                    self.params.clear();
-                    self.selected_param = None;
-                    self.param_status = "Select a node once the coordinator is running.".to_owned();
-                    self.notice.clear();
-                    self.dirty = true;
-                }
-            }
-            Err(error) => {
-                self.coordinator = format!("Coordinator: `dora list` could not start: {error}");
-                self.dirty = true;
-            }
         }
+        self.coordinator = "Coordinator: checking…".to_owned();
+        self.submit(CliCommand::List);
+        self.dirty = true;
     }
 
     fn refresh_topics(&mut self, _cx: &mut Cx, announce: bool) {
-        let Some(cli) = self.cli.clone() else {
-            self.notice = "Resolve the dora CLI first.".to_owned();
+        if self.cli.is_none() {
+            self.topic_status = "Resolve the dora CLI first.".to_owned();
+            if announce {
+                self.notice = self.topic_status.clone();
+            }
             self.dirty = true;
             return;
-        };
-        match cli.topic_list() {
-            Ok(output) => {
-                self.record(&output);
-                if output.success() {
-                    self.topics = parse_ids(&output.stdout, IdKind::Topic);
-                    self.selected_topic = self
-                        .selected_topic
-                        .filter(|index| *index < self.topics.len());
-                    self.topic_status = if self.topics.is_empty() {
-                        let raw = output.stdout.trim();
-                        if raw.is_empty() {
-                            "No topics. Start a dataflow on the coordinator with debug inspection enabled."
-                                .to_owned()
-                        } else {
-                            format!("No topic ids parsed; raw output:\n{}", clip(raw, 300))
-                        }
-                    } else {
-                        format!("{} topic(s) on the coordinator.", self.topics.len())
-                    };
-                    if announce {
-                        self.notice = format!("Loaded {} topic(s).", self.topics.len());
-                    }
-                } else {
-                    self.topics.clear();
-                    self.selected_topic = None;
-                    self.topic_status = format!("topic list failed: {}", error_detail(&output));
-                    if announce {
-                        self.notice = self.topic_status.clone();
-                    }
-                }
-            }
-            Err(error) => {
-                self.topics.clear();
-                self.selected_topic = None;
-                self.topic_status = format!("topic list failed: {error}");
-                if announce {
-                    self.notice = self.topic_status.clone();
-                }
-            }
+        }
+        self.topic_status = "Loading topics…".to_owned();
+        self.submit(CliCommand::TopicList);
+        if announce {
+            self.notice = "Loading topics…".to_owned();
         }
         self.dirty = true;
     }
 
     fn refresh_nodes(&mut self, _cx: &mut Cx, announce: bool) {
-        let Some(cli) = self.cli.clone() else {
-            self.notice = "Resolve the dora CLI first.".to_owned();
+        if self.cli.is_none() {
+            self.node_status = "Resolve the dora CLI first.".to_owned();
+            if announce {
+                self.notice = self.node_status.clone();
+            }
             self.dirty = true;
             return;
-        };
-        match cli.node_list() {
-            Ok(output) => {
-                self.record(&output);
-                if output.success() {
-                    self.nodes = parse_ids(&output.stdout, IdKind::Node);
-                    self.selected_node =
-                        self.selected_node.filter(|index| *index < self.nodes.len());
-                    self.node_status = if self.nodes.is_empty() {
-                        let raw = output.stdout.trim();
-                        if raw.is_empty() {
-                            "No nodes. Start a dataflow with `dora start` on the coordinator."
-                                .to_owned()
-                        } else {
-                            format!("No node ids parsed; raw output:\n{}", clip(raw, 300))
-                        }
-                    } else {
-                        format!("{} node(s) running.", self.nodes.len())
-                    };
-                    if announce {
-                        self.notice = format!("Loaded {} node(s).", self.nodes.len());
-                    }
-                } else {
-                    self.nodes.clear();
-                    self.selected_node = None;
-                    self.node_status = format!("node list failed: {}", error_detail(&output));
-                    if announce {
-                        self.notice = self.node_status.clone();
-                    }
-                }
-            }
-            Err(error) => {
-                self.nodes.clear();
-                self.selected_node = None;
-                self.node_status = format!("node list failed: {error}");
-                if announce {
-                    self.notice = self.node_status.clone();
-                }
-            }
+        }
+        self.node_status = "Loading nodes…".to_owned();
+        self.submit(CliCommand::NodeList);
+        if announce {
+            self.notice = "Loading nodes…".to_owned();
         }
         self.dirty = true;
     }
 
-    fn select_node(&mut self, cx: &mut Cx, index: usize) {
-        self.selected_node = Some(index);
-        self.selected_param = None;
-        self.params.clear();
-        self.param_value.clear();
-        let Some(node) = self.nodes.get(index).cloned() else {
-            self.dirty = true;
-            return;
-        };
-        let Some(cli) = self.cli.clone() else {
-            self.node_status = "Resolve the dora CLI first.".to_owned();
-            self.dirty = true;
-            return;
-        };
-        match cli.node_info(&node) {
-            Ok(output) => {
-                self.record(&output);
-                self.node_status = format!("node info {node} · {}", outcome_label(&output));
-                self.node_info = detail(&output);
-            }
-            Err(error) => {
-                self.node_status = format!("node info {node} failed to start: {error}");
-                self.node_info.clear();
-            }
-        }
-        self.refresh_params(cx, false);
+    fn select_node(&mut self, name: String) {
+        self.selected_node = Some(name.clone());
+        self.clear_params();
+        self.request_node_detail(name);
         self.dirty = true;
+    }
+
+    fn request_node_detail(&mut self, node: String) {
+        self.node_status = format!("Loading node info for {node}…");
+        self.param_status = format!("Loading params for {node}…");
+        self.submit(CliCommand::NodeInfo(node.clone()));
+        self.submit(CliCommand::ParamList(node));
     }
 
     fn refresh_params(&mut self, _cx: &mut Cx, announce: bool) {
-        let Some(node) = self
-            .selected_node
-            .and_then(|index| self.nodes.get(index))
-            .cloned()
-        else {
-            self.params.clear();
-            self.selected_param = None;
+        let Some(node) = self.selected_node.clone() else {
+            self.clear_params();
             self.param_status =
                 "Select a node first; `dora param list <NODE>` takes the node positionally."
                     .to_owned();
-            self.param_value.clear();
             if announce {
                 self.notice = self.param_status.clone();
             }
             self.dirty = true;
             return;
         };
-        let Some(cli) = self.cli.clone() else {
+        if self.cli.is_none() {
             self.param_status = "Resolve the dora CLI first.".to_owned();
             self.dirty = true;
             return;
-        };
-        match cli.param_list(&node) {
-            Ok(output) => {
-                self.record(&output);
-                if output.success() {
-                    self.params = parse_ids(&output.stdout, IdKind::Param);
-                    self.selected_param = self
-                        .selected_param
-                        .filter(|index| *index < self.params.len());
-                    self.param_status = if self.params.is_empty() {
-                        format!(
-                            "No params parsed for {node}; raw output:\n{}",
-                            clip(output.stdout.trim(), 300)
-                        )
-                    } else {
-                        format!("{} param(s) on {node}.", self.params.len())
-                    };
-                } else {
-                    self.params.clear();
-                    self.selected_param = None;
-                    self.param_status =
-                        format!("param list {node} failed: {}", error_detail(&output));
-                }
-                if announce {
-                    self.notice = self.param_status.clone();
-                }
-            }
-            Err(error) => {
-                self.params.clear();
-                self.selected_param = None;
-                self.param_status = format!("param list {node} failed to start: {error}");
-                if announce {
-                    self.notice = self.param_status.clone();
-                }
-            }
+        }
+        self.param_status = format!("Loading params for {node}…");
+        self.submit(CliCommand::ParamList(node.clone()));
+        if announce {
+            self.notice = format!("Loading params for {node}…");
         }
         self.dirty = true;
     }
 
-    fn select_param(&mut self, index: usize) {
-        self.selected_param = Some(index);
-        let Some(node) = self
-            .selected_node
-            .and_then(|node_index| self.nodes.get(node_index))
-            .cloned()
-        else {
+    fn select_param(&mut self, key: String) {
+        let Some(node) = self.selected_node.clone() else {
             self.param_value = "Select a node first.".to_owned();
             self.dirty = true;
             return;
         };
-        let Some(key) = self.params.get(index).cloned() else {
-            self.dirty = true;
-            return;
-        };
-        let Some(cli) = self.cli.clone() else {
-            self.param_value = "Resolve the dora CLI first.".to_owned();
-            self.dirty = true;
-            return;
-        };
-        match cli.param_get(&node, &key) {
-            Ok(output) => {
-                self.record(&output);
-                self.param_status = format!("param get {node} {key} · {}", outcome_label(&output));
-                self.param_value = detail(&output);
-            }
-            Err(error) => {
-                self.param_status = format!("param get {node} {key} failed to start: {error}");
-                self.param_value.clear();
-            }
-        }
+        self.selected_param = Some(key.clone());
+        self.param_status = format!("Loading param get {node} {key}…");
+        self.param_value = "Loading…".to_owned();
+        self.submit(CliCommand::ParamGet(node, key));
         self.dirty = true;
+    }
+
+    fn param_selection(&self, node: &str, key: &str) -> bool {
+        self.selected_node.as_deref() == Some(node) && self.selected_param.as_deref() == Some(key)
+    }
+
+    fn apply_topic_list(&mut self, output: &CliOutput) {
+        if output.success() {
+            self.topics = parse_ids(&output.stdout, IdKind::Topic);
+            if let Some(selected) = self.selected_topic.clone() {
+                match self.topics.iter().position(|topic| topic == &selected) {
+                    Some(index) => self.topic_page = index / SLOTS,
+                    None => self.selected_topic = None,
+                }
+            }
+            self.topic_page = clamp_page(self.topic_page, self.topics.len());
+            self.topic_status = if self.topics.is_empty() {
+                let raw = output.stdout.trim();
+                if raw.is_empty() {
+                    "No topics. Start a dataflow on the coordinator with debug inspection enabled."
+                        .to_owned()
+                } else {
+                    format!("No topic ids parsed; raw output:\n{}", clip(raw, 300))
+                }
+            } else {
+                page_status("topic", self.topics.len(), self.topic_page)
+            };
+        } else {
+            self.topics.clear();
+            self.selected_topic = None;
+            self.topic_page = 0;
+            self.topic_status = format!("topic list failed: {}", error_detail(output));
+        }
+    }
+
+    fn apply_node_list(&mut self, output: &CliOutput) {
+        if output.success() {
+            self.nodes = parse_ids(&output.stdout, IdKind::Node);
+            let selected = self.selected_node.clone();
+            if let Some(node) = selected {
+                match self.nodes.iter().position(|item| item == &node) {
+                    Some(index) => {
+                        self.node_page = index / SLOTS;
+                        // A restart can change params; refresh the detail of the
+                        // still-selected node instead of leaving stale values.
+                        self.request_node_detail(node);
+                    }
+                    None => {
+                        self.selected_node = None;
+                        self.clear_params();
+                        self.param_status =
+                            "Select a node once the coordinator is running.".to_owned();
+                    }
+                }
+            }
+            self.node_page = clamp_page(self.node_page, self.nodes.len());
+            self.node_status = if self.nodes.is_empty() {
+                let raw = output.stdout.trim();
+                if raw.is_empty() {
+                    "No nodes. Start a dataflow with `dora start` on the coordinator.".to_owned()
+                } else {
+                    format!("No node ids parsed; raw output:\n{}", clip(raw, 300))
+                }
+            } else {
+                page_status("node", self.nodes.len(), self.node_page)
+            };
+        } else {
+            self.clear_node_selection();
+            self.node_status = format!("node list failed: {}", error_detail(output));
+            self.param_status = "Select a node once the coordinator is running.".to_owned();
+        }
+    }
+
+    fn apply_node_info(&mut self, node: &str, output: &CliOutput) {
+        if self.selected_node.as_deref() != Some(node) {
+            return;
+        }
+        self.node_status = format!("node info {node} · {}", outcome_label(output));
+        self.node_info = detail(output);
+    }
+
+    fn apply_param_list(&mut self, node: &str, output: &CliOutput) {
+        if self.selected_node.as_deref() != Some(node) {
+            return;
+        }
+        if output.success() {
+            self.params = parse_ids(&output.stdout, IdKind::Param);
+            if let Some(selected) = self.selected_param.clone() {
+                match self.params.iter().position(|key| key == &selected) {
+                    Some(index) => self.param_page = index / SLOTS,
+                    None => self.selected_param = None,
+                }
+            }
+            self.param_page = clamp_page(self.param_page, self.params.len());
+            self.param_status = if self.params.is_empty() {
+                format!(
+                    "No params parsed for {node}; raw output:\n{}",
+                    clip(output.stdout.trim(), 300)
+                )
+            } else {
+                format!(
+                    "{} on {node}",
+                    page_status("param", self.params.len(), self.param_page)
+                )
+            };
+        } else {
+            self.clear_params();
+            self.param_status = format!("param list {node} failed: {}", error_detail(output));
+        }
+    }
+
+    fn apply_param_get(&mut self, node: &str, key: &str, output: &CliOutput) {
+        if !self.param_selection(node, key) {
+            return;
+        }
+        self.param_status = format!("param get {node} {key} · {}", outcome_label(output));
+        self.param_value = detail(output);
+    }
+
+    fn page_param_status(&self) -> String {
+        match &self.selected_node {
+            Some(node) => format!(
+                "{} on {node}",
+                page_status("param", self.params.len(), self.param_page)
+            ),
+            None => "Select a node first.".to_owned(),
+        }
     }
 
     fn start_stream(&mut self, kind: StreamKind) {
@@ -578,11 +737,7 @@ impl DoraCliPanel {
             self.dirty = true;
             return;
         };
-        let Some(topic) = self
-            .selected_topic
-            .and_then(|index| self.topics.get(index))
-            .cloned()
-        else {
+        let Some(topic) = self.selected_topic.clone() else {
             self.notice = format!(
                 "Select a topic before starting {}.\nIf the list is empty, start the graph on the coordinator: `dora up` then `dora start <dataflow>.yaml`. A `dora run` graph uses an isolated coordinator and cannot be watched here.",
                 kind.label()
@@ -649,11 +804,9 @@ impl DoraCliPanel {
         if stats.revision != self.stream_revision {
             self.stream_revision = stats.revision;
             self.stream_stats = stats;
-            self.stream_tail = session
-                .tail(DISPLAY_LINES)
-                .into_iter()
-                .map(|line| clip(&line, MAX_LINE_CHARS))
-                .collect();
+            // Clip inside the ring lock: the raw lines can be 8 KiB each, and
+            // cloning 400 full payloads per refresh would churn megabytes.
+            self.stream_tail = session.tail_clipped(DISPLAY_LINES, MAX_LINE_CHARS);
             self.dirty = true;
         }
         let running = session.is_running();
@@ -692,22 +845,29 @@ impl DoraCliPanel {
     }
 
     fn render(&mut self, cx: &mut Cx) {
+        let pending = self.worker.as_ref().map_or(0, CliWorker::pending);
+        let version = if pending > 0 {
+            format!("{} · {pending} command(s) pending…", self.version)
+        } else {
+            self.version.clone()
+        };
         self.root
             .label(cx, ids!(cli_meta))
-            .set_text(cx, &format!("{}\n{}", self.cli_path, self.version));
+            .set_text(cx, &format!("{}\n{version}", self.cli_path));
         self.root
             .label(cx, ids!(coord_meta))
             .set_text(cx, &self.coordinator);
 
-        for (index, path) in topic_slot_ids().iter().enumerate() {
+        let topic_offset = self.topic_page * SLOTS;
+        for (slot, path) in topic_slot_ids().iter().enumerate() {
             let button = self.root.button(cx, *path);
-            if let Some(topic) = self.topics.get(index) {
+            if let Some(topic) = self.topics.get(topic_offset + slot) {
                 button.set_visible(cx, true);
                 button.set_text(
                     cx,
                     &format!(
                         "{}{}",
-                        if self.selected_topic == Some(index) {
+                        if self.selected_topic.as_deref() == Some(topic.as_str()) {
                             "> "
                         } else {
                             "  "
@@ -722,16 +882,26 @@ impl DoraCliPanel {
         self.root
             .label(cx, ids!(topic_status))
             .set_text(cx, &self.topic_status);
+        self.root
+            .label(cx, ids!(topic_page_label))
+            .set_text(cx, &page_label(self.topics.len(), self.topic_page));
+        self.root
+            .button(cx, ids!(topic_prev))
+            .set_enabled(cx, self.topic_page > 0);
+        self.root
+            .button(cx, ids!(topic_next))
+            .set_enabled(cx, self.topic_page + 1 < page_count(self.topics.len()));
 
-        for (index, path) in node_slot_ids().iter().enumerate() {
+        let node_offset = self.node_page * SLOTS;
+        for (slot, path) in node_slot_ids().iter().enumerate() {
             let button = self.root.button(cx, *path);
-            if let Some(node) = self.nodes.get(index) {
+            if let Some(node) = self.nodes.get(node_offset + slot) {
                 button.set_visible(cx, true);
                 button.set_text(
                     cx,
                     &format!(
                         "{}{}",
-                        if self.selected_node == Some(index) {
+                        if self.selected_node.as_deref() == Some(node.as_str()) {
                             "> "
                         } else {
                             "  "
@@ -749,16 +919,26 @@ impl DoraCliPanel {
         self.root
             .label(cx, ids!(node_info))
             .set_text(cx, &self.node_info);
+        self.root
+            .label(cx, ids!(node_page_label))
+            .set_text(cx, &page_label(self.nodes.len(), self.node_page));
+        self.root
+            .button(cx, ids!(node_prev))
+            .set_enabled(cx, self.node_page > 0);
+        self.root
+            .button(cx, ids!(node_next))
+            .set_enabled(cx, self.node_page + 1 < page_count(self.nodes.len()));
 
-        for (index, path) in param_slot_ids().iter().enumerate() {
+        let param_offset = self.param_page * SLOTS;
+        for (slot, path) in param_slot_ids().iter().enumerate() {
             let button = self.root.button(cx, *path);
-            if let Some(param) = self.params.get(index) {
+            if let Some(param) = self.params.get(param_offset + slot) {
                 button.set_visible(cx, true);
                 button.set_text(
                     cx,
                     &format!(
                         "{}{}",
-                        if self.selected_param == Some(index) {
+                        if self.selected_param.as_deref() == Some(param.as_str()) {
                             "> "
                         } else {
                             "  "
@@ -776,6 +956,15 @@ impl DoraCliPanel {
         self.root
             .label(cx, ids!(param_value))
             .set_text(cx, &self.param_value);
+        self.root
+            .label(cx, ids!(param_page_label))
+            .set_text(cx, &page_label(self.params.len(), self.param_page));
+        self.root
+            .button(cx, ids!(param_prev))
+            .set_enabled(cx, self.param_page > 0);
+        self.root
+            .button(cx, ids!(param_next))
+            .set_enabled(cx, self.param_page + 1 < page_count(self.params.len()));
 
         self.render_stream(cx);
 
@@ -836,7 +1025,7 @@ impl DoraCliPanel {
 
         let status = if let Some(_session) = &self.stream {
             format!(
-                "{} · {} lines total · {} in buffer of {} · {} older dropped\nShowing the newest {}.",
+                "{} · {} lines total · {} in buffer of {} ({}) · {} older dropped\nShowing the newest {}.",
                 if self.stream_running {
                     "running"
                 } else {
@@ -845,6 +1034,7 @@ impl DoraCliPanel {
                 self.stream_stats.total,
                 self.stream_stats.len,
                 self.stream_stats.capacity,
+                human_bytes(self.stream_stats.bytes),
                 self.stream_stats.dropped,
                 self.stream_tail.len()
             )
@@ -881,6 +1071,12 @@ impl PluginPanel for DoraCliPanel {
                     (ids!(echo), Themed::Both),
                     (ids!(hz), Themed::Both),
                     (ids!(stream_stop), Themed::Both),
+                    (ids!(topic_prev), Themed::Both),
+                    (ids!(topic_next), Themed::Both),
+                    (ids!(node_prev), Themed::Both),
+                    (ids!(node_next), Themed::Both),
+                    (ids!(param_prev), Themed::Both),
+                    (ids!(param_next), Themed::Both),
                 ],
                 light,
             );
@@ -891,6 +1087,9 @@ impl PluginPanel for DoraCliPanel {
             self.connected = true;
             self.connect(cx);
         }
+        // Background CLI results are drained here, once per frame. No command
+        // in this panel blocks the UI thread.
+        self.poll_cli(cx);
         self.poll_stream();
         if self.dirty {
             self.dirty = false;
@@ -925,6 +1124,48 @@ impl PluginPanel for DoraCliPanel {
             self.refresh_params(cx, true);
             return true;
         }
+        if self.root.button(cx, ids!(topic_prev)).clicked(actions) {
+            self.topic_page = self.topic_page.saturating_sub(1);
+            self.topic_status = page_status("topic", self.topics.len(), self.topic_page);
+            self.dirty = true;
+            return true;
+        }
+        if self.root.button(cx, ids!(topic_next)).clicked(actions) {
+            if self.topic_page + 1 < page_count(self.topics.len()) {
+                self.topic_page += 1;
+                self.topic_status = page_status("topic", self.topics.len(), self.topic_page);
+            }
+            self.dirty = true;
+            return true;
+        }
+        if self.root.button(cx, ids!(node_prev)).clicked(actions) {
+            self.node_page = self.node_page.saturating_sub(1);
+            self.node_status = page_status("node", self.nodes.len(), self.node_page);
+            self.dirty = true;
+            return true;
+        }
+        if self.root.button(cx, ids!(node_next)).clicked(actions) {
+            if self.node_page + 1 < page_count(self.nodes.len()) {
+                self.node_page += 1;
+                self.node_status = page_status("node", self.nodes.len(), self.node_page);
+            }
+            self.dirty = true;
+            return true;
+        }
+        if self.root.button(cx, ids!(param_prev)).clicked(actions) {
+            self.param_page = self.param_page.saturating_sub(1);
+            self.param_status = self.page_param_status();
+            self.dirty = true;
+            return true;
+        }
+        if self.root.button(cx, ids!(param_next)).clicked(actions) {
+            if self.param_page + 1 < page_count(self.params.len()) {
+                self.param_page += 1;
+                self.param_status = self.page_param_status();
+            }
+            self.dirty = true;
+            return true;
+        }
         if self.root.button(cx, ids!(echo)).clicked(actions) {
             self.start_stream(StreamKind::Echo);
             return true;
@@ -937,27 +1178,32 @@ impl PluginPanel for DoraCliPanel {
             self.cancel_stream();
             return true;
         }
-        for (index, path) in topic_slot_ids().iter().enumerate() {
+        let topic_offset = self.topic_page * SLOTS;
+        for (slot, path) in topic_slot_ids().iter().enumerate() {
             if self.root.button(cx, *path).clicked(actions) {
-                self.selected_topic = Some(index);
-                self.notice = self
-                    .topics
-                    .get(index)
-                    .map(|topic| format!("Topic {topic} selected; choose Echo or Hz."))
-                    .unwrap_or_default();
+                if let Some(topic) = self.topics.get(topic_offset + slot).cloned() {
+                    self.selected_topic = Some(topic.clone());
+                    self.notice = format!("Topic {topic} selected; choose Echo or Hz.");
+                }
                 self.dirty = true;
                 return true;
             }
         }
-        for (index, path) in node_slot_ids().iter().enumerate() {
+        let node_offset = self.node_page * SLOTS;
+        for (slot, path) in node_slot_ids().iter().enumerate() {
             if self.root.button(cx, *path).clicked(actions) {
-                self.select_node(cx, index);
+                if let Some(node) = self.nodes.get(node_offset + slot).cloned() {
+                    self.select_node(node);
+                }
                 return true;
             }
         }
-        for (index, path) in param_slot_ids().iter().enumerate() {
+        let param_offset = self.param_page * SLOTS;
+        for (slot, path) in param_slot_ids().iter().enumerate() {
             if self.root.button(cx, *path).clicked(actions) {
-                self.select_param(index);
+                if let Some(key) = self.params.get(param_offset + slot).cloned() {
+                    self.select_param(key);
+                }
                 return true;
             }
         }
@@ -967,6 +1213,53 @@ impl PluginPanel for DoraCliPanel {
     fn on_disable(&mut self, _cx: &mut Cx) {
         // Dropping the session kills the CLI child.
         self.cancel_stream();
+    }
+}
+
+fn human_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn page_count(len: usize) -> usize {
+    (len + SLOTS - 1) / SLOTS
+}
+
+fn clamp_page(page: usize, len: usize) -> usize {
+    let pages = page_count(len);
+    if pages == 0 {
+        0
+    } else {
+        page.min(pages - 1)
+    }
+}
+
+/// "23 topic(s) · page 2/3 · showing 9-16" — the hidden count the review asked
+/// for, without a virtualised list widget.
+fn page_status(noun: &str, len: usize, page: usize) -> String {
+    let pages = page_count(len);
+    if pages <= 1 {
+        return format!("{len} {noun}(s)");
+    }
+    let start = page * SLOTS + 1;
+    let end = ((page + 1) * SLOTS).min(len);
+    format!(
+        "{len} {noun}(s) · page {}/{pages} · showing {start}-{end}",
+        page + 1
+    )
+}
+
+fn page_label(len: usize, page: usize) -> String {
+    let pages = page_count(len);
+    if pages <= 1 {
+        String::new()
+    } else {
+        format!("{}/{}", page + 1, pages)
     }
 }
 

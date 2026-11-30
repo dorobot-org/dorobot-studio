@@ -1,0 +1,2 @@
+Node    Name     Subscribers
+sender  message  counter/message

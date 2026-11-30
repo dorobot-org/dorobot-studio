@@ -914,7 +914,13 @@ impl MatchEvent for App {
         }
         if nexus_finished || screen_before != self.backend.screen() || nexus_record_before != self.nexus_record() {
             self.sync(cx);
-        } else if self.plugins.selected() == Some("hardware_live_mirror") {
+        } else if matches!(
+            self.plugins.selected(),
+            Some("hardware_live_mirror" | "page_dora_cli")
+        ) {
+            // The dora debug panel polls a background CLI worker and a stream
+            // ring; timer-driven sync keeps Echo/Hz output and one-shot results
+            // flowing without waiting for another UI event.
             self.sync_plugins(cx);
         } else {
             let nexus_panel = match self.plugins.selected() {

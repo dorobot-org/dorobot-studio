@@ -7,11 +7,30 @@
 mod cli;
 mod panel;
 
+use std::path::PathBuf;
+
 use dorobot_studio_core::api::Backend;
 use dorobot_studio_plugin::*;
 use panel::DoraCliPanel;
 
 pub struct DoraCliPlugin;
+
+impl DoraCliPlugin {
+    /// Create the panel with an explicit CLI path. The host integration test
+    /// uses this instead of mutating the process-wide `DOROBOT_DORA_BIN`
+    /// while other tests run in parallel.
+    pub fn create_with_binary(
+        &self,
+        panel: &str,
+        vm: &mut ScriptVm,
+        binary: PathBuf,
+    ) -> Result<Box<dyn PluginPanel>, String> {
+        if panel != "page_dora_cli" {
+            return Err(format!("Unknown dora-cli panel {panel}"));
+        }
+        Ok(Box::new(DoraCliPanel::create(vm, Some(binary))))
+    }
+}
 
 impl StudioPlugin for DoraCliPlugin {
     fn descriptor(&self) -> PluginDescriptor {
@@ -35,7 +54,7 @@ impl StudioPlugin for DoraCliPlugin {
         if panel != "page_dora_cli" {
             return Err(format!("Unknown dora-cli panel {panel}"));
         }
-        Ok(Box::new(DoraCliPanel::create(vm)))
+        Ok(Box::new(DoraCliPanel::create(vm, None)))
     }
 
     fn can_disable(&self, _backend: &dyn Backend) -> Result<(), String> {
