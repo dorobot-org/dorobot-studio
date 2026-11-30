@@ -19,6 +19,10 @@ pub(crate) struct ReplayFrame {
 }
 
 impl Replay {
+    pub(crate) fn duration() -> Duration {
+        Duration::from_millis(((SCAN_COUNT as u128 - 1) * SCAN_PERIOD_MS) as u64)
+    }
+
     /// Advances a deterministic preview at the same cadence as the live cloud.
     pub(crate) fn seek(&mut self, elapsed: Duration) -> Option<ReplayFrame> {
         let target = (elapsed.as_millis() / SCAN_PERIOD_MS + 1).min(SCAN_COUNT as u128) as usize;

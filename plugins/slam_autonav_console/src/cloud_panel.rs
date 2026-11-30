@@ -162,6 +162,18 @@ impl CloudPanel {
         }
     }
 
+    pub(crate) fn set_camera_mode(&mut self, cx: &mut Cx, mode: CameraMode) {
+        self.camera = mode;
+        self.style_camera(cx, frame::light_mode());
+        if let Some(mut view) = self
+            .root
+            .widget(cx, ids!(cloud))
+            .borrow_mut::<SlamCloudView>()
+        {
+            view.set_camera_mode(cx, mode);
+        }
+    }
+
     fn style_camera(&self, cx: &mut Cx, light: f64) {
         for (path, camera) in CAMERAS {
             let button = self.root.widget(cx, path);
@@ -186,17 +198,13 @@ impl CloudPanel {
             }
         }
         if let Some(mode) = camera {
-            self.camera = mode;
-            self.style_camera(cx, frame::light_mode());
+            self.set_camera_mode(cx, mode);
         }
         if let Some(mut view) = self
             .root
             .widget(cx, ids!(cloud))
             .borrow_mut::<SlamCloudView>()
         {
-            if let Some(mode) = camera {
-                view.set_camera_mode(cx, mode);
-            }
             if let Some(size) = point_size {
                 view.set_point_size(cx, size as f32);
             }

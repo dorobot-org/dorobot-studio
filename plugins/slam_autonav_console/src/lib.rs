@@ -8,15 +8,57 @@ use std::sync::Arc;
 
 mod cancel;
 mod cloud_panel;
+mod evaluation_page;
 mod mapping_client;
 mod mapping_panel;
+mod maps_page;
+mod monitor_page;
+mod playback_page;
+mod plugins_page;
 mod replay;
+mod settings;
 mod viewport;
 
 use cancel::NavCancellation;
 use cloud_panel::CloudPanel;
+use evaluation_page::EvaluationPage;
 use mapping_panel::{update_label, MappingPanel};
+use maps_page::MapsPage;
+use monitor_page::MonitorPage;
+use playback_page::PlaybackPage;
+use plugins_page::PluginsPage;
+use settings::SettingsPage;
 use viewport::CloudScene;
+
+script_mod! {
+    use mod.prelude.widgets.*
+    use mod.widgets.*
+
+    mod.widgets.SlamSidebarButton = mod.widgets.ux.SegmentButton{
+        width: Fill height: 32.0 min_height: 32.0 align: Align{x: 0.0 y: 0.5}
+        label_align: Align{x: 0.0 y: 0.5}
+        padding: Inset{left: 8.0 right: 4.0 top: 0.0 bottom: 0.0}
+        draw_text +: {
+            text_style: mod.widgets.ux.TEXT_BODY{font_size: 10.0}
+            get_color: fn() {
+                let ink = mix(#xC6D4E4, #x3D526C, self.light)
+                let accent = mix(#x6BD8ED, #x007C9A, self.light)
+                return mix(ink, accent, max(self.on, self.hover * 0.6))
+            }
+        }
+        draw_bg +: {
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let base = mix(#x253D4D, #xE8F8FC, self.light)
+                let edge = mix(#x24596D, #xBDE7F1, self.light)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 7.0)
+                sdf.fill_keep(mix(#x00000000, base, max(self.on, self.hover * 0.45)))
+                sdf.stroke(mix(#x00000000, edge, max(self.focus, self.on)), 1.0)
+                return sdf.result
+            }
+        }
+    }
+}
 
 pub struct SlamAutonavConsolePlugin;
 
@@ -35,9 +77,16 @@ impl StudioPlugin for SlamAutonavConsolePlugin {
     }
 
     fn register(&self, vm: &mut ScriptVm) {
+        script_mod(vm);
         viewport::script_mod(vm);
         cloud_panel::script_mod(vm);
         mapping_panel::script_mod(vm);
+        playback_page::script_mod(vm);
+        maps_page::script_mod(vm);
+        evaluation_page::script_mod(vm);
+        monitor_page::script_mod(vm);
+        plugins_page::script_mod(vm);
+        settings::script_mod(vm);
     }
 
     fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
@@ -51,22 +100,54 @@ impl StudioPlugin for SlamAutonavConsolePlugin {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Mapping,
+    Playback,
+    Maps,
     Navigation,
+    Evaluation,
+    Monitor,
+    Plugins,
+    Settings,
 }
+
+const PAGES: [(Page, &[LiveId], &[LiveId]); 8] = [
+    (Page::Mapping, ids!(mapping_tab), ids!(mapping_page)),
+    (Page::Playback, ids!(playback_tab), ids!(playback_page)),
+    (Page::Maps, ids!(maps_tab), ids!(maps_page)),
+    (
+        Page::Navigation,
+        ids!(navigation_tab),
+        ids!(navigation_page),
+    ),
+    (
+        Page::Evaluation,
+        ids!(evaluation_tab),
+        ids!(evaluation_page),
+    ),
+    (Page::Monitor, ids!(monitor_tab), ids!(monitor_page)),
+    (Page::Plugins, ids!(plugins_tab), ids!(plugins_page)),
+    (Page::Settings, ids!(settings_tab), ids!(settings_page)),
+];
 
 struct Console {
     root: WidgetRef,
     mapping: MappingPanel,
+    playback: PlaybackPage,
+    maps: MapsPage,
     navigation: DvizNavPanel,
     nav_cloud: CloudPanel,
+    evaluation: EvaluationPage,
+    monitor: MonitorPage,
+    plugins: PluginsPage,
+    settings: SettingsPage,
     session: &'static DvizSession,
     cancellation: Option<NavCancellation>,
     page: Page,
+    settings_return: Page,
     nav_version: Option<(u64, u64, Option<String>)>,
     nav_trajectory: Arc<[[f32; 3]]>,
     nav_plan: Arc<[[f32; 3]]>,
     reflected_connection: Option<SessionOptions>,
-    themed: Option<(f64, Page)>,
+    themed: Option<(f64, Page, u64)>,
 }
 
 impl Console {
@@ -74,31 +155,69 @@ impl Console {
         let layout = script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
+            let RailButton = mod.widgets.SlamSidebarButton{}
+            let RailRule = mod.widgets.SolidView{width: Fill height: 1.0 draw_bg +: {color: #x8FA5B440}}
             View{width: Fill height: Fill flow: Right spacing: 12.0 padding: 12.0
-                sidebar := mod.widgets.ux.Card{width: 140.0 height: Fill flow: Down spacing: 7.0 padding: 9.0
-                    mapping_tab := mod.widgets.ux.SegmentButton{width: Fill text: "Mapping"}
-                    navigation_tab := mod.widgets.ux.SegmentButton{width: Fill text: "Navigation"}
+                sidebar := mod.widgets.ux.Card{width: 140.0 height: Fill flow: Down spacing: 9.0 padding: 9.0
+                    draw_bg +: {border_radius: 12.0}
+                    View{width: Fill height: Fit flow: Down spacing: 3.0 padding: 5.0
+                        Label{text: "LiDAR" padding: 0.0 draw_text +: {
+                            get_color: fn() {return #x1AA6C4}
+                            text_style: mod.widgets.ux.TEXT_TITLE{font_size: 14.0}
+                        }}
+                        rail_title := mod.widgets.DvizLabel{text: "SLAM & AutoNav" padding: 0.0
+                            draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{font_size: 9.0}}}
+                    }
+                    RailRule{}
+                    workspace_links := View{width: Fill height: Fill flow: Down spacing: 5.0
+                        mapping_tab := RailButton{text: "01   Mapping"}
+                        playback_tab := RailButton{text: "02   Playback"}
+                        maps_tab := RailButton{text: "03   Maps"}
+                        navigation_tab := RailButton{text: "04   Navigation"}
+                        evaluation_tab := RailButton{text: "05   Evaluation"}
+                        View{width: Fill height: Fill}
+                        RailRule{}
+                        monitor_tab := RailButton{text: "Monitor"}
+                        plugins_tab := RailButton{text: "Plugins"}
+                        settings_tab := RailButton{text: "Settings"}
+                    }
+                    settings_links := View{width: Fill height: Fill visible: false flow: Down spacing: 5.0
+                        settings_back := RailButton{text: "← Back"}
+                        RailRule{}
+                        settings_general_tab := RailButton{text: "General"}
+                        settings_storage_tab := RailButton{text: "Data & storage"}
+                        settings_experiment_tab := RailButton{text: "Experiment defaults"}
+                        settings_safety_tab := RailButton{text: "Teleop & safety"}
+                        settings_network_tab := RailButton{text: "Network & connection"}
+                        settings_about_tab := RailButton{text: "About"}
+                    }
                 }
                 View{width: Fill height: Fill flow: Overlay
                     mapping_page := mod.widgets.SlamMappingPage{}
+                    playback_page := mod.widgets.SlamPlaybackPage{visible: false}
+                    maps_page := mod.widgets.SlamMapsPage{visible: false}
                     navigation_page := View{width: Fill height: Fill visible: false flow: Down spacing: 4.0
+                        connection := mod.widgets.ux.Card{width: Fill height: Fit flow: Right spacing: 6.0 padding: 8.0 visible: false
+                            nav_mode := TextInput{width: 75.0 height: 30.0 empty_text: "Mode"}
+                            nav_endpoint := TextInput{width: Fill height: 30.0 empty_text: "Robot endpoint or multicast discovery"}
+                            nav_prefix := TextInput{width: 90.0 height: 30.0 empty_text: "Topic prefix"}
+                            nav_connect := mod.widgets.ux.PrimaryButton{text: "Connect"}
+                            nav_disconnect := mod.widgets.ux.ToolButton{text: "Disconnect"}
+                        }
+                        connection_error := mod.widgets.DvizLabel{text: "" visible: false}
                         replay_notice := mod.widgets.ux.Card{
                             width: Fill height: Fit flow: Down padding: 14.0 spacing: 9.0 visible: false
                             replay_message := mod.widgets.DvizLabel{text: "Mapping replay is active."}
                             use_live_navigation := mod.widgets.ux.PrimaryButton{text: "Switch to live navigation"}
                         }
                         live_navigation := View{width: Fill height: Fill flow: Down spacing: 4.0
-                            connection := mod.widgets.ux.Card{width: Fill height: Fit flow: Right spacing: 6.0 padding: 8.0 visible: false
-                                nav_mode := TextInput{width: 75.0 height: 30.0 empty_text: "Mode"}
-                                nav_endpoint := TextInput{width: Fill height: 30.0 empty_text: "Robot endpoint or multicast discovery"}
-                                nav_prefix := TextInput{width: 90.0 height: 30.0 empty_text: "Topic prefix"}
-                                nav_connect := mod.widgets.ux.PrimaryButton{text: "Connect"}
-                                nav_disconnect := mod.widgets.ux.ToolButton{text: "Disconnect"}
-                            }
-                            connection_error := mod.widgets.DvizLabel{text: "" visible: false}
                             nav_panel := View{width: Fill height: Fill}
                         }
                     }
+                    evaluation_page := mod.widgets.SlamEvaluationPage{visible: false}
+                    monitor_page := mod.widgets.SlamMonitorPage{visible: false}
+                    plugins_page := mod.widgets.SlamPluginsPage{visible: false}
+                    settings_page := mod.widgets.SlamSettingsPage{visible: false}
                 }
             }
         });
@@ -119,16 +238,24 @@ impl Console {
             .push((live_id!(dviz), navigation.root()));
         let cx = vm.cx_mut();
         cx.widget_tree_mark_dirty(mount.widget_uid());
-        let mapping = MappingPanel::new(cx, root.widget(cx, ids!(mapping_page)));
-
         Self {
+            mapping: MappingPanel::new(cx, root.widget(cx, ids!(mapping_page))),
+            playback: PlaybackPage::new(cx, root.widget(cx, ids!(playback_page))),
+            maps: MapsPage::new(cx, root.widget(cx, ids!(maps_page))),
+            evaluation: EvaluationPage::new(cx, root.widget(cx, ids!(evaluation_page))),
+            monitor: MonitorPage::new(cx, root.widget(cx, ids!(monitor_page))),
+            plugins: PluginsPage::new(root.widget(cx, ids!(plugins_page))),
+            settings: SettingsPage::new(
+                root.widget(cx, ids!(settings_page)),
+                root.widget(cx, ids!(settings_links)),
+            ),
             root,
-            mapping,
             navigation,
             nav_cloud: CloudPanel::new(viewport),
             session,
             cancellation: NavCancellation::configured(),
             page: Page::Mapping,
+            settings_return: Page::Mapping,
             nav_version: None,
             nav_trajectory: Arc::default(),
             nav_plan: Arc::default(),
@@ -142,13 +269,23 @@ impl Console {
             return;
         }
         self.suspend(cx);
+        if page == Page::Settings {
+            self.settings_return = self.page;
+            self.settings.select(cx, settings::Section::General);
+        }
         self.page = page;
+        for (option, _, path) in PAGES {
+            self.root.widget(cx, path).set_visible(cx, page == option);
+        }
         self.root
-            .widget(cx, ids!(mapping_page))
-            .set_visible(cx, page == Page::Mapping);
+            .widget(cx, ids!(workspace_links))
+            .set_visible(cx, page != Page::Settings);
         self.root
-            .widget(cx, ids!(navigation_page))
-            .set_visible(cx, page == Page::Navigation);
+            .widget(cx, ids!(settings_links))
+            .set_visible(cx, page == Page::Settings);
+        if let Some(mut sidebar) = self.root.widget(cx, ids!(sidebar)).borrow_mut::<View>() {
+            sidebar.walk.width = Size::Fixed(if page == Page::Settings { 168.0 } else { 140.0 });
+        }
         if page == Page::Navigation {
             self.show_navigation_source(cx);
         }
@@ -163,25 +300,37 @@ impl Console {
         self.root
             .widget(cx, ids!(live_navigation))
             .set_visible(cx, !replay);
+        if replay {
+            self.root
+                .widget(cx, ids!(connection))
+                .set_visible(cx, false);
+            self.show_connection_error(cx, "");
+        }
     }
 
-    fn suspend(&self, cx: &mut Cx) {
+    fn suspend(&mut self, cx: &mut Cx) {
         match self.page {
             Page::Mapping => self.mapping.suspend(cx),
+            Page::Playback => self.playback.suspend(cx),
+            Page::Maps => self.maps.suspend(cx),
             Page::Navigation => self.nav_cloud.suspend(cx),
+            Page::Evaluation => self.evaluation.suspend(cx),
+            Page::Monitor | Page::Plugins | Page::Settings => {}
         }
     }
 
     fn theme(&mut self, cx: &mut Cx, light: f64) {
-        if self.themed == Some((light, self.page)) {
+        let style = (light, self.page, cx.reload_generation);
+        if self.themed == Some(style) {
             return;
         }
-        self.themed = Some((light, self.page));
+        self.themed = Some(style);
         frame::apply_light(
             cx,
             &self.root,
             &[
                 (ids!(sidebar), Themed::Bg),
+                (ids!(rail_title), Themed::Text),
                 (ids!(connection), Themed::Bg),
                 (ids!(connection_error), Themed::Text),
                 (ids!(replay_notice), Themed::Bg),
@@ -192,12 +341,29 @@ impl Console {
             ],
             light,
         );
-        for (path, page) in [
-            (ids!(mapping_tab), Page::Mapping),
-            (ids!(navigation_tab), Page::Navigation),
-        ] {
+        for (page, path, _) in PAGES {
             let button = self.root.widget(cx, path);
             frame::sync_nav_button(cx, &button, self.page == page, light);
+        }
+    }
+
+    fn show_workflow_numbers(&self, cx: &mut Cx, show: bool) {
+        for (index, (path, title)) in [
+            (ids!(mapping_tab), "Mapping"),
+            (ids!(playback_tab), "Playback"),
+            (ids!(maps_tab), "Maps"),
+            (ids!(navigation_tab), "Navigation"),
+            (ids!(evaluation_tab), "Evaluation"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = if show {
+                format!("{:02}   {title}", index + 1)
+            } else {
+                title.to_owned()
+            };
+            self.root.button(cx, path).set_text(cx, &text);
         }
     }
 
@@ -268,7 +434,12 @@ impl Console {
     }
 
     fn nav_connection_actions(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
-        if self.root.button(cx, ids!(connection_settings)).clicked(actions) {
+        if !self.mapping.is_replay()
+            && self
+                .root
+                .button(cx, ids!(connection_settings))
+                .clicked(actions)
+        {
             let form = self.root.widget(cx, ids!(connection));
             let show = !form.visible();
             form.set_visible(cx, show);
@@ -278,13 +449,8 @@ impl Console {
             self.root.redraw(cx);
             return true;
         }
-        if self.root.button(cx, ids!(cancel_goal)).clicked(actions) {
-            if let Some(cancellation) = &mut self.cancellation {
-                let result = cancellation.request(&self.session.snapshot());
-                let text = result.err().unwrap_or_else(|| "Cancel pending".into());
-                self.show_cancel_status(cx, &text);
-            }
-            return true;
+        if !self.root.widget(cx, ids!(connection)).visible() {
+            return false;
         }
         if self.root.button(cx, ids!(nav_connect)).clicked(actions) {
             let mut options = self.session.options();
@@ -325,6 +491,18 @@ impl Console {
         false
     }
 
+    fn nav_cancel_action(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
+        if !self.root.button(cx, ids!(cancel_goal)).clicked(actions) {
+            return false;
+        }
+        if let Some(cancellation) = &mut self.cancellation {
+            let result = cancellation.request(&self.session.snapshot());
+            let text = result.err().unwrap_or_else(|| "Cancel pending".into());
+            self.show_cancel_status(cx, &text);
+        }
+        true
+    }
+
     fn show_cancel_status(&self, cx: &mut Cx, message: &str) {
         update_label(cx, &self.root, ids!(cancel_status), message);
         self.root
@@ -356,13 +534,34 @@ impl PluginPanel for Console {
         self.theme(cx, light);
         match self.page {
             Page::Mapping => self.mapping.sync(cx),
-            Page::Navigation if self.mapping.is_replay() => {}
+            Page::Playback => self.playback.sync(cx),
+            Page::Maps => {
+                self.maps.sync(cx, &self.session.snapshot());
+                let navigation = self.root.button(cx, ids!(maps_page.open_navigation));
+                let text = if self.mapping.is_replay() {
+                    "Review live navigation"
+                } else {
+                    "Open Navigation"
+                };
+                if navigation.text() != text {
+                    navigation.set_text(cx, text);
+                }
+            }
+            Page::Navigation if self.mapping.is_replay() => {
+                if self.root.widget(cx, ids!(connection)).visible() {
+                    self.reflect_connection(cx);
+                }
+            }
             Page::Navigation => {
                 self.reflect_connection(cx);
                 self.navigation.sync(cx, context);
                 self.nav_cloud.theme(cx, light);
                 self.sync_nav_cloud(cx);
             }
+            Page::Evaluation => self.evaluation.sync(cx, &self.session.snapshot()),
+            Page::Monitor => self.monitor.sync(cx, &self.session.snapshot()),
+            Page::Plugins => self.plugins.sync(cx),
+            Page::Settings => self.settings.sync(cx, self.session),
         }
     }
 
@@ -372,16 +571,25 @@ impl PluginPanel for Console {
         actions: &Actions,
         backend: &mut dyn Backend,
     ) -> bool {
-        if self.root.button(cx, ids!(mapping_tab)).clicked(actions) {
-            self.show_page(cx, Page::Mapping);
-            return true;
-        }
-        if self.root.button(cx, ids!(navigation_tab)).clicked(actions) {
-            self.show_page(cx, Page::Navigation);
-            return true;
+        if self.page != Page::Settings {
+            for (page, tab, _) in PAGES {
+                if self.root.button(cx, tab).clicked(actions) {
+                    self.show_page(cx, page);
+                    return true;
+                }
+            }
         }
         match self.page {
             Page::Mapping => self.mapping.handle_actions(cx, actions),
+            Page::Playback => self.playback.handle_actions(cx, actions),
+            Page::Maps => {
+                if self.maps.open_navigation(cx, actions) {
+                    self.show_page(cx, Page::Navigation);
+                    true
+                } else {
+                    self.maps.handle_actions(cx, actions)
+                }
+            }
             Page::Navigation if self.mapping.is_replay() => {
                 if self
                     .root
@@ -393,14 +601,44 @@ impl PluginPanel for Console {
                     self.reflect_connection(cx);
                     true
                 } else {
-                    false
+                    self.nav_connection_actions(cx, actions)
                 }
             }
             Page::Navigation => {
                 let connected = self.nav_connection_actions(cx, actions);
+                let cancelled = self.nav_cancel_action(cx, actions);
                 let viewport = self.nav_cloud.handle_actions(cx, actions);
                 let navigation = self.navigation.handle_actions(cx, actions, backend);
-                connected || viewport || navigation
+                connected || cancelled || viewport || navigation
+            }
+            Page::Evaluation => self.evaluation.handle_actions(cx, actions),
+            Page::Monitor => self.monitor.handle_actions(cx, actions),
+            Page::Plugins => {
+                let Some(action) = self.plugins.action(cx, actions) else {
+                    return false;
+                };
+                match action {
+                    plugins_page::Action::Settings => self.show_page(cx, Page::Settings),
+                    plugins_page::Action::Monitor => self.show_page(cx, Page::Monitor),
+                    plugins_page::Action::Handled => {}
+                }
+                true
+            }
+            Page::Settings => {
+                let Some(action) = self.settings.action(cx, actions) else {
+                    return false;
+                };
+                match action {
+                    settings::Action::Back => self.show_page(cx, self.settings_return),
+                    settings::Action::OpenConnection => {
+                        self.show_page(cx, Page::Navigation);
+                        self.root.widget(cx, ids!(connection)).set_visible(cx, true);
+                        self.reflect_connection(cx);
+                    }
+                    settings::Action::ShowNumbers(show) => self.show_workflow_numbers(cx, show),
+                    settings::Action::Select(section) => self.settings.select(cx, section),
+                }
+                true
             }
         }
     }

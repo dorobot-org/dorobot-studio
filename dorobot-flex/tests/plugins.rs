@@ -334,6 +334,77 @@ fn slam_autonav_console_registers_alongside_dviz() {
 }
 
 #[test]
+fn slam_autonav_console_exposes_the_complete_sidebar_and_settings() {
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("slam_autonav_console", vm))
+        .unwrap();
+    let root = panel.root();
+    let mut backend = MockBackend::new();
+    let click = |cx: &mut Cx, panel: &mut dyn PluginPanel, backend: &mut MockBackend, path| {
+        let button = root.button(cx, path);
+        assert!(!button.is_empty(), "{path:?}");
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                button.widget_uid(),
+                ButtonAction::Clicked(KeyModifiers::default()),
+            )
+        });
+        assert!(panel.handle_actions(cx, &actions, backend), "{path:?}");
+    };
+    let pages = [
+        (ids!(mapping_tab), ids!(mapping_page), "01   Mapping"),
+        (ids!(playback_tab), ids!(playback_page), "02   Playback"),
+        (ids!(maps_tab), ids!(maps_page), "03   Maps"),
+        (ids!(navigation_tab), ids!(navigation_page), "04   Navigation"),
+        (ids!(evaluation_tab), ids!(evaluation_page), "05   Evaluation"),
+        (ids!(monitor_tab), ids!(monitor_page), "Monitor"),
+        (ids!(plugins_tab), ids!(plugins_page), "Plugins"),
+        (ids!(settings_tab), ids!(settings_page), "Settings"),
+    ];
+    for (tab, page, text) in pages {
+        assert_eq!(root.button(&mut cx, tab).text(), text);
+        click(&mut cx, panel.as_mut(), &mut backend, tab);
+        panel.sync(&mut cx, &PanelContext {
+            backend: &backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        });
+        for (_, widget, _) in pages {
+            assert_eq!(root.widget(&cx, widget).visible(), widget == page, "{widget:?}");
+        }
+    }
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_network_tab));
+    assert!(root.widget(&cx, ids!(settings_network_section)).visible());
+    assert!(!root.widget(&cx, ids!(settings_general_section)).visible());
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_back));
+    assert!(root.widget(&cx, ids!(plugins_page)).visible());
+    assert!(!root.widget(&cx, ids!(settings_page)).visible());
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(mapping_tab));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(start_replay));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_tab));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_network_tab));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_open_connection));
+    assert!(root.widget(&cx, ids!(navigation_page)).visible());
+    assert!(root.widget(&cx, ids!(connection)).visible());
+    assert!(root.widget(&cx, ids!(replay_notice)).visible());
+    assert!(!root.widget(&cx, ids!(live_navigation)).visible());
+    let live_navigation = root.widget(&cx, ids!(live_navigation));
+    assert!(live_navigation
+        .borrow::<View>()
+        .unwrap()
+        .children
+        .iter()
+        .all(|(id, _)| *id != live_id!(connection)));
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
 fn dviz_panel_syncs_in_both_themes_without_script_errors() {
     let (mut cx, registry) = setup();
     let mut panel = cx
