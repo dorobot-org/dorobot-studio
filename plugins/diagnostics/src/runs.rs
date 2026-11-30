@@ -48,9 +48,10 @@ const TAIL_CHUNK: usize = 64 * 1024;
 pub const COPY_CHUNK: usize = 64 * 1024;
 /// Number of collision suffixes tried before a full-log export gives up.
 const MAX_EXPORT_SUFFIX: u32 = 999;
-/// Hard byte ceiling for the tail scan, so a file without newlines cannot make
-/// the UI read a multi-gigabyte log into memory.
-const MAX_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+/// Hard byte ceiling for the tail scan. 32 MiB holds the 50 000-line in-memory
+/// limit for the 450-550 byte lines seen in real Dora logs, while still keeping
+/// a newline-free multi-GB log from being read into memory.
+pub const MAX_TAIL_BYTES: u64 = 32 * 1024 * 1024;
 
 // ------------------------------------------------------------------- levels --
 
@@ -167,7 +168,9 @@ impl LogLine {
         let level_field = ["level", "severity", "level_name", "lvl"]
             .iter()
             .find_map(|key| object.get(*key));
-        let mut level = level_field.and_then(json_level).unwrap_or(LogLevel::Unknown);
+        let mut level = level_field
+            .and_then(json_level)
+            .unwrap_or(LogLevel::Unknown);
         let message = ["message", "msg", "event"]
             .iter()
             .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
@@ -856,9 +859,9 @@ pub struct LogTail {
     pub total_bytes: u64,
     /// True when older lines existed before the tail we read.
     pub truncated: bool,
-    /// True when the scan stopped at the 8 MiB read window rather than at a
-    /// line boundary. "Load more" cannot move past this: the older bytes were
-    /// never read. The full-log export is the only way to see them.
+    /// True when the scan stopped at `MAX_TAIL_BYTES` rather than at a line
+    /// boundary. "Load more" cannot move past this: the older bytes were never
+    /// read. The full-log export is the only way to see them.
     pub byte_capped: bool,
 }
 
@@ -867,7 +870,7 @@ pub struct LogTail {
 /// The file is scanned backwards in 64 KiB chunks. If the scan would exceed
 /// `MAX_TAIL_BYTES`, the oldest read line is dropped and the result is marked
 /// truncated; `byte_capped` says the cap, not the line count, was the reason.
-/// When the whole 8 MiB window is one partial line the buffer is cleared, so
+/// When the whole 32 MiB window is one partial line the buffer is cleared, so
 /// `lines` is empty while `total_bytes > 0` and `byte_capped` is still true.
 /// Missing files stay an `io::Error` so callers can tell "no log" apart from
 /// "empty log".
@@ -1416,7 +1419,12 @@ mod tests {
         let levels: Vec<_> = lines.iter().map(|line| line.level).collect();
         assert_eq!(
             levels,
-            [LogLevel::Error, LogLevel::Error, LogLevel::Info, LogLevel::Info]
+            [
+                LogLevel::Error,
+                LogLevel::Error,
+                LogLevel::Info,
+                LogLevel::Info
+            ]
         );
     }
 
@@ -1428,10 +1436,7 @@ mod tests {
             serde_json::json!({"node_id":"sim","level":"stdout","message":"later detail"}).to_string(),
         ]);
         let levels: Vec<_> = lines.iter().map(|line| line.level).collect();
-        assert_eq!(
-            levels,
-            [LogLevel::Error, LogLevel::Info, LogLevel::Error]
-        );
+        assert_eq!(levels, [LogLevel::Error, LogLevel::Info, LogLevel::Error]);
     }
 
     #[test]
@@ -1440,16 +1445,12 @@ mod tests {
         raw.extend((0..70).map(|index| format!("detail {index}")));
         let lines = parse_lines(&raw);
         assert_eq!(lines[0].level, LogLevel::Error);
-        assert!(
-            lines[1..=64]
-                .iter()
-                .all(|line| line.level == LogLevel::Error)
-        );
-        assert!(
-            lines[65..]
-                .iter()
-                .all(|line| line.level == LogLevel::Unknown)
-        );
+        assert!(lines[1..=64]
+            .iter()
+            .all(|line| line.level == LogLevel::Error));
+        assert!(lines[65..]
+            .iter()
+            .all(|line| line.level == LogLevel::Unknown));
     }
 
     #[test]
@@ -1471,10 +1472,9 @@ mod tests {
             assert_eq!(line.level, expected, "{message}");
         }
 
-        let line = LogLine::parse(
-            r#"{"node_id":"py","level":"stdout","message":"ERROR: not just info"}"#,
-        )
-        .unwrap();
+        let line =
+            LogLine::parse(r#"{"node_id":"py","level":"stdout","message":"ERROR: not just info"}"#)
+                .unwrap();
         assert_eq!(line.level, LogLevel::Error);
     }
 
@@ -1490,16 +1490,19 @@ mod tests {
 
     #[test]
     fn failure_json_is_summarised_as_prefix_and_error() {
+        // The current runtime writes exactly these two keys.
         let text = r#"{
   "node": "sim",
-  "role": "simulation",
-  "stage": "step",
-  "error": "motor timeout while stepping",
-  "message": "no acknowledgement",
-  "reason": "guard timeout"
+  "error": "failed to step the simulation: motor timeout while stepping"
 }"#;
-        assert_eq!(failure_summary(text), "sim: motor timeout while stepping");
+        assert_eq!(
+            failure_summary(text),
+            "sim: failed to step the simulation: motor timeout while stepping"
+        );
 
+        // Older/forward-compatible shapes may only carry the body.
+        assert_eq!(failure_summary(r#"{"error":"boom"}"#), "boom");
+        assert_eq!(failure_summary(r#"{"message":"boom"}"#), "boom");
         // A parseable object without the known keys still never shows `{`.
         assert_eq!(
             failure_summary("{\n  \"detail\": \"boom\"\n}"),

@@ -62,7 +62,7 @@ pub(crate) struct DiagnosticsPanel {
     load_limit: usize,
     /// Whether older lines existed before the loaded window.
     log_truncated: bool,
-    /// Whether the 8 MiB scan window, not the line limit, ended the read.
+    /// Whether the byte-cap scan window, not the line limit, ended the read.
     log_byte_capped: bool,
     loaded: bool,
     light: Option<f64>,
@@ -211,19 +211,8 @@ impl DiagnosticsPanel {
                     self.lines = loaded.lines;
                     self.log_truncated = loaded.truncated;
                     self.log_byte_capped = loaded.byte_capped;
-                    self.log_status = if loaded.byte_capped {
-                        format!(
-                            "reached the 8 MiB read window; older lines are not loaded ({} bytes on disk)",
-                            loaded.total_bytes
-                        )
-                    } else if loaded.truncated {
-                        format!(
-                            "Showing the tail of {} ({} bytes on disk)",
-                            run.run_id, loaded.total_bytes
-                        )
-                    } else {
-                        format!("{} lines from {}", self.lines.len(), run.run_id)
-                    };
+                    // The status line is rebuilt by `render_log` from these
+                    // fields; do not set `log_status` here or it is overwritten.
                 }
                 Err(error) => {
                     self.load_error =
@@ -347,7 +336,10 @@ impl DiagnosticsPanel {
                 self.runs_dir.display()
             )
         } else if self.lines.is_empty() && self.log_byte_capped {
-            "dora.log exists, but the 8 MiB read window contains no complete line.\nOlder lines are not loaded; use Export full log to inspect the whole file.".to_owned()
+            format!(
+                "dora.log exists, but the {} read window contains no complete line.\nOlder lines are not loaded; use Export full log to inspect the whole file.",
+                read_window()
+            )
         } else if self.lines.is_empty() {
             "dora.log is missing or empty for this run.\nThe runtime creates it when Dora starts; an early launch failure may only leave stderr in the launcher log.".to_owned()
         } else if filtered.is_empty() {
@@ -366,15 +358,18 @@ impl DiagnosticsPanel {
         } else if self.selected.is_some() {
             let shown = filtered.len().min(DISPLAY_LINES);
             let more = if self.log_byte_capped {
-                " · reached the 8 MiB read window; older lines are not loaded"
+                format!(
+                    " · reached the {} read window; older lines are not loaded",
+                    read_window()
+                )
             } else if self.log_truncated {
                 if self.load_limit >= runs::MAX_TAIL_LINES {
-                    " · maximum load limit reached"
+                    " · maximum load limit reached".to_owned()
                 } else {
-                    " · more available"
+                    " · more available".to_owned()
                 }
             } else {
-                ""
+                String::new()
             };
             self.log_status = format!(
                 "{} of {} loaded lines match · showing last {shown} · loaded up to {} lines{more}",
@@ -415,7 +410,10 @@ impl DiagnosticsPanel {
             return;
         };
         if self.log_byte_capped {
-            self.notice = "Cannot load more: reached the 8 MiB read window; older lines are not loaded. Use Export full log to inspect the whole file.".to_owned();
+            self.notice = format!(
+                "Cannot load more: reached the {} read window; older lines are not loaded. Use Export full log to inspect the whole file.",
+                read_window()
+            );
             self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return;
         }
@@ -667,6 +665,12 @@ fn display_line(line: &LogLine) -> String {
     } else {
         text
     }
+}
+
+/// The configured tail byte window, formatted for the status line. Kept in
+/// sync with `runs::MAX_TAIL_BYTES` instead of hard-coding a size in the UI.
+fn read_window() -> String {
+    format!("{} MiB", runs::MAX_TAIL_BYTES / (1024 * 1024))
 }
 
 fn human_bytes(bytes: u64) -> String {

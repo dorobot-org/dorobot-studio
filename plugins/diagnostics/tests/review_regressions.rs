@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use dorobot_plugin_diagnostics::runs::{
     discover_runs, export_filtered, export_full_log, filter_lines, parse_lines, read_log_tail,
-    LogFilter, LogLevel, LogLine, PreparedFilter, RunStatus,
+    LogFilter, LogLevel, LogLine, PreparedFilter, RunStatus, MAX_TAIL_BYTES,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -33,6 +33,15 @@ fn write_run(root: &Path, name: &str, log: &str) -> PathBuf {
 
 #[test]
 fn real_dora_log_keeps_stdout_levels_and_node_sources() {
+    let fixture_text = std::fs::read_to_string(fixture("dora-json.log")).unwrap();
+    assert!(
+        !fixture_text.contains("EchoMacData"),
+        "the committed fixture must not contain developer paths"
+    );
+    assert!(
+        fixture_text.contains("/opt/dorobot/examples/p03-f04.1-10msg/nodes/target/debug/counter"),
+        "sanitised node path is preserved"
+    );
     let lines = parse_fixture("dora-json.log");
     assert_eq!(lines.len(), 43, "every fixture line must parse");
     assert_eq!(
@@ -122,6 +131,16 @@ fn real_dora_log_keeps_stdout_levels_and_node_sources() {
 
 #[test]
 fn failure_json_is_summarised_instead_of_showing_a_brace() {
+    let failure_text = std::fs::read_to_string(fixture("failure-role.json")).unwrap();
+    let failure_json: serde_json::Value = serde_json::from_str(&failure_text).unwrap();
+    assert_eq!(
+        failure_json.as_object().unwrap().len(),
+        2,
+        "runtime writes only node + error"
+    );
+    assert!(failure_json.get("node").is_some());
+    assert!(failure_json.get("error").is_some());
+
     let temp = tempfile::tempdir().unwrap();
     let dir = write_run(temp.path(), "studio-1700000000000", "");
     std::fs::copy(fixture("failure-role.json"), dir.join("failure-sim.json")).unwrap();
@@ -130,7 +149,7 @@ fn failure_json_is_summarised_instead_of_showing_a_brace() {
     assert_eq!(run.status, RunStatus::Failed);
     assert_eq!(
         run.failure.as_deref(),
-        Some("sim: motor timeout while stepping")
+        Some("sim: failed to step the simulation: motor timeout while stepping")
     );
     assert!(!run.failure.as_deref().unwrap().starts_with('{'));
 
@@ -152,15 +171,15 @@ fn failure_json_is_summarised_instead_of_showing_a_brace() {
 fn oversized_log_is_byte_capped_without_looking_empty() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("dora.log");
-    // 100 lines of ~100 KiB: the 8 MiB window ends mid-line, around line 80.
-    let long_line = "x".repeat(100 * 1024);
-    let body: String = (0..100).map(|i| format!("{i} {long_line}\n")).collect();
+    // 34 lines of ~1 MiB: the 32 MiB window ends mid-line.
+    let long_line = "x".repeat(1024 * 1024);
+    let body: String = (0..34).map(|i| format!("{i} {long_line}\n")).collect();
     std::fs::write(&path, &body).unwrap();
 
     let tail = read_log_tail(&path, 5_000).unwrap();
     assert!(
         tail.byte_capped,
-        "the 8 MiB window, not the line cap, stopped the scan"
+        "the 32 MiB window, not the line cap, stopped the scan"
     );
     assert!(tail.truncated);
     assert_eq!(tail.total_bytes, body.len() as u64);
@@ -168,13 +187,17 @@ fn oversized_log_is_byte_capped_without_looking_empty() {
         !tail.lines.is_empty(),
         "the window holds complete lines; the file is not empty"
     );
-    assert!(tail.lines.len() < 100);
+    assert!(tail.lines.len() < 34);
     assert!(tail.lines.iter().all(|line| line.ends_with(&long_line)));
 
-    // One 9 MiB line with no newline: the window has no complete line at all,
-    // but that must still be distinguishable from a missing/empty log.
+    // A sparse file larger than the window with no newline: the window has no
+    // complete line at all, but that must still be distinguishable from a
+    // missing/empty log.
     let no_newline = temp.path().join("no-newline.log");
-    std::fs::write(&no_newline, "y".repeat(9 * 1024 * 1024)).unwrap();
+    std::fs::File::create(&no_newline)
+        .unwrap()
+        .set_len(MAX_TAIL_BYTES + 1024 * 1024)
+        .unwrap();
     let tail = read_log_tail(&no_newline, 5_000).unwrap();
     assert!(tail.byte_capped);
     assert!(tail.truncated);
@@ -269,4 +292,84 @@ fn dataset_requires_a_saved_phase_and_meta_info_json() {
     assert_eq!(run.recording_phase, None);
     assert!(run.dataset.is_none());
     assert!(!run.dataset_ready());
+}
+
+#[test]
+fn plain_text_boundaries_keep_messages_and_reject_fake_timestamps() {
+    let lines = parse_fixture("plain-mixed.log");
+    let find = |needle: &str| {
+        lines
+            .iter()
+            .find(|line| line.raw.contains(needle))
+            .unwrap_or_else(|| panic!("fixture line containing {needle:?}"))
+    };
+
+    // A run id that only looks like an epoch must stay in the message.
+    let studio = find("studio-1700000000000 started");
+    assert_eq!(studio.ts, None);
+    assert_eq!(studio.level, LogLevel::Unknown);
+    assert_eq!(studio.message, "studio-1700000000000 started");
+
+    // Lowercase "Info" followed by a word is prose, not a level token.
+    let calibration = find("Info about calibration");
+    assert_eq!(calibration.level, LogLevel::Unknown);
+    assert_eq!(calibration.message, "Info about calibration");
+
+    // A real panic without a level is escalated so the Error view shows it.
+    let panic = find("panicked at");
+    assert_eq!(panic.level, LogLevel::Error);
+    assert!(panic.message.contains("panicked at"), "{panic:?}");
+
+    // Bracketed, `LEVEL:` and uppercase-token forms are still recognised.
+    let bracketed = find("[INFO] replay loaded");
+    assert_eq!(bracketed.level, LogLevel::Info);
+    assert_eq!(bracketed.message, "replay loaded");
+    let colon = find("WARN: battery low");
+    assert_eq!(colon.level, LogLevel::Warn);
+    assert_eq!(colon.message, "battery low");
+    let tracing = find("INFO dora_daemon: stop-after");
+    assert_eq!(tracing.level, LogLevel::Info);
+    assert_eq!(tracing.source.as_deref(), Some("dora_daemon"));
+
+    // 10/13-digit epochs are timestamps; the node-prefixed line is not.
+    let epoch = find("1700000000000 epoch");
+    assert_eq!(epoch.ts.as_deref(), Some("1700000000000"));
+    let node = find("counter: DEBUG");
+    assert_eq!(node.level, LogLevel::Unknown);
+    assert_eq!(node.message, "counter: DEBUG    building node");
+}
+
+#[test]
+fn prepared_filter_is_case_insensitive_and_searches_the_raw_line() {
+    let lines = parse_lines(&[
+        "2026-01-02T03:04:05Z INFO Motion: Frame Ready".to_owned(),
+        r#"{"level":"WARN","node_id":"guard","message":"motor LATE"}"#.to_owned(),
+    ]);
+
+    let title_case = PreparedFilter::new(&LogFilter {
+        min_level: LogLevel::Info,
+        keyword: "FRAME".to_owned(),
+        source: "MOTION".to_owned(),
+    });
+    let matched = filter_lines(&lines, &title_case);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].message, "Frame Ready");
+
+    // Lowercase the keyword once and still match the raw JSON field.
+    let raw = PreparedFilter::new(&LogFilter {
+        min_level: LogLevel::Trace,
+        keyword: "late".to_owned(),
+        source: "GUARD".to_owned(),
+    });
+    let matched = filter_lines(&lines, &raw);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].source.as_deref(), Some("guard"));
+
+    // The one-off LogFilter convenience keeps the same behaviour.
+    assert!(LogFilter {
+        min_level: LogLevel::Info,
+        keyword: "frame".to_owned(),
+        source: "motion".to_owned(),
+    }
+    .matches(&lines[0]));
 }
