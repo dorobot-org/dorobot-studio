@@ -934,6 +934,126 @@ fn dora_cli_panel_disable_stops_a_running_stream() {
 }
 
 #[test]
+#[cfg(unix)]
+fn dora_cli_panel_page_switch_stops_a_running_stream() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct InjectedDoraPlugin(PathBuf);
+    impl StudioPlugin for InjectedDoraPlugin {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "test.dora-cli",
+                title: "Test component debug",
+                api_version: API_VERSION,
+                panels: &[PanelDescriptor {
+                    id: "page_dora_cli",
+                    title: "Component debug",
+                    legacy_screen: None,
+                }],
+            }
+        }
+        fn register(&self, _: &mut ScriptVm) {}
+        fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
+            dorobot_plugin_dora_cli::DoraCliPlugin.create_with_binary(panel, vm, self.0.clone())
+        }
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let pid_file = temp.path().join("page-switch-echo-pid");
+    let binary = temp.path().join("page-switch-dora");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'dora-cli 9.9.9-test'; exit 0;;\n  list) echo 'UUID Name Status'; exit 0;;\n  topic)\n    if [ \"$2\" = list ]; then printf 'Node    Name     Subscribers\\narm     out\\n'; exit 0; fi\n    if [ \"$2\" = echo ]; then echo $$ > '{}'; exec sleep 30; fi\n    exit 0;;\n  node) printf 'NODE     STATUS\\narm      Running\\n'; exit 0;;\n  *) exit 0;;\nesac\n",
+        pid_file.display()
+    );
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A custom registry keeps the builtin dora-cli plugin out and injects the
+    // fake binary without touching the process environment. Collection is
+    // registered so there is a second page to switch to.
+    let (mut cx, _builtin) = setup();
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(Box::new(dorobot_plugin_collection::CollectionPlugin))
+        .unwrap();
+    registry
+        .register(Box::new(InjectedDoraPlugin(binary)))
+        .unwrap();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount(&mut cx, &container).unwrap();
+    registry.select("page_dora_cli").unwrap();
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    let dora_root = container.widget(&cx, ids!(page_dora_cli));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        registry.sync(&mut cx, &context);
+        let first = dora_root.button(&mut cx, ids!(topic_0)).text();
+        if first.contains("arm/out") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let topic = dora_root.button(&mut cx, ids!(topic_0));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            topic.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(registry.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    let echo = dora_root.button(&mut cx, ids!(echo));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            echo.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(registry.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !pid_file.exists() {
+        registry.sync(&mut cx, &context);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(alive(pid.trim()), "echo child was not started");
+
+    // Leaving the panel for another page must call on_disable via
+    // PluginHost::sync and stop the stream.
+    registry.select("page_record").unwrap();
+    registry.sync(&mut cx, &context);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && alive(pid.trim()) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !alive(pid.trim()),
+        "echo child survived switching from page_dora_cli to page_record"
+    );
+}
+
+#[test]
 fn diagnostics_panel_syncs_read_only_without_script_errors() {
     let (mut cx, _registry) = setup();
     // Pin an empty temp runs directory: without the override this test would
