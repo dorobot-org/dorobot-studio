@@ -13,6 +13,8 @@ use dorobot_studio_core::api::Backend;
 use dorobot_studio_plugin::*;
 use panel::DoraCliPanel;
 
+pub use cli::shutdown_streams;
+
 pub struct DoraCliPlugin;
 
 impl DoraCliPlugin {

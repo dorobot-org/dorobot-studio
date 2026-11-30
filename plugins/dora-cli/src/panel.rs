@@ -1211,8 +1211,19 @@ impl PluginPanel for DoraCliPanel {
     }
 
     fn on_disable(&mut self, _cx: &mut Cx) {
-        // Dropping the session kills the CLI child.
+        // Dropping the session kills the CLI child and its process group.
         self.cancel_stream();
+    }
+}
+
+impl Drop for DoraCliPanel {
+    fn drop(&mut self) {
+        // Cover unmount/replace paths that never call `on_disable`. Host
+        // shutdown also calls `shutdown_streams` because `process::exit` skips
+        // destructors.
+        if let Some(session) = self.stream.take() {
+            drop(session);
+        }
     }
 }
 

@@ -34,6 +34,35 @@ Sanitisation: the node PIDs in `node-list.txt` / `node-list.jsonl` were replaced
 with stable values (`12353`, `12354`). No other characters were changed; there
 are no local checkout paths in these files.
 
+Additional captures from the same coordinator:
+
+```sh
+dora node info sender        > node-info.txt
+dora param get sender speed  > param-get.txt
+```
+
+`topic echo` / `topic hz` need a live topic while they are attached. The F-04.1
+sender emits its 10 messages immediately, so these two were captured against a
+one-second ticker variant with `SEND_TOTAL=20`:
+
+```sh
+# /tmp/d03-slow.yaml: same sender binary, tick = 1000 ms, SEND_TOTAL=20
+dora start /tmp/d03-slow.yaml --name d03-slow --detach --debug
+
+( dora topic echo sender/message > topic-echo.txt 2>&1 & echo $! > echo.pid )
+( dora topic hz sender/message --window 5 --duration 4 > topic-hz.txt 2>&1 & echo $! > hz.pid )
+sleep 5
+kill "$(cat echo.pid)"
+```
+
+Observed shapes (also in the fixtures):
+
+- `topic echo` prints `sender/message<TAB> data=[…] metadata={…}` per message.
+- `topic hz` prints a tab-separated header then the `ALL` row and the
+  `sender/message` row after the duration ends.
+- `node info` is plain text (`Node:`, `Dataflow:`, `Inputs:`, `Outputs:` …).
+- `param get` prints the raw JSON value (`1.5` for the number).
+
 Notes that the parser must keep handling:
 
 - `topic list` is rendered by `tabwriter`, so the source's `\t` separators come

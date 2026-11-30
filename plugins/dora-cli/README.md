@@ -32,12 +32,18 @@ param 列表与 `param get`。
    `dora run` 会启动隔离的 coordinator，外部 CLI 查询不到它；本面板也查不到。
    这是使用本面板最常见的空态原因。
 
-3. **topic echo / hz 需要 dataflow 开启 debug inspection。** 在 dataflow YAML 中：
+3. **topic echo / hz 需要 dataflow 开启 debug inspection。** 二选一：
 
-   ```yaml
-   _unstable_debug:
-     enable_debug_inspection: true
-   ```
+   - 在 dataflow YAML 中：
+
+     ```yaml
+     _unstable_debug:
+       enable_debug_inspection: true
+     ```
+
+   - 或在启动时加 `dora start path/to/dataflow.yaml --debug`。
+
+   本次 fixture 抓取用的是 `--debug` 形式。
 
 ## 使用步骤
 

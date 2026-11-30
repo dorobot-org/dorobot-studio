@@ -647,14 +647,65 @@ pub struct StreamStats {
     pub revision: u64,
 }
 
+/// Process groups of live stream children. `topic echo` has no duration, so a
+/// normal Studio shutdown must kill it explicitly; `Drop` alone is skipped by
+/// `process::exit` and process crashes.
+static LIVE_STREAM_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn register_stream_group(pgid: u32) {
+    let mut groups = LIVE_STREAM_GROUPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !groups.contains(&pgid) {
+        groups.push(pgid);
+    }
+}
+
+fn unregister_stream_group(pgid: u32) {
+    let mut groups = LIVE_STREAM_GROUPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    groups.retain(|group| *group != pgid);
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: u32) {
+    if pgid > 0 && pgid <= i32::MAX as u32 {
+        unsafe {
+            libc::kill(-(pgid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pgid: u32) {}
+
+/// Kill every live stream. The host calls this on `Event::Shutdown` /
+/// `WindowClosed`, where panel destructors may never run.
+pub fn shutdown_streams() {
+    let groups = {
+        let mut groups = LIVE_STREAM_GROUPS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *groups)
+    };
+    for pgid in groups {
+        kill_group(pgid);
+    }
+}
+
 /// A running streaming command (`topic echo` / `topic hz`).
 ///
-/// Dropping the session kills and reaps the child, so the panel's "Stop" and
-/// switching to another stream cannot leave orphan CLI processes behind.
+/// Dropping the session kills and reaps the child (and its process group), so
+/// the panel's "Stop" and switching to another stream cannot leave orphan CLI
+/// processes behind.
 pub struct StreamSession {
     program: PathBuf,
     args: Vec<String>,
     child: Option<Child>,
+    /// Kept after the direct child exits: a wrapper may have left helpers in
+    /// the group holding the pipes.
+    pgid: Option<u32>,
     ring: Arc<Mutex<RingBuffer>>,
     started: Instant,
     exit_code: Option<i32>,
@@ -675,6 +726,8 @@ impl StreamSession {
             args: args.to_vec(),
             source,
         })?;
+        let pgid = child.id();
+        register_stream_group(pgid);
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let ring = Arc::new(Mutex::new(RingBuffer::new(capacity, DEFAULT_RING_BYTES)));
@@ -684,6 +737,7 @@ impl StreamSession {
             program: cli.program.clone(),
             args: args.to_vec(),
             child: Some(child),
+            pgid: Some(pgid),
             ring,
             started: Instant::now(),
             exit_code: None,
@@ -739,12 +793,15 @@ impl StreamSession {
             Ok(Some(status)) => {
                 self.exit_code = status.code();
                 self.child = None;
+                // The wrapper may have exited while helpers still hold the
+                // pipes. Kill the remaining group now; waiting for `Drop`
+                // would leave them alive if the panel is only polled.
+                self.kill_remaining_group();
                 false
             }
             Ok(None) => true,
             Err(_) => {
-                kill_tree(child);
-                self.child = None;
+                self.kill_now();
                 false
             }
         }
@@ -753,15 +810,28 @@ impl StreamSession {
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
+
+    fn kill_remaining_group(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            kill_group(pgid);
+            unregister_stream_group(pgid);
+        }
+    }
+
+    fn kill_now(&mut self) {
+        self.kill_remaining_group();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl Drop for StreamSession {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            // Kill the whole group: a wrapper script may be the direct child
-            // while the real `dora topic echo` runs one level below it.
-            kill_tree(&mut child);
-        }
+        // Kill the whole group: a wrapper script may be the direct child while
+        // the real `dora topic echo` runs one level below it.
+        self.kill_now();
     }
 }
 
@@ -973,11 +1043,9 @@ fn collect_topic_json(value: &serde_json::Value, ids: &mut Vec<String>) {
                 collect_topic_json(item, ids);
             }
         }
-        serde_json::Value::String(text) => {
-            if let Some(id) = normalize_topic(text) {
-                push_unique(ids, id);
-            }
-        }
+        // Only explicit node/name/topic fields are accepted. A bare string
+        // such as a type name (`arrow/uint8`) or a path contains `/` but is
+        // not a topic output.
         _ => {}
     }
 }
@@ -1101,6 +1169,7 @@ fn collect_param_json(value: &serde_json::Value, ids: &mut Vec<String>) {
                 if is_param_key(key) {
                     push_unique(ids, key.to_owned());
                 }
+                return;
             }
             for field in ["parameters", "params"] {
                 if let Some(map) = object.get(field).and_then(serde_json::Value::as_object) {
@@ -1109,28 +1178,21 @@ fn collect_param_json(value: &serde_json::Value, ids: &mut Vec<String>) {
                             push_unique(ids, key.clone());
                         }
                     }
+                    return;
                 }
             }
-            // A top-level map of key → value from `--format json`.
-            let looks_like_map = !object.is_empty()
-                && object
-                    .values()
-                    .all(|value| !value.is_object() && !value.is_array())
-                && !object.keys().any(|key| {
-                    matches!(
-                        key.as_str(),
-                        "node" | "node_id" | "status" | "error" | "key" | "value"
-                    )
-                });
-            if looks_like_map {
+            // `param list --format json` is a flat map. Values may themselves
+            // be objects (`{"pose":{"x":1}}`); the inner keys are not params,
+            // so add only this level's keys and never descend into values.
+            if !object
+                .keys()
+                .any(|key| matches!(key.as_str(), "node" | "node_id" | "status" | "error"))
+            {
                 for key in object.keys() {
                     if is_param_key(key) {
                         push_unique(ids, key.clone());
                     }
                 }
-            }
-            for child in object.values() {
-                collect_param_json(child, ids);
             }
         }
         serde_json::Value::Array(items) => {
@@ -1604,6 +1666,18 @@ arm/out               Float32
         assert_eq!(keys, ["mode", "speed"]);
         let json = r#"[{"key":"speed","value":1.5},{"key":"mode","value":"auto"}]"#;
         assert_eq!(parse_ids(json, IdKind::Param), ["speed", "mode"]);
+
+        // Nested values are values, not extra params.
+        let json = r#"{"pose":{"x":1,"y":2},"speed":1.5}"#;
+        let mut keys = parse_ids(json, IdKind::Param);
+        keys.sort();
+        assert_eq!(keys, ["pose", "speed"]);
+    }
+
+    #[test]
+    fn topic_json_does_not_treat_arbitrary_slash_strings_as_topics() {
+        let json = r#"{"node":"arm","name":"out","type":"arrow/uint8","path":"/tmp/x"}"#;
+        assert_eq!(parse_ids(json, IdKind::Topic), ["arm/out"]);
     }
 
     #[test]
@@ -1718,14 +1792,14 @@ arm/out               Float32
     #[test]
     fn dropping_a_stream_kills_a_wrapper_scripts_grandchildren() {
         let temp = tempfile::tempdir().unwrap();
-        let shell_pid = temp.path().join("stream-shell-pid");
-        let sleep_pid = temp.path().join("stream-sleep-pid");
+        let first_pid = temp.path().join("stream-first-pid");
+        let second_pid = temp.path().join("stream-second-pid");
         let binary = fake_cli(
             temp.path(),
             &format!(
                 "sleep 30 & echo $! > \"{}\"; sleep 30 & echo $! > \"{}\"; wait",
-                shell_pid.display(),
-                sleep_pid.display()
+                first_pid.display(),
+                second_pid.display()
             ),
         );
         let cli = DoraCli::with_program(&binary);
@@ -1733,20 +1807,53 @@ arm/out               Float32
             .start_stream(&DoraCli::topic_echo_args("arm/out"), DEFAULT_RING_LINES)
             .unwrap();
         wait_until(
-            || shell_pid.exists() && sleep_pid.exists(),
+            || first_pid.exists() && second_pid.exists(),
             Duration::from_secs(5),
             "wrapper grandchildren",
         );
-        let shell = fs::read_to_string(&shell_pid).unwrap();
-        let sleep = fs::read_to_string(&sleep_pid).unwrap();
+        let first = fs::read_to_string(&first_pid).unwrap();
+        let second = fs::read_to_string(&second_pid).unwrap();
         drop(session);
-        for pid in [shell.trim(), sleep.trim()] {
+        for pid in [first.trim(), second.trim()] {
             wait_until(
                 || !process_alive(pid),
                 Duration::from_secs(3),
                 "stream grandchild to be killed on drop",
             );
         }
+    }
+
+    #[test]
+    fn a_stream_reaps_helpers_after_the_direct_child_exits() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper_pid = temp.path().join("helper-pid");
+        // The direct child (the wrapper shell) exits immediately; the helper
+        // inherits stdout/stderr and would otherwise keep the reader threads
+        // blocked forever. `is_running` must kill the remaining group.
+        let binary = fake_cli(
+            temp.path(),
+            &format!("sleep 30 & echo $! > \"{}\"; exit 0", helper_pid.display()),
+        );
+        let cli = DoraCli::with_program(&binary);
+        let mut session = cli
+            .start_stream(&DoraCli::topic_echo_args("arm/out"), DEFAULT_RING_LINES)
+            .unwrap();
+        wait_until(
+            || helper_pid.exists(),
+            Duration::from_secs(5),
+            "helper pid file",
+        );
+        let helper = fs::read_to_string(&helper_pid).unwrap();
+        wait_until(
+            || !session.is_running(),
+            Duration::from_secs(5),
+            "direct child to exit",
+        );
+        wait_until(
+            || !process_alive(helper.trim()),
+            Duration::from_secs(3),
+            "helper to be killed after the direct child exits",
+        );
     }
 
     fn fixture(name: &str) -> String {

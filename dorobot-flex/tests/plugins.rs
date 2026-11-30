@@ -848,6 +848,92 @@ fn dora_cli_panel_pages_past_eight_topics_and_selects_by_id() {
 }
 
 #[test]
+#[cfg(unix)]
+fn dora_cli_panel_disable_stops_a_running_stream() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let pid_file = temp.path().join("echo-pid");
+    let binary = temp.path().join("stream-dora");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'dora-cli 9.9.9-test'; exit 0;;\n  list) echo 'UUID Name Status'; exit 0;;\n  topic)\n    if [ \"$2\" = list ]; then printf 'Node    Name     Subscribers\\narm     out\\n'; exit 0; fi\n    if [ \"$2\" = echo ]; then echo $$ > '{}'; exec sleep 30; fi\n    exit 0;;\n  node) printf 'NODE     STATUS\\narm      Running\\n'; exit 0;;\n  *) exit 0;;\nesac\n",
+        pid_file.display()
+    );
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut cx, _registry) = setup();
+    let plugin = dorobot_plugin_dora_cli::DoraCliPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_binary("page_dora_cli", vm, binary))
+        .unwrap();
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        panel.sync(&mut cx, &context);
+        let first = panel.root().button(&mut cx, ids!(topic_0)).text();
+        if first.contains("arm/out") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let topic = panel.root().button(&mut cx, ids!(topic_0));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            topic.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    let echo = panel.root().button(&mut cx, ids!(echo));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            echo.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !pid_file.exists() {
+        panel.sync(&mut cx, &context);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(alive(pid.trim()), "echo child was not started");
+
+    // Hiding the panel calls on_disable; it must stop the stream, not leave
+    // `dora topic echo` running in the background.
+    panel.on_disable(&mut cx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && alive(pid.trim()) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!alive(pid.trim()), "echo child survived on_disable");
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
 fn diagnostics_panel_syncs_read_only_without_script_errors() {
     let (mut cx, _registry) = setup();
     // Pin an empty temp runs directory: without the override this test would
