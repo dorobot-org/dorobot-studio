@@ -1,0 +1,8 @@
+{
+  "node": "sim",
+  "role": "simulation",
+  "stage": "step",
+  "error": "motor timeout while stepping",
+  "message": "the controller did not acknowledge the step",
+  "reason": "guard timeout"
+}

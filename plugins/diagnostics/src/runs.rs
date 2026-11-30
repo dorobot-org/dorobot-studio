@@ -18,7 +18,8 @@
 //!   controller.json         latest controller input
 //!   command.json            latest safe command
 //!   stop                    written by Studio when it asks the runtime to stop
-//!   failure-<n>.txt         written by the runtime on a guarded failure
+//!   failure-<role>.json     written by the runtime on a guarded failure
+//!                           (legacy runs may still have failure-*.txt)
 //! ```
 //!
 //! Nothing here assumes every file exists: partial runs are the normal case
@@ -60,8 +61,9 @@ pub enum LogLevel {
     Info,
     Warn,
     Error,
-    /// A line that carried no recognisable level. Kept visible: plain-text
-    /// launcher errors often have none.
+    /// A line that carried no recognisable level. Kept visible at every
+    /// threshold: that is usually a panic or a launcher error, the lines a user
+    /// opens this panel to find.
     Unknown,
 }
 
@@ -93,20 +95,24 @@ impl LogLevel {
         }
     }
 
-    /// Unknown lines are treated as info for filtering so that launcher output
-    /// does not silently disappear when the user picks "Info".
+    /// Rank used only for lines that do have a level; `Unknown` bypasses the
+    /// comparison in [`LogLevel::passes`].
     fn rank(self) -> u8 {
         match self {
             Self::Trace => 0,
             Self::Debug => 1,
-            Self::Unknown | Self::Info => 2,
+            Self::Info => 2,
             Self::Warn => 3,
             Self::Error => 4,
+            Self::Unknown => 5,
         }
     }
 
+    /// Unknown lines always pass. The launcher, a crashed node and a Python
+    /// traceback often emit no level at all, so hiding them behind a threshold
+    /// would hide exactly the failure the user is looking for.
     pub fn passes(self, minimum: Self) -> bool {
-        self.rank() >= minimum.rank()
+        self == Self::Unknown || minimum == Self::Unknown || self.rank() >= minimum.rank()
     }
 }
 
@@ -148,7 +154,7 @@ impl LogLine {
     /// accepts flatter shapes. Only JSON objects are treated as records.
     fn from_json(raw: &str, value: &serde_json::Value) -> Option<Self> {
         let object = value.as_object()?;
-        let level = ["level", "severity", "level_name", "lvl"]
+        let mut level = ["level", "severity", "level_name", "lvl"]
             .iter()
             .find_map(|key| object.get(*key).and_then(json_level))
             .unwrap_or(LogLevel::Unknown);
@@ -165,13 +171,20 @@ impl LogLine {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| raw.trim().to_owned());
-        let source = ["target", "module", "source", "node", "logger"]
+        // Dora puts the node name in `node_id` and leaves `target: null` on
+        // captured node stdout/stderr. Prefer the node, then the tracing target.
+        let source = ["node_id", "target", "module", "source", "node", "logger"]
             .iter()
             .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
             .map(str::to_owned);
         let ts = ["timestamp", "time", "ts", "@timestamp"]
             .iter()
             .find_map(|key| object.get(*key).and_then(json_ts));
+        // A node's captured stdout/stderr is not a severity, but a panic that
+        // went through either channel must still survive the Error threshold.
+        if is_panic_message(&message) {
+            level = LogLevel::Error;
+        }
         Some(Self {
             level,
             source,
@@ -223,19 +236,34 @@ impl LogLine {
 }
 
 fn json_level(value: &serde_json::Value) -> Option<LogLevel> {
-    if let Some(text) = value.as_str() {
-        return LogLevel::parse(text);
+    // `dora --log-format json` emits a string level. Numeric severities from
+    // other producers are deliberately *not* guessed here: an unrecognised
+    // number becomes `Unknown`, which stays visible at every threshold.
+    let text = value.as_str()?;
+    if let Some(level) = LogLevel::parse(text) {
+        return Some(level);
     }
-    // `log`/syslog-ish numeric severities, with tracing's 1..=5 as a fallback.
-    let number = value.as_u64()?;
-    Some(match number {
-        0 | 10 => LogLevel::Trace,
-        1 | 20 => LogLevel::Debug,
-        2 | 30 => LogLevel::Info,
-        3 | 40 => LogLevel::Warn,
-        4 | 50 | 60 => LogLevel::Error,
-        _ => return None,
-    })
+    // Dora tags node stdout/stderr captures as pseudo-levels. Map them to the
+    // channel's conventional severity; `LogLevel::parse` stays severity-only.
+    match text.trim().to_ascii_lowercase().as_str() {
+        "stdout" => Some(LogLevel::Info),
+        "stderr" => Some(LogLevel::Warn),
+        _ => None,
+    }
+}
+
+/// Signatures that mean "this line is a crash", regardless of its channel.
+const PANIC_SIGNATURES: [&str; 4] = [
+    "panicked at",
+    "thread '",
+    "Traceback (most recent call last)",
+    "RUST_BACKTRACE",
+];
+
+fn is_panic_message(message: &str) -> bool {
+    PANIC_SIGNATURES
+        .iter()
+        .any(|signature| message.contains(signature))
 }
 
 fn json_ts(value: &serde_json::Value) -> Option<String> {
@@ -375,7 +403,7 @@ pub fn filter_lines<'a>(lines: &'a [LogLine], filter: &LogFilter) -> Vec<&'a Log
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunStatus {
-    /// `failure-*.txt` exists.
+    /// A `failure-<role>.json` (or legacy `failure-*.txt`) exists.
     Failed,
     /// Studio wrote the `stop` marker.
     Stopped,
@@ -403,7 +431,7 @@ pub struct RunInfo {
     /// Newest mtime of `dora.log` (fallback: the directory itself).
     pub modified: Option<SystemTime>,
     pub status: RunStatus,
-    /// First line of `failure-*.txt`, if any.
+    /// One-line summary of `failure-<role>.json` (legacy `failure-*.txt`).
     pub failure: Option<String>,
     /// Dataset recorded from this run, read from `recording-status.json`.
     pub dataset: Option<PathBuf>,
@@ -487,22 +515,69 @@ fn read_run(dir: PathBuf, run_id: String) -> RunInfo {
 }
 
 fn find_failure(dir: &Path) -> Option<PathBuf> {
-    fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("failure-").then(|| entry.path())
-    })
+    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("failure-")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    // Deterministic order, and prefer the JSON the current runtime writes over
+    // a legacy text file left by an older runtime.
+    candidates.sort();
+    candidates
+        .iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
 }
 
+/// Parse `failure-<role>.json`. The runtime writes it with `write_json`
+/// (`to_vec_pretty`), so a naive "first line" reader would show `{`.
 fn read_failure(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let text = String::from_utf8_lossy(&bytes);
-    let first = text.lines().next().unwrap_or("").trim();
-    Some(if first.is_empty() {
-        "runtime reported a failure".to_owned()
-    } else {
-        first.to_owned()
-    })
+    Some(failure_summary(&text))
+}
+
+fn failure_summary(text: &str) -> String {
+    if let Ok(serde_json::Value::Object(object)) =
+        serde_json::from_str::<serde_json::Value>(text.trim())
+    {
+        let prefix = ["node", "role", "stage"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let body = ["error", "message", "reason"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        return match (prefix, body) {
+            (Some(prefix), Some(body)) => format!("{prefix}: {body}"),
+            (Some(prefix), None) => prefix.to_owned(),
+            (None, Some(body)) => body.to_owned(),
+            (None, None) => "runtime reported a failure".to_owned(),
+        };
+    }
+    // Either a legacy text failure or an unparseable JSON file. Skip the
+    // structural punctuation so the row never starts with `{` or `[`.
+    text.lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with('{')
+                && !line.starts_with('}')
+                && !line.starts_with('[')
+                && !line.starts_with(']')
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| "runtime reported a failure".to_owned())
 }
 
 fn dataset_from_status(dir: &Path) -> Option<PathBuf> {
@@ -930,18 +1005,95 @@ mod tests {
     }
 
     #[test]
-    fn parses_flat_json_and_numeric_levels() {
-        // The 10/20/30/40/50 severity scale (pino/bunyan style).
-        let line =
-            LogLine::parse(r#"{"level":40,"msg":"motor timeout","module":"guard","ts":123}"#)
-                .unwrap();
-        assert_eq!(line.level, LogLevel::Warn);
+    fn parses_flat_json_and_leaves_numeric_levels_unknown() {
+        // Numeric severities are not guessed: dora emits strings, so a number
+        // falls through to Unknown and stays visible at every threshold.
+        let line = LogLine::parse(
+            r#"{"level":40,"msg":"motor timeout","module":"guard","ts":123}"#,
+        )
+        .unwrap();
+        assert_eq!(line.level, LogLevel::Unknown);
         assert_eq!(line.source.as_deref(), Some("guard"));
         assert_eq!(line.message, "motor timeout");
         assert_eq!(line.ts.as_deref(), Some("123"));
 
         let line = LogLine::parse(r#"{"level":50,"msg":"motor stalled"}"#).unwrap();
-        assert_eq!(line.level, LogLevel::Error);
+        assert_eq!(line.level, LogLevel::Unknown);
+        assert!(line.level.passes(LogLevel::Error));
+    }
+
+    #[test]
+    fn dora_json_prefers_node_id_and_maps_stdout_and_stderr() {
+        let line = LogLine::parse(
+            r#"{"node_id":"sender","target":null,"level":"stdout","message":"[SENT] seq=1","timestamp":"2026-11-30T03:00:42.697341998Z","fields":null}"#,
+        )
+        .unwrap();
+        assert_eq!(line.level, LogLevel::Info);
+        assert_eq!(line.source.as_deref(), Some("sender"));
+
+        let line = LogLine::parse(
+            r#"{"node_id":null,"target":"dora daemon","level":"INFO","message":"ready"}"#,
+        )
+        .unwrap();
+        assert_eq!(line.source.as_deref(), Some("dora daemon"));
+
+        let line = LogLine::parse(
+            r#"{"node_id":"sim","target":null,"level":"stderr","message":"motor warning"}"#,
+        )
+        .unwrap();
+        assert_eq!(line.level, LogLevel::Warn);
+        assert_eq!(line.source.as_deref(), Some("sim"));
+    }
+
+    #[test]
+    fn panic_signatures_upgrade_stdout_and_unknown_lines_to_error() {
+        for (level, message) in [
+            ("stdout", "thread 'main' panicked at src/main.rs:1:2"),
+            ("stderr", "panicked at 'index out of bounds'"),
+            ("INFO", "Traceback (most recent call last):"),
+            ("unknown", "set RUST_BACKTRACE=1 for a backtrace"),
+        ] {
+            let raw = serde_json::json!({
+                "node_id": "sim",
+                "level": level,
+                "message": message,
+            })
+            .to_string();
+            let line = LogLine::parse(&raw).unwrap();
+            assert_eq!(
+                line.level,
+                LogLevel::Error,
+                "{level} panic line must survive the Error threshold"
+            );
+            assert!(line.level.passes(LogLevel::Error));
+        }
+    }
+
+    #[test]
+    fn failure_json_is_summarised_as_prefix_and_error() {
+        let text = r#"{
+  "node": "sim",
+  "role": "simulation",
+  "stage": "step",
+  "error": "motor timeout while stepping",
+  "message": "no acknowledgement",
+  "reason": "guard timeout"
+}"#;
+        assert_eq!(
+            failure_summary(text),
+            "sim: motor timeout while stepping"
+        );
+
+        // A parseable object without the known keys still never shows `{`.
+        assert_eq!(
+            failure_summary("{\n  \"detail\": \"boom\"\n}"),
+            "runtime reported a failure"
+        );
+        // Legacy text keeps its first content line.
+        assert_eq!(
+            failure_summary("{oops\nlegacy failure text"),
+            "legacy failure text"
+        );
     }
 
     #[test]
