@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use dorobot_plugin_diagnostics::runs::{
-    discover_runs, filter_lines, parse_lines, LogFilter, LogLevel, LogLine, RunStatus,
+    discover_runs, export_filtered, export_full_log, filter_lines, parse_lines, read_log_tail,
+    LogFilter, LogLevel, LogLine, RunStatus,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -142,4 +143,75 @@ fn failure_json_is_summarised_instead_of_showing_a_brace() {
         .unwrap();
     assert_eq!(legacy_run.status, RunStatus::Failed);
     assert_eq!(legacy_run.failure.as_deref(), Some("guard rejected command"));
+}
+
+#[test]
+fn oversized_log_is_byte_capped_without_looking_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dora.log");
+    // 100 lines of ~100 KiB: the 8 MiB window ends mid-line, around line 80.
+    let long_line = "x".repeat(100 * 1024);
+    let body: String = (0..100).map(|i| format!("{i} {long_line}\n")).collect();
+    std::fs::write(&path, &body).unwrap();
+
+    let tail = read_log_tail(&path, 5_000).unwrap();
+    assert!(tail.byte_capped, "the 8 MiB window, not the line cap, stopped the scan");
+    assert!(tail.truncated);
+    assert_eq!(tail.total_bytes, body.len() as u64);
+    assert!(
+        !tail.lines.is_empty(),
+        "the window holds complete lines; the file is not empty"
+    );
+    assert!(tail.lines.len() < 100);
+    assert!(tail.lines.iter().all(|line| line.ends_with(&long_line)));
+
+    // One 9 MiB line with no newline: the window has no complete line at all,
+    // but that must still be distinguishable from a missing/empty log.
+    let no_newline = temp.path().join("no-newline.log");
+    std::fs::write(&no_newline, "y".repeat(9 * 1024 * 1024)).unwrap();
+    let tail = read_log_tail(&no_newline, 5_000).unwrap();
+    assert!(tail.byte_capped);
+    assert!(tail.truncated);
+    assert!(tail.lines.is_empty());
+    assert!(tail.total_bytes > 0);
+}
+
+#[test]
+fn same_second_exports_are_distinct_and_full_export_reports_real_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let exports = temp.path().join("exports");
+    let lines = parse_lines(&["INFO sim: first".to_owned()]);
+    let refs: Vec<&LogLine> = lines.iter().collect();
+
+    let first = export_filtered(&refs, "studio-42", &exports, 0).unwrap();
+    let second = export_filtered(&refs, "studio-42", &exports, 0).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        first.file_name().unwrap(),
+        "run-studio-42-19700101-000000.log"
+    );
+    assert_eq!(
+        second.file_name().unwrap(),
+        "run-studio-42-19700101-000000-2.log"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&first).unwrap(),
+        std::fs::read_to_string(&second).unwrap()
+    );
+
+    // Full export reports the bytes it actually copied, not `RunInfo::log_bytes`
+    // captured before the copy.
+    let run_dir = write_run(temp.path(), "studio-7", "hello\nworld\n");
+    let run = discover_runs(temp.path())
+        .into_iter()
+        .find(|run| run.run_id == "studio-7")
+        .unwrap();
+    std::fs::write(run_dir.join("dora.log"), "hello\nworld\n").unwrap();
+    let (path, copied) = export_full_log(&run, &exports, 0).unwrap();
+    assert_eq!(copied, 12);
+    assert_eq!(std::fs::read(&path).unwrap(), b"hello\nworld\n");
+    assert_eq!(
+        path.file_name().unwrap(),
+        "run-studio-7-full-19700101-000000.log"
+    );
 }

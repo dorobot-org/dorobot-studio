@@ -26,7 +26,7 @@
 //! after an interrupted session.
 
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -599,14 +599,21 @@ pub struct LogTail {
     pub total_bytes: u64,
     /// True when older lines existed before the tail we read.
     pub truncated: bool,
+    /// True when the scan stopped at the 8 MiB read window rather than at a
+    /// line boundary. "Load more" cannot move past this: the older bytes were
+    /// never read. The full-log export is the only way to see them.
+    pub byte_capped: bool,
 }
 
 /// Read the last `max_lines` lines without loading the whole file.
 ///
 /// The file is scanned backwards in 64 KiB chunks. If the scan would exceed
 /// `MAX_TAIL_BYTES`, the oldest read line is dropped and the result is marked
-/// truncated. Missing files stay an `io::Error` so callers can tell "no log"
-/// apart from "empty log".
+/// truncated; `byte_capped` says the cap, not the line count, was the reason.
+/// When the whole 8 MiB window is one partial line the buffer is cleared, so
+/// `lines` is empty while `total_bytes > 0` and `byte_capped` is still true.
+/// Missing files stay an `io::Error` so callers can tell "no log" apart from
+/// "empty log".
 pub fn read_log_tail(path: &Path, max_lines: usize) -> io::Result<LogTail> {
     let mut file = File::open(path)?;
     let total_bytes = file.metadata()?.len();
@@ -631,6 +638,9 @@ pub fn read_log_tail(path: &Path, max_lines: usize) -> io::Result<LogTail> {
         chunk.extend_from_slice(&buffer);
         buffer = chunk;
     }
+    // The loop only leaves `position > 0` for two reasons: enough newlines, or
+    // the byte ceiling. Distinguish them for the UI.
+    let byte_capped = position > 0 && total_bytes - position >= MAX_TAIL_BYTES;
     let mut truncated = position > 0;
     if truncated {
         // The first chunk boundary is almost always mid-line; drop it.
@@ -657,6 +667,7 @@ pub fn read_log_tail(path: &Path, max_lines: usize) -> io::Result<LogTail> {
         lines,
         total_bytes,
         truncated,
+        byte_capped,
     })
 }
 
@@ -672,6 +683,7 @@ pub struct LoadedLog {
     pub lines: Vec<LogLine>,
     pub truncated: bool,
     pub total_bytes: u64,
+    pub byte_capped: bool,
 }
 
 pub fn load_run_log(run: &RunInfo, max_lines: usize) -> io::Result<LoadedLog> {
@@ -680,12 +692,17 @@ pub fn load_run_log(run: &RunInfo, max_lines: usize) -> io::Result<LoadedLog> {
         lines: parse_lines(&tail.lines),
         truncated: tail.truncated,
         total_bytes: tail.total_bytes,
+        byte_capped: tail.byte_capped,
     })
 }
 
 // ------------------------------------------------------------------ export --
 
 /// Write the current filtered view as `run-<id>-<utc>.log` inside `dir`.
+///
+/// The name is claimed with `create_new`, so two exports in the same second get
+/// distinct files instead of silently overwriting each other. A failed write
+/// removes the partial target.
 pub fn export_filtered(
     lines: &[&LogLine],
     run_id: &str,
@@ -693,22 +710,27 @@ pub fn export_filtered(
     now_ms: u64,
 ) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
-    let name = format!(
-        "run-{}-{}.log",
+    let stem = format!(
+        "run-{}-{}",
         sanitize_run_id(run_id),
         compact_utc_ms(now_ms)
     );
-    let path = dir.join(name);
+    let (path, mut file) = unique_export_path(dir, &stem)?;
     let mut output = String::new();
     for line in lines {
         output.push_str(&line.to_export());
         output.push('\n');
     }
-    fs::write(&path, output)?;
+    if let Err(error) = file.write_all(output.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
     Ok(path)
 }
 
-/// Copy the **whole** `dora.log` for `run` to `dir`.
+/// Copy the **whole** `dora.log` for `run` to `dir`, returning the target and
+/// the number of bytes actually copied.
 ///
 /// Unlike [`export_filtered`], this does not touch the in-memory view: it reads
 /// the source in [`COPY_CHUNK`] pieces and writes them straight to the target,
@@ -719,7 +741,7 @@ pub fn export_filtered(
 /// Overwrite policy: an export is never overwritten. If the timestamped name
 /// already exists (two clicks inside the same second), `-2`, `-3`, … is
 /// appended to the stem. This keeps earlier snapshots of a still-growing log.
-pub fn export_full_log(run: &RunInfo, dir: &Path, now_ms: u64) -> io::Result<PathBuf> {
+pub fn export_full_log(run: &RunInfo, dir: &Path, now_ms: u64) -> io::Result<(PathBuf, u64)> {
     let stem = format!(
         "run-{}-full-{}",
         sanitize_run_id(&run.run_id),
@@ -730,22 +752,30 @@ pub fn export_full_log(run: &RunInfo, dir: &Path, now_ms: u64) -> io::Result<Pat
 
 /// Same as [`export_full_log`] but with an explicit stem, for tests and for
 /// callers that already sanitised the name. The `.log` suffix and any
-/// collision suffix are added here.
-pub fn export_full_log_as(log_path: &Path, dir: &Path, stem: &str) -> io::Result<PathBuf> {
+/// collision suffix are added here. Returns the target path and the exact
+/// number of bytes copied, which is what the panel reports.
+pub fn export_full_log_as(log_path: &Path, dir: &Path, stem: &str) -> io::Result<(PathBuf, u64)> {
     fs::create_dir_all(dir)?;
-    let path = unique_export_path(dir, stem)?;
+    let (path, mut output) = unique_export_path(dir, stem)?;
     // Do not leave a half-written file behind when the source disappears
     // mid-copy (or the disk fills). The target did not exist before this call.
-    match copy_file_chunked(log_path, &path) {
-        Ok(_) => Ok(path),
+    match copy_file_chunked(log_path, &mut output) {
+        Ok(copied) => Ok((path, copied)),
         Err(error) => {
+            drop(output);
             let _ = fs::remove_file(&path);
             Err(error)
         }
     }
 }
 
-fn unique_export_path(dir: &Path, stem: &str) -> io::Result<PathBuf> {
+/// Atomically claim a non-existing export path.
+///
+/// `exists()` followed by `File::create` races with a second click (and with
+/// any other process writing to `exports/`). `create_new(true)` makes the
+/// existence check and the creation one operation: `AlreadyExists` moves on to
+/// the next suffix, every other error is returned unchanged.
+fn unique_export_path(dir: &Path, stem: &str) -> io::Result<(PathBuf, File)> {
     for attempt in 1..=MAX_EXPORT_SUFFIX {
         let name = if attempt == 1 {
             format!("{stem}.log")
@@ -753,8 +783,14 @@ fn unique_export_path(dir: &Path, stem: &str) -> io::Result<PathBuf> {
             format!("{stem}-{attempt}.log")
         };
         let candidate = dir.join(name);
-        if !candidate.exists() {
-            return Ok(candidate);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
     }
     Err(io::Error::new(
@@ -767,12 +803,14 @@ fn unique_export_path(dir: &Path, stem: &str) -> io::Result<PathBuf> {
     ))
 }
 
-/// Stream a file to another path with a bounded buffer. Returns the byte count.
-pub fn copy_file_chunked(source: &Path, target: &Path) -> io::Result<u64> {
+/// Stream a file into an already-created target and return the bytes copied.
+///
+/// The caller owns creation (see [`unique_export_path`]) so the copy can never
+/// truncate a previous export as a side effect of opening the target.
+pub fn copy_file_chunked(source: &Path, target: &mut File) -> io::Result<u64> {
     let mut input = File::open(source)?;
-    let mut output = File::create(target)?;
     let mut buffer = vec![0u8; COPY_CHUNK];
-    copy_stream(&mut input, &mut output, &mut buffer)
+    copy_stream(&mut input, target, &mut buffer)
 }
 
 /// The streaming loop, separable from files so a test can prove that the reader
@@ -1169,6 +1207,30 @@ mod tests {
     }
 
     #[test]
+    fn filtered_exports_in_the_same_second_do_not_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let first_lines = parse_lines(&["INFO a: first".to_owned()]);
+        let second_lines = parse_lines(&["INFO a: second".to_owned()]);
+        let first_refs: Vec<_> = first_lines.iter().collect();
+        let second_refs: Vec<_> = second_lines.iter().collect();
+        let first = export_filtered(&first_refs, "studio-42", temp.path(), 0).unwrap();
+        let second = export_filtered(&second_refs, "studio-42", temp.path(), 0).unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(
+            first.file_name().unwrap(),
+            "run-studio-42-19700101-000000.log"
+        );
+        assert_eq!(
+            second.file_name().unwrap(),
+            "run-studio-42-19700101-000000-2.log"
+        );
+        assert!(fs::read_to_string(&first).unwrap().contains("first"));
+        assert!(fs::read_to_string(&second).unwrap().contains("second"));
+        assert!(!fs::read_to_string(&first).unwrap().contains("second"));
+    }
+
+    #[test]
     fn utc_formatting_is_stable() {
         assert_eq!(format_utc_ms(0), "1970-01-01 00:00:00");
         assert_eq!(format_utc_ms(1_700_000_000_000), "2023-11-14 22:13:20");
@@ -1190,7 +1252,8 @@ mod tests {
         let run = &discover_runs(temp.path())[0];
         let exports = temp.path().join("exports");
 
-        let path = export_full_log(run, &exports, 0).unwrap();
+        let (path, copied) = export_full_log(run, &exports, 0).unwrap();
+        assert_eq!(copied, lines.len() as u64);
         assert_eq!(exports, path.parent().unwrap());
         assert_eq!(
             path.file_name().unwrap(),
@@ -1211,7 +1274,8 @@ mod tests {
         fs::write(dir.join("dora.log"), &body).unwrap();
         let run = &discover_runs(temp.path())[0];
 
-        let path = export_full_log(run, &temp.path().join("exports"), 0).unwrap();
+        let (path, copied) = export_full_log(run, &temp.path().join("exports"), 0).unwrap();
+        assert_eq!(copied, body.len() as u64);
         assert_eq!(fs::read(&path).unwrap(), body);
 
         // The reader is never asked for more than the caller's buffer, which is
@@ -1256,10 +1320,12 @@ mod tests {
         let exports = temp.path().join("exports");
 
         fs::write(dir.join("dora.log"), "first\n").unwrap();
-        let first = export_full_log(run, &exports, 0).unwrap();
+        let (first, first_bytes) = export_full_log(run, &exports, 0).unwrap();
         fs::write(dir.join("dora.log"), "second\n").unwrap();
-        let second = export_full_log(run, &exports, 0).unwrap();
+        let (second, second_bytes) = export_full_log(run, &exports, 0).unwrap();
 
+        assert_eq!(first_bytes, 6);
+        assert_eq!(second_bytes, 7);
         assert_ne!(first, second);
         assert_eq!(
             second.file_name().unwrap(),

@@ -56,6 +56,8 @@ pub(crate) struct DiagnosticsPanel {
     load_limit: usize,
     /// Whether older lines existed before the loaded window.
     log_truncated: bool,
+    /// Whether the 8 MiB scan window, not the line limit, ended the read.
+    log_byte_capped: bool,
     loaded: bool,
     light: Option<f64>,
     rows_key: Option<(usize, Option<usize>)>,
@@ -146,6 +148,7 @@ impl DiagnosticsPanel {
             filter: LogFilter::default(),
             load_limit: runs::DEFAULT_TAIL_LINES,
             log_truncated: false,
+            log_byte_capped: false,
             loaded: false,
             light: None,
             rows_key: None,
@@ -192,12 +195,19 @@ impl DiagnosticsPanel {
         self.lines.clear();
         self.load_error = None;
         self.log_truncated = false;
+        self.log_byte_capped = false;
         if let Some(run) = self.selected.and_then(|index| self.runs.get(index)) {
             match runs::load_run_log(run, self.load_limit) {
                 Ok(loaded) => {
                     self.lines = loaded.lines;
                     self.log_truncated = loaded.truncated;
-                    self.log_status = if loaded.truncated {
+                    self.log_byte_capped = loaded.byte_capped;
+                    self.log_status = if loaded.byte_capped {
+                        format!(
+                            "reached the 8 MiB read window; older lines are not loaded ({} bytes on disk)",
+                            loaded.total_bytes
+                        )
+                    } else if loaded.truncated {
                         format!(
                             "Showing the tail of {} ({} bytes on disk)",
                             run.run_id, loaded.total_bytes
@@ -321,6 +331,8 @@ impl DiagnosticsPanel {
                 "No studio-* runs found under {}.\nStart a simulation to create one; this panel only reads sessions that already exist.",
                 self.runs_dir.display()
             )
+        } else if self.lines.is_empty() && self.log_byte_capped {
+            "dora.log exists, but the 8 MiB read window contains no complete line.\nOlder lines are not loaded; use Export full log to inspect the whole file.".to_owned()
         } else if self.lines.is_empty() {
             "dora.log is missing or empty for this run.\nThe runtime creates it when Dora starts; an early launch failure may only leave stderr in the launcher log.".to_owned()
         } else if filtered.is_empty() {
@@ -338,7 +350,9 @@ impl DiagnosticsPanel {
             self.log_status = error.clone();
         } else if self.selected.is_some() {
             let shown = filtered.len().min(DISPLAY_LINES);
-            let more = if self.log_truncated {
+            let more = if self.log_byte_capped {
+                " · reached the 8 MiB read window; older lines are not loaded"
+            } else if self.log_truncated {
                 if self.load_limit >= runs::MAX_TAIL_LINES {
                     " · maximum load limit reached"
                 } else {
@@ -364,7 +378,10 @@ impl DiagnosticsPanel {
             .set_enabled(cx, !filtered.is_empty());
         self.root.button(cx, ids!(load_more)).set_enabled(
             cx,
-            self.log_truncated && self.load_limit < runs::MAX_TAIL_LINES && self.selected.is_some(),
+            self.log_truncated
+                && !self.log_byte_capped
+                && self.load_limit < runs::MAX_TAIL_LINES
+                && self.selected.is_some(),
         );
         self.root.button(cx, ids!(export_full)).set_enabled(
             cx,
@@ -382,6 +399,11 @@ impl DiagnosticsPanel {
             self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return;
         };
+        if self.log_byte_capped {
+            self.notice = "Cannot load more: reached the 8 MiB read window; older lines are not loaded. Use Export full log to inspect the whole file.".to_owned();
+            self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
+            return;
+        }
         if self.load_limit >= runs::MAX_TAIL_LINES {
             self.notice = format!(
                 "Already at the maximum in-memory limit ({} lines).",
@@ -422,12 +444,11 @@ impl DiagnosticsPanel {
             return;
         }
         let run_id = run.run_id.clone();
-        let bytes = run.log_bytes;
         match runs::export_full_log(run, &self.export_dir, runs::now_ms()) {
-            Ok(path) => {
+            Ok((path, copied)) => {
                 self.notice = format!(
                     "Copied the full dora.log of {run_id} ({}) to {}",
-                    human_bytes(bytes),
+                    human_bytes(copied),
                     path.display()
                 );
             }
@@ -440,6 +461,7 @@ impl DiagnosticsPanel {
         let run = self.selected.and_then(|index| self.runs.get(index));
         let Some(run) = run else {
             self.notice = "Select a run before exporting.".to_owned();
+            self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return;
         };
         let run_id = run.run_id.clone();
@@ -447,6 +469,7 @@ impl DiagnosticsPanel {
         let filtered = runs::filter_lines(&self.lines, &self.filter);
         if filtered.is_empty() {
             self.notice = "Nothing to export: no lines match the filter.".to_owned();
+            self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return;
         }
         match runs::export_filtered(&filtered, &run_id, &directory, runs::now_ms()) {
