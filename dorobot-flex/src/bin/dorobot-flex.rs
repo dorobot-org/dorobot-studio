@@ -914,7 +914,13 @@ impl MatchEvent for App {
         }
         if nexus_finished || screen_before != self.backend.screen() || nexus_record_before != self.nexus_record() {
             self.sync(cx);
-        } else if self.plugins.selected() == Some("hardware_live_mirror") {
+        } else if matches!(
+            self.plugins.selected(),
+            Some("hardware_live_mirror" | "page_dora_cli")
+        ) {
+            // The dora debug panel polls a background CLI worker and a stream
+            // ring; timer-driven sync keeps Echo/Hz output and one-shot results
+            // flowing without waiting for another UI event.
             self.sync_plugins(cx);
         } else {
             let nexus_panel = match self.plugins.selected() {
@@ -1707,6 +1713,19 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        let closes_main_window = match event {
+            Event::Shutdown => true,
+            Event::WindowClosed(e) => {
+                Some(e.window_id) == self.ui.window(cx, ids!(main_window)).window_id()
+            }
+            _ => false,
+        };
+        if closes_main_window {
+            // Panel Drop does not run on every shutdown path, so kill the
+            // tracked stream groups explicitly. Limit this to the main window:
+            // closing an auxiliary window must not stop a running Echo.
+            dorobot_plugin_dora_cli::shutdown_streams();
+        }
         if matches!(event, Event::Shutdown | Event::WindowClosed(_)) {
             self.save_session();
         }

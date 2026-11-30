@@ -1,0 +1,2 @@
+{"node":"counter","status":"Running","pid":"12353","cpu":"0.3%","memory":"40 MB","restarts":"0","dataflow":"d03-fixture"}
+{"node":"sender","status":"Running","pid":"12354","cpu":"0.5%","memory":"40 MB","restarts":"0","dataflow":"d03-fixture"}

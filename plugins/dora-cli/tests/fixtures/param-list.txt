@@ -1,0 +1,3 @@
+Parameters for node `sender`:
+  mode = "auto"
+  speed = 1.5

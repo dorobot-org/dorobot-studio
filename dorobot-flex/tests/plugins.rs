@@ -220,12 +220,13 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 5, "侧栏应按插件分组，不逐个展开面板");
+    assert_eq!(children.len(), 6, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
     assert_eq!(children[3].1.text(), "AISLE Studio");
     assert_eq!(children[4].1.text(), "Run diagnostics");
+    assert_eq!(children[5].1.text(), "Component debug");
 }
 
 #[test]
@@ -637,6 +638,479 @@ fn one_policy_plugin_contains_training_and_rollout_with_native_actions() {
         let panel = cx.with_vm(|vm| registry.create_instance(id, vm)).unwrap();
         assert!(!panel.root().button(&mut cx, action).is_empty());
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn dora_cli_panel_syncs_empty_state_without_script_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A fake CLI keeps this test offline: --version succeeds, `dora list`
+    // behaves like a coordinator that is not running. The path is injected
+    // into the panel, so no other test observes a process-wide env change.
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("fake-dora");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'dora-cli 9.9.9-test'; exit 0;;\n  list) printf '[ERROR]\\ncannot connect to coordinator 127.0.0.1:6013\\n' >&2; exit 1;;\n  *) exit 0;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut cx, _registry) = setup();
+    let plugin = dorobot_plugin_dora_cli::DoraCliPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_binary("page_dora_cli", vm, binary.clone()))
+        .unwrap();
+    assert!(!panel.root().is_empty());
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    // The first sync only starts background commands; poll until the list
+    // result is applied and the banner renders.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut coordinator = String::new();
+    while std::time::Instant::now() < deadline {
+        panel.sync(&mut cx, &context);
+        coordinator = panel.root().label(&mut cx, ids!(coord_meta)).text();
+        if coordinator.contains("not reachable") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        coordinator.contains("not reachable"),
+        "coordinator banner was {coordinator:?}"
+    );
+    assert!(
+        coordinator.contains("cannot connect to coordinator 127.0.0.1:6013"),
+        "the real reason must survive the `[ERROR]` tag: {coordinator:?}"
+    );
+    let cli_meta = panel.root().label(&mut cx, ids!(cli_meta)).text();
+    assert!(cli_meta.contains("9.9.9-test"), "cli meta was {cli_meta:?}");
+    assert!(
+        cli_meta.contains(&binary.display().to_string()),
+        "cli meta was {cli_meta:?}"
+    );
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn dora_cli_panel_does_not_block_sync_on_a_slow_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("slow-dora");
+    // `--version` sleeps for a second; `list` then fails fast. The old
+    // synchronous implementation froze the first frame for the whole second.
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ncase \"$1\" in\n  --version) sleep 1; echo 'dora-cli slow-test'; exit 0;;\n  list) exit 1;;\n  *) exit 0;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut cx, _registry) = setup();
+    let plugin = dorobot_plugin_dora_cli::DoraCliPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_binary("page_dora_cli", vm, binary))
+        .unwrap();
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    let started = std::time::Instant::now();
+    panel.sync(&mut cx, &context);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "first sync blocked for {elapsed:?}"
+    );
+
+    // Let the background worker finish so the test does not leave a child
+    // process behind.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        panel.sync(&mut cx, &context);
+        let meta = panel.root().label(&mut cx, ids!(cli_meta)).text();
+        if meta.contains("slow-test") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let meta = panel.root().label(&mut cx, ids!(cli_meta)).text();
+    assert!(meta.contains("slow-test"), "cli meta was {meta:?}");
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn dora_cli_panel_pages_past_eight_topics_and_selects_by_id() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("paged-dora");
+    // Real table shape: tabwriter renders the columns as 2+ spaces; the topic
+    // id is node/name, not the first column. Ten rows force the second page.
+    let mut topics = String::from("Node    Name     Subscribers\n");
+    for index in 0..10 {
+        topics.push_str(&format!("node{index}  out{index}  node{index}/sink\n"));
+    }
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'dora-cli 9.9.9-test'; exit 0;;\n  list) echo 'UUID Name Status'; exit 0;;\n  topic) printf '%s' '{}'; exit 0;;\n  node) printf 'NODE     STATUS\\nnode0    Running\\n'; exit 0;;\n  *) exit 0;;\nesac\n",
+        topics.replace('\'', "'\\''")
+    );
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut cx, _registry) = setup();
+    let plugin = dorobot_plugin_dora_cli::DoraCliPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_binary("page_dora_cli", vm, binary))
+        .unwrap();
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut status = String::new();
+    while std::time::Instant::now() < deadline {
+        panel.sync(&mut cx, &context);
+        status = panel.root().label(&mut cx, ids!(topic_status)).text();
+        if status.contains("10 topic(s)") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        status.contains("10 topic(s)"),
+        "topic status was {status:?}"
+    );
+    assert!(
+        status.contains("page 1/2"),
+        "page indicator missing: {status:?}"
+    );
+    let first = panel.root().button(&mut cx, ids!(topic_0)).text();
+    assert!(first.contains("node0/out0"), "first slot was {first:?}");
+
+    let next = panel.root().button(&mut cx, ids!(topic_next));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            next.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    panel.sync(&mut cx, &context);
+    let first = panel.root().button(&mut cx, ids!(topic_0)).text();
+    assert!(first.contains("node8/out8"), "page 2 slot was {first:?}");
+    let page = panel.root().label(&mut cx, ids!(topic_page_label)).text();
+    assert_eq!(page, "2/2");
+
+    let slot = panel.root().button(&mut cx, ids!(topic_0));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            slot.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    panel.sync(&mut cx, &context);
+    let notice = panel.root().label(&mut cx, ids!(notice)).text();
+    assert!(
+        notice.contains("node8/out8"),
+        "selection notice was {notice:?}"
+    );
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn dora_cli_panel_disable_stops_a_running_stream() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let pid_file = temp.path().join("echo-pid");
+    let binary = temp.path().join("stream-dora");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'dora-cli 9.9.9-test'; exit 0;;\n  list) echo 'UUID Name Status'; exit 0;;\n  topic)\n    if [ \"$2\" = list ]; then printf 'Node    Name     Subscribers\\narm     out\\n'; exit 0; fi\n    if [ \"$2\" = echo ]; then echo $$ > '{}'; exec sleep 30; fi\n    exit 0;;\n  node) printf 'NODE     STATUS\\narm      Running\\n'; exit 0;;\n  *) exit 0;;\nesac\n",
+        pid_file.display()
+    );
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut cx, _registry) = setup();
+    let plugin = dorobot_plugin_dora_cli::DoraCliPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_binary("page_dora_cli", vm, binary))
+        .unwrap();
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        panel.sync(&mut cx, &context);
+        let first = panel.root().button(&mut cx, ids!(topic_0)).text();
+        if first.contains("arm/out") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let topic = panel.root().button(&mut cx, ids!(topic_0));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            topic.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    let echo = panel.root().button(&mut cx, ids!(echo));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            echo.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !pid_file.exists() {
+        panel.sync(&mut cx, &context);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(alive(pid.trim()), "echo child was not started");
+
+    // Hiding the panel calls on_disable; it must stop the stream, not leave
+    // `dora topic echo` running in the background.
+    panel.on_disable(&mut cx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && alive(pid.trim()) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!alive(pid.trim()), "echo child survived on_disable");
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn dora_cli_panel_blocks_streaming_while_recording() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("guard-dora");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'dora-cli 9.9.9-test'; exit 0;;\n  list) echo 'UUID Name Status'; exit 0;;\n  *) exit 0;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut cx, _registry) = setup();
+    let plugin = dorobot_plugin_dora_cli::DoraCliPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_binary("page_dora_cli", vm, binary))
+        .unwrap();
+    let idle = MockBackend::new();
+    let context = PanelContext {
+        backend: &idle,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    panel.sync(&mut cx, &context);
+
+    let mut recording = MockBackend::new();
+    recording.dispatch(Intent::RecordStart);
+    let echo = panel.root().button(&mut cx, ids!(echo));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            echo.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut recording));
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &recording,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+    let notice = panel.root().label(&mut cx, ids!(notice)).text();
+    assert!(
+        notice.contains("recording is active"),
+        "notice was {notice:?}"
+    );
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+#[cfg(unix)]
+fn dora_cli_panel_page_switch_stops_a_running_stream() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct InjectedDoraPlugin(PathBuf);
+    impl StudioPlugin for InjectedDoraPlugin {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "test.dora-cli",
+                title: "Test component debug",
+                api_version: API_VERSION,
+                panels: &[PanelDescriptor {
+                    id: "page_dora_cli",
+                    title: "Component debug",
+                    legacy_screen: None,
+                }],
+            }
+        }
+        fn register(&self, _: &mut ScriptVm) {}
+        fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
+            dorobot_plugin_dora_cli::DoraCliPlugin.create_with_binary(panel, vm, self.0.clone())
+        }
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let pid_file = temp.path().join("page-switch-echo-pid");
+    let binary = temp.path().join("page-switch-dora");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'dora-cli 9.9.9-test'; exit 0;;\n  list) echo 'UUID Name Status'; exit 0;;\n  topic)\n    if [ \"$2\" = list ]; then printf 'Node    Name     Subscribers\\narm     out\\n'; exit 0; fi\n    if [ \"$2\" = echo ]; then echo $$ > '{}'; exec sleep 30; fi\n    exit 0;;\n  node) printf 'NODE     STATUS\\narm      Running\\n'; exit 0;;\n  *) exit 0;;\nesac\n",
+        pid_file.display()
+    );
+    std::fs::write(&binary, script).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // A custom registry keeps the builtin dora-cli plugin out and injects the
+    // fake binary without touching the process environment. Collection is
+    // registered so there is a second page to switch to.
+    let (mut cx, _builtin) = setup();
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(Box::new(dorobot_plugin_collection::CollectionPlugin))
+        .unwrap();
+    registry
+        .register(Box::new(InjectedDoraPlugin(binary)))
+        .unwrap();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount(&mut cx, &container).unwrap();
+    registry.select("page_dora_cli").unwrap();
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    let dora_root = container.widget(&cx, ids!(page_dora_cli));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        registry.sync(&mut cx, &context);
+        let first = dora_root.button(&mut cx, ids!(topic_0)).text();
+        if first.contains("arm/out") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let topic = dora_root.button(&mut cx, ids!(topic_0));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            topic.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(registry.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+    let echo = dora_root.button(&mut cx, ids!(echo));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            echo.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(registry.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && !pid_file.exists() {
+        registry.sync(&mut cx, &context);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    assert!(alive(pid.trim()), "echo child was not started");
+
+    // Leaving the panel for another page must call on_disable via
+    // PluginHost::sync and stop the stream.
+    registry.select("page_record").unwrap();
+    registry.sync(&mut cx, &context);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline && alive(pid.trim()) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !alive(pid.trim()),
+        "echo child survived switching from page_dora_cli to page_record"
+    );
 }
 
 #[test]

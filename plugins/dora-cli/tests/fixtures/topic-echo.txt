@@ -1,0 +1,5 @@
+sender/message	 data=[2] metadata={"_wire_size":328}
+sender/message	 data=[3] metadata={"_wire_size":328}
+sender/message	 data=[4] metadata={"_wire_size":328}
+sender/message	 data=[5] metadata={"_wire_size":328}
+sender/message	 data=[6] metadata={"_wire_size":456}
