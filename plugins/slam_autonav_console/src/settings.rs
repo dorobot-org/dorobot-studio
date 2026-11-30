@@ -2,7 +2,11 @@ use dorobot_plugin_dviz::{SessionOptions, SessionSnapshot};
 use dorobot_studio_core::ui::frame::{self, Themed};
 use dorobot_studio_plugin::*;
 
-use crate::mapping_panel::update_label;
+use crate::{
+    autonav::{Connection, DEFAULT_ORIGIN},
+    mapping_panel::update_label,
+    service_settings::ServiceSettings,
+};
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -43,6 +47,12 @@ script_mod! {
             }
             settings_network_section := Section{
                 network_title := Heading{text: "Network & connection"}
+                autonav_connection := Detail{text: "AutoNav service detached"}
+                View{width: Fill height: Fit flow: Right spacing: 6.0
+                    autonav_address := TextInput{width: Fill height: 32.0 empty_text: "http://127.0.0.1:8000"}
+                    autonav_attach := mod.widgets.ux.PrimaryButton{text: "Connect AutoNav"}
+                    autonav_detach := mod.widgets.ux.ToolButton{text: "Disconnect AutoNav"}
+                }
                 network_status := Detail{text: "Disconnected"}
                 network_mode := Detail{text: "Zenoh mode · peer"}
                 network_endpoint := Detail{text: "Endpoint · Multicast discovery"}
@@ -54,6 +64,7 @@ script_mod! {
                 about_version := Detail{text: "DoRobot Studio"}
                 about_engine := Detail{text: "Native Makepad workspace · Zenoh navigation transport"}
             }
+            service_settings := mod.widgets.SlamServiceSettings{}
         }
     }
 }
@@ -124,6 +135,9 @@ const THEMED: &[(&[LiveId], Themed)] = &[
     (ids!(safety_source), Themed::Text),
     (ids!(settings_network_section), Themed::Bg),
     (ids!(network_title), Themed::Text),
+    (ids!(autonav_connection), Themed::Text),
+    (ids!(autonav_attach), Themed::Both),
+    (ids!(autonav_detach), Themed::Both),
     (ids!(network_status), Themed::Text),
     (ids!(network_mode), Themed::Text),
     (ids!(network_endpoint), Themed::Text),
@@ -138,6 +152,8 @@ const THEMED: &[(&[LiveId], Themed)] = &[
 pub(crate) enum Action {
     Back,
     OpenConnection,
+    AttachAutoNav(String),
+    DetachAutoNav,
     ShowNumbers(bool),
     Select(Section),
 }
@@ -146,12 +162,18 @@ pub(crate) struct SettingsPage {
     root: WidgetRef,
     menu: WidgetRef,
     selected: Section,
+    service: ServiceSettings,
     themed: Option<(f64, u64)>,
 }
 
 impl SettingsPage {
-    pub(crate) fn new(root: WidgetRef, menu: WidgetRef) -> Self {
+    pub(crate) fn new(cx: &mut Cx, root: WidgetRef, menu: WidgetRef) -> Self {
+        let address =
+            std::env::var("DOROBOT_AUTONAV_URL").unwrap_or_else(|_| DEFAULT_ORIGIN.into());
+        root.text_input(cx, ids!(autonav_address))
+            .set_text(cx, &address);
         Self {
+            service: ServiceSettings::new(root.widget(cx, ids!(service_settings))),
             root,
             menu,
             selected: Section::General,
@@ -182,7 +204,12 @@ impl SettingsPage {
         frame::sync_nav_button(cx, &self.menu.widget(cx, ids!(settings_back)), false, light);
     }
 
-    pub(crate) fn sync(&mut self, cx: &mut Cx, session: &dorobot_plugin_dviz::DvizSession) {
+    pub(crate) fn sync(
+        &mut self,
+        cx: &mut Cx,
+        session: &dorobot_plugin_dviz::DvizSession,
+        autonav: &Connection,
+    ) {
         let style = (frame::light_mode(), cx.reload_generation);
         if self.themed != Some(style) {
             self.themed = Some(style);
@@ -207,14 +234,45 @@ impl SettingsPage {
         }
         if self.selected == Section::Network {
             self.sync_network(cx, &session.options(), &session.snapshot());
+            update_label(cx, &self.root, ids!(autonav_connection), &autonav.status());
+            for (path, enabled) in [
+                (ids!(autonav_attach), !autonav.connecting()),
+                (
+                    ids!(autonav_detach),
+                    autonav.api.is_some() || autonav.connecting(),
+                ),
+            ] {
+                let button = self.root.widget(cx, path);
+                button.as_button().set_enabled(cx, enabled);
+                if button.disabled(cx) == enabled {
+                    button.set_disabled(cx, !enabled);
+                }
+            }
+            let dviz = self.root.button(cx, ids!(settings_open_connection));
+            let text = if autonav.api.is_some() {
+                "Use DViz connection"
+            } else {
+                "Open connection settings"
+            };
+            if dviz.text() != text {
+                dviz.set_text(cx, text);
+            }
         }
+        for (section, _, path) in SECTIONS {
+            let show_native =
+                autonav.api.is_none() || matches!(section, Section::General | Section::Network);
+            self.root
+                .widget(cx, path)
+                .set_visible(cx, self.selected == section && show_native);
+        }
+        self.service.sync(cx, self.selected, autonav.api.as_ref());
     }
 
     fn sync_network(&self, cx: &mut Cx, options: &SessionOptions, snapshot: &SessionSnapshot) {
         let state = if snapshot.connected {
-            "Connected"
+            "DViz connected"
         } else {
-            "Disconnected"
+            "DViz disconnected"
         };
         let endpoints = if options.connect_endpoints.is_empty() {
             "Multicast discovery".to_owned()
@@ -246,6 +304,16 @@ impl SettingsPage {
         {
             return Some(Action::OpenConnection);
         }
+        if self.selected == Section::Network {
+            if self.root.button(cx, ids!(autonav_attach)).clicked(actions) {
+                return Some(Action::AttachAutoNav(
+                    self.root.text_input(cx, ids!(autonav_address)).text(),
+                ));
+            }
+            if self.root.button(cx, ids!(autonav_detach)).clicked(actions) {
+                return Some(Action::DetachAutoNav);
+            }
+        }
         if self.selected == Section::General {
             if let Some(show) = self.root.check_box(cx, ids!(show_numbers)).changed(actions) {
                 return Some(Action::ShowNumbers(show));
@@ -257,5 +325,17 @@ impl SettingsPage {
                 .clicked(actions)
                 .then_some(Action::Select(*section))
         })
+    }
+
+    pub(crate) fn service_actions(
+        &mut self,
+        cx: &mut Cx,
+        actions: &Actions,
+        autonav: &Connection,
+    ) -> bool {
+        autonav
+            .api
+            .as_ref()
+            .is_some_and(|api| self.service.actions(cx, actions, api))
     }
 }

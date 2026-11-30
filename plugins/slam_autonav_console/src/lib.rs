@@ -6,6 +6,8 @@ use dorobot_studio_core::{
 use dorobot_studio_plugin::*;
 use std::sync::Arc;
 
+mod autonav;
+mod autonav_navigation;
 mod cancel;
 mod cloud_panel;
 mod evaluation_page;
@@ -16,9 +18,14 @@ mod monitor_page;
 mod playback_page;
 mod plugins_page;
 mod replay;
+mod service_panels;
+mod service_settings;
+mod service_tasks;
 mod settings;
 mod viewport;
 
+use autonav::Connection;
+use autonav_navigation::AutoNavNavigation;
 use cancel::NavCancellation;
 use cloud_panel::CloudPanel;
 use evaluation_page::EvaluationPage;
@@ -27,6 +34,8 @@ use maps_page::MapsPage;
 use monitor_page::MonitorPage;
 use playback_page::PlaybackPage;
 use plugins_page::PluginsPage;
+use service_panels::{ServiceMonitor, ServicePlugins};
+use service_tasks::ServiceTasks;
 use settings::SettingsPage;
 use viewport::CloudScene;
 
@@ -80,12 +89,17 @@ impl StudioPlugin for SlamAutonavConsolePlugin {
         script_mod(vm);
         viewport::script_mod(vm);
         cloud_panel::script_mod(vm);
+        mapping_panel::params::script_mod(vm);
         mapping_panel::script_mod(vm);
         playback_page::script_mod(vm);
         maps_page::script_mod(vm);
         evaluation_page::script_mod(vm);
         monitor_page::script_mod(vm);
         plugins_page::script_mod(vm);
+        autonav_navigation::script_mod(vm);
+        service_panels::script_mod(vm);
+        service_settings::script_mod(vm);
+        service_tasks::script_mod(vm);
         settings::script_mod(vm);
     }
 
@@ -135,9 +149,14 @@ struct Console {
     maps: MapsPage,
     navigation: DvizNavPanel,
     nav_cloud: CloudPanel,
+    autonav_navigation: AutoNavNavigation,
+    autonav: Connection,
+    service_tasks: ServiceTasks,
     evaluation: EvaluationPage,
     monitor: MonitorPage,
+    service_monitor: ServiceMonitor,
     plugins: PluginsPage,
+    service_plugins: ServicePlugins,
     settings: SettingsPage,
     session: &'static DvizSession,
     cancellation: Option<NavCancellation>,
@@ -192,7 +211,9 @@ impl Console {
                         settings_about_tab := RailButton{text: "About"}
                     }
                 }
-                View{width: Fill height: Fill flow: Overlay
+                View{width: Fill height: Fill flow: Down spacing: 6.0
+                  service_tasks := mod.widgets.SlamServiceTasks{}
+                  View{width: Fill height: Fill flow: Overlay
                     mapping_page := mod.widgets.SlamMappingPage{}
                     playback_page := mod.widgets.SlamPlaybackPage{visible: false}
                     maps_page := mod.widgets.SlamMapsPage{visible: false}
@@ -213,11 +234,19 @@ impl Console {
                         live_navigation := View{width: Fill height: Fill flow: Down spacing: 4.0
                             nav_panel := View{width: Fill height: Fill}
                         }
+                        service_navigation := mod.widgets.SlamAutonavNavigationPage{visible: false}
                     }
                     evaluation_page := mod.widgets.SlamEvaluationPage{visible: false}
-                    monitor_page := mod.widgets.SlamMonitorPage{visible: false}
-                    plugins_page := mod.widgets.SlamPluginsPage{visible: false}
+                    monitor_page := View{width: Fill height: Fill visible: false flow: Overlay
+                        native_monitor := mod.widgets.SlamMonitorPage{}
+                        service_monitor := mod.widgets.SlamServiceMonitor{visible: false}
+                    }
+                    plugins_page := View{width: Fill height: Fill visible: false flow: Overlay
+                        native_plugins := mod.widgets.SlamPluginsPage{}
+                        service_plugins := mod.widgets.SlamServicePlugins{visible: false}
+                    }
                     settings_page := mod.widgets.SlamSettingsPage{visible: false}
+                  }
                 }
             }
         });
@@ -238,17 +267,28 @@ impl Console {
             .push((live_id!(dviz), navigation.root()));
         let cx = vm.cx_mut();
         cx.widget_tree_mark_dirty(mount.widget_uid());
+        let mut autonav = Connection::default();
+        if let Ok(address) = std::env::var("DOROBOT_AUTONAV_URL") {
+            autonav.attach(&address);
+        }
+        let settings_page = root.widget(cx, ids!(settings_page));
+        let settings_links = root.widget(cx, ids!(settings_links));
         Self {
             mapping: MappingPanel::new(cx, root.widget(cx, ids!(mapping_page))),
             playback: PlaybackPage::new(cx, root.widget(cx, ids!(playback_page))),
             maps: MapsPage::new(cx, root.widget(cx, ids!(maps_page))),
             evaluation: EvaluationPage::new(cx, root.widget(cx, ids!(evaluation_page))),
-            monitor: MonitorPage::new(cx, root.widget(cx, ids!(monitor_page))),
-            plugins: PluginsPage::new(root.widget(cx, ids!(plugins_page))),
-            settings: SettingsPage::new(
-                root.widget(cx, ids!(settings_page)),
-                root.widget(cx, ids!(settings_links)),
+            monitor: MonitorPage::new(cx, root.widget(cx, ids!(native_monitor))),
+            plugins: PluginsPage::new(root.widget(cx, ids!(native_plugins))),
+            service_monitor: ServiceMonitor::new(root.widget(cx, ids!(service_monitor))),
+            service_tasks: ServiceTasks::new(root.widget(cx, ids!(service_tasks))),
+            service_plugins: ServicePlugins::new(root.widget(cx, ids!(service_plugins))),
+            autonav_navigation: AutoNavNavigation::new(
+                cx,
+                root.widget(cx, ids!(service_navigation)),
             ),
+            autonav,
+            settings: SettingsPage::new(cx, settings_page, settings_links),
             root,
             navigation,
             nav_cloud: CloudPanel::new(viewport),
@@ -294,13 +334,17 @@ impl Console {
 
     fn show_navigation_source(&self, cx: &mut Cx) {
         let replay = self.mapping.is_replay();
+        let service = self.autonav.api.is_some();
+        self.root
+            .widget(cx, ids!(service_navigation))
+            .set_visible(cx, service);
         self.root
             .widget(cx, ids!(replay_notice))
-            .set_visible(cx, replay);
+            .set_visible(cx, replay && !service);
         self.root
             .widget(cx, ids!(live_navigation))
-            .set_visible(cx, !replay);
-        if replay {
+            .set_visible(cx, !replay && !service);
+        if replay || service {
             self.root
                 .widget(cx, ids!(connection))
                 .set_visible(cx, false);
@@ -308,11 +352,33 @@ impl Console {
         }
     }
 
+    fn update_service_views(&mut self, cx: &mut Cx) {
+        self.nav_cloud.suspend(cx);
+        self.autonav_navigation.suspend(cx);
+        self.autonav_navigation =
+            AutoNavNavigation::new(cx, self.root.widget(cx, ids!(service_navigation)));
+        self.service_monitor.reset();
+        self.service_plugins.reset();
+        self.service_tasks.reset(cx);
+        let service = self.autonav.api.is_some();
+        for (path, visible) in [
+            (ids!(native_monitor), !service),
+            (ids!(service_monitor), service),
+            (ids!(native_plugins), !service),
+            (ids!(service_plugins), service),
+        ] {
+            self.root.widget(cx, path).set_visible(cx, visible);
+        }
+        self.show_navigation_source(cx);
+        self.root.redraw(cx);
+    }
+
     fn suspend(&mut self, cx: &mut Cx) {
         match self.page {
             Page::Mapping => self.mapping.suspend(cx),
             Page::Playback => self.playback.suspend(cx),
             Page::Maps => self.maps.suspend(cx),
+            Page::Navigation if self.autonav.api.is_some() => self.autonav_navigation.suspend(cx),
             Page::Navigation => self.nav_cloud.suspend(cx),
             Page::Evaluation => self.evaluation.suspend(cx),
             Page::Monitor | Page::Plugins | Page::Settings => {}
@@ -530,23 +596,32 @@ impl PluginPanel for Console {
     }
 
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
+        if self.autonav.poll() {
+            self.update_service_views(cx);
+        }
         let light = frame::light_mode();
         self.theme(cx, light);
+        let api = self.autonav.api.as_ref();
+        self.service_tasks.sync(cx, api);
         match self.page {
-            Page::Mapping => self.mapping.sync(cx),
-            Page::Playback => self.playback.sync(cx),
+            Page::Mapping => self.mapping.sync_autonav(cx, api),
+            Page::Playback => self.playback.sync_autonav(cx, api),
             Page::Maps => {
-                self.maps.sync(cx, &self.session.snapshot());
-                let navigation = self.root.button(cx, ids!(maps_page.open_navigation));
-                let text = if self.mapping.is_replay() {
-                    "Review live navigation"
-                } else {
-                    "Open Navigation"
-                };
-                if navigation.text() != text {
-                    navigation.set_text(cx, text);
+                self.maps.sync_autonav(cx, api);
+                if api.is_none() {
+                    self.maps.sync(cx, &self.session.snapshot());
+                    let navigation = self.root.button(cx, ids!(maps_page.open_navigation));
+                    let text = if self.mapping.is_replay() {
+                        "Review live navigation"
+                    } else {
+                        "Open Navigation"
+                    };
+                    if navigation.text() != text {
+                        navigation.set_text(cx, text);
+                    }
                 }
             }
+            Page::Navigation if api.is_some() => self.autonav_navigation.sync(cx, api.unwrap()),
             Page::Navigation if self.mapping.is_replay() => {
                 if self.root.widget(cx, ids!(connection)).visible() {
                     self.reflect_connection(cx);
@@ -558,10 +633,17 @@ impl PluginPanel for Console {
                 self.nav_cloud.theme(cx, light);
                 self.sync_nav_cloud(cx);
             }
-            Page::Evaluation => self.evaluation.sync(cx, &self.session.snapshot()),
+            Page::Evaluation => {
+                self.evaluation.sync_autonav(cx, api);
+                if api.is_none() {
+                    self.evaluation.sync(cx, &self.session.snapshot());
+                }
+            }
+            Page::Monitor if api.is_some() => self.service_monitor.sync(cx, api.unwrap()),
             Page::Monitor => self.monitor.sync(cx, &self.session.snapshot()),
+            Page::Plugins if api.is_some() => self.service_plugins.sync(cx, api.unwrap()),
             Page::Plugins => self.plugins.sync(cx),
-            Page::Settings => self.settings.sync(cx, self.session),
+            Page::Settings => self.settings.sync(cx, self.session, &self.autonav),
         }
     }
 
@@ -579,16 +661,32 @@ impl PluginPanel for Console {
                 }
             }
         }
+        let api = self.autonav.api.as_ref().map(autonav::Api::for_actions);
+        let api = api.as_ref();
+        if api.is_some_and(|api| self.service_tasks.actions(cx, actions, api)) {
+            return true;
+        }
         match self.page {
-            Page::Mapping => self.mapping.handle_actions(cx, actions),
-            Page::Playback => self.playback.handle_actions(cx, actions),
+            Page::Mapping => self.mapping.autonav_actions(cx, actions, api),
+            Page::Playback => self.playback.autonav_actions(cx, actions, api),
             Page::Maps => {
-                if self.maps.open_navigation(cx, actions) {
+                if self.maps.open_navigation(cx, actions, api) {
+                    if let Some(api) = api {
+                        if let Some(map) = self.maps.selected_saved_map(api) {
+                            self.autonav_navigation.select_map(map);
+                        }
+                    }
                     self.show_page(cx, Page::Navigation);
                     true
+                } else if api.is_some() {
+                    self.maps.autonav_actions(cx, actions, api)
                 } else {
                     self.maps.handle_actions(cx, actions)
                 }
+            }
+            Page::Navigation if api.is_some() => {
+                self.autonav_navigation
+                    .handle_actions(cx, actions, api.unwrap())
             }
             Page::Navigation if self.mapping.is_replay() => {
                 if self
@@ -611,8 +709,15 @@ impl PluginPanel for Console {
                 let navigation = self.navigation.handle_actions(cx, actions, backend);
                 connected || cancelled || viewport || navigation
             }
+            Page::Evaluation if api.is_some() => self.evaluation.autonav_actions(cx, actions, api),
             Page::Evaluation => self.evaluation.handle_actions(cx, actions),
+            Page::Monitor if api.is_some() => {
+                self.service_monitor.actions(cx, actions, api.unwrap())
+            }
             Page::Monitor => self.monitor.handle_actions(cx, actions),
+            Page::Plugins if api.is_some() => {
+                self.service_plugins.actions(cx, actions, api.unwrap())
+            }
             Page::Plugins => {
                 let Some(action) = self.plugins.action(cx, actions) else {
                     return false;
@@ -626,14 +731,23 @@ impl PluginPanel for Console {
             }
             Page::Settings => {
                 let Some(action) = self.settings.action(cx, actions) else {
-                    return false;
+                    return self.settings.service_actions(cx, actions, &self.autonav);
                 };
                 match action {
                     settings::Action::Back => self.show_page(cx, self.settings_return),
                     settings::Action::OpenConnection => {
+                        if self.autonav.api.is_some() || self.autonav.connecting() {
+                            self.autonav.detach();
+                            self.update_service_views(cx);
+                        }
                         self.show_page(cx, Page::Navigation);
                         self.root.widget(cx, ids!(connection)).set_visible(cx, true);
                         self.reflect_connection(cx);
+                    }
+                    settings::Action::AttachAutoNav(address) => self.autonav.attach(&address),
+                    settings::Action::DetachAutoNav => {
+                        self.autonav.detach();
+                        self.update_service_views(cx);
                     }
                     settings::Action::ShowNumbers(show) => self.show_workflow_numbers(cx, show),
                     settings::Action::Select(section) => self.settings.select(cx, section),

@@ -1,3 +1,11 @@
+mod batch;
+#[cfg(test)]
+mod fixture;
+mod live;
+mod navigation_batch;
+mod plot;
+mod service;
+
 use std::sync::Arc;
 
 use dorobot_plugin_dviz::{NavScene, SessionSnapshot};
@@ -11,6 +19,7 @@ use crate::{
     replay::{Replay, ReplayFrame},
     viewport::CloudScene,
 };
+use plot::EvaluationPlot;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -29,8 +38,15 @@ script_mod! {
     let Metric = mod.widgets.ux.Card{width: Fill height: Fit flow: Down padding: 9.0 spacing: 4.0}
     let Value = mod.widgets.DvizLabel{padding: 0.0
         draw_text +: {text_style: mod.widgets.ux.TEXT_TITLE{font_size: 19.0}}}
-    let Disabled = mod.widgets.ux.ToolButton{width: Fill enabled: false
-        draw_text +: {get_color: fn() {return mix(#x9EA8B6, #x6D7B8B, self.light)}}}
+    let Action = mod.widgets.ux.ToolButton{width: Fill enabled: false}
+    let BatchPicker = DropDown{width: Fill height: 30.0}
+
+    mod.widgets.SlamEvaluationPlotBase = #(EvaluationPlot::register_widget(vm))
+    mod.widgets.SlamEvaluationPlot = set_type_default() do mod.widgets.SlamEvaluationPlotBase{
+        width: Fill height: Fill
+        draw_bg: mod.draw.DrawColor{}
+        draw_series: mod.draw.DrawVector{draw_depth: 1.0}
+    }
 
     mod.widgets.SlamEvaluationPage = View{width: Fill height: Fill flow: Right spacing: 12.0
         run_list := mod.widgets.ux.Card{width: 280.0 height: Fill flow: Down spacing: 10.0 padding: 12.0
@@ -38,6 +54,7 @@ script_mod! {
                 list_heading := Title{text: "Run list"}
                 Filler{}
                 run_count := Caption{width: Fit text: "1 entry"}
+                refresh_runs := mod.widgets.ux.ToolButton{text: "Refresh" visible: false}
             }
             View{width: Fill height: Fit flow: Right spacing: 3.0
                 filter_all := Filter{width: 42.0 text: "All"}
@@ -46,6 +63,7 @@ script_mod! {
                 filter_playback := Filter{text: "Playback"}
             }
             View{width: Fill height: Fill flow: Down spacing: 5.0
+                historical_runs := DropDown{width: Fill height: 32.0 visible: false}
                 replay_run := View{width: Fill height: Fit flow: Down spacing: 4.0
                     choose_replay := Run{text: "Bundled corridor preview"}
                     replay_type := Caption{text: "Playback · Synthetic sample"}
@@ -58,9 +76,10 @@ script_mod! {
             }
             View{width: Fill height: Fit flow: Down spacing: 5.0
                 tools_heading := Title{text: "Experiments & export"}
-                run_batch := Disabled{text: "Run batch experiment"}
-                run_evo := Disabled{text: "Evaluate with evo"}
-                export_run := Disabled{text: "Export CSV / PNG"}
+                run_batch := Action{text: "Mapping batch"}
+                run_nav_batch := Action{text: "Navigation batch"}
+                run_evo := Action{text: "Evaluate with evo"}
+                export_run := Action{text: "Export CSV / PNG"}
                 tools_note := Caption{text: "Run history, experiments, and exports require the evaluation backend."}
             }
         }
@@ -91,10 +110,109 @@ script_mod! {
                 evaluation_cloud := mod.widgets.SlamCloudPanel{
                     cloud +: {reference_style: true}
                 }
+                historical_panel := mod.widgets.ux.Card{width: Fill height: Fill flow: Down spacing: 7.0 padding: 10.0 visible: false
+                    View{width: Fill height: Fit flow: Right spacing: 10.0 align: Align{y: 0.5}
+                        historical_title := Title{text: "Run charts"}
+                        Filler{}
+                        plot_picker := DropDown{width: 230.0 height: 30.0}
+                    }
+                    plot_caption := Caption{}
+                    run_plot := mod.widgets.SlamEvaluationPlot{}
+                    empty_chart := Caption{text: "No chart data were recorded for this run." visible: false}
+                }
             }
             no_details := mod.widgets.ux.Card{width: Fill height: Fill flow: Down padding: 14.0 spacing: 8.0 visible: false
                 no_details_heading := Title{text: "Run details"}
                 no_details_note := Caption{text: "Select a run to inspect its data."}
+            }
+            batch_panel := mod.widgets.ux.Card{width: Fill height: Fill flow: Down padding: 14.0 spacing: 8.0 visible: false
+                View{width: Fill height: Fit flow: Right spacing: 7.0 align: Align{y: 0.5}
+                    batch_heading := Title{text: "Mapping batch experiment"}
+                    Filler{}
+                    refresh_batch := mod.widgets.ux.ToolButton{text: "Refresh"}
+                }
+                batch_status := Caption{}
+                batch_config := View{width: Fill height: Fit flow: Down spacing: 8.0
+                    View{width: Fill height: Fit flow: Right spacing: 8.0
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            batch_scene_label := Caption{text: "Scene"}
+                            batch_scene := BatchPicker{}
+                        }
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            batch_slam_label := Caption{text: "SLAM algorithm"}
+                            batch_slam := BatchPicker{}
+                        }
+                    }
+                    View{width: Fill height: Fit flow: Right spacing: 8.0
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            batch_count_label := Caption{text: "Runs"}
+                            batch_count := TextInput{width: Fill height: 30.0 text: "3"}
+                        }
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            batch_speed_label := Caption{text: "Simulation speed"}
+                            batch_speed := BatchPicker{}
+                        }
+                    }
+                    View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}
+                        batch_save_maps := mod.widgets.DvizCheckBox{text: "Save maps"}
+                        Filler{}
+                        start_batch := mod.widgets.ux.PrimaryButton{text: "Start batch" enabled: false}
+                        cancel_batch := mod.widgets.ux.ToolButton{text: "Cancel batch" enabled: false}
+                    }
+                }
+                batch_history_heading := Title{text: "Batch history"}
+                batch_history := DropDown{width: Fill height: 30.0}
+                batch_result := Caption{}
+                batch_runs := View{width: Fill height: Fit flow: Right spacing: 8.0 visible: false
+                    batch_run_picker := DropDown{width: Fill height: 30.0}
+                    open_batch_run := mod.widgets.ux.ToolButton{text: "Open run"}
+                }
+            }
+            nav_batch_panel := mod.widgets.ux.Card{width: Fill height: Fill padding: 14.0 visible: false
+                ScrollYView{width: Fill height: Fill flow: Down spacing: 8.0
+                    View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}
+                        nav_batch_heading := Title{text: "Navigation batch experiment"}
+                        Filler{}
+                        refresh_nav_batch := mod.widgets.ux.ToolButton{text: "Refresh"}
+                    }
+                    nav_batch_status := Caption{}
+                    View{width: Fill height: Fit flow: Right spacing: 8.0
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            nav_batch_map_label := Caption{text: "Saved map"}
+                            nav_batch_map := BatchPicker{labels: ["Loading saved maps…"]}
+                        }
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            nav_batch_variant_label := Caption{text: "Parameter variant"}
+                            nav_batch_variant := BatchPicker{labels: ["Loading variants…"]}
+                        }
+                    }
+                    nav_batch_goals := Caption{}
+                    View{width: Fill height: Fit flow: Right spacing: 8.0
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            nav_batch_localizer_label := Caption{text: "Localizer"}
+                            nav_batch_localizer := BatchPicker{labels: ["Loading localizers…"]}
+                        }
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            nav_batch_count_label := Caption{text: "Runs"}
+                            nav_batch_count := TextInput{width: Fill height: 30.0 text: "3"}
+                        }
+                        View{width: Fill height: Fit flow: Down spacing: 3.0
+                            nav_batch_speed_label := Caption{text: "Speed multiplier"}
+                            nav_batch_speed := TextInput{width: Fill height: 30.0 text: "1"}
+                        }
+                    }
+                    View{width: Fill height: Fit flow: Right spacing: 8.0
+                        start_nav_batch := mod.widgets.ux.PrimaryButton{text: "Start batch" enabled: false}
+                        cancel_nav_batch := mod.widgets.ux.ToolButton{text: "Cancel batch" enabled: false}
+                    }
+                    nav_batch_history_label := Title{text: "Batch history"}
+                    nav_batch_history := BatchPicker{labels: ["Current batch"]}
+                    nav_batch_result := Caption{max_lines: 8}
+                    nav_batch_runs := View{width: Fill height: Fit flow: Right spacing: 8.0 visible: false
+                        nav_batch_run := BatchPicker{}
+                        open_nav_batch_run := mod.widgets.ux.ToolButton{text: "Open run"}
+                    }
+                }
             }
         }
     }
@@ -137,6 +255,7 @@ pub(crate) struct EvaluationPage {
     nav_trail: Arc<[[f32; 3]]>,
     nav_plan: Arc<[[f32; 3]]>,
     themed: Option<(f64, Filter, Option<RunKind>)>,
+    service: live::LiveEvaluation,
 }
 
 impl EvaluationPage {
@@ -154,10 +273,12 @@ impl EvaluationPage {
             nav_trail: Arc::default(),
             nav_plan: Arc::default(),
             themed: None,
+            service: live::LiveEvaluation::default(),
         }
     }
 
     pub(crate) fn suspend(&mut self, cx: &mut Cx) {
+        self.service.suspend();
         self.cloud.suspend(cx);
     }
 
@@ -365,6 +486,7 @@ impl EvaluationPage {
                 (ids!(tools_heading), Text),
                 (ids!(tools_note), Text),
                 (ids!(run_batch), Both),
+                (ids!(run_nav_batch), Both),
                 (ids!(run_evo), Both),
                 (ids!(export_run), Both),
                 (ids!(detail_heading), Text),
@@ -379,6 +501,40 @@ impl EvaluationPage {
                 (ids!(second_value), Text),
                 (ids!(third_label), Text),
                 (ids!(third_value), Text),
+                (ids!(refresh_runs), Both),
+                (ids!(historical_panel), Bg),
+                (ids!(historical_title), Text),
+                (ids!(plot_caption), Text),
+                (ids!(empty_chart), Text),
+                (ids!(batch_panel), Bg),
+                (ids!(batch_heading), Text),
+                (ids!(batch_status), Text),
+                (ids!(batch_scene_label), Text),
+                (ids!(batch_slam_label), Text),
+                (ids!(batch_count_label), Text),
+                (ids!(batch_speed_label), Text),
+                (ids!(batch_history_heading), Text),
+                (ids!(batch_result), Text),
+                (ids!(batch_save_maps), Both),
+                (ids!(start_batch), Both),
+                (ids!(cancel_batch), Both),
+                (ids!(refresh_batch), Both),
+                (ids!(open_batch_run), Both),
+                (ids!(nav_batch_panel), Bg),
+                (ids!(nav_batch_heading), Text),
+                (ids!(nav_batch_status), Text),
+                (ids!(nav_batch_map_label), Text),
+                (ids!(nav_batch_variant_label), Text),
+                (ids!(nav_batch_goals), Text),
+                (ids!(nav_batch_localizer_label), Text),
+                (ids!(nav_batch_count_label), Text),
+                (ids!(nav_batch_speed_label), Text),
+                (ids!(nav_batch_history_label), Text),
+                (ids!(nav_batch_result), Text),
+                (ids!(refresh_nav_batch), Both),
+                (ids!(start_nav_batch), Both),
+                (ids!(cancel_nav_batch), Both),
+                (ids!(open_nav_batch_run), Both),
             ],
             light,
         );

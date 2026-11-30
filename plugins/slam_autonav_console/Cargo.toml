@@ -9,5 +9,9 @@ dorobot-studio-core = { path = "../../crates/dorobot-studio-core", default-featu
 dorobot-studio-plugin = { path = "../../crates/dorobot-studio-plugin" }
 dorobot-plugin-dviz = { path = "../dviz" }
 dviz-protocol = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+tungstenite = "0.24"
+ureq = { version = "2.12.1", default-features = false }
+url = "2.5"
 zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tcp"] }

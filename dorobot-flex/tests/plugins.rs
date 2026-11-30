@@ -405,6 +405,95 @@ fn slam_autonav_console_exposes_the_complete_sidebar_and_settings() {
 }
 
 #[test]
+fn slam_autonav_attaches_ros_without_routing_dviz_commands() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "GET /api/status HTTP/1.1");
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let body = r#"{"type":"status","stacks":[]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("slam_autonav_console", vm))
+        .unwrap();
+    let root = panel.root();
+    let mut backend = MockBackend::new();
+    let click = |cx: &mut Cx, panel: &mut dyn PluginPanel, backend: &mut MockBackend, path| {
+        let button = root.button(cx, path);
+        assert!(!button.is_empty());
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                button.widget_uid(),
+                ButtonAction::Clicked(KeyModifiers::default()),
+            )
+        });
+        assert!(panel.handle_actions(cx, &actions, backend));
+    };
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_tab));
+    click(
+        &mut cx,
+        panel.as_mut(),
+        &mut backend,
+        ids!(settings_network_tab),
+    );
+    root.text_input(&mut cx, ids!(autonav_address))
+        .set_text(&mut cx, &endpoint);
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(autonav_attach));
+    let app = root.widget(&cx, ids!(service_navigation));
+    let legacy = root.widget(&cx, ids!(live_navigation));
+    let until = Instant::now() + Duration::from_secs(3);
+    while !app.visible() && Instant::now() < until {
+        panel.sync(
+            &mut cx,
+            &PanelContext {
+                backend: &backend,
+                rig_editing: false,
+                show_help: false,
+                show_details: false,
+                live_controls: false,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.visible());
+    assert!(!legacy.visible());
+    server.join().unwrap();
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_back));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(navigation_tab));
+    let estop = legacy.button(&cx, ids!(estop));
+    assert!(!estop.is_empty());
+    let pressed = cx.capture_actions(|cx| {
+        cx.widget_action(
+            estop.widget_uid(),
+            ButtonAction::Pressed(KeyModifiers::default()),
+        )
+    });
+    assert!(!panel.handle_actions(&mut cx, &pressed, &mut backend));
+}
+
+#[test]
 fn dviz_panel_syncs_in_both_themes_without_script_errors() {
     let (mut cx, registry) = setup();
     let mut panel = cx

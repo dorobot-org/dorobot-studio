@@ -1,10 +1,17 @@
+mod editor;
+mod live;
+mod service;
+
 use std::sync::Arc;
 
 use dorobot_plugin_dviz::{DvizMap2DWidgetRefExt, GridLayer, NavScene, SessionSnapshot};
 use dorobot_studio_core::ui::frame::{self, Themed};
 use dorobot_studio_plugin::*;
 
-use crate::{cloud_panel::CloudPanel, mapping_panel::update_label, viewport::CloudScene};
+use crate::{
+    autonav::Api, cloud_panel::CloudPanel, mapping_panel::update_label, viewport::CloudScene,
+};
+use editor::GridBrushSurface;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -19,21 +26,45 @@ script_mod! {
     }
     let Tool = mod.widgets.ux.ToolButton{height: 27.0 min_height: 27.0
         padding: Inset{left: 7.0 right: 7.0 top: 0.0 bottom: 0.0}}
-    let Unavailable = Tool{enabled: false
-        draw_text +: {get_color: fn() {return mix(#x8E8E93, #x76767D, self.light)}}}
     let Segment = mod.widgets.ux.SegmentButton{height: 27.0 min_height: 27.0
         padding: Inset{left: 7.0 right: 7.0 top: 0.0 bottom: 0.0}}
     let Placeholder = View{width: Fill height: Fill align: Align{x: 0.5 y: 0.5}}
+
+    mod.widgets.SlamGridBrushSurface = #(GridBrushSurface::register_widget(vm))
 
     mod.widgets.SlamMapsPage = View{width: Fill height: Fill flow: Down spacing: 8.0
         map_catalog := mod.widgets.ux.Card{width: Fill height: Fit flow: Down spacing: 7.0 padding: 10.0
             View{width: Fill height: Fit flow: Right spacing: 6.0 align: Align{y: 0.5}
                 saved_maps_title := Heading{text: "Saved maps"}
                 View{width: Fill height: 1.0}
-                import_map := Unavailable{text: "Import map"}
-                map_trash := Unavailable{text: "Recycle bin"}
+                refresh_maps := Tool{text: "Refresh" visible: false}
+                import_map := Tool{text: "Import map" enabled: false}
+                map_trash := Tool{text: "Recycle bin" enabled: false}
             }
             catalog_status := Meta{width: Fill text: "Saved-map catalogue and editing are unavailable in Studio."}
+            catalog_picker := DropDown{width: Fill height: 30.0 visible: false}
+            import_map_form := View{width: Fill height: Fit flow: Down spacing: 5.0 visible: false
+                import_assets_note := Meta{width: Fill text: "Enter local file paths for a YAML and image pair or a PCD point cloud."}
+                View{width: Fill height: Fit flow: Right spacing: 6.0
+                    import_name := TextInput{width: Fill height: 29.0 empty_text: "Map name"}
+                    import_cloud := TextInput{width: Fill height: 29.0 empty_text: "PCD point cloud path"}
+                }
+                View{width: Fill height: Fit flow: Right spacing: 6.0
+                    import_yaml := TextInput{width: Fill height: 29.0 empty_text: "Map YAML path"}
+                    import_image := TextInput{width: Fill height: 29.0 empty_text: "PGM or PNG image path"}
+                }
+                View{width: Fill height: Fit flow: Right spacing: 5.0 align: Align{y: 0.5}
+                    import_auto_grid := mod.widgets.DvizCheckBox{text: "Generate 2D grid for cloud-only import" active: true}
+                    Filler{}
+                    cancel_import_map := Tool{text: "Cancel"}
+                    submit_import_map := mod.widgets.ux.PrimaryButton{
+                        height: 27.0 min_height: 27.0 text: "Upload and import"}
+                }
+            }
+            recycle_panel := View{width: Fill height: Fit flow: Right spacing: 7.0 visible: false
+                trash_picker := DropDown{width: Fill height: 30.0}
+                restore_map := Tool{text: "Restore map" enabled: false}
+            }
             current_map := mod.widgets.ux.Card{width: Fill height: Fit flow: Right spacing: 6.0 padding: 7.0 align: Align{y: 0.5}
                 View{width: Fill height: Fit flow: Down spacing: 2.0
                     current_map_title := Heading{text: "Current navigation map"}
@@ -47,9 +78,30 @@ script_mod! {
             preview_2d := Segment{text: "2D"}
             preview_3d := Segment{text: "3D"}
             View{width: Fill height: 1.0}
-            regenerate_grid := Unavailable{text: "Regenerate 2D"}
-            edit_grid := Unavailable{text: "Edit 2D map"}
-            delete_map := Unavailable{text: "Delete map"}
+            regenerate_grid := Tool{text: "Regenerate 2D" enabled: false}
+            edit_grid := Tool{text: "Edit 2D map" enabled: false}
+            delete_map := Tool{text: "Delete map" enabled: false}
+        }
+        projection_controls := View{width: Fill height: Fit flow: Right spacing: 5.0 visible: false
+            projection_name := TextInput{width: Fill height: 29.0 empty_text: "New map name"}
+            save_projection := Tool{text: "Save as new map"}
+            discard_projection := Tool{text: "Discard preview"}
+        }
+        edit_controls := View{width: Fill height: Fit flow: Down spacing: 5.0 visible: false
+            View{width: Fill height: Fit flow: Right spacing: 5.0 align: Align{y: 0.5}
+                edit_pan := Segment{text: "Pan"}
+                paint_occupied := Segment{text: "Occupied"}
+                paint_free := Segment{text: "Free"}
+                paint_unknown := Segment{text: "Unknown"}
+                edit_brush_size := DropDown{width: 105.0 height: 27.0 labels: ["1 cell", "3 cells", "5 cells", "9 cells"]}
+                edit_cell_count := Meta{width: Fill}
+            }
+            View{width: Fill height: Fit flow: Right spacing: 5.0
+                edited_map_name := TextInput{width: Fill height: 29.0 empty_text: "New map name"}
+                save_grid_edit := mod.widgets.ux.PrimaryButton{
+                    height: 27.0 min_height: 27.0 text: "Save as new map" enabled: false}
+                discard_grid_edit := Tool{text: "Discard edits"}
+            }
         }
         View{width: Fill height: Fill flow: Right spacing: 8.0
             grid_preview := mod.widgets.ux.Card{width: Fill height: Fill flow: Down spacing: 6.0 padding: 8.0
@@ -63,6 +115,7 @@ script_mod! {
                     grid_empty := Placeholder{
                         grid_empty_text := Meta{text: "No occupancy grid received"}
                     }
+                    grid_brush_surface := mod.widgets.SlamGridBrushSurface{width: Fill height: Fill visible: false}
                 }
             }
             cloud_preview := mod.widgets.ux.Card{width: Fill height: Fill flow: Down spacing: 6.0 padding: 8.0
@@ -94,6 +147,8 @@ script_mod! {
                 map_cloud_points := Meta{width: Fill text: "Cloud unavailable"}
             }
             map_grid_origin := Meta{width: Fill visible: false}
+            saved_map_metadata := Meta{width: Fill max_lines: 2 visible: false draw_text +: {wrap: Words}}
+            saved_map_issues := Meta{width: Fill max_lines: 2 visible: false draw_text +: {wrap: Words}}
         }
     }
 }
@@ -124,6 +179,7 @@ pub(crate) struct MapsPage {
     preview: Option<MapPreview>,
     mode: PreviewMode,
     themed: Option<f64>,
+    service: service::Service,
 }
 
 impl MapsPage {
@@ -135,6 +191,7 @@ impl MapsPage {
             preview: None,
             mode: PreviewMode::Both,
             themed: None,
+            service: service::Service::default(),
         }
     }
 
@@ -291,7 +348,18 @@ impl MapsPage {
                 (ids!(current_map_title), Themed::Text),
                 (ids!(map_source), Themed::Text),
                 (ids!(import_map), Themed::Both),
+                (ids!(import_assets_note), Themed::Text),
+                (ids!(import_auto_grid), Themed::Both),
+                (ids!(cancel_import_map), Themed::Both),
+                (ids!(submit_import_map), Themed::Both),
+                (ids!(refresh_maps), Themed::Both),
                 (ids!(map_trash), Themed::Both),
+                (ids!(restore_map), Themed::Both),
+                (ids!(save_projection), Themed::Both),
+                (ids!(discard_projection), Themed::Both),
+                (ids!(edit_cell_count), Themed::Text),
+                (ids!(save_grid_edit), Themed::Both),
+                (ids!(discard_grid_edit), Themed::Both),
                 (ids!(open_navigation), Themed::Both),
                 (ids!(regenerate_grid), Themed::Both),
                 (ids!(edit_grid), Themed::Both),
@@ -306,10 +374,13 @@ impl MapsPage {
                 (ids!(map_grid_dimensions), Themed::Text),
                 (ids!(map_grid_origin), Themed::Text),
                 (ids!(map_cloud_points), Themed::Text),
+                (ids!(saved_map_metadata), Themed::Text),
+                (ids!(saved_map_issues), Themed::Text),
             ],
             light,
         );
         self.style_preview_modes(cx, light);
+        self.style_edit_brush(cx, light);
     }
 
     fn style_preview_modes(&self, cx: &mut Cx, light: f64) {
@@ -344,11 +415,17 @@ impl MapsPage {
         self.cloud.handle_actions(cx, actions)
     }
 
-    pub(crate) fn open_navigation(&self, cx: &Cx, actions: &Actions) -> bool {
-        self.preview.is_some() && self.root.button(cx, ids!(open_navigation)).clicked(actions)
+    pub(crate) fn open_navigation(&self, cx: &Cx, actions: &Actions, api: Option<&Api>) -> bool {
+        let available = match api {
+            Some(api) => self.selected_saved_map(api).is_some(),
+            None => self.service.attachment_id.is_none() && self.preview.is_some(),
+        };
+        available && self.root.button(cx, ids!(open_navigation)).clicked(actions)
     }
 
-    pub(crate) fn suspend(&self, cx: &mut Cx) {
+    pub(crate) fn suspend(&mut self, cx: &mut Cx) {
+        self.service.refresh_on_resume = self.service.attachment_id.is_some();
+        self.clear_edit_stroke(cx);
         self.cloud.suspend(cx);
     }
 }
@@ -409,7 +486,7 @@ mod tests {
                 ButtonAction::Clicked(KeyModifiers::default()),
             )
         });
-        assert!(page.open_navigation(&cx, &actions));
+        assert!(page.open_navigation(&cx, &actions, None));
 
         let cloud_only = root.button(&cx, ids!(preview_3d));
         let actions = cx.capture_actions(|cx| {
