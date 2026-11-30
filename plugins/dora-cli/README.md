@@ -54,10 +54,13 @@ param 列表与 `param get`。
 3. **Topics**：点 **Refresh** 读取 `dora topic list`。`topic list` 的列是
    `Node / Name / Subscribers`，面板把前两列拼成 `node_id/output_id`；Subscribers
    列里的输入映射不会出现在列表里。每页 8 条，超过 8 条时用 **Prev/Next** 翻页，
-   状态行显示 `N / M` 与当前区间。
+   状态行显示 `N / M` 与当前区间。只有**第一行表头**会被跳过；名为 `status`、
+   `error` 等表头词的节点/输出仍会出现在列表里。
    点击一条 topic，再点 **Echo** 或 **Hz (60 s)**。输出出现在中间卡片。
-   - 同一时刻只保留一个流；启动新流会先杀掉旧流。
-   - **Stop** 立即取消并杀掉 CLI 子进程（含包装脚本派生的孙进程）。
+   - 同一时刻只保留一个流；启动新流会先停掉旧流。
+   - **Echo** 为防遗留进程，带 `--duration 3600`（1 小时后自动结束）；**Stop**
+     会先发 SIGTERM，150 ms 后仍未退出再 SIGKILL。
+   - 切换页面、关闭面板、关闭主窗口或正常退出 Studio 都会清理流进程组。
 4. **Nodes**：点 **Refresh** 读取 `dora node list`；点击一个 node，会执行
    `dora node info <NODE>` 并自动刷新该 node 的 `dora param list <NODE>`。
    列表同样分页；选中项按 **id 字符串**保存，刷新后不会因为下标变化而指向另一个
@@ -79,7 +82,7 @@ param 列表与 `param get`。
 | 查看 node | `dora node info <NODE>` |
 | 刷新 params | `dora param list <NODE>` |
 | 查看 param | `dora param get <NODE> <KEY>` |
-| Echo | `dora topic echo <NODE>/<OUTPUT>` |
+| Echo | `dora topic echo <NODE>/<OUTPUT> --duration 3600` |
 | Hz | `dora topic hz <NODE>/<OUTPUT> --window 10 --duration 60` |
 
 注意：
@@ -91,6 +94,9 @@ param 列表与 `param get`。
   不会被拆分。
 - 面板未暴露 `-d/--dataflow <UUID_OR_NAME>`；coordinator 上同时跑多个 dataflow 时，
   现有命令可能无法区分，属于已知限制。
+- Linux 上流子进程设置了 `PR_SET_PDEATHSIG`（父进程死亡时收到 SIGTERM）；macOS
+  没有等价机制，Studio 被 SIGKILL/崩溃时 `echo` 最多还会运行到 `--duration` 的
+  1 小时上限。
 
 ## 查看结果与空态
 

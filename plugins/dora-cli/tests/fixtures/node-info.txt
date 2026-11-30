@@ -1,5 +1,5 @@
 Node: sender
-Dataflow: d03-evidence
+Dataflow: d03-fixture
 Path: nodes/target/debug/sender
 
 Restart Policy:
@@ -14,7 +14,7 @@ Outputs:
 
 Runtime Metrics:
   Status:        Running
-  PID:           32014
+  PID:           12353
   CPU:           0.5%
   Memory:        40 MB
   Restarts:      0

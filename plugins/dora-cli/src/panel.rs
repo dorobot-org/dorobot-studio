@@ -19,7 +19,7 @@ use dorobot_studio_plugin::*;
 
 use crate::cli::{
     parse_ids, CliCommand, CliOutput, CliResult, CliWorker, DoraCli, IdKind, StreamSession,
-    StreamStats, DEFAULT_RING_LINES, HZ_DURATION_SECONDS,
+    StreamStats, DEFAULT_RING_LINES, ECHO_DURATION_SECONDS, HZ_DURATION_SECONDS,
 };
 
 /// Rows rendered per page. The DSL uses fixed child widgets, so instead of a
@@ -762,9 +762,9 @@ impl DoraCliPanel {
                 self.stream_stats = StreamStats::default();
                 self.stream_tail.clear();
                 self.notice = match kind {
-                    StreamKind::Echo => {
-                        "Echo streaming. Starting another stream cancels this one.".to_owned()
-                    }
+                    StreamKind::Echo => format!(
+                        "Echo streaming for up to {ECHO_DURATION_SECONDS} s. Starting another stream or Stop cancels it earlier."
+                    ),
                     StreamKind::Hz => format!(
                         "Hz runs for {HZ_DURATION_SECONDS} s in non-TTY mode, then prints final stats. Use Stop to cancel earlier."
                     ),
@@ -1324,5 +1324,41 @@ fn clip(text: &str, max_chars: usize) -> String {
         let mut shortened: String = text.chars().take(max_chars).collect();
         shortened.push('…');
         shortened
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name);
+        std::fs::read_to_string(path).expect("fixture is readable")
+    }
+
+    fn output(stdout: String) -> CliOutput {
+        CliOutput {
+            program: PathBuf::from("dora"),
+            args: Vec::new(),
+            status: Some(0),
+            stdout,
+            stderr: String::new(),
+            timed_out: false,
+            elapsed: std::time::Duration::from_millis(1),
+        }
+    }
+
+    #[test]
+    fn detail_renders_captured_node_info_and_param_get() {
+        let node = detail(&output(fixture("node-info.txt")));
+        assert!(node.contains("Node: sender"), "{node}");
+        assert!(node.contains("Outputs:"), "{node}");
+        assert!(node.contains("message -> counter/message"), "{node}");
+
+        let value = detail(&output(fixture("param-get.txt")));
+        assert_eq!(value, "1.5");
     }
 }

@@ -22,7 +22,7 @@
 //! dora node info <NODE>
 //! dora param list <NODE>
 //! dora param get <NODE> <KEY>
-//! dora topic echo <NODE>/<OUTPUT>          (streams until interrupted)
+//! dora topic echo <NODE>/<OUTPUT> --duration 3600
 //! dora topic hz   <NODE>/<OUTPUT> --window <SECONDS> --duration <SECONDS>
 //! ```
 //!
@@ -34,6 +34,8 @@
 //! - `topic hz` has no TUI when stdout is a pipe and then **requires**
 //!   `--duration`; without it the CLI exits with an argument error. The panel
 //!   therefore passes a duration and explains that Hz shows final stats.
+//! - `topic echo` also accepts `--duration`; the panel passes one hour as a
+//!   safety net so a killed Studio cannot leave an unbounded subscription.
 //! - `-d/--dataflow <UUID_OR_NAME>` is optional for all of these. The adapter
 //!   omits it; a coordinator running more than one dataflow may need it, which
 //!   is a documented limitation of this skeleton.
@@ -45,18 +47,20 @@
 //!
 //! [`StreamSession`] starts the child in its own process group, reads
 //! stdout/stderr line by line on background threads and pushes lines into a
-//! ring bounded by both line count and bytes. Dropping the session kills the
-//! whole group. The panel polls [`StreamSession::stats`] and
-//! [`StreamSession::tail_clipped`] from the UI thread, so a slow stream never
-//! blocks the frame.
+//! ring bounded by both line count and bytes. Dropping the session asks the
+//! whole group to exit with SIGTERM and escalates to SIGKILL after a short
+//! grace (Linux children also get `PR_SET_PDEATHSIG`). The panel polls
+//! [`StreamSession::stats`] and [`StreamSession::tail_clipped`] from the UI
+//! thread, so a slow stream never blocks the frame.
 //!
 //! # One-shot commands
 //!
 //! [`CliWorker`] runs `--version`, `list`, `topic list`, `node list`,
 //! `node info`, `param list` and `param get` serially on a background thread.
 //! The panel submits commands and polls [`CliWorker::try_recv`]; no one-shot
-//! command runs on the Makepad UI thread. Timeouts kill the child's process
-//! group, so a wrapper script's descendants cannot keep the pipes open.
+//! command runs on the Makepad UI thread. Timeouts and successful exits both
+//! clean up the child's process group, so a wrapper script's descendants
+//! cannot keep the pipes open.
 
 use std::{
     collections::VecDeque,
@@ -99,6 +103,13 @@ const READER_GRACE: Duration = Duration::from_secs(1);
 pub const HZ_WINDOW_SECONDS: u32 = 10;
 /// `topic hz` duration when stdout is not a TTY, seconds.
 pub const HZ_DURATION_SECONDS: u32 = 60;
+/// Safety net for `topic echo`: the command normally streams until Stop, but a
+/// bounded duration prevents an orphan from subscribing forever if Studio is
+/// killed without running its shutdown hook. One hour is long enough for a
+/// debugging session and short enough to bound the damage.
+pub const ECHO_DURATION_SECONDS: u32 = 3600;
+/// Grace period between SIGTERM and SIGKILL when stopping a stream group.
+const TERMINATE_GRACE: Duration = Duration::from_millis(150);
 
 // ------------------------------------------------------------------ errors --
 
@@ -348,11 +359,13 @@ impl DoraCli {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         command.process_group(0);
+        arm_parent_death_signal(&mut command);
         let mut child = command.spawn().map_err(|source| CliError::Spawn {
             program: self.program.clone(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             source,
         })?;
+        let pgid = child.id();
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_capture = Arc::new(Capture::new());
@@ -367,7 +380,9 @@ impl DoraCli {
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => {}
                 Err(error) => {
-                    kill_tree(&mut child);
+                    terminate_group(pgid, TERMINATE_GRACE);
+                    let _ = child.kill();
+                    let _ = child.wait();
                     return Err(CliError::Spawn {
                         program: self.program.clone(),
                         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -377,11 +392,18 @@ impl DoraCli {
             }
             if Instant::now() >= deadline {
                 timed_out = true;
-                kill_tree(&mut child);
+                terminate_group(pgid, TERMINATE_GRACE);
+                let _ = child.kill();
+                let _ = child.wait();
                 break None;
             }
             thread::sleep(Duration::from_millis(5));
         };
+        if !timed_out {
+            // The command exited, but a wrapper may have left helpers holding
+            // the pipes. Kill the group before waiting for EOF.
+            terminate_group(pgid, TERMINATE_GRACE);
+        }
         let readers_done = Instant::now() + READER_GRACE;
         wait_for_capture(&stdout_capture, readers_done);
         wait_for_capture(&stderr_capture, readers_done);
@@ -433,9 +455,18 @@ impl DoraCli {
         self.run(&["param", "get", node, key])
     }
 
-    /// `dora topic echo <topic>`; streams until the session is dropped.
+    /// `dora topic echo <topic> --duration 3600`.
+    ///
+    /// Echo normally streams until Stop, but the bounded duration is a safety
+    /// net against an orphan if Studio dies without its shutdown hook.
     pub fn topic_echo_args(topic: &str) -> Vec<String> {
-        vec!["topic".into(), "echo".into(), topic.into()]
+        vec![
+            "topic".into(),
+            "echo".into(),
+            topic.into(),
+            "--duration".into(),
+            ECHO_DURATION_SECONDS.to_string(),
+        ]
     }
 
     /// `dora topic hz <topic> --window 10 --duration 60`.
@@ -523,6 +554,7 @@ fn wait_for_capture(capture: &Capture, deadline: Instant) {
 /// Kill a child and every process in its group. The CLI may be a wrapper
 /// script (`#!/bin/sh … dora "$@"`); killing only the shell leaves `dora`
 /// holding the pipes, and the reader threads never see EOF.
+#[cfg(test)]
 pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -668,20 +700,56 @@ fn unregister_stream_group(pgid: u32) {
     groups.retain(|group| *group != pgid);
 }
 
+/// Ask the whole group to exit, then force it after `grace`.
+///
+/// A clean SIGTERM gives the CLI a chance to close its coordinator/Zenoh
+/// session; SIGKILL immediately would make every Echo/Hz toggle leave a
+/// session for the peer to time out.
 #[cfg(unix)]
-fn kill_group(pgid: u32) {
-    if pgid > 0 && pgid <= i32::MAX as u32 {
-        unsafe {
-            libc::kill(-(pgid as i32), libc::SIGKILL);
+fn terminate_group(pgid: u32, grace: Duration) {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return;
+    }
+    let group = -(pgid as i32);
+    unsafe {
+        libc::kill(group, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        let alive = unsafe { libc::kill(group, 0) } == 0;
+        if !alive {
+            return;
         }
+        thread::sleep(Duration::from_millis(10));
+    }
+    unsafe {
+        libc::kill(group, libc::SIGKILL);
     }
 }
 
 #[cfg(not(unix))]
-fn kill_group(_pgid: u32) {}
+fn terminate_group(_pgid: u32, _grace: Duration) {}
+
+/// On Linux, have the kernel signal the child when Studio dies. A detached
+/// process group otherwise survives Ctrl-C/SIGTERM sent to the terminal.
+#[cfg(target_os = "linux")]
+fn arm_parent_death_signal(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn arm_parent_death_signal(_command: &mut Command) {}
 
 /// Kill every live stream. The host calls this on `Event::Shutdown` /
-/// `WindowClosed`, where panel destructors may never run.
+/// main-window close, where panel destructors may never run.
 pub fn shutdown_streams() {
     let groups = {
         let mut groups = LIVE_STREAM_GROUPS
@@ -690,7 +758,7 @@ pub fn shutdown_streams() {
         std::mem::take(&mut *groups)
     };
     for pgid in groups {
-        kill_group(pgid);
+        terminate_group(pgid, TERMINATE_GRACE);
     }
 }
 
@@ -721,6 +789,7 @@ impl StreamSession {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         command.process_group(0);
+        arm_parent_death_signal(&mut command);
         let mut child = command.spawn().map_err(|source| CliError::Spawn {
             program: cli.program.clone(),
             args: args.to_vec(),
@@ -813,7 +882,7 @@ impl StreamSession {
 
     fn kill_remaining_group(&mut self) {
         if let Some(pgid) = self.pgid.take() {
-            kill_group(pgid);
+            terminate_group(pgid, TERMINATE_GRACE);
             unregister_stream_group(pgid);
         }
     }
@@ -946,7 +1015,20 @@ fn parse_node_ids(stdout: &str) -> Vec<String> {
         collect_scalar_ids(&value, &mut ids);
     }
     if ids.is_empty() {
+        let mut first_line = true;
         for line in stdout.lines() {
+            let cleaned = clean_table_line(line);
+            if cleaned.is_empty() {
+                continue;
+            }
+            if first_line {
+                first_line = false;
+                // Only the header row is skipped. A node legitimately named
+                // `status` or `error` must still appear.
+                if is_node_header_line(&cleaned) {
+                    continue;
+                }
+            }
             if let Some(id) = node_table_id(line) {
                 push_unique(&mut ids, id);
             }
@@ -984,7 +1066,7 @@ fn node_table_id(line: &str) -> Option<String> {
         return None;
     }
     let first = cleaned.split_whitespace().next()?;
-    if is_table_header(first) || first.starts_with('-') || first.starts_with('[') {
+    if is_prose_prefix(first) || first.starts_with('-') || first.starts_with('[') {
         return None;
     }
     normalize_id(first.trim_end_matches(':'))
@@ -996,7 +1078,18 @@ fn parse_topic_ids(stdout: &str) -> Vec<String> {
         collect_topic_json(&value, &mut ids);
     }
     if ids.is_empty() {
+        let mut first_line = true;
         for line in stdout.lines() {
+            let cleaned = clean_table_line(line);
+            if cleaned.is_empty() {
+                continue;
+            }
+            if first_line {
+                first_line = false;
+                if is_topic_header_line(&cleaned) {
+                    continue;
+                }
+            }
             if let Some(id) = topic_table_id(line) {
                 push_unique(&mut ids, id);
             }
@@ -1059,15 +1152,9 @@ fn topic_table_id(line: &str) -> Option<String> {
     // renders the tabs as runs of two or more spaces. Split on either a real
     // tab or such a run; a subscriber list (`a/b, c/d`) keeps single spaces
     // inside one column.
-    let mut fields = table_fields(&cleaned);
-    if fields.len() == 1 {
-        let words: Vec<&str> = cleaned.split_whitespace().collect();
-        if words.len() > 1 {
-            fields = words;
-        }
-    }
+    let fields = row_fields(&cleaned);
     let first = *fields.first()?;
-    if is_table_header(first) || first.starts_with('-') || first.starts_with('[') {
+    if is_prose_prefix(first) || first.starts_with('-') || first.starts_with('[') {
         return None;
     }
     if let Some(id) = normalize_topic(first) {
@@ -1134,7 +1221,7 @@ fn table_fields(line: &str) -> Vec<&str> {
 fn topic_from_parts(node: &str, name: &str) -> Option<String> {
     let node = node.trim().trim_end_matches(':');
     let name = name.trim().trim_end_matches(':');
-    if node.is_empty() || name.is_empty() || is_table_header(node) || is_table_header(name) {
+    if node.is_empty() || name.is_empty() {
         return None;
     }
     normalize_topic(&format!("{node}/{name}"))
@@ -1233,35 +1320,53 @@ fn is_param_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
 }
 
-fn is_table_header(token: &str) -> bool {
-    matches!(
-        token.to_ascii_uppercase().as_str(),
-        "NODE"
-            | "NODES"
-            | "TOPIC"
-            | "TOPICS"
-            | "SUBSCRIBER"
-            | "SUBSCRIBERS"
-            | "OUTPUT"
-            | "OUTPUTS"
-            | "PARAM"
-            | "PARAMS"
-            | "PARAMETER"
-            | "PARAMETERS"
-            | "KEY"
-            | "VALUE"
-            | "ID"
-            | "NAME"
-            | "UUID"
-            | "DATAFLOW"
-            | "STATUS"
-            | "STATE"
-            | "TYPE"
-            | "NO"
-            | "ERROR"
-            | "HINT"
-            | "WARNING"
-    )
+fn row_fields(cleaned: &str) -> Vec<&str> {
+    let mut fields = table_fields(cleaned);
+    if fields.len() == 1 {
+        let words: Vec<&str> = cleaned.split_whitespace().collect();
+        if words.len() > 1 {
+            fields = words;
+        }
+    }
+    fields
+}
+
+fn is_prose_prefix(token: &str) -> bool {
+    matches!(token.to_ascii_uppercase().as_str(), "NO" | "NONE")
+}
+
+fn is_topic_header_line(line: &str) -> bool {
+    let fields = row_fields(line);
+    let first = fields
+        .first()
+        .map(|field| field.to_ascii_uppercase())
+        .unwrap_or_default();
+    if fields.len() < 2 {
+        return matches!(first.as_str(), "TOPIC" | "TOPICS" | "NODE" | "NODES");
+    }
+    let second = fields[1].to_ascii_uppercase();
+    matches!(first.as_str(), "NODE" | "NODES" | "TOPIC" | "TOPICS")
+        && matches!(
+            second.as_str(),
+            "NAME" | "TYPE" | "OUTPUT" | "OUTPUTS" | "SUBSCRIBER" | "SUBSCRIBERS"
+        )
+}
+
+fn is_node_header_line(line: &str) -> bool {
+    let fields = row_fields(line);
+    let first = fields
+        .first()
+        .map(|field| field.to_ascii_uppercase())
+        .unwrap_or_default();
+    if fields.len() < 2 {
+        return matches!(first.as_str(), "NODE" | "NODES" | "ID" | "NAME");
+    }
+    let second = fields[1].to_ascii_uppercase();
+    matches!(first.as_str(), "NODE" | "NODES" | "ID" | "NAME")
+        && matches!(
+            second.as_str(),
+            "STATUS" | "PID" | "CPU" | "MEMORY" | "RESTARTS" | "DATAFLOW" | "UUID" | "STATE"
+        )
 }
 
 fn push_unique(ids: &mut Vec<String>, id: String) {
@@ -1568,7 +1673,10 @@ mod tests {
         let session = cli
             .start_stream(&DoraCli::topic_echo_args("arm/out"), DEFAULT_RING_LINES)
             .unwrap();
-        assert_eq!(session.args(), ["topic", "echo", "arm/out"]);
+        assert_eq!(
+            session.args(),
+            ["topic", "echo", "arm/out", "--duration", "3600"]
+        );
         wait_until(
             || pid_file.exists(),
             Duration::from_secs(5),
@@ -1600,7 +1708,7 @@ mod tests {
         );
         assert_eq!(
             DoraCli::topic_echo_args("arm/out"),
-            ["topic", "echo", "arm/out"]
+            ["topic", "echo", "arm/out", "--duration", "3600"]
         );
     }
 
@@ -1637,6 +1745,20 @@ arm/out               Float32
         let table =
             "Node      Name    Subscribers\narm       out     counter/message\ncamera    image\n";
         assert_eq!(parse_ids(table, IdKind::Topic), ["arm/out", "camera/image"]);
+
+        // Data ids that look like header words are valid after the first row.
+        let table = "Node    Name     Subscribers\narm     status   ui/status\nerror   error\n";
+        assert_eq!(
+            parse_ids(table, IdKind::Topic),
+            ["arm/status", "error/error"]
+        );
+        assert_eq!(
+            parse_ids(
+                "NODE STATUS PID\nstatus Running 1\nerror Failed 2\n",
+                IdKind::Node
+            ),
+            ["status", "error"]
+        );
 
         // Single-space fallback: join only when the third column is the
         // subscriber count, so a `topic type` table is not mangled.
@@ -1856,14 +1978,68 @@ arm/out               Float32
         );
     }
 
+    fn fixture_path(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join(name)
+    }
+
     fn fixture(name: &str) -> String {
-        fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests")
-                .join("fixtures")
-                .join(name),
-        )
-        .expect("fixture is readable")
+        fs::read_to_string(fixture_path(name)).expect("fixture is readable")
+    }
+
+    #[test]
+    fn one_shot_cleanup_kills_helpers_after_a_successful_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let helper_pid = temp.path().join("one-shot-helper-pid");
+        // The wrapper exits 0 but leaves a helper holding stdout. Without a
+        // group cleanup on the success path the helper survives and the
+        // reader wait burns the full READER_GRACE.
+        let binary = fake_cli(
+            temp.path(),
+            &format!("sleep 30 & echo $! > \"{}\"; exit 0", helper_pid.display()),
+        );
+        let cli = DoraCli::with_program(&binary);
+        let output = cli.run(&["list"]).unwrap();
+        assert!(output.success());
+        let pid = fs::read_to_string(&helper_pid).unwrap();
+        wait_until(
+            || !process_alive(pid.trim()),
+            Duration::from_secs(3),
+            "one-shot helper to be killed",
+        );
+    }
+
+    #[test]
+    fn stream_ingests_captured_echo_and_hz_output() {
+        let temp = tempfile::tempdir().unwrap();
+        for (name, expected_lines) in [("topic-echo.txt", 5usize), ("topic-hz.txt", 3usize)] {
+            let path = fixture_path(name);
+            let binary = fake_cli(temp.path(), &format!("cat '{}'; exit 0", path.display()));
+            let cli = DoraCli::with_program(&binary);
+            let mut session = cli
+                .start_stream(
+                    &DoraCli::topic_echo_args("sender/message"),
+                    DEFAULT_RING_LINES,
+                )
+                .unwrap();
+            wait_until(
+                || session.stats().total >= expected_lines as u64,
+                Duration::from_secs(5),
+                name,
+            );
+            let lines = session.tail(expected_lines);
+            assert!(
+                lines.iter().any(|line| line.contains("sender/message")),
+                "{name} did not reach the stream ring: {lines:?}"
+            );
+            wait_until(
+                || !session.is_running(),
+                Duration::from_secs(5),
+                "captured stream to exit",
+            );
+        }
     }
 
     #[test]

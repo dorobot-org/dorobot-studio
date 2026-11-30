@@ -1713,10 +1713,20 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
-        if matches!(event, Event::Shutdown | Event::WindowClosed(_)) {
-            // `topic echo` has no duration; panel Drop does not run on every
-            // shutdown path, so kill the tracked stream groups explicitly.
+        let closes_main_window = match event {
+            Event::Shutdown => true,
+            Event::WindowClosed(e) => {
+                Some(e.window_id) == self.ui.window(cx, ids!(main_window)).window_id()
+            }
+            _ => false,
+        };
+        if closes_main_window {
+            // Panel Drop does not run on every shutdown path, so kill the
+            // tracked stream groups explicitly. Limit this to the main window:
+            // closing an auxiliary window must not stop a running Echo.
             dorobot_plugin_dora_cli::shutdown_streams();
+        }
+        if matches!(event, Event::Shutdown | Event::WindowClosed(_)) {
             self.save_session();
         }
         match event {

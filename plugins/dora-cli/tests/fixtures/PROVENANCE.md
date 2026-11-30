@@ -31,8 +31,13 @@ dora param list sender --format json > param-list.json
 ```
 
 Sanitisation: the node PIDs in `node-list.txt` / `node-list.jsonl` were replaced
-with stable values (`12353`, `12354`). No other characters were changed; there
-are no local checkout paths in these files.
+with stable values (`12353`, `12354`); `node-info.txt` also has its dataflow
+name normalised to `d03-fixture` and its runtime PID to `12353`. No other
+characters were changed; there are no local checkout paths in these files.
+
+The list fixtures feed `parses_captured_dora_cli_output`; the echo/hz fixtures
+feed `stream_ingests_captured_echo_and_hz_output`; `node-info.txt` and
+`param-get.txt` feed the panel display test.
 
 Additional captures from the same coordinator:
 
