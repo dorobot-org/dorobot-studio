@@ -513,6 +513,15 @@ impl DiagnosticsPanel {
             self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return true;
         }
+        // Replacing the library root while a simulation or recording is active
+        // would switch away from the running session mid-write.
+        let session_active =
+            backend.workflow().active || backend.record().recording || backend.record().busy;
+        if session_active {
+            self.notice = "Stop the running session before opening replay.".to_owned();
+            self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
+            return true;
+        }
         // Reuses the Library/Replay path: the host rescans the folder, opens the
         // first dataset and switches to Screen::Play.
         backend.dispatch(Intent::OpenFolder(dataset.clone()));

@@ -611,8 +611,12 @@ fn operate_and_replay_submenu_loads_models_without_blocking_its_first_sync() {
 #[test]
 fn live_mirror_registers_without_replacing_operate() {
     let (mut cx, registry) = setup();
-    assert!(cx.with_vm(|vm| registry.create_instance("hardware_teleop", vm)).is_ok());
-    let mirror = cx.with_vm(|vm| registry.create_instance("hardware_live_mirror", vm)).unwrap();
+    assert!(cx
+        .with_vm(|vm| registry.create_instance("hardware_teleop", vm))
+        .is_ok());
+    let mirror = cx
+        .with_vm(|vm| registry.create_instance("hardware_live_mirror", vm))
+        .unwrap();
     assert!(!mirror.root().button(&mut cx, ids!(next_source)).is_empty());
 }
 
@@ -620,7 +624,9 @@ fn live_mirror_registers_without_replacing_operate() {
 fn one_policy_plugin_contains_training_and_rollout_with_native_actions() {
     let (mut cx, registry) = setup();
     let plugins = registry.descriptors();
-    let policy = plugins.iter().find(|descriptor| descriptor.id == "dorobot.policy")
+    let policy = plugins
+        .iter()
+        .find(|descriptor| descriptor.id == "dorobot.policy")
         .expect("policy toolbox is registered");
     let tabs: Vec<_> = policy.panels.iter().map(|panel| panel.id).collect();
     assert_eq!(tabs, ["nexus_train", "nexus_rollout"]);
@@ -644,9 +650,7 @@ fn diagnostics_panel_syncs_read_only_without_script_errors() {
 
     let plugin = dorobot_plugin_diagnostics::DiagnosticsPlugin;
     let mut panel = cx
-        .with_vm(|vm| {
-            plugin.create_with_runs_dir("page_diagnostics", vm, Some(runs_dir.clone()))
-        })
+        .with_vm(|vm| plugin.create_with_runs_dir("page_diagnostics", vm, Some(runs_dir.clone())))
         .unwrap();
     assert!(!panel.root().is_empty());
     let backend = MockBackend::new();
@@ -679,4 +683,73 @@ fn diagnostics_panel_syncs_read_only_without_script_errors() {
         let errors = vm.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
     });
+}
+
+#[test]
+fn diagnostics_blocks_replay_while_a_session_is_active() {
+    let (mut cx, _registry) = setup();
+    let temp = tempfile::tempdir().unwrap();
+    let runs_dir = temp.path().join("runs");
+    let run_dir = runs_dir.join("studio-1");
+    let dataset = temp.path().join("dataset");
+    std::fs::create_dir_all(dataset.join("meta")).unwrap();
+    std::fs::write(dataset.join("meta/info.json"), "{}").unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(run_dir.join("dora.log"), "").unwrap();
+    std::fs::write(
+        run_dir.join("recording-status.json"),
+        serde_json::json!({
+            "phase": "recording",
+            "saved": 1,
+            "dataset": dataset,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let plugin = dorobot_plugin_diagnostics::DiagnosticsPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_runs_dir("page_diagnostics", vm, Some(runs_dir)))
+        .unwrap();
+    let idle = MockBackend::new();
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &idle,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+
+    // A running recording must not replace the library root mid-session.
+    let mut recording = MockBackend::new();
+    recording.dispatch(Intent::RecordStart);
+    let button = panel.root().button(&mut cx, ids!(replay));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            button.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut recording));
+    let notice = panel.root().label(&mut cx, ids!(notice)).text();
+    assert!(
+        notice.contains("Stop the running session before opening replay"),
+        "notice was {notice:?}"
+    );
+
+    // An idle backend may open the saved dataset.
+    let mut idle = MockBackend::new();
+    let button = panel.root().button(&mut cx, ids!(replay));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            button.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut idle));
+    let notice = panel.root().label(&mut cx, ids!(notice)).text();
+    assert!(notice.contains("Opening"), "notice was {notice:?}");
 }

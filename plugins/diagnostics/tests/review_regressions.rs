@@ -1,4 +1,4 @@
-//! Review regressions for D-03.3, exercised against real runtime output.
+//! Review regressions for D-03.3, spanning one real capture and constructed fixtures.
 //!
 //! Evidence shape: `dora-json.log` is a real `dora run … --log-format json`
 //! capture (dora-cli 1.1.0) with checkout paths sanitised. `failure-role.json`
