@@ -1,9 +1,13 @@
-//! Review regressions for D-03.3, spanning one real capture and constructed fixtures.
+//! Review regressions for D-03.3, spanning real captures and constructed fixtures.
 //!
-//! Evidence shape: `dora-json.log` is a real `dora run … --log-format json`
-//! capture (dora-cli 1.1.0) with checkout paths sanitised. `failure-role.json`
-//! and `plain-mixed.log` are constructed fixtures, shaped after the runtime
-//! source and the plain-text edge cases; they are not captured runtime output.
+//! Evidence shape: `studio-real.log` is one real Studio simulation session — a
+//! source build of Studio recorded and saved a take while the release package's
+//! `dorobot-nano-runtime` (rc.2) ran the graph under `dora-cli 1.0.1` — with the
+//! run's `dora.log` sanitised. `dora-json.log` is a real
+//! `dora run … --log-format json` capture (dora-cli 1.1.0) of the F-04.1
+//! sender/counter example. `failure-role.json` and `plain-mixed.log` are
+//! constructed fixtures, shaped after the runtime source and the plain-text
+//! edge cases; they are not captured runtime output.
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -129,6 +133,124 @@ fn real_dora_log_keeps_stdout_levels_and_node_sources() {
     .unwrap();
     assert_eq!(panic.level, LogLevel::Error);
     assert!(panic.level.passes(LogLevel::Error));
+}
+
+#[test]
+fn real_studio_simulation_log_keeps_stdout_and_plain_lines_visible() {
+    let fixture_text = std::fs::read_to_string(fixture("studio-real.log")).unwrap();
+    assert!(
+        !fixture_text.contains("EchoMacData"),
+        "the committed fixture must not contain developer paths"
+    );
+    assert!(
+        fixture_text.contains(
+            "/opt/dorobot/DoRobot Studio.app/Contents/Resources/runtime/bin/dorobot-nano-runtime"
+        ),
+        "sanitised runtime path is preserved"
+    );
+
+    let lines = parse_fixture("studio-real.log");
+    assert_eq!(lines.len(), 36, "every fixture line must parse");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.raw.starts_with('{'))
+            .count(),
+        30,
+        "the capture is 30 JSON records + 6 plain-text lines"
+    );
+
+    // The four captured stdout records are the sim backend notice and the
+    // recorder's FFmpeg chatter. `stdout` is a channel pseudo-level, not a
+    // severity, so they must still be visible at Info.
+    let stdout: Vec<&LogLine> = lines
+        .iter()
+        .filter(|line| line.raw.contains("\"level\":\"stdout\""))
+        .collect();
+    assert_eq!(stdout.len(), 4);
+    assert!(stdout.iter().all(|line| line.level == LogLevel::Info));
+    let mut stdout_sources: Vec<&str> = stdout
+        .iter()
+        .filter_map(|line| line.source.as_deref())
+        .collect();
+    stdout_sources.sort_unstable();
+    stdout_sources.dedup();
+    assert_eq!(
+        stdout_sources,
+        vec!["recorder", "sim"],
+        "stdout source comes from node_id"
+    );
+    assert_eq!(
+        stdout
+            .iter()
+            .filter(|line| line.source.as_deref() == Some("recorder"))
+            .count(),
+        3
+    );
+    assert!(stdout
+        .iter()
+        .any(|line| line.message.contains("backend = native Metal")));
+
+    // The six leading node-prefixed build lines are plain text; the prefixed
+    // node name must not be mistaken for a level.
+    let plain: Vec<&LogLine> = lines
+        .iter()
+        .filter(|line| !line.raw.starts_with('{'))
+        .collect();
+    assert_eq!(plain.len(), 6);
+    assert!(plain.iter().all(|line| line.level == LogLevel::Unknown));
+    assert!(plain.iter().all(|line| line.source.is_none()));
+    for node in ["control", "gamepad", "guard", "preview", "recorder", "sim"] {
+        assert!(
+            plain
+                .iter()
+                .any(|line| line.raw.starts_with(&format!("{node}: DEBUG"))),
+            "missing plain-text build line for {node}"
+        );
+    }
+    assert!(plain
+        .iter()
+        .all(|line| line.message.contains("building node")));
+
+    // This session has no panic, but a threshold must never hide a line that
+    // carries no level: a launcher error or crash arrives exactly that way.
+    let error_filter = PreparedFilter::new(&LogFilter {
+        min_level: LogLevel::Error,
+        ..LogFilter::default()
+    });
+    let visible = filter_lines(&lines, &error_filter);
+    assert_eq!(
+        visible.len(),
+        6,
+        "the six unlevelled plain lines must survive the Error threshold"
+    );
+    let launcher = LogLine::parse("launcher: failed to start the runtime").unwrap();
+    assert_eq!(launcher.level, LogLevel::Unknown);
+    assert!(launcher.level.passes(LogLevel::Error));
+
+    // stdout maps to Info: visible at Info, gone at Warn.
+    let info = PreparedFilter::new(&LogFilter {
+        min_level: LogLevel::Info,
+        ..LogFilter::default()
+    });
+    let info_visible = filter_lines(&lines, &info);
+    assert!(stdout
+        .iter()
+        .all(|stdout_line| info_visible.iter().any(|line| line.raw == stdout_line.raw)));
+
+    let warn = PreparedFilter::new(&LogFilter {
+        min_level: LogLevel::Warn,
+        ..LogFilter::default()
+    });
+    let warn_visible = filter_lines(&lines, &warn);
+    assert!(stdout
+        .iter()
+        .all(|stdout_line| warn_visible.iter().all(|line| line.raw != stdout_line.raw)));
+    assert_eq!(
+        warn_visible.len(),
+        6,
+        "at Warn only the unlevelled plain lines remain"
+    );
 }
 
 #[test]
@@ -327,6 +449,7 @@ fn dataset_requires_a_saved_episode_and_meta_info_json() {
 fn fixture_files_contain_no_local_paths() {
     for name in [
         "dora-json.log",
+        "studio-real.log",
         "failure-role.json",
         "plain-mixed.log",
         "PROVENANCE.md",
