@@ -935,6 +935,66 @@ fn dora_cli_panel_disable_stops_a_running_stream() {
 
 #[test]
 #[cfg(unix)]
+fn dora_cli_panel_blocks_streaming_while_recording() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("guard-dora");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'dora-cli 9.9.9-test'; exit 0;;\n  list) echo 'UUID Name Status'; exit 0;;\n  *) exit 0;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (mut cx, _registry) = setup();
+    let plugin = dorobot_plugin_dora_cli::DoraCliPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_binary("page_dora_cli", vm, binary))
+        .unwrap();
+    let idle = MockBackend::new();
+    let context = PanelContext {
+        backend: &idle,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    panel.sync(&mut cx, &context);
+
+    let mut recording = MockBackend::new();
+    recording.dispatch(Intent::RecordStart);
+    let echo = panel.root().button(&mut cx, ids!(echo));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            echo.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut recording));
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &recording,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+    let notice = panel.root().label(&mut cx, ids!(notice)).text();
+    assert!(
+        notice.contains("recording is active"),
+        "notice was {notice:?}"
+    );
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+#[cfg(unix)]
 fn dora_cli_panel_page_switch_stops_a_running_stream() {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;

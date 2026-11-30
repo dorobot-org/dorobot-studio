@@ -58,6 +58,8 @@ param 列表与 `param get`。
    `error` 等表头词的节点/输出仍会出现在列表里。
    点击一条 topic，再点 **Echo** 或 **Hz (60 s)**。输出出现在中间卡片。
    - 同一时刻只保留一个流；启动新流会先停掉旧流。
+   - **录制中拒绝启动** Echo/Hz：额外订阅会给录制 dataflow 增加 coordinator/Zenoh
+     负载；先停止录制再调试。
    - **Echo** 为防遗留进程，带 `--duration 3600`（1 小时后自动结束）；**Stop**
      会先发 SIGTERM，150 ms 后仍未退出再 SIGKILL。
    - 切换页面、关闭面板、关闭主窗口或正常退出 Studio 都会清理流进程组。

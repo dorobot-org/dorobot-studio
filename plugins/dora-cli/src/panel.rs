@@ -731,7 +731,17 @@ impl DoraCliPanel {
         }
     }
 
-    fn start_stream(&mut self, kind: StreamKind) {
+    fn start_stream(&mut self, kind: StreamKind, backend: &dyn Backend) {
+        // An extra debug subscriber adds coordinator/Zenoh load while a take is
+        // being written. Refuse instead of risking dropped or delayed frames.
+        if backend.record().recording || backend.record().busy {
+            self.notice = format!(
+                "A recording is active; stop it before starting {} to avoid loading the recording dataflow.",
+                kind.label()
+            );
+            self.dirty = true;
+            return;
+        }
         let Some(cli) = self.cli.clone() else {
             self.notice = "Resolve the dora CLI first.".to_owned();
             self.dirty = true;
@@ -1101,7 +1111,7 @@ impl PluginPanel for DoraCliPanel {
         &mut self,
         cx: &mut Cx,
         actions: &Actions,
-        _backend: &mut dyn Backend,
+        backend: &mut dyn Backend,
     ) -> bool {
         if self.root.button(cx, ids!(cli_refresh)).clicked(actions) {
             self.connect(cx);
@@ -1167,11 +1177,11 @@ impl PluginPanel for DoraCliPanel {
             return true;
         }
         if self.root.button(cx, ids!(echo)).clicked(actions) {
-            self.start_stream(StreamKind::Echo);
+            self.start_stream(StreamKind::Echo, backend);
             return true;
         }
         if self.root.button(cx, ids!(hz)).clicked(actions) {
-            self.start_stream(StreamKind::Hz);
+            self.start_stream(StreamKind::Hz, backend);
             return true;
         }
         if self.root.button(cx, ids!(stream_stop)).clicked(actions) {
