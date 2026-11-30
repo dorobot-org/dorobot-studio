@@ -3,6 +3,8 @@
 //! Read-only by design. The plugin does not start/stop Dora, does not mutate a
 //! run directory, and does not own replay: opening a dataset hands the path to
 //! the existing Library/Replay workflow through `Intent::OpenFolder`.
+use std::path::PathBuf;
+
 mod panel;
 pub mod runs;
 
@@ -32,14 +34,30 @@ impl StudioPlugin for DiagnosticsPlugin {
     }
 
     fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
-        if panel != "page_diagnostics" {
-            return Err(format!("Unknown diagnostics panel {panel}"));
-        }
-        Ok(Box::new(DiagnosticsPanel::create(vm)))
+        self.create_with_runs_dir(panel, vm, None)
     }
 
     fn can_disable(&self, _backend: &dyn Backend) -> Result<(), String> {
         // Nothing to stop: the panel only reads files.
         Ok(())
+    }
+}
+
+impl DiagnosticsPlugin {
+    /// Same as [`StudioPlugin::create`], but with an explicit runs directory.
+    ///
+    /// Production code uses the host state directory resolved by
+    /// `runtime::runs()`. Host-level tests use this to keep the developer's
+    /// real `runs/` out of their assertions and to prove the empty state.
+    pub fn create_with_runs_dir(
+        &self,
+        panel: &str,
+        vm: &mut ScriptVm,
+        runs_dir: Option<PathBuf>,
+    ) -> Result<Box<dyn PluginPanel>, String> {
+        if panel != "page_diagnostics" {
+            return Err(format!("Unknown diagnostics panel {panel}"));
+        }
+        Ok(Box::new(DiagnosticsPanel::create(vm, runs_dir)))
     }
 }

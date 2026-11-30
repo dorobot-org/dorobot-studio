@@ -636,9 +636,21 @@ fn one_policy_plugin_contains_training_and_rollout_with_native_actions() {
 
 #[test]
 fn diagnostics_panel_syncs_read_only_without_script_errors() {
-    let (mut cx, registry) = setup();
+    let (mut cx, _registry) = setup();
+    // Pin an empty temp runs directory: without the override this test would
+    // read (and potentially race) the developer's real runs/ directory.
+    let runs_dir = std::env::temp_dir().join(format!(
+        "dorobot-diagnostics-empty-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&runs_dir);
+    std::fs::create_dir_all(&runs_dir).unwrap();
+
+    let plugin = dorobot_plugin_diagnostics::DiagnosticsPlugin;
     let mut panel = cx
-        .with_vm(|vm| registry.create_instance("page_diagnostics", vm))
+        .with_vm(|vm| {
+            plugin.create_with_runs_dir("page_diagnostics", vm, Some(runs_dir.clone()))
+        })
         .unwrap();
     assert!(!panel.root().is_empty());
     let backend = MockBackend::new();
@@ -652,8 +664,24 @@ fn diagnostics_panel_syncs_read_only_without_script_errors() {
     // An empty or missing runs directory is the first-launch path: it must
     // render guidance instead of reading files or failing the frame.
     panel.sync(&mut cx, &context);
+    let head = panel.root().label(&mut cx, ids!(head_status)).text();
+    assert!(head.contains("0 runs"), "head status was {head:?}");
+    assert!(
+        head.contains(&runs_dir.display().to_string()),
+        "head status was {head:?}"
+    );
+    let log = panel.root().label(&mut cx, ids!(log_view)).text();
+    assert!(
+        log.contains("No studio-* runs found"),
+        "log view was {log:?}"
+    );
+    assert!(
+        log.contains(&runs_dir.display().to_string()),
+        "log view was {log:?}"
+    );
     cx.with_vm(|vm| {
         let errors = vm.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
     });
+    std::fs::remove_dir_all(runs_dir).unwrap();
 }

@@ -47,6 +47,9 @@ pub(crate) struct DiagnosticsPanel {
     root: WidgetRef,
     runs_dir: PathBuf,
     export_dir: PathBuf,
+    /// Test/host override for `runtime::runs()`. `None` resolves the real
+    /// state directory on every reload.
+    runs_dir_override: Option<PathBuf>,
     runs: Vec<RunInfo>,
     selected: Option<usize>,
     /// Lines loaded for the selected run, before filtering.
@@ -70,7 +73,7 @@ pub(crate) struct DiagnosticsPanel {
 }
 
 impl DiagnosticsPanel {
-    pub(crate) fn create(vm: &mut ScriptVm) -> Self {
+    pub(crate) fn create(vm: &mut ScriptVm, runs_dir_override: Option<PathBuf>) -> Self {
         let value = script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
@@ -137,11 +140,14 @@ impl DiagnosticsPanel {
                     draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
             }
         });
-        let runs_dir = runtime::runs();
+        let runs_dir = runs_dir_override
+            .clone()
+            .unwrap_or_else(runtime::runs);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             export_dir: runs_dir.join("exports"),
             runs_dir,
+            runs_dir_override,
             runs: Vec::new(),
             selected: None,
             lines: Vec::new(),
@@ -163,8 +169,12 @@ impl DiagnosticsPanel {
 
     fn reload(&mut self, cx: &mut Cx) {
         // `runtime::runs()` resolves to the installed app's state directory, or
-        // to the development checkout's tools directory when unfundled.
-        self.runs_dir = runtime::runs();
+        // to the development checkout's tools directory when unbundled. Tests
+        // and hosts can pin an explicit directory instead.
+        self.runs_dir = self
+            .runs_dir_override
+            .clone()
+            .unwrap_or_else(runtime::runs);
         self.export_dir = self.runs_dir.join("exports");
         let previous = self
             .selected
@@ -292,7 +302,10 @@ impl DiagnosticsPanel {
                         if run.dataset_ready() {
                             format!("dataset {}", path.display())
                         } else {
-                            format!("dataset missing: {}", path.display())
+                            format!(
+                                "dataset incomplete or missing meta/info.json: {}",
+                                path.display()
+                            )
                         }
                     })
                     .unwrap_or_else(|| "no dataset recorded".to_owned());
@@ -495,8 +508,11 @@ impl DiagnosticsPanel {
             self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return true;
         };
-        if !dataset.is_dir() {
-            self.notice = format!("The dataset is no longer at {}", dataset.display());
+        if !run.dataset_ready() {
+            self.notice = format!(
+                "Cannot open replay: dataset is incomplete or missing meta/info.json ({}).",
+                dataset.display()
+            );
             self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return true;
         }

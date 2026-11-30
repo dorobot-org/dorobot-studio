@@ -444,9 +444,14 @@ impl RunInfo {
         self.started_ms.map(format_utc_ms)
     }
 
-    /// The dataset path is shown in the UI only when it still resolves.
+    /// A dataset is only usable when the metadata Replay reads is present.
+    /// Checking the directory alone let the UI dispatch `Intent::OpenFolder`
+    /// at an empty or half-written recording and land the host on an empty
+    /// Replay screen.
     pub fn dataset_ready(&self) -> bool {
-        self.dataset.as_ref().is_some_and(|path| path.is_dir())
+        self.dataset
+            .as_ref()
+            .is_some_and(|path| path.join("meta/info.json").is_file())
     }
 }
 

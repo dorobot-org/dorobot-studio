@@ -215,3 +215,28 @@ fn same_second_exports_are_distinct_and_full_export_reports_real_bytes() {
         "run-studio-7-full-19700101-000000.log"
     );
 }
+
+#[test]
+fn dataset_requires_meta_info_json_before_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let run_dir = write_run(temp.path(), "studio-5", "");
+    let dataset = temp.path().join("recordings").join("sim-1");
+    std::fs::create_dir_all(&dataset).unwrap();
+    std::fs::write(
+        run_dir.join("recording-status.json"),
+        serde_json::json!({ "phase": "saved", "dataset": dataset }).to_string(),
+    )
+    .unwrap();
+
+    let run = &discover_runs(temp.path())[0];
+    assert_eq!(run.dataset.as_deref(), Some(dataset.as_path()));
+    assert!(
+        !run.dataset_ready(),
+        "an existing directory without meta/info.json is not a playable dataset"
+    );
+
+    std::fs::create_dir_all(dataset.join("meta")).unwrap();
+    std::fs::write(dataset.join("meta/info.json"), "{}").unwrap();
+    let run = &discover_runs(temp.path())[0];
+    assert!(run.dataset_ready());
+}
