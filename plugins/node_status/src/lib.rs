@@ -1,0 +1,421 @@
+//! 节点状态与日志面板：展示一次 `dorobot status --export` 离线导出。
+//!
+//! D-03.5（#67）还没有完整的节点/日志上报契约，因此这里只读用户选定的
+//! 导出目录，不连接 coordinator、不订阅实时流。界面上的每一次读数都来自
+//! 选中的那一次采集，来源行会写出目录与采集时间，避免被当成实时状态。
+//!
+//! 记录格式见 [`record`]；界面文字由 [`report`] 派生，便于在没有窗口的
+//! 单元测试里核对「失败的节点和它的日志确实可见」。
+
+pub mod record;
+pub mod report;
+
+use dorobot_studio_core::api::Backend;
+use dorobot_studio_core::ui::frame::{self, apply_light, Themed};
+use dorobot_studio_plugin::*;
+use record::{ExportRecord, LoadError};
+use std::path::Path;
+
+pub struct NodeStatusPlugin;
+
+const PANELS: &[PanelDescriptor] = &[PanelDescriptor {
+    id: "node_status",
+    title: "Node status & logs",
+    legacy_screen: None,
+}];
+
+impl StudioPlugin for NodeStatusPlugin {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: "dorobot.node_status",
+            title: "Node status",
+            api_version: API_VERSION,
+            panels: PANELS,
+        }
+    }
+    fn register(&self, vm: &mut ScriptVm) {
+        script_mod(vm);
+    }
+    fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
+        match panel {
+            "node_status" => {
+                let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* NodeStatusPage{} });
+                Ok(Box::new(NodeStatusPanel {
+                    root: WidgetRef::script_from_value(vm, value),
+                    record: None,
+                    error: None,
+                    filter: None,
+                    awaiting_pick: false,
+                    theme: None,
+                }))
+            }
+            _ => Err(format!("未知节点状态面板：{panel}")),
+        }
+    }
+}
+
+script_mod! {
+    use mod.prelude.widgets.*
+    use mod.widgets.*
+
+    // 本面板自带一套成对的明暗配色，不依赖宿主的 `mod.theme.*`：
+    // 背景与文字用同一组常量、同一个 `light` 实例取值，因此任何时候都能配对。
+    // 深色：底 #x141416 / 卡 #x1E1E22 / 主文 #xF2F2F5 / 副文 #xB0B0B8
+    // 浅色：底 #xF2F2F7 / 卡 #xFFFFFF / 主文 #x1C1C1E / 副文 #x5B5B63
+    let Mono = Label{width:Fill max_lines:0
+        draw_text +:{
+            light: instance(0.0)
+            text_style:mod.widgets.nx.T_MONO{}
+            get_color: fn(){ return mix(#xF2F2F5, #x1C1C1E, self.light) }
+        }}
+    let Caption = Label{width:Fill max_lines:0
+        draw_text +:{
+            light: instance(0.0)
+            text_style:mod.widgets.ux.TEXT_META{}
+            get_color: fn(){ return mix(#xB0B0B8, #x5B5B63, self.light) }
+        }}
+    let Heading = Label{width:Fit text:""
+        draw_text +:{
+            light: instance(0.0)
+            text_style:mod.widgets.ux.TEXT_TITLE{}
+            get_color: fn(){ return mix(#xF2F2F5, #x1C1C1E, self.light) }
+        }}
+    // 卡片自带底色和描边，与上面的文字常量成对。
+    let Group = View{width:Fill height:Fit padding:10.0 spacing:6.0 flow:Down show_bg:true
+        draw_bg +:{
+            light: instance(0.0)
+            pixel: fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0)
+                sdf.fill_keep(mix(#x1E1E22, #xFFFFFF, self.light))
+                sdf.stroke(mix(#x34343A, #xD8D8DE, self.light), 1.0)
+                return sdf.result
+            }
+        }}
+
+    mod.widgets.NodeStatusPage = View{width:Fill height:Fill flow:Down padding:16.0 spacing:10.0 show_bg:true
+        draw_bg +:{
+            light: instance(0.0)
+            pixel: fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                sdf.fill(mix(#x141416, #xF2F2F7, self.light))
+                return sdf.result
+            }
+        }
+        top := View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}
+            page_title := Heading{text:"Node status & logs"}
+            badge := Label{width:Fit text:""
+                draw_text +:{
+                    light: instance(0.0)
+                    text_style:mod.widgets.ux.TEXT_CHIP{}
+                    get_color: fn(){ return mix(#xB0B0B8, #x5B5B63, self.light) }
+                }}
+            spacer_fill := View{width:Fill height:1.0}
+            path_input := TextInput{width:Fill height:32 empty_text:"Export folder (the one holding meta.json)"}
+            load_path := mod.widgets.ux.ToolButton{text:"Load folder"}
+            browse := mod.widgets.ux.ToolButton{text:"Choose folder…"}
+            reload := mod.widgets.ux.ToolButton{text:"Reload"}
+        }
+        source := Caption{}
+        detail := Caption{}
+        caption_state := Caption{}
+        notice := Caption{}
+        body := ScrollYView{width:Fill height:Fill flow:Down spacing:10.0
+            failure_card := Group{
+                failure_title := Heading{text:"Failed nodes"}
+                failure := Mono{}
+            }
+            nodes_card := Group{
+                nodes_title := Heading{text:"Nodes"}
+                nodes := Mono{}
+            }
+            logs_card := Group{
+                logs_head := View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}
+                    logs_title := Heading{text:"Logs"}
+                    next_node := mod.widgets.ux.ToolButton{text:"Next node"}
+                    all_nodes := mod.widgets.ux.ToolButton{text:"All nodes"}
+                }
+                logs := Mono{}
+            }
+        }
+    }
+}
+
+/// 面板状态。记录本身只读，切换或刷新时整体替换，绝不留旧结果。
+struct NodeStatusPanel {
+    root: WidgetRef,
+    record: Option<ExportRecord>,
+    /// 最近一次导入失败的原因，显示在来源行下方。
+    error: Option<String>,
+    /// 日志筛选：`None` 表示全部节点。
+    filter: Option<String>,
+    /// 我们自己打开的文件夹对话框尚未返回；避免把宿主的对话框结果当成本面板的。
+    awaiting_pick: bool,
+    /// 上一次下发给界面的明暗值；变化时才重新推送。
+    theme: Option<f64>,
+}
+
+impl NodeStatusPanel {
+    fn load(&mut self, dir: &Path) {
+        // 换源/损坏目录时先清空，避免旧节点的状态被误读成新目录的内容。
+        self.record = None;
+        self.error = None;
+        self.filter = None;
+        match record::load(dir) {
+            Ok(record) => {
+                // 默认聚焦第一个失败节点：故障样本打开即可看见原因。
+                self.filter = record
+                    .failed_nodes()
+                    .next()
+                    .map(|row| row.node.clone())
+                    .or_else(|| record.nodes.first().map(|row| row.node.clone()));
+                self.record = Some(record);
+            }
+            Err(error) => self.error = Some(describe(&error)),
+        }
+    }
+
+    fn reload(&mut self) {
+        let Some(dir) = self.record.as_ref().map(|record| record.dir.clone()) else {
+            return;
+        };
+        self.load(&dir);
+    }
+
+    /// 清空所有结果区：目录损坏、切源或尚无输入时都不留上次的内容。
+    fn clear_body(&mut self, cx: &mut Cx) {
+        self.root.label(cx, ids!(failure)).set_text(cx, "");
+        self.root.label(cx, ids!(nodes)).set_text(cx, "");
+        self.root.label(cx, ids!(logs)).set_text(cx, "");
+        self.root.label(cx, ids!(logs_title)).set_text(cx, "Logs");
+        self.root
+            .widget(cx, ids!(failure_card))
+            .set_visible(cx, false);
+        self.root
+            .widget(cx, ids!(nodes_card))
+            .set_visible(cx, false);
+        self.root
+            .widget(cx, ids!(logs_card))
+            .set_visible(cx, false);
+        self.root.widget(cx, ids!(next_node)).set_visible(cx, false);
+        self.root.widget(cx, ids!(all_nodes)).set_visible(cx, false);
+    }
+
+    /// 把宿主当前的明暗值下发到本面板的每一处配色。
+    ///
+    /// 面板自绘底色，因此必须自己接收主题：`draw_bg` 与 `draw_text` 读同一个
+    /// `light` 实例，才不会出现「深字叠黑底」。只在值变化时推送。
+    fn sync_theme(&mut self, cx: &mut Cx) {
+        let light = frame::light_mode();
+        if self.theme == Some(light) {
+            return;
+        }
+        self.theme = Some(light);
+        let mut root = self.root.clone();
+        script_apply_eval!(cx, root, { draw_bg +: { light: #(light) } });
+        let items: &[(&[LiveId], Themed)] = &[
+            (ids!(failure_card), Themed::Bg),
+            (ids!(nodes_card), Themed::Bg),
+            (ids!(logs_card), Themed::Bg),
+            (ids!(failure_title), Themed::Text),
+            (ids!(page_title), Themed::Text),
+            (ids!(nodes_title), Themed::Text),
+            (ids!(logs_title), Themed::Text),
+            (ids!(failure), Themed::Text),
+            (ids!(nodes), Themed::Text),
+            (ids!(logs), Themed::Text),
+            (ids!(source), Themed::Text),
+            (ids!(detail), Themed::Text),
+            (ids!(caption_state), Themed::Text),
+            (ids!(notice), Themed::Text),
+            (ids!(badge), Themed::Text),
+            // 按钮沿用宿主 `NxBtn` 的 `light` 实例（draw_bg 与 draw_text 各一份）。
+            (ids!(load_path), Themed::Both),
+            (ids!(browse), Themed::Both),
+            (ids!(reload), Themed::Both),
+            (ids!(next_node), Themed::Both),
+            (ids!(all_nodes), Themed::Both),
+        ];
+        apply_light(cx, &self.root, items, light);
+    }
+
+    fn cycle_filter(&mut self) {
+        let Some(record) = &self.record else { return };
+        if record.nodes.is_empty() {
+            self.filter = None;
+            return;
+        }
+        let names = record.node_names();
+        self.filter = match self.filter.as_ref().and_then(|current| {
+            names.iter().position(|name| name == current)
+        }) {
+            Some(index) => names.get((index + 1) % names.len()).cloned(),
+            None => names.first().cloned(),
+        };
+    }
+
+    fn render(&mut self, cx: &mut Cx) {
+        self.sync_theme(cx);
+        self.root
+            .label(cx, ids!(badge))
+            .set_text(cx, report::offline_badge());
+        match (&self.record, &self.error) {
+            (_, Some(error)) => {
+                self.root.label(cx, ids!(source)).set_text(cx, error);
+                self.root
+                    .label(cx, ids!(detail))
+                    .set_text(cx, "Choose the folder an export wrote (meta.json, nodes.txt, logs.txt).");
+                self.root.label(cx, ids!(caption_state)).set_text(cx, "");
+                self.root.label(cx, ids!(notice)).set_text(cx, "");
+                self.clear_body(cx);
+            }
+            (Some(record), None) => {
+                self.root
+                    .label(cx, ids!(source))
+                    .set_text(cx, &report::source_line(record));
+                self.root
+                    .label(cx, ids!(detail))
+                    .set_text(cx, &report::detail_line(record));
+                self.root
+                    .label(cx, ids!(caption_state))
+                    .set_text(cx, &report::capture_line(record));
+                let notice = report::notice_text(record);
+                let has_notice = !notice.is_empty();
+                self.root.label(cx, ids!(notice)).set_text(cx, &notice);
+                self.root.widget(cx, ids!(notice)).set_visible(cx, has_notice);
+
+                let failed = record.failed_nodes().count();
+                self.root
+                    .widget(cx, ids!(failure_card))
+                    .set_visible(cx, failed > 0);
+                self.root
+                    .label(cx, ids!(failure))
+                    .set_text(cx, &report::failure_text(record));
+
+                self.root
+                    .widget(cx, ids!(nodes_card))
+                    .set_visible(cx, true);
+                self.root
+                    .label(cx, ids!(nodes_title))
+                    .set_text(cx, &format!("Nodes · {}", record.nodes.len()));
+                self.root
+                    .label(cx, ids!(nodes))
+                    .set_text(cx, &report::node_text(record));
+
+                self.root
+                    .widget(cx, ids!(logs_card))
+                    .set_visible(cx, true);
+                self.root
+                    .label(cx, ids!(logs_title))
+                    .set_text(cx, &report::filter_label(self.filter.as_deref()));
+                self.root
+                    .label(cx, ids!(logs))
+                    .set_text(cx, &report::log_text(record, self.filter.as_deref()));
+                let multiple = record.nodes.len() > 1;
+                self.root
+                    .widget(cx, ids!(next_node))
+                    .set_visible(cx, multiple);
+                self.root
+                    .widget(cx, ids!(all_nodes))
+                    .set_visible(cx, self.filter.is_some());
+            }
+            (None, None) => {
+                self.root.label(cx, ids!(source)).set_text(
+                    cx,
+                    "Offline export · no folder imported yet. Nothing here is live.",
+                );
+                self.root.label(cx, ids!(detail)).set_text(
+                    cx,
+                    "Import a dorobot status --export folder to read that run's node states and logs.",
+                );
+                self.root.label(cx, ids!(caption_state)).set_text(cx, "");
+                self.root.label(cx, ids!(notice)).set_text(cx, "");
+                self.clear_body(cx);
+            }
+        }
+    }
+}
+
+fn describe(error: &LoadError) -> String {
+    format!("Import failed · {error}")
+}
+
+impl PluginPanel for NodeStatusPanel {
+    fn root(&self) -> WidgetRef {
+        self.root.clone()
+    }
+
+    fn sync(&mut self, cx: &mut Cx, _context: &PanelContext<'_>) {
+        self.render(cx);
+    }
+
+    fn handle_actions(
+        &mut self,
+        cx: &mut Cx,
+        actions: &Actions,
+        _backend: &mut dyn Backend,
+    ) -> bool {
+        if self.root.button(cx, ids!(load_path)).clicked(actions) {
+            let typed = self.root.text_input(cx, ids!(path_input)).text();
+            let typed = typed.trim().to_owned();
+            if typed.is_empty() {
+                self.record = None;
+                self.filter = None;
+                self.error =
+                    Some("Import failed · type a folder or use Choose folder… first.".into());
+            } else {
+                self.load(Path::new(&typed));
+            }
+            return true;
+        }
+        if self.root.button(cx, ids!(browse)).clicked(actions) {
+            self.awaiting_pick = true;
+            cx.open_select_folder_dialog(FileDialog::new().set_id(live_id!(node_status_export)));
+            return true;
+        }
+        if self.root.button(cx, ids!(reload)).clicked(actions) {
+            match self.record.as_ref() {
+                Some(_) => self.reload(),
+                None => {
+                    // 刷新也接受输入框里的路径，方便复验失败原因。
+                    let typed = self.root.text_input(cx, ids!(path_input)).text();
+                    let typed = typed.trim().to_owned();
+                    self.load(Path::new(&typed));
+                }
+            }
+            return true;
+        }
+        if self.root.button(cx, ids!(next_node)).clicked(actions) {
+            self.cycle_filter();
+            return true;
+        }
+        if self.root.button(cx, ids!(all_nodes)).clicked(actions) {
+            self.filter = None;
+            return true;
+        }
+        // 宿主的文件夹对话框也在同一个事件流里；只有我们自己发起的这次才接管。
+        for action in actions {
+            let Some(dialog) = action.downcast_ref::<FileDialogAction>() else {
+                continue;
+            };
+            match dialog {
+                FileDialogAction::FolderSelected(path) if self.awaiting_pick => {
+                    self.awaiting_pick = false;
+                    let path = path.clone();
+                    self.root
+                        .text_input(cx, ids!(path_input))
+                        .set_text(cx, &path.to_string_lossy());
+                    self.load(&path);
+                    return true;
+                }
+                FileDialogAction::FolderCancelled if self.awaiting_pick => {
+                    self.awaiting_pick = false;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}

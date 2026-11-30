@@ -220,11 +220,12 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 4, "侧栏应按插件分组，不逐个展开面板");
+    assert_eq!(children.len(), 5, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
     assert_eq!(children[3].1.text(), "AISLE Studio");
+    assert_eq!(children[4].1.text(), "Node status");
 }
 
 #[test]
@@ -631,4 +632,179 @@ fn one_policy_plugin_contains_training_and_rollout_with_native_actions() {
         let panel = cx.with_vm(|vm| registry.create_instance(id, vm)).unwrap();
         assert!(!panel.root().button(&mut cx, action).is_empty());
     }
+}
+
+/// 与测试记录仓 `pilot-1`（单独检出）`tests/F-07.2/inputs/` 里的两份板验导出
+/// 同形：成功样本全 Running，故障样本的 `f071_sink` 为 Failed 且日志尾部有
+/// correlation_id mismatch。这里内联写出而不是读那份记录仓，测试不依赖它是否已检出。
+fn write_export(dir: &std::path::Path, mismatch: bool) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("meta.json"),
+        if mismatch {
+            r#"{"schema":"dorobot-run-record/1","created_at":"2026-11-23T08:29:32+00:00","hostname":"tdpi","coordinator":{"addr":"127.0.0.1","port":"6013"},"flow":"f071_mismatch-20261123T082925Z-984a9f","tail":200,"code":{"sha":"dc186fc435bbdcc74a774a76d3fab27f970fe78a","dirty":false}}"#
+        } else {
+            r#"{"schema":"dorobot-run-record/1","created_at":"2026-11-23T08:29:18+00:00","hostname":"tdpi","coordinator":{"addr":"127.0.0.1","port":"6013"},"flow":"f071_success-20261123T082911Z-e9000c","tail":200,"code":{"sha":"dc186fc435bbdcc74a774a76d3fab27f970fe78a","dirty":false}}"#
+        },
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("summary.json"),
+        r#"{"capture_status":"ok","run_outcome":"not_evaluated","run_outcome_note":"the exporter never infers a dataflow pass/fail.","failed_commands":[],"complete":true}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("nodes.txt"),
+        if mismatch {
+            concat!(
+                r#"{"node":"f071_echo","status":"Running","pid":"229277","cpu":"0.0%","memory":"136 MB","restarts":"0"}"#, "\n",
+                r#"{"node":"f071_sink","status":"Failed","pid":"0","cpu":"0.0%","memory":"0 MB","restarts":"0"}"#, "\n",
+                r#"{"node":"f071_source","status":"Running","pid":"229280","cpu":"1.5%","memory":"135 MB","restarts":"0"}"#, "\n",
+            )
+        } else {
+            concat!(
+                r#"{"node":"f071_echo","status":"Running","pid":"227103","cpu":"0.0%","memory":"135 MB","restarts":"0"}"#, "\n",
+                r#"{"node":"f071_sink","status":"Running","pid":"227105","cpu":"0.0%","memory":"136 MB","restarts":"0"}"#, "\n",
+                r#"{"node":"f071_source","status":"Running","pid":"227106","cpu":"1.0%","memory":"135 MB","restarts":"0"}"#, "\n",
+            )
+        },
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("logs.txt"),
+        if mismatch {
+            concat!(
+                "16:29:27 stdout f071_echo: [echo] relayed seq=9 hop=1\n",
+                "16:29:27 stdout f071_sink: [sink] FAIL seq=0 mismatch_on=['correlation_id']\n",
+                "16:29:27 stdout f071_sink: RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']\n",
+            )
+        } else {
+            concat!(
+                "16:29:12 stdout f071_echo: [echo] run_id=success inject_mismatch=False\n",
+                "16:29:13 stdout f071_sink: [sink] complete status=pass received=10\n",
+            )
+        },
+    )
+    .unwrap();
+    std::fs::write(dir.join("commands.json"), "[]").unwrap();
+    std::fs::write(dir.join("artifacts.json"), "{}").unwrap();
+    std::fs::write(dir.join("dora-version.txt"), "dora-cli 1.1.0\n").unwrap();
+}
+
+#[test]
+fn node_status_panel_imports_an_export_and_shows_the_failed_node_and_its_logs() {
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("node_status", vm))
+        .unwrap();
+    let first_root = panel.root().widget_uid();
+    let second = cx
+        .with_vm(|vm| registry.create_instance("node_status", vm))
+        .unwrap();
+    assert_ne!(first_root, second.root().widget_uid(), "实例之间不共享状态");
+
+    let base = std::env::temp_dir().join(format!("dorobot-node-status-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let bad = base.join("mismatch");
+    let good = base.join("success");
+    write_export(&bad, true);
+    write_export(&good, false);
+
+    let mut backend = MockBackend::new();
+    // 两个主题下都要渲染出来，且不产生脚本错误（配色成对下发的回归）。
+    for light in [0.0_f64, 1.0] {
+        dorobot_studio_core::ui::frame::set_light_mode(light);
+        panel
+            .root()
+            .text_input(&mut cx, ids!(path_input))
+            .set_text(&mut cx, &bad.to_string_lossy());
+        let load_uid = panel.root().button(&mut cx, ids!(load_path)).widget_uid();
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(load_uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+        panel.sync(
+            &mut cx,
+            &PanelContext {
+                backend: &backend,
+                rig_editing: false,
+                show_help: false,
+                show_details: false,
+                live_controls: false,
+            },
+        );
+        cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "light={light} {errors:?}");
+        });
+
+        let nodes = panel.root().label(&mut cx, ids!(nodes)).text();
+        assert!(nodes.contains("f071_sink"), "{nodes}");
+        assert!(nodes.contains("Failed"), "{nodes}");
+        let failure = panel.root().label(&mut cx, ids!(failure)).text();
+        assert!(failure.contains("correlation_id"), "{failure}");
+        let logs = panel.root().label(&mut cx, ids!(logs)).text();
+        assert!(logs.contains("[sink] FAIL seq=0"), "{logs}");
+        let source = panel.root().label(&mut cx, ids!(source)).text();
+        assert!(source.contains("Offline export"), "{source}");
+    }
+
+    // 换源：成功样本全 Running，不能残留上一份的 Failed。
+    panel
+        .root()
+        .text_input(&mut cx, ids!(path_input))
+        .set_text(&mut cx, &good.to_string_lossy());
+    let load_uid = panel.root().button(&mut cx, ids!(load_path)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(load_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+    assert!(!panel.root().label(&mut cx, ids!(nodes)).text().contains("Failed"));
+    // 换源后不能残留上一份的失败节点：卡片隐藏，文案也换成「本记录没有失败节点」。
+    let failure = panel.root().label(&mut cx, ids!(failure)).text();
+    assert!(failure.contains("No node reports a failed status"), "{failure}");
+    assert!(!failure.contains("correlation_id"), "{failure}");
+    assert!(
+        !panel.root().widget(&cx, ids!(failure_card)).visible(),
+        "成功记录上失败卡片应隐藏"
+    );
+
+    // 损坏目录：清空旧结果并写出原因。
+    let empty = base.join("empty-folder");
+    std::fs::create_dir_all(&empty).unwrap();
+    panel
+        .root()
+        .text_input(&mut cx, ids!(path_input))
+        .set_text(&mut cx, &empty.to_string_lossy());
+    let load_uid = panel.root().button(&mut cx, ids!(load_path)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(load_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+    assert!(panel.root().label(&mut cx, ids!(source)).text().contains("Import failed"));
+    assert_eq!(panel.root().label(&mut cx, ids!(nodes)).text(), "");
+    assert_eq!(panel.root().label(&mut cx, ids!(logs)).text(), "");
+
+    dorobot_studio_core::ui::frame::set_light_mode(0.0);
+    std::fs::remove_dir_all(&base).unwrap();
 }

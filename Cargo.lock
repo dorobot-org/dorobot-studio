@@ -2021,6 +2021,7 @@ dependencies = [
  "dorobot-plugin-aisle",
  "dorobot-plugin-collection",
  "dorobot-plugin-control",
+ "dorobot-plugin-node-status",
  "dorobot-plugin-policy",
  "dorobot-studio-core",
  "dorobot-studio-plugin",
@@ -2065,6 +2066,16 @@ dependencies = [
  "log",
  "makepad-urdf-player",
  "makepad-widgets",
+]
+
+[[package]]
+name = "dorobot-plugin-node-status"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "makepad-widgets",
+ "serde_json",
 ]
 
 [[package]]

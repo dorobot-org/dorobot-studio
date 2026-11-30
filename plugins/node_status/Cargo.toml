@@ -1,0 +1,11 @@
+[package]
+name = "dorobot-plugin-node-status"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dorobot-studio-core = { path = "../../crates/dorobot-studio-core", default-features = false }
+dorobot-studio-plugin = { path = "../../crates/dorobot-studio-plugin" }
+makepad-widgets = { workspace = true }
+serde_json.workspace = true

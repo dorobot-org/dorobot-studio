@@ -1,0 +1,196 @@
+//! 由 [`ExportRecord`] 派生界面上要显示的文字。
+//!
+//! 这里是纯函数，面板只负责把结果写到对应控件。这样「来源、离线状态、
+//! 失败节点、可见日志」都能在没有窗口的单元测试里核对。
+
+use crate::record::{ExportRecord, NodeHealth, MAX_LOG_LINES};
+
+/// 界面上显示的一行日志：`16:29:27 stdout f071_sink: [sink] ...`
+pub fn log_text(record: &ExportRecord, node_filter: Option<&str>) -> String {
+    let mut lines: Vec<&str> = record
+        .logs
+        .iter()
+        .filter(|line| match node_filter {
+            Some(node) => line.from_node(node),
+            None => true,
+        })
+        .map(|line| line.raw.as_str())
+        .collect();
+    if lines.is_empty() {
+        return match node_filter {
+            Some(node) => format!("No log lines recorded for {node}."),
+            None => "No log lines in this record.".into(),
+        };
+    }
+    if lines.len() > MAX_LOG_LINES {
+        lines = lines.split_off(lines.len() - MAX_LOG_LINES);
+    }
+    lines.join("\n")
+}
+
+/// 来源行：目录、采集时间、主机、coordinator、flow。
+pub fn source_line(record: &ExportRecord) -> String {
+    let mut parts = vec![format!("Offline export · {}", record.dir.display())];
+    if let Some(at) = &record.captured_at {
+        parts.push(format!("captured {at}"));
+    }
+    if let Some(host) = &record.hostname {
+        parts.push(format!("host {host}"));
+    }
+    if let Some(coordinator) = &record.coordinator {
+        parts.push(format!("coordinator {coordinator}"));
+    }
+    parts.join(" · ")
+}
+
+/// 明细行：flow、dora 版本、代码版本、tail。
+pub fn detail_line(record: &ExportRecord) -> String {
+    let mut parts = Vec::new();
+    if let Some(flow) = &record.flow {
+        parts.push(format!("flow {flow}"));
+    }
+    if let Some(version) = &record.dora_version {
+        parts.push(version.clone());
+    }
+    if let Some(sha) = &record.code_sha {
+        let short: String = sha.chars().take(8).collect();
+        parts.push(match record.code_dirty {
+            Some(true) => format!("code {short} (dirty)"),
+            _ => format!("code {short}"),
+        });
+    }
+    if let Some(tail) = record.tail {
+        parts.push(format!("tail {tail}"));
+    }
+    if let Some(invocation) = &record.invocation {
+        parts.push(format!("argv {invocation}"));
+    }
+    if parts.is_empty() {
+        "No metadata in this record.".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// 采集状态：只复述记录自己写的结论，不推断数据流是否通过。
+pub fn capture_line(record: &ExportRecord) -> String {
+    let status = record.capture_status.as_deref().unwrap_or("unknown");
+    let mut text = format!("Capture {status}");
+    match record.run_outcome.as_deref() {
+        Some(outcome) => text.push_str(&format!(" · run outcome {outcome}")),
+        None => text.push_str(" · run outcome not recorded"),
+    }
+    if record.complete == Some(false) {
+        text.push_str(" · export incomplete");
+    }
+    if !record.failed_commands.is_empty() {
+        text.push_str(&format!(
+            " · failed commands: {}",
+            record.failed_commands.join(", ")
+        ));
+    }
+    if let Some(note) = &record.run_outcome_note {
+        text.push_str(&format!(" · {note}"));
+    }
+    text
+}
+
+/// 节点表正文。每行：`● f071_sink   Failed   pid 0 · 0.0% · 0 MB · restarts 0 · 41 logs`
+pub fn node_text(record: &ExportRecord) -> String {
+    if record.nodes.is_empty() {
+        return "No node rows in this record.".into();
+    }
+    record
+        .nodes
+        .iter()
+        .map(|row| {
+            let marker = match row.health() {
+                NodeHealth::Running => "●",
+                NodeHealth::Failed => "▲",
+                NodeHealth::Stopped => "○",
+                NodeHealth::Unknown => "?",
+            };
+            let status = if row.status.trim().is_empty() {
+                "unknown".to_owned()
+            } else {
+                row.status.clone()
+            };
+            format!(
+                "{marker} {node}   {status}   pid {pid} · cpu {cpu} · {memory} · restarts {restarts} · {logs} log lines",
+                node = row.node,
+                pid = if row.pid.trim().is_empty() { "—" } else { row.pid.as_str() },
+                cpu = if row.cpu.trim().is_empty() { "—" } else { row.cpu.as_str() },
+                memory = if row.memory.trim().is_empty() { "—" } else { row.memory.as_str() },
+                restarts = if row.restarts.trim().is_empty() { "—" } else { row.restarts.as_str() },
+                logs = record.log_count_for(&row.node),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 故障摘要：哪个节点 Failed、它的最后几行日志。没有失败节点时明确说明。
+pub fn failure_text(record: &ExportRecord) -> String {
+    let failed: Vec<_> = record.failed_nodes().collect();
+    if failed.is_empty() {
+        return "No node reports a failed status in this record.".into();
+    }
+    let mut blocks = Vec::new();
+    for row in failed {
+        let mut block = format!(
+            "▲ {} failed · pid {} · {} restarts",
+            row.node,
+            if row.pid.trim().is_empty() || row.pid.trim() == "0" {
+                "—"
+            } else {
+                row.pid.trim()
+            },
+            if row.restarts.trim().is_empty() { "0" } else { row.restarts.trim() }
+        );
+        let tail: Vec<&str> = record
+            .logs
+            .iter()
+            .filter(|line| line.from_node(&row.node))
+            .map(|line| line.raw.as_str())
+            .collect();
+        if tail.is_empty() {
+            block.push_str("\n  no log lines recorded for this node");
+        } else {
+            for line in tail.iter().rev().take(6).rev() {
+                block.push_str("\n  ");
+                block.push_str(line);
+            }
+        }
+        blocks.push(block);
+    }
+    blocks.join("\n\n")
+}
+
+/// 无数据 / 缺失文件 / 警告的说明；全部为空时返回空串。
+pub fn notice_text(record: &ExportRecord) -> String {
+    let mut notices = Vec::new();
+    if !record.has_data() {
+        notices.push(
+            "No node rows and no log lines in this record. The export folder may be empty or from an older exporter."
+                .to_string(),
+        );
+    }
+    if !record.missing.is_empty() {
+        notices.push(format!("Missing: {}", record.missing.join(", ")));
+    }
+    notices.extend(record.warnings.iter().cloned());
+    notices.join("\n")
+}
+
+/// 节点下拉/筛选按钮显示的名字；`None` 表示「全部节点」。
+pub fn filter_label(node: Option<&str>) -> String {
+    match node {
+        Some(node) => format!("Logs · {node}"),
+        None => "Logs · all nodes".into(),
+    }
+}
+
+/// 面板标题旁的离线标记，避免被当成实时状态。
+pub fn offline_badge() -> &'static str {
+    "OFFLINE · imported file"
+}

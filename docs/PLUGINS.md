@@ -13,6 +13,10 @@ dorobot-flex                         宿主、导航、通用工作流
         └── dorobot-studio-core      业务后端、数据格式、回放与共享控件
 ```
 
+节点状态面板（`dorobot-plugin-node-status`）也是同样的宿主插件；它读的是
+`dorobot status --export` 写出的离线运行记录，不连接 coordinator，详见
+[节点状态与日志](NODE_STATUS_LOGS.md)。
+
 `dorobot-studio-core` 提供共享的 `Backend`，负责真实设备、Dora、Nexus 会话和录制数据。插件各自依赖共享接口。界面构造时仅加载控件。
 
 原 `dorobot-flex` 库保留兼容导出，现有启动和示例命令继续可用。共享实现移到 `crates/dorobot-studio-core/src/`；实际采集和设置界面分别位于 `plugins/collection/src/screen.rs` 和 `plugins/control/src/screen.rs`。
