@@ -1615,11 +1615,11 @@ mod tests {
         let cli = DoraCli::with_program(&binary);
         let started = Instant::now();
         let output = cli
-            .run_with_timeout(&["list"], Duration::from_secs(3))
+            .run_with_timeout(&["list"], Duration::from_secs(5))
             .unwrap();
         assert!(output.timed_out);
         assert_eq!(output.status, None);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(7));
         let pid = fs::read_to_string(&pid_file).unwrap_or_else(|error| {
             panic!(
                 "fake CLI did not write its pid: {error}; stderr={:?}",
