@@ -423,8 +423,8 @@ fn disconnected_operate_panel_respects_the_hosts_setup_gate() {
     let mut panel = cx
         .with_vm(|vm| registry.create_instance("hardware_teleop", vm))
         .unwrap();
-    let root = std::env::temp_dir().join(format!("dorobot-plugin-empty-{}", std::process::id()));
-    let mut backend = dorobot_flex::api::files::FileBackend::new(root);
+    let temp = tempfile::tempdir().unwrap();
+    let mut backend = dorobot_flex::api::files::FileBackend::new(temp.path().join("root"));
     backend.dispatch(Intent::Navigate(dorobot_flex::api::Screen::Live));
     assert!(backend.playback().live.is_some());
     let context = PanelContext {
@@ -446,7 +446,8 @@ fn hardware_model_switch_returns_before_parsing_and_only_displays_the_latest_cho
         .unwrap();
     let root = panel.root();
     let stage = root.widget(&cx, ids!(content.robot_panel.content.mirror.viewport));
-    let dir = std::env::temp_dir().join(format!("dorobot-async-model-{}", std::process::id()));
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     for name in ["first", "latest"] {
         std::fs::write(dir.join(format!("{name}.urdf")), format!(
@@ -498,7 +499,6 @@ fn hardware_model_switch_returns_before_parsing_and_only_displays_the_latest_cho
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn check_submenu_model_loading(panel_id: &str) {
@@ -509,8 +509,8 @@ fn check_submenu_model_loading(panel_id: &str) {
         .with_vm(|vm| registry.create_instance(panel_id, vm))
         .unwrap();
     let root = panel.root();
-    let dir =
-        std::env::temp_dir().join(format!("dorobot-submenu-{panel_id}-{}", std::process::id()));
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("model.urdf");
     std::fs::write(
@@ -596,7 +596,6 @@ fn check_submenu_model_loading(panel_id: &str) {
     }
     drop(viewer);
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -639,12 +638,9 @@ fn diagnostics_panel_syncs_read_only_without_script_errors() {
     let (mut cx, _registry) = setup();
     // Pin an empty temp runs directory: without the override this test would
     // read (and potentially race) the developer's real runs/ directory.
-    let runs_dir = std::env::temp_dir().join(format!(
-        "dorobot-diagnostics-empty-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&runs_dir);
-    std::fs::create_dir_all(&runs_dir).unwrap();
+    // `TempDir` removes it on drop, even when an assertion fails.
+    let temp = tempfile::tempdir().unwrap();
+    let runs_dir = temp.path().to_path_buf();
 
     let plugin = dorobot_plugin_diagnostics::DiagnosticsPlugin;
     let mut panel = cx
@@ -683,5 +679,4 @@ fn diagnostics_panel_syncs_read_only_without_script_errors() {
         let errors = vm.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
     });
-    std::fs::remove_dir_all(runs_dir).unwrap();
 }

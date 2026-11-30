@@ -18,10 +18,9 @@ levels, node ids or line order were changed.
   the `build:` steps and with relative binary placeholders.
 - Composition: 43 lines total, 39 JSON records + 4 plain-text lines. 24 records
   are `"level":"stdout"`, `"target":null` with `node_id` `sender` or `counter`.
-- Sanitisation: every `/Volumes/EchoMacData/Dev/Dora/DoRobot-org/dora/...` path
-  was rewritten to `/opt/dorobot/...`. Only the two `spawning ...` messages
-  carried developer paths. Line count, JSON structure, level values, node ids
-  and timestamps are untouched.
+- Sanitisation: the two `spawning ...` messages contained an absolute local
+  checkout path; each was rewritten to `/opt/dorobot/...`. Line count, JSON
+  structure, level values, node ids and timestamps are untouched.
 - Lines: **43**
 - sha256: `2245ca69cd5e92f79f90e1515cc745da235c887a3862c8ab5eea3997335e8542`
 

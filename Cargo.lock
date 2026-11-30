@@ -2031,6 +2031,7 @@ dependencies = [
  "makepad-urdf-player",
  "makepad-widgets",
  "serde_json",
+ "tempfile",
  "urdf-rs",
 ]
 

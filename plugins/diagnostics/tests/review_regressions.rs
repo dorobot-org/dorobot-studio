@@ -325,7 +325,12 @@ fn dataset_requires_a_saved_episode_and_meta_info_json() {
 
 #[test]
 fn fixture_files_contain_no_local_paths() {
-    for name in ["dora-json.log", "failure-role.json", "plain-mixed.log"] {
+    for name in [
+        "dora-json.log",
+        "failure-role.json",
+        "plain-mixed.log",
+        "PROVENANCE.md",
+    ] {
         let bytes = std::fs::read(fixture(name)).unwrap();
         let text = String::from_utf8_lossy(&bytes);
         for needle in ["/Volumes", "/Users/"] {
