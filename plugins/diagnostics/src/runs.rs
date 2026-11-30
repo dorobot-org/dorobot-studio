@@ -135,11 +135,11 @@ pub struct LogLine {
     search_lower: String,
     /// Lowercased `source`, precomputed for the same reason.
     source_lower: String,
-    /// Dora captured this line from a node's stdout/stderr and did not put a
-    /// severity in the message. Such a line is "unlevelled" even though the
-    /// channel default maps it to Info/Warn, which matters for panic
-    /// continuations.
-    captured_without_level: bool,
+    /// The line carried an explicit severity (JSON `level` field, a plain-text
+    /// `LEVEL:` token, or a message-embedded `INFO:` prefix). Captured
+    /// stdout/stderr lines without such a level are not explicit, so a panic
+    /// continuation may upgrade them.
+    explicit_severity: bool,
 }
 
 impl LogLine {
@@ -205,29 +205,36 @@ impl LogLine {
         // Python's `logging` writes INFO/WARNING to stderr, so the channel says
         // Warn while the message prefix says `INFO:root:...`. For captured
         // stdout/stderr channels the message-embedded level wins.
-        if let Some(message_level) = message_level {
-            if capture_channel || level == LogLevel::Unknown {
-                level = message_level;
-            }
+        let message_override =
+            message_level.filter(|_| capture_channel || level == LogLevel::Unknown);
+        if let Some(message_level) = message_override {
+            level = message_level;
         }
         // A node's captured stdout/stderr is not a severity, but a panic that
         // went through either channel must still survive the Error threshold.
         if is_panic_message(&message) {
             level = LogLevel::Error;
         }
+        let explicit_severity = level_field
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| LogLevel::parse(text).is_some())
+            || message_override.is_some();
         let mut line = Self::new(level, source, message, ts, raw.to_owned());
-        line.captured_without_level = capture_channel && message_level.is_none();
+        line.explicit_severity = explicit_severity;
         Some(line)
     }
 
     fn from_plain(raw: &str, text: &str) -> Self {
         let (ts, mut level, source, body) = split_plain(text);
-        // A panic in plain launcher output is still a failure, even without a
-        // recognised level token.
+        // A plain `LEVEL:` token is an explicit severity; a panic promoted only
+        // by its message is handled as a header in the continuation pass.
+        let explicit_severity = level != LogLevel::Unknown;
         if is_panic_message(text) {
             level = LogLevel::Error;
         }
-        Self::new(level, source, body.to_owned(), ts, raw.to_owned())
+        let mut line = Self::new(level, source, body.to_owned(), ts, raw.to_owned());
+        line.explicit_severity = explicit_severity;
+        line
     }
 
     fn new(
@@ -245,7 +252,7 @@ impl LogLine {
             raw,
             search_lower: String::new(),
             source_lower: String::new(),
-            captured_without_level: false,
+            explicit_severity: false,
         };
         line.search_lower = format!("{}\n{}", line.display(), line.raw).to_lowercase();
         line.source_lower = line.source.as_deref().unwrap_or_default().to_lowercase();
@@ -342,13 +349,6 @@ fn message_level(message: &str) -> Option<LogLevel> {
 /// How many following lines can belong to one panic header.
 const PANIC_CONTINUATION_LINES: usize = 64;
 
-fn sources_compatible(header: Option<&str>, line: Option<&str>) -> bool {
-    match (header, line) {
-        (Some(header), Some(line)) => header == line,
-        _ => true,
-    }
-}
-
 /// Rust 1.73+ prints the panic payload on the next line and Python prints the
 /// traceback body below the header. Upgrade those continuation lines so the
 /// Error view shows the whole failure, not just its first line.
@@ -366,28 +366,22 @@ fn apply_panic_continuations(lines: &mut [LogLine]) {
             continue;
         }
         remaining -= 1;
-        let same_source = sources_compatible(header_source.as_deref(), line.source.as_deref());
-        // An explicit INFO/WARN/ERROR from another source is unrelated and
-        // ends the run; the same source may still be part of the panic.
-        // Captured stdout/stderr lines are not explicit severities, even when
-        // the channel maps them to Info/Warn.
-        let explicit_severity = matches!(
-            line.level,
-            LogLevel::Info | LogLevel::Warn | LogLevel::Error
-        ) && !line.captured_without_level;
-        if explicit_severity {
-            if !same_source {
-                remaining = 0;
-                header_source = None;
-            }
-            continue;
-        }
-        // Unlevelled/low-level continuation detail.
-        if same_source {
-            line.set_level(LogLevel::Error);
-        } else {
+        // Any explicit level ends the panic window immediately, even when it
+        // comes from the same source: it is ordinary output, not panic detail.
+        if line.explicit_severity {
             remaining = 0;
             header_source = None;
+            continue;
+        }
+        // Header without a source only owns source-less continuation lines.
+        // Never touch node-scoped stdout/stderr just because the panic header
+        // came from the launcher.
+        let same_source = match &header_source {
+            Some(header) => line.source.as_deref() == Some(header.as_str()),
+            None => line.source.is_none(),
+        };
+        if same_source {
+            line.set_level(LogLevel::Error);
         }
     }
 }
@@ -639,6 +633,10 @@ pub struct RunInfo {
     /// `phase` from `recording-status.json`: idle/recording/saving/review/
     /// saved/error. `None` when the file or field is missing.
     pub recording_phase: Option<String>,
+    /// `saved` counter from `recording-status.json`. The runtime increments it
+    /// every time an episode is saved; 0 means only `meta/info.json` exists so
+    /// far. `None` when the file or field is missing.
+    pub saved_episodes: Option<u64>,
     pub log_path: PathBuf,
     pub log_bytes: u64,
 }
@@ -651,10 +649,12 @@ impl RunInfo {
     /// A dataset is only usable when Replay can open it.
     ///
     /// LeRobot writes `meta/info.json` while the dataset is being created, so
-    /// that file alone does not mean the episode finished. For runs that have a
-    /// `recording-status.json` the phase must be the successful terminal state
-    /// `saved` as well. Very old runs without that file fall back to the
-    /// metadata check only.
+    /// that file alone does not mean an episode finished. For runs that have a
+    /// `recording-status.json`, at least one episode must have been saved
+    /// (`saved >= 1`). The latest `phase` cannot be used here: after the next
+    /// take starts it becomes `recording` again even though an earlier episode
+    /// in the same dataset is perfectly replayable. Very old runs without the
+    /// status file fall back to the metadata check only.
     pub fn dataset_ready(&self) -> bool {
         let Some(path) = &self.dataset else {
             return false;
@@ -663,7 +663,7 @@ impl RunInfo {
             return false;
         }
         if self.recording_status_present {
-            self.recording_phase.as_deref() == Some("saved")
+            self.saved_episodes.unwrap_or(0) >= 1
         } else {
             true
         }
@@ -677,10 +677,17 @@ impl RunInfo {
             return None;
         }
         if self.recording_status_present {
-            Some(format!(
-                "dataset is incomplete or missing meta/info.json (recording phase: {})",
-                self.recording_phase.as_deref().unwrap_or("unknown")
-            ))
+            let phase = self.recording_phase.as_deref().unwrap_or("unknown");
+            let saved = self.saved_episodes.unwrap_or(0);
+            if saved == 0 {
+                Some(format!(
+                    "no saved episode yet (recording phase: {phase}, saved episodes: 0)"
+                ))
+            } else {
+                Some(format!(
+                    "dataset is incomplete or missing meta/info.json (recording phase: {phase}, saved episodes: {saved})"
+                ))
+            }
         } else {
             Some(format!(
                 "dataset is incomplete or missing meta/info.json (no recording-status.json for {}; legacy fallback)",
@@ -751,6 +758,7 @@ fn read_run(dir: PathBuf, run_id: String) -> RunInfo {
         dataset: recording.dataset,
         recording_status_present: recording.present,
         recording_phase: recording.phase,
+        saved_episodes: recording.saved,
         log_path,
         log_bytes,
     }
@@ -820,6 +828,7 @@ fn failure_summary(text: &str) -> String {
 struct RecordingStatus {
     present: bool,
     phase: Option<String>,
+    saved: Option<u64>,
     dataset: Option<PathBuf>,
 }
 
@@ -832,6 +841,10 @@ fn recording_status(dir: &Path) -> RecordingStatus {
         .and_then(|value| value.get("phase"))
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    let saved = value
+        .as_ref()
+        .and_then(|value| value.get("saved"))
+        .and_then(serde_json::Value::as_u64);
     let dataset = value
         .as_ref()
         .and_then(|value| value.get("dataset"))
@@ -842,6 +855,7 @@ fn recording_status(dir: &Path) -> RecordingStatus {
     RecordingStatus {
         present,
         phase,
+        saved,
         dataset,
     }
 }
@@ -898,9 +912,11 @@ pub fn read_log_tail(path: &Path, max_lines: usize) -> io::Result<LogTail> {
         chunk.extend_from_slice(&buffer);
         buffer = chunk;
     }
-    // The loop only leaves `position > 0` for two reasons: enough newlines, or
-    // the byte ceiling. Distinguish them for the UI.
-    let byte_capped = position > 0 && total_bytes - position >= MAX_TAIL_BYTES;
+    // The loop leaves `position > 0` for two reasons: enough newlines, or the
+    // byte ceiling. Only the latter is a byte cap. Checking the scanned byte
+    // count alone would also flag a chunk that crossed 32 MiB while reaching
+    // the requested line count.
+    let byte_capped = newlines < max_lines + 1 && position > 0;
     let mut truncated = position > 0;
     if truncated {
         // The first chunk boundary is almost always mid-line; drop it.
@@ -1213,14 +1229,21 @@ mod tests {
     fn metadata_reads_dataset_stop_and_failure_flags() {
         let temp = tempfile::tempdir().unwrap();
         let dir = write_run(temp.path(), "studio-1234");
+        let missing_dataset = temp.path().join("missing-dataset");
         fs::write(
             dir.join("recording-status.json"),
-            r#"{"phase":"saved","dataset":"/tmp/demo/nano-1"}"#,
+            serde_json::json!({
+                "phase": "saved",
+                "saved": 1,
+                "dataset": missing_dataset,
+            })
+            .to_string(),
         )
         .unwrap();
         let run = &discover_runs(temp.path())[0];
         assert_eq!(run.started_ms, Some(1234));
-        assert_eq!(run.dataset, Some(PathBuf::from("/tmp/demo/nano-1")));
+        assert_eq!(run.dataset.as_deref(), Some(missing_dataset.as_path()));
+        assert_eq!(run.saved_episodes, Some(1));
         assert!(!run.dataset_ready());
         assert_eq!(run.status, RunStatus::Unmarked);
 
@@ -1249,15 +1272,24 @@ mod tests {
             dataset: Some(dataset),
             recording_status_present: false,
             recording_phase: None,
+            saved_episodes: None,
             log_path: temp.path().join("dora.log"),
             log_bytes: 0,
         };
         assert!(run.dataset_ready(), "legacy fallback checks meta only");
 
         run.recording_status_present = true;
-        run.recording_phase = Some("review".to_owned());
+        run.recording_phase = Some("recording".to_owned());
+        run.saved_episodes = Some(0);
         assert!(!run.dataset_ready());
-        assert!(run.dataset_blocker().unwrap().contains("review"));
+        let blocker = run.dataset_blocker().unwrap();
+        assert!(blocker.contains("recording"), "{blocker}");
+        assert!(blocker.contains("saved episodes: 0"), "{blocker}");
+
+        // A new take makes phase `recording` again, but the saved counter
+        // proves the dataset already contains a finished episode.
+        run.saved_episodes = Some(2);
+        assert!(run.dataset_ready());
     }
 
     #[test]
@@ -1429,14 +1461,51 @@ mod tests {
     }
 
     #[test]
-    fn panic_continuation_keeps_same_source_info_but_does_not_upgrade_it() {
+    fn explicit_level_ends_the_panic_window() {
         let lines = parse_lines(&[
             serde_json::json!({"node_id":"sim","level":"stdout","message":"thread 'main' panicked at src/main.rs:1:2:"}).to_string(),
             serde_json::json!({"node_id":"sim","level":"INFO","message":"still the same node"}).to_string(),
             serde_json::json!({"node_id":"sim","level":"stdout","message":"later detail"}).to_string(),
         ]);
         let levels: Vec<_> = lines.iter().map(|line| line.level).collect();
-        assert_eq!(levels, [LogLevel::Error, LogLevel::Info, LogLevel::Error]);
+        assert_eq!(levels, [LogLevel::Error, LogLevel::Info, LogLevel::Info]);
+    }
+
+    #[test]
+    fn source_less_panic_header_does_not_touch_node_lines() {
+        let lines = parse_lines(&[
+            "thread 'main' panicked at src/main.rs:1:2:".to_owned(),
+            serde_json::json!({"node_id":"sender","level":"stdout","message":"[SENT] seq=1"})
+                .to_string(),
+            serde_json::json!({"node_id":"counter","level":"INFO","message":"healthy node"})
+                .to_string(),
+            serde_json::json!({"node_id":"sender","level":"stdout","message":"[SENT] seq=2"})
+                .to_string(),
+            "source-less panic payload".to_owned(),
+        ]);
+        let levels: Vec<_> = lines.iter().map(|line| line.level).collect();
+        assert_eq!(
+            levels,
+            [
+                LogLevel::Error,
+                LogLevel::Info,
+                LogLevel::Info,
+                LogLevel::Info,
+                LogLevel::Unknown,
+            ],
+            "node-scoped stdout and explicit INFO must keep their level"
+        );
+    }
+
+    #[test]
+    fn source_less_panic_header_upgrades_source_less_details() {
+        let lines = parse_lines(&[
+            "thread 'main' panicked at src/main.rs:1:2:".to_owned(),
+            "called `Option::unwrap()` on a `None` value".to_owned(),
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+                .to_owned(),
+        ]);
+        assert!(lines.iter().all(|line| line.level == LogLevel::Error));
     }
 
     #[test]

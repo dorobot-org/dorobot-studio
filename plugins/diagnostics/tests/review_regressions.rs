@@ -1,9 +1,11 @@
 //! Review regressions for D-03.3, exercised against real runtime output.
 //!
-//! The fixtures under `tests/fixtures/` are not hand-written JSON: `dora-json.log`
-//! is the verbatim output of `dora run … --log-format json` (dora-cli 1.1.0),
-//! including the four plain-text lines and the 24 `"level":"stdout"` records.
+//! Evidence shape: `dora-json.log` is a real `dora run … --log-format json`
+//! capture (dora-cli 1.1.0) with checkout paths sanitised. `failure-role.json`
+//! and `plain-mixed.log` are constructed fixtures, shaped after the runtime
+//! source and the plain-text edge cases; they are not captured runtime output.
 
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use dorobot_plugin_diagnostics::runs::{
@@ -206,6 +208,31 @@ fn oversized_log_is_byte_capped_without_looking_empty() {
 }
 
 #[test]
+fn line_limit_stop_is_not_reported_as_byte_capped() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dora.log");
+    // The last allowed 64 KiB chunk crosses the 32 MiB ceiling *and* supplies
+    // the second newline needed for `max_lines = 1`. That stop is a line-count
+    // stop, not a byte-cap stop.
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.set_len(48 * 1024 * 1024).unwrap();
+    file.seek(std::io::SeekFrom::Start(16 * 1024 * 1024))
+        .unwrap();
+    file.write_all(b"\n").unwrap();
+    file.seek(std::io::SeekFrom::Start(32 * 1024 * 1024 + 1))
+        .unwrap();
+    file.write_all(b"\n").unwrap();
+    drop(file);
+
+    let tail = read_log_tail(&path, 1).unwrap();
+    assert!(tail.truncated);
+    assert!(
+        !tail.byte_capped,
+        "the requested line count was reached; this is not a byte-cap stop"
+    );
+}
+
+#[test]
 fn same_second_exports_are_distinct_and_full_export_reports_real_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let exports = temp.path().join("exports");
@@ -246,52 +273,68 @@ fn same_second_exports_are_distinct_and_full_export_reports_real_bytes() {
 }
 
 #[test]
-fn dataset_requires_a_saved_phase_and_meta_info_json() {
+fn dataset_requires_a_saved_episode_and_meta_info_json() {
     let temp = tempfile::tempdir().unwrap();
     let run_dir = write_run(temp.path(), "studio-5", "");
     let dataset = temp.path().join("recordings").join("sim-1");
     std::fs::create_dir_all(dataset.join("meta")).unwrap();
     std::fs::write(dataset.join("meta/info.json"), "{}").unwrap();
 
-    // LeRobot writes meta/info.json while the take is still recording, so the
-    // metadata file alone must not enable replay.
+    // A new take makes phase `recording` again, but saved=1 proves the dataset
+    // already contains a finished episode and stays replayable.
     std::fs::write(
         run_dir.join("recording-status.json"),
-        serde_json::json!({ "phase": "recording", "dataset": dataset }).to_string(),
+        serde_json::json!({ "phase": "recording", "saved": 1, "dataset": dataset }).to_string(),
     )
     .unwrap();
     let run = &discover_runs(temp.path())[0];
     assert_eq!(run.recording_phase.as_deref(), Some("recording"));
-    assert!(run.recording_status_present);
+    assert_eq!(run.saved_episodes, Some(1));
     assert!(
-        !run.dataset_ready(),
-        "a recording take with meta/info.json is not replayable"
+        run.dataset_ready(),
+        "a saved episode remains replayable while the next take records"
     );
-    let blocker = run.dataset_blocker().unwrap();
-    assert!(blocker.contains("recording"), "{blocker}");
+    assert_eq!(run.dataset_blocker(), None);
 
-    // Only the successful terminal phase enables replay.
+    // meta/info.json alone is not enough: LeRobot writes it before any episode
+    // is saved.
     std::fs::write(
         run_dir.join("recording-status.json"),
-        serde_json::json!({ "phase": "saved", "dataset": dataset }).to_string(),
+        serde_json::json!({ "phase": "saved", "saved": 0, "dataset": dataset }).to_string(),
     )
     .unwrap();
-    assert!(discover_runs(temp.path())[0].dataset_ready());
-
-    // A saved phase still needs the metadata Replay reads.
-    std::fs::remove_file(dataset.join("meta/info.json")).unwrap();
-    assert!(!discover_runs(temp.path())[0].dataset_ready());
-
-    // Without recording-status.json there is no dataset field to associate
-    // either, so discovery leaves dataset as None. The legacy metadata-only
-    // fallback is covered by the unit test below, where a dataset is supplied.
-    std::fs::write(dataset.join("meta/info.json"), "{}").unwrap();
-    std::fs::remove_file(run_dir.join("recording-status.json")).unwrap();
     let run = &discover_runs(temp.path())[0];
-    assert!(!run.recording_status_present);
-    assert_eq!(run.recording_phase, None);
-    assert!(run.dataset.is_none());
     assert!(!run.dataset_ready());
+    let blocker = run.dataset_blocker().unwrap();
+    assert!(blocker.contains("saved episodes: 0"), "{blocker}");
+
+    // saved >= 1 without the metadata Replay reads is still not ready.
+    std::fs::write(
+        run_dir.join("recording-status.json"),
+        serde_json::json!({ "phase": "saved", "saved": 1, "dataset": dataset }).to_string(),
+    )
+    .unwrap();
+    std::fs::remove_file(dataset.join("meta/info.json")).unwrap();
+    let run = &discover_runs(temp.path())[0];
+    assert!(!run.dataset_ready());
+    assert!(run
+        .dataset_blocker()
+        .unwrap()
+        .contains("missing meta/info.json"));
+}
+
+#[test]
+fn fixture_files_contain_no_local_paths() {
+    for name in ["dora-json.log", "failure-role.json", "plain-mixed.log"] {
+        let bytes = std::fs::read(fixture(name)).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        for needle in ["/Volumes", "/Users/"] {
+            assert!(
+                !text.contains(needle),
+                "{name} must not contain local path prefix {needle:?}"
+            );
+        }
+    }
 }
 
 #[test]
