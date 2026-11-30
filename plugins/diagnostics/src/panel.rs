@@ -302,7 +302,10 @@ impl DiagnosticsPanel {
                             format!("dataset {}", path.display())
                         } else {
                             format!(
-                                "dataset incomplete or missing meta/info.json: {}",
+                                "{}: {}",
+                                run.dataset_blocker().unwrap_or_else(|| {
+                                    "dataset is incomplete or missing meta/info.json".to_owned()
+                                }),
                                 path.display()
                             )
                         }
@@ -507,11 +510,8 @@ impl DiagnosticsPanel {
             self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return true;
         };
-        if !run.dataset_ready() {
-            self.notice = format!(
-                "Cannot open replay: dataset is incomplete or missing meta/info.json ({}).",
-                dataset.display()
-            );
+        if let Some(blocker) = run.dataset_blocker() {
+            self.notice = format!("Cannot open replay: {blocker} ({}).", dataset.display());
             self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
             return true;
         }

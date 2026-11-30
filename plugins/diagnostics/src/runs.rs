@@ -526,6 +526,12 @@ pub struct RunInfo {
     pub failure: Option<String>,
     /// Dataset recorded from this run, read from `recording-status.json`.
     pub dataset: Option<PathBuf>,
+    /// `recording-status.json` was present. Its absence is a legacy run where
+    /// only `dataset/meta/info.json` can be checked.
+    pub recording_status_present: bool,
+    /// `phase` from `recording-status.json`: idle/recording/saving/review/
+    /// saved/error. `None` when the file or field is missing.
+    pub recording_phase: Option<String>,
     pub log_path: PathBuf,
     pub log_bytes: u64,
 }
@@ -535,14 +541,45 @@ impl RunInfo {
         self.started_ms.map(format_utc_ms)
     }
 
-    /// A dataset is only usable when the metadata Replay reads is present.
-    /// Checking the directory alone let the UI dispatch `Intent::OpenFolder`
-    /// at an empty or half-written recording and land the host on an empty
-    /// Replay screen.
+    /// A dataset is only usable when Replay can open it.
+    ///
+    /// LeRobot writes `meta/info.json` while the dataset is being created, so
+    /// that file alone does not mean the episode finished. For runs that have a
+    /// `recording-status.json` the phase must be the successful terminal state
+    /// `saved` as well. Very old runs without that file fall back to the
+    /// metadata check only.
     pub fn dataset_ready(&self) -> bool {
-        self.dataset
-            .as_ref()
-            .is_some_and(|path| path.join("meta/info.json").is_file())
+        let Some(path) = &self.dataset else {
+            return false;
+        };
+        if !path.join("meta/info.json").is_file() {
+            return false;
+        }
+        if self.recording_status_present {
+            self.recording_phase.as_deref() == Some("saved")
+        } else {
+            true
+        }
+    }
+
+    /// Why "Open replay" is disabled, including the recorded phase. `None`
+    /// when the dataset is ready or when no dataset was recorded at all.
+    pub fn dataset_blocker(&self) -> Option<String> {
+        let dataset = self.dataset.as_ref()?;
+        if self.dataset_ready() {
+            return None;
+        }
+        if self.recording_status_present {
+            Some(format!(
+                "dataset is incomplete or missing meta/info.json (recording phase: {})",
+                self.recording_phase.as_deref().unwrap_or("unknown")
+            ))
+        } else {
+            Some(format!(
+                "dataset is incomplete or missing meta/info.json (no recording-status.json for {}; legacy fallback)",
+                dataset.display()
+            ))
+        }
     }
 }
 
@@ -596,7 +633,7 @@ fn read_run(dir: PathBuf, run_id: String) -> RunInfo {
     } else {
         RunStatus::Unmarked
     };
-    let dataset = dataset_from_status(&dir);
+    let recording = recording_status(&dir);
     RunInfo {
         run_id,
         dir,
@@ -604,7 +641,9 @@ fn read_run(dir: PathBuf, run_id: String) -> RunInfo {
         modified,
         status,
         failure,
-        dataset,
+        dataset: recording.dataset,
+        recording_status_present: recording.present,
+        recording_phase: recording.phase,
         log_path,
         log_bytes,
     }
@@ -671,10 +710,33 @@ fn failure_summary(text: &str) -> String {
         .unwrap_or_else(|| "runtime reported a failure".to_owned())
 }
 
-fn dataset_from_status(dir: &Path) -> Option<PathBuf> {
-    let value = read_json(&dir.join("recording-status.json"))?;
-    let dataset = value.get("dataset")?.as_str()?.trim();
-    (!dataset.is_empty()).then(|| PathBuf::from(dataset))
+struct RecordingStatus {
+    present: bool,
+    phase: Option<String>,
+    dataset: Option<PathBuf>,
+}
+
+fn recording_status(dir: &Path) -> RecordingStatus {
+    let path = dir.join("recording-status.json");
+    let present = path.is_file();
+    let value = present.then(|| read_json(&path)).flatten();
+    let phase = value
+        .as_ref()
+        .and_then(|value| value.get("phase"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let dataset = value
+        .as_ref()
+        .and_then(|value| value.get("dataset"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    RecordingStatus {
+        present,
+        phase,
+        dataset,
+    }
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
@@ -1060,6 +1122,33 @@ mod tests {
         let run = &discover_runs(temp.path())[0];
         assert_eq!(run.status, RunStatus::Failed);
         assert_eq!(run.failure.as_deref(), Some("guard rejected command"));
+    }
+
+    #[test]
+    fn legacy_run_without_recording_status_only_needs_dataset_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let dataset = temp.path().join("dataset");
+        fs::create_dir_all(dataset.join("meta")).unwrap();
+        fs::write(dataset.join("meta/info.json"), "{}").unwrap();
+        let mut run = RunInfo {
+            run_id: "studio-1".to_owned(),
+            dir: temp.path().to_owned(),
+            started_ms: Some(1),
+            modified: None,
+            status: RunStatus::Stopped,
+            failure: None,
+            dataset: Some(dataset),
+            recording_status_present: false,
+            recording_phase: None,
+            log_path: temp.path().join("dora.log"),
+            log_bytes: 0,
+        };
+        assert!(run.dataset_ready(), "legacy fallback checks meta only");
+
+        run.recording_status_present = true;
+        run.recording_phase = Some("review".to_owned());
+        assert!(!run.dataset_ready());
+        assert!(run.dataset_blocker().unwrap().contains("review"));
     }
 
     #[test]

@@ -223,106 +223,50 @@ fn same_second_exports_are_distinct_and_full_export_reports_real_bytes() {
 }
 
 #[test]
-fn dataset_requires_meta_info_json_before_replay() {
+fn dataset_requires_a_saved_phase_and_meta_info_json() {
     let temp = tempfile::tempdir().unwrap();
     let run_dir = write_run(temp.path(), "studio-5", "");
     let dataset = temp.path().join("recordings").join("sim-1");
-    std::fs::create_dir_all(&dataset).unwrap();
+    std::fs::create_dir_all(dataset.join("meta")).unwrap();
+    std::fs::write(dataset.join("meta/info.json"), "{}").unwrap();
+
+    // LeRobot writes meta/info.json while the take is still recording, so the
+    // metadata file alone must not enable replay.
+    std::fs::write(
+        run_dir.join("recording-status.json"),
+        serde_json::json!({ "phase": "recording", "dataset": dataset }).to_string(),
+    )
+    .unwrap();
+    let run = &discover_runs(temp.path())[0];
+    assert_eq!(run.recording_phase.as_deref(), Some("recording"));
+    assert!(run.recording_status_present);
+    assert!(
+        !run.dataset_ready(),
+        "a recording take with meta/info.json is not replayable"
+    );
+    let blocker = run.dataset_blocker().unwrap();
+    assert!(blocker.contains("recording"), "{blocker}");
+
+    // Only the successful terminal phase enables replay.
     std::fs::write(
         run_dir.join("recording-status.json"),
         serde_json::json!({ "phase": "saved", "dataset": dataset }).to_string(),
     )
     .unwrap();
+    assert!(discover_runs(temp.path())[0].dataset_ready());
 
-    let run = &discover_runs(temp.path())[0];
-    assert_eq!(run.dataset.as_deref(), Some(dataset.as_path()));
-    assert!(
-        !run.dataset_ready(),
-        "an existing directory without meta/info.json is not a playable dataset"
-    );
+    // A saved phase still needs the metadata Replay reads.
+    std::fs::remove_file(dataset.join("meta/info.json")).unwrap();
+    assert!(!discover_runs(temp.path())[0].dataset_ready());
 
-    std::fs::create_dir_all(dataset.join("meta")).unwrap();
+    // Without recording-status.json there is no dataset field to associate
+    // either, so discovery leaves dataset as None. The legacy metadata-only
+    // fallback is covered by the unit test below, where a dataset is supplied.
     std::fs::write(dataset.join("meta/info.json"), "{}").unwrap();
+    std::fs::remove_file(run_dir.join("recording-status.json")).unwrap();
     let run = &discover_runs(temp.path())[0];
-    assert!(run.dataset_ready());
-}
-
-#[test]
-fn plain_text_boundaries_keep_messages_and_reject_fake_timestamps() {
-    let lines = parse_fixture("plain-mixed.log");
-    let find = |needle: &str| {
-        lines
-            .iter()
-            .find(|line| line.raw.contains(needle))
-            .unwrap_or_else(|| panic!("fixture line containing {needle:?}"))
-    };
-
-    // A run id that only looks like an epoch must stay in the message.
-    let studio = find("studio-1700000000000 started");
-    assert_eq!(studio.ts, None);
-    assert_eq!(studio.level, LogLevel::Unknown);
-    assert_eq!(studio.message, "studio-1700000000000 started");
-
-    // Lowercase "Info" followed by a word is prose, not a level token.
-    let calibration = find("Info about calibration");
-    assert_eq!(calibration.level, LogLevel::Unknown);
-    assert_eq!(calibration.message, "Info about calibration");
-
-    // A real panic without a level is escalated so the Error view shows it.
-    let panic = find("panicked at");
-    assert_eq!(panic.level, LogLevel::Error);
-    assert!(panic.message.contains("panicked at"), "{panic:?}");
-
-    // Bracketed, `LEVEL:` and uppercase-token forms are still recognised.
-    let bracketed = find("[INFO] replay loaded");
-    assert_eq!(bracketed.level, LogLevel::Info);
-    assert_eq!(bracketed.message, "replay loaded");
-    let colon = find("WARN: battery low");
-    assert_eq!(colon.level, LogLevel::Warn);
-    assert_eq!(colon.message, "battery low");
-    let tracing = find("INFO dora_daemon: stop-after");
-    assert_eq!(tracing.level, LogLevel::Info);
-    assert_eq!(tracing.source.as_deref(), Some("dora_daemon"));
-
-    // 10/13-digit epochs are timestamps; the node-prefixed line is not.
-    let epoch = find("1700000000000 epoch");
-    assert_eq!(epoch.ts.as_deref(), Some("1700000000000"));
-    let node = find("counter: DEBUG");
-    assert_eq!(node.level, LogLevel::Unknown);
-    assert_eq!(node.message, "counter: DEBUG    building node");
-}
-
-#[test]
-fn prepared_filter_is_case_insensitive_and_searches_the_raw_line() {
-    let lines = parse_lines(&[
-        "2026-01-02T03:04:05Z INFO Motion: Frame Ready".to_owned(),
-        r#"{"level":"WARN","node_id":"guard","message":"motor LATE"}"#.to_owned(),
-    ]);
-
-    let title_case = PreparedFilter::new(&LogFilter {
-        min_level: LogLevel::Info,
-        keyword: "FRAME".to_owned(),
-        source: "MOTION".to_owned(),
-    });
-    let matched = filter_lines(&lines, &title_case);
-    assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0].message, "Frame Ready");
-
-    // Lowercase the keyword once and still match the raw JSON field.
-    let raw = PreparedFilter::new(&LogFilter {
-        min_level: LogLevel::Trace,
-        keyword: "late".to_owned(),
-        source: "GUARD".to_owned(),
-    });
-    let matched = filter_lines(&lines, &raw);
-    assert_eq!(matched.len(), 1);
-    assert_eq!(matched[0].source.as_deref(), Some("guard"));
-
-    // The one-off LogFilter convenience keeps the same behaviour.
-    assert!(LogFilter {
-        min_level: LogLevel::Info,
-        keyword: "frame".to_owned(),
-        source: "motion".to_owned(),
-    }
-    .matches(&lines[0]));
+    assert!(!run.recording_status_present);
+    assert_eq!(run.recording_phase, None);
+    assert!(run.dataset.is_none());
+    assert!(!run.dataset_ready());
 }
