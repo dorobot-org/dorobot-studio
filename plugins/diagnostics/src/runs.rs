@@ -134,6 +134,11 @@ pub struct LogLine {
     search_lower: String,
     /// Lowercased `source`, precomputed for the same reason.
     source_lower: String,
+    /// Dora captured this line from a node's stdout/stderr and did not put a
+    /// severity in the message. Such a line is "unlevelled" even though the
+    /// channel default maps it to Info/Warn, which matters for panic
+    /// continuations.
+    captured_without_level: bool,
 }
 
 impl LogLine {
@@ -159,10 +164,10 @@ impl LogLine {
     /// accepts flatter shapes. Only JSON objects are treated as records.
     fn from_json(raw: &str, value: &serde_json::Value) -> Option<Self> {
         let object = value.as_object()?;
-        let mut level = ["level", "severity", "level_name", "lvl"]
+        let level_field = ["level", "severity", "level_name", "lvl"]
             .iter()
-            .find_map(|key| object.get(*key).and_then(json_level))
-            .unwrap_or(LogLevel::Unknown);
+            .find_map(|key| object.get(*key));
+        let mut level = level_field.and_then(json_level).unwrap_or(LogLevel::Unknown);
         let message = ["message", "msg", "event"]
             .iter()
             .find_map(|key| object.get(*key).and_then(serde_json::Value::as_str))
@@ -185,12 +190,31 @@ impl LogLine {
         let ts = ["timestamp", "time", "ts", "@timestamp"]
             .iter()
             .find_map(|key| object.get(*key).and_then(json_ts));
+        let capture_channel = level_field
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| {
+                matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "stdout" | "stderr"
+                )
+            });
+        let message_level = message_level(&message);
+        // Python's `logging` writes INFO/WARNING to stderr, so the channel says
+        // Warn while the message prefix says `INFO:root:...`. For captured
+        // stdout/stderr channels the message-embedded level wins.
+        if let Some(message_level) = message_level {
+            if capture_channel || level == LogLevel::Unknown {
+                level = message_level;
+            }
+        }
         // A node's captured stdout/stderr is not a severity, but a panic that
         // went through either channel must still survive the Error threshold.
         if is_panic_message(&message) {
             level = LogLevel::Error;
         }
-        Some(Self::new(level, source, message, ts, raw.to_owned()))
+        let mut line = Self::new(level, source, message, ts, raw.to_owned());
+        line.captured_without_level = capture_channel && message_level.is_none();
+        Some(line)
     }
 
     fn from_plain(raw: &str, text: &str) -> Self {
@@ -218,10 +242,20 @@ impl LogLine {
             raw,
             search_lower: String::new(),
             source_lower: String::new(),
+            captured_without_level: false,
         };
         line.search_lower = format!("{}\n{}", line.display(), line.raw).to_lowercase();
         line.source_lower = line.source.as_deref().unwrap_or_default().to_lowercase();
         line
+    }
+
+    /// Change the level after parsing (panic continuation). The cached search
+    /// string embeds `display()`, which contains the level label, so refresh it.
+    fn set_level(&mut self, level: LogLevel) {
+        if self.level != level {
+            self.level = level;
+            self.search_lower = format!("{}\n{}", self.display(), self.raw).to_lowercase();
+        }
     }
 
     /// One human-readable line, used by the panel and by export.
@@ -271,18 +305,88 @@ fn json_level(value: &serde_json::Value) -> Option<LogLevel> {
     }
 }
 
-/// Signatures that mean "this line is a crash", regardless of its channel.
-const PANIC_SIGNATURES: [&str; 4] = [
-    "panicked at",
-    "thread '",
-    "Traceback (most recent call last)",
-    "RUST_BACKTRACE",
-];
+/// A panic header: the line that starts a Rust panic or Python traceback.
+/// `RUST_BACKTRACE` alone is only a hint, not a header.
+fn is_panic_header(message: &str) -> bool {
+    message.contains("panicked at")
+        || (message.trim_start().starts_with("thread '") && message.contains("panicked"))
+        || message.contains("Traceback (most recent call last)")
+}
 
+/// Signatures that mean "this line is part of a crash", regardless of channel.
 fn is_panic_message(message: &str) -> bool {
-    PANIC_SIGNATURES
-        .iter()
-        .any(|signature| message.contains(signature))
+    is_panic_header(message) || message.contains("RUST_BACKTRACE")
+}
+
+/// A severity written at the start of the message itself, as Python's
+/// `logging` does on stderr: `INFO:root:...`, `[WARNING] ...`.
+fn message_level(message: &str) -> Option<LogLevel> {
+    let trimmed = message.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return LogLevel::parse(&rest[..end]);
+        }
+    }
+    let token_end = trimmed
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(trimmed.len());
+    if trimmed[token_end..].starts_with(':') {
+        return LogLevel::parse(&trimmed[..token_end]);
+    }
+    None
+}
+
+/// How many following lines can belong to one panic header.
+const PANIC_CONTINUATION_LINES: usize = 64;
+
+fn sources_compatible(header: Option<&str>, line: Option<&str>) -> bool {
+    match (header, line) {
+        (Some(header), Some(line)) => header == line,
+        _ => true,
+    }
+}
+
+/// Rust 1.73+ prints the panic payload on the next line and Python prints the
+/// traceback body below the header. Upgrade those continuation lines so the
+/// Error view shows the whole failure, not just its first line.
+fn apply_panic_continuations(lines: &mut [LogLine]) {
+    let mut remaining = 0usize;
+    let mut header_source: Option<String> = None;
+    for line in lines.iter_mut() {
+        if is_panic_header(&line.message) {
+            line.set_level(LogLevel::Error);
+            remaining = PANIC_CONTINUATION_LINES;
+            header_source = line.source.clone();
+            continue;
+        }
+        if remaining == 0 {
+            continue;
+        }
+        remaining -= 1;
+        let same_source = sources_compatible(header_source.as_deref(), line.source.as_deref());
+        // An explicit INFO/WARN/ERROR from another source is unrelated and
+        // ends the run; the same source may still be part of the panic.
+        // Captured stdout/stderr lines are not explicit severities, even when
+        // the channel maps them to Info/Warn.
+        let explicit_severity = matches!(
+            line.level,
+            LogLevel::Info | LogLevel::Warn | LogLevel::Error
+        ) && !line.captured_without_level;
+        if explicit_severity {
+            if !same_source {
+                remaining = 0;
+                header_source = None;
+            }
+            continue;
+        }
+        // Unlevelled/low-level continuation detail.
+        if same_source {
+            line.set_level(LogLevel::Error);
+        } else {
+            remaining = 0;
+            header_source = None;
+        }
+    }
 }
 
 fn json_ts(value: &serde_json::Value) -> Option<String> {
@@ -825,10 +929,12 @@ pub fn read_log_tail(path: &Path, max_lines: usize) -> io::Result<LogTail> {
 }
 
 pub fn parse_lines(lines: &[String]) -> Vec<LogLine> {
-    lines
+    let mut parsed: Vec<LogLine> = lines
         .iter()
         .filter_map(|line| LogLine::parse(line))
-        .collect()
+        .collect();
+    apply_panic_continuations(&mut parsed);
+    parsed
 }
 
 #[derive(Clone, Debug)]
@@ -1280,6 +1386,106 @@ mod tests {
             );
             assert!(line.level.passes(LogLevel::Error));
         }
+    }
+
+    #[test]
+    fn panic_continuations_upgrade_rust_and_python_details() {
+        let lines = parse_lines(&[
+            "thread 'main' panicked at src/main.rs:1:2:".to_owned(),
+            "called `Option::unwrap()` on a `None` value".to_owned(),
+            "some further context".to_owned(),
+        ]);
+        assert!(lines.iter().all(|line| line.level == LogLevel::Error));
+
+        let lines = parse_lines(&[
+            "Traceback (most recent call last):".to_owned(),
+            "  File \"x.py\", line 1, in <module>".to_owned(),
+            "ValueError: bad input".to_owned(),
+        ]);
+        assert!(lines.iter().all(|line| line.level == LogLevel::Error));
+    }
+
+    #[test]
+    fn panic_continuation_stops_at_a_different_source() {
+        let lines = parse_lines(&[
+            serde_json::json!({"node_id":"sim","level":"stdout","message":"thread 'main' panicked at src/main.rs:1:2:"}).to_string(),
+            serde_json::json!({"node_id":"sim","level":"stdout","message":"panic detail"}).to_string(),
+            serde_json::json!({"node_id":"daemon","level":"INFO","message":"unrelated"}).to_string(),
+            serde_json::json!({"node_id":"daemon","level":"stdout","message":"after"}).to_string(),
+        ]);
+        let levels: Vec<_> = lines.iter().map(|line| line.level).collect();
+        assert_eq!(
+            levels,
+            [LogLevel::Error, LogLevel::Error, LogLevel::Info, LogLevel::Info]
+        );
+    }
+
+    #[test]
+    fn panic_continuation_keeps_same_source_info_but_does_not_upgrade_it() {
+        let lines = parse_lines(&[
+            serde_json::json!({"node_id":"sim","level":"stdout","message":"thread 'main' panicked at src/main.rs:1:2:"}).to_string(),
+            serde_json::json!({"node_id":"sim","level":"INFO","message":"still the same node"}).to_string(),
+            serde_json::json!({"node_id":"sim","level":"stdout","message":"later detail"}).to_string(),
+        ]);
+        let levels: Vec<_> = lines.iter().map(|line| line.level).collect();
+        assert_eq!(
+            levels,
+            [LogLevel::Error, LogLevel::Info, LogLevel::Error]
+        );
+    }
+
+    #[test]
+    fn panic_continuation_window_is_bounded() {
+        let mut raw = vec!["thread 'main' panicked at src/main.rs:1:2:".to_owned()];
+        raw.extend((0..70).map(|index| format!("detail {index}")));
+        let lines = parse_lines(&raw);
+        assert_eq!(lines[0].level, LogLevel::Error);
+        assert!(
+            lines[1..=64]
+                .iter()
+                .all(|line| line.level == LogLevel::Error)
+        );
+        assert!(
+            lines[65..]
+                .iter()
+                .all(|line| line.level == LogLevel::Unknown)
+        );
+    }
+
+    #[test]
+    fn stderr_message_level_overrides_the_channel_default() {
+        for (message, expected) in [
+            ("INFO:root:started", LogLevel::Info),
+            ("WARNING:root:slow", LogLevel::Warn),
+            ("ERROR:root:boom", LogLevel::Error),
+            ("[DEBUG] detail", LogLevel::Debug),
+            ("plain warning", LogLevel::Warn),
+        ] {
+            let raw = serde_json::json!({
+                "node_id": "py",
+                "level": "stderr",
+                "message": message,
+            })
+            .to_string();
+            let line = LogLine::parse(&raw).unwrap();
+            assert_eq!(line.level, expected, "{message}");
+        }
+
+        let line = LogLine::parse(
+            r#"{"node_id":"py","level":"stdout","message":"ERROR: not just info"}"#,
+        )
+        .unwrap();
+        assert_eq!(line.level, LogLevel::Error);
+    }
+
+    #[test]
+    fn a_thread_name_only_line_is_not_a_panic() {
+        let line = LogLine::parse(
+            r#"{"node_id":"sim","level":"stdout","message":"thread 'worker' started"}"#,
+        )
+        .unwrap();
+        assert_eq!(line.level, LogLevel::Info);
+        assert!(!is_panic_message(&line.message));
     }
 
     #[test]
