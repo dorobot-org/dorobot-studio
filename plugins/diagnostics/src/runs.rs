@@ -129,6 +129,11 @@ pub struct LogLine {
     pub ts: Option<String>,
     /// The original line, used as a lossless fallback for export and search.
     pub raw: String,
+    /// Lowercased `display()` + `raw`, computed once at parse time so filtering
+    /// a large window does not rebuild it for every keystroke.
+    search_lower: String,
+    /// Lowercased `source`, precomputed for the same reason.
+    source_lower: String,
 }
 
 impl LogLine {
@@ -185,24 +190,38 @@ impl LogLine {
         if is_panic_message(&message) {
             level = LogLevel::Error;
         }
-        Some(Self {
+        Some(Self::new(level, source, message, ts, raw.to_owned()))
+    }
+
+    fn from_plain(raw: &str, text: &str) -> Self {
+        let (ts, mut level, source, body) = split_plain(text);
+        // A panic in plain launcher output is still a failure, even without a
+        // recognised level token.
+        if is_panic_message(text) {
+            level = LogLevel::Error;
+        }
+        Self::new(level, source, body.to_owned(), ts, raw.to_owned())
+    }
+
+    fn new(
+        level: LogLevel,
+        source: Option<String>,
+        message: String,
+        ts: Option<String>,
+        raw: String,
+    ) -> Self {
+        let mut line = Self {
             level,
             source,
             message,
             ts,
-            raw: raw.to_owned(),
-        })
-    }
-
-    fn from_plain(raw: &str, text: &str) -> Self {
-        let (ts, level, source, body) = split_plain(text);
-        Self {
-            level,
-            source,
-            message: body.to_owned(),
-            ts,
-            raw: raw.to_owned(),
-        }
+            raw,
+            search_lower: String::new(),
+            source_lower: String::new(),
+        };
+        line.search_lower = format!("{}\n{}", line.display(), line.raw).to_lowercase();
+        line.source_lower = line.source.as_deref().unwrap_or_default().to_lowercase();
+        line
     }
 
     /// One human-readable line, used by the panel and by export.
@@ -306,7 +325,7 @@ fn scan_head_len(text: &str, bracketed: bool) -> (Option<String>, LogLevel, Opti
         }
     }
     if let Some((word, tail)) = take_word(rest) {
-        if let Some(parsed) = LogLevel::parse(word) {
+        if let Some(parsed) = plain_level_token(word, bracketed) {
             level = parsed;
             rest = tail;
         }
@@ -336,10 +355,61 @@ fn take_word(text: &str) -> Option<(&str, &str)> {
     Some((&text[..end], &text[end..]))
 }
 
+/// A plain-text level is only accepted in three shapes:
+///
+/// - inside `[...]`, where the whole token is metadata: `[INFO]`;
+/// - `LEVEL:` with the colon: `WARN: battery low`;
+/// - a standalone all-uppercase level: `2026-… INFO dora_daemon: ready`.
+///
+/// The uppercase test is what keeps `Info about calibration` intact: the old
+/// "first word that parses as a level" rule stripped `Info` and showed
+/// `about calibration`.
+fn plain_level_token(word: &str, bracketed: bool) -> Option<LogLevel> {
+    if bracketed {
+        return LogLevel::parse(word);
+    }
+    if let Some(prefix) = word.strip_suffix(':') {
+        if let Some(level) = LogLevel::parse(prefix) {
+            return Some(level);
+        }
+    }
+    let has_letter = word.chars().any(|c| c.is_ascii_alphabetic());
+    let no_lowercase = !word.chars().any(|c| c.is_ascii_lowercase());
+    if has_letter && no_lowercase {
+        return LogLevel::parse(word);
+    }
+    None
+}
+
+/// Only three timestamp shapes count, so `studio-1700000000000` is not
+/// mistaken for a clock and stripped from the message.
 fn looks_like_timestamp(word: &str) -> bool {
     let word = word.trim_matches(|c: char| c == '[' || c == ']');
-    let digit = word.chars().any(|c| c.is_ascii_digit());
-    digit && ((word.contains('-') && word.len() >= 10) || (word.contains(':') && word.len() >= 8))
+    starts_with_iso_date(word) || contains_clock(word) || is_epoch_millis(word)
+}
+
+fn starts_with_iso_date(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() >= 10
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn contains_clock(word: &str) -> bool {
+    word.as_bytes().windows(8).any(|window| {
+        window[2] == b':'
+            && window[5] == b':'
+            && window[..2].iter().all(u8::is_ascii_digit)
+            && window[3..5].iter().all(u8::is_ascii_digit)
+            && window[6..8].iter().all(u8::is_ascii_digit)
+    })
+}
+
+fn is_epoch_millis(word: &str) -> bool {
+    matches!(word.len(), 10 | 13) && word.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn is_source_token(word: &str) -> bool {
@@ -369,33 +439,54 @@ impl Default for LogFilter {
 }
 
 impl LogFilter {
+    /// One-off convenience. The panel uses [`PreparedFilter`] so the keyword
+    /// and source are lowercased once per keystroke, not once per line.
+    pub fn matches(&self, line: &LogLine) -> bool {
+        PreparedFilter::new(self).matches(line)
+    }
+}
+
+/// A filter whose keyword and source have already been trimmed and lowercased.
+///
+/// Built once per UI event; [`matches`](PreparedFilter::matches) then only
+/// scans the precomputed per-line search string.
+#[derive(Clone, Debug)]
+pub struct PreparedFilter {
+    pub min_level: LogLevel,
+    keyword: String,
+    source: String,
+}
+
+impl Default for PreparedFilter {
+    fn default() -> Self {
+        Self::new(&LogFilter::default())
+    }
+}
+
+impl PreparedFilter {
+    pub fn new(filter: &LogFilter) -> Self {
+        Self {
+            min_level: filter.min_level,
+            keyword: filter.keyword.trim().to_lowercase(),
+            source: filter.source.trim().to_lowercase(),
+        }
+    }
+
     pub fn matches(&self, line: &LogLine) -> bool {
         if !line.level.passes(self.min_level) {
             return false;
         }
-        let keyword = self.keyword.trim().to_lowercase();
-        if !keyword.is_empty() {
-            let haystack = format!("{}\n{}", line.display(), line.raw).to_lowercase();
-            if !haystack.contains(&keyword) {
-                return false;
-            }
+        if !self.keyword.is_empty() && !line.search_lower.contains(&self.keyword) {
+            return false;
         }
-        let source = self.source.trim().to_lowercase();
-        if !source.is_empty()
-            && !line
-                .source
-                .as_deref()
-                .unwrap_or_default()
-                .to_lowercase()
-                .contains(&source)
-        {
+        if !self.source.is_empty() && !line.source_lower.contains(&self.source) {
             return false;
         }
         true
     }
 }
 
-pub fn filter_lines<'a>(lines: &'a [LogLine], filter: &LogFilter) -> Vec<&'a LogLine> {
+pub fn filter_lines<'a>(lines: &'a [LogLine], filter: &PreparedFilter) -> Vec<&'a LogLine> {
     lines.iter().filter(|line| filter.matches(line)).collect()
 }
 
@@ -523,12 +614,7 @@ fn find_failure(dir: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
         .ok()?
         .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("failure-")
-        })
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("failure-"))
         .map(|entry| entry.path())
         .collect();
     // Deterministic order, and prefer the JSON the current runtime writes over
@@ -715,11 +801,7 @@ pub fn export_filtered(
     now_ms: u64,
 ) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
-    let stem = format!(
-        "run-{}-{}",
-        sanitize_run_id(run_id),
-        compact_utc_ms(now_ms)
-    );
+    let stem = format!("run-{}-{}", sanitize_run_id(run_id), compact_utc_ms(now_ms));
     let (path, mut file) = unique_export_path(dir, &stem)?;
     let mut output = String::new();
     for line in lines {
@@ -1051,10 +1133,9 @@ mod tests {
     fn parses_flat_json_and_leaves_numeric_levels_unknown() {
         // Numeric severities are not guessed: dora emits strings, so a number
         // falls through to Unknown and stays visible at every threshold.
-        let line = LogLine::parse(
-            r#"{"level":40,"msg":"motor timeout","module":"guard","ts":123}"#,
-        )
-        .unwrap();
+        let line =
+            LogLine::parse(r#"{"level":40,"msg":"motor timeout","module":"guard","ts":123}"#)
+                .unwrap();
         assert_eq!(line.level, LogLevel::Unknown);
         assert_eq!(line.source.as_deref(), Some("guard"));
         assert_eq!(line.message, "motor timeout");
@@ -1122,10 +1203,7 @@ mod tests {
   "message": "no acknowledgement",
   "reason": "guard timeout"
 }"#;
-        assert_eq!(
-            failure_summary(text),
-            "sim: motor timeout while stepping"
-        );
+        assert_eq!(failure_summary(text), "sim: motor timeout while stepping");
 
         // A parseable object without the known keys still never shows `{`.
         assert_eq!(
@@ -1173,11 +1251,11 @@ mod tests {
             "2026-01-02T03:04:07Z ERROR guard: rejected".to_owned(),
             "raw message".to_owned(),
         ]);
-        let filter = LogFilter {
+        let filter = PreparedFilter::new(&LogFilter {
             min_level: LogLevel::Warn,
             keyword: "frame".to_owned(),
             source: "sim".to_owned(),
-        };
+        });
         let matched = filter_lines(&lines, &filter);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].level, LogLevel::Warn);
@@ -1186,10 +1264,10 @@ mod tests {
     #[test]
     fn unknown_level_lines_stay_visible_at_info() {
         let lines = parse_lines(&["raw message".to_owned()]);
-        let filter = LogFilter {
+        let filter = PreparedFilter::new(&LogFilter {
             min_level: LogLevel::Info,
             ..LogFilter::default()
-        };
+        });
         assert_eq!(filter_lines(&lines, &filter).len(), 1);
     }
 

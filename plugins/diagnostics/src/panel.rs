@@ -20,7 +20,7 @@ use dorobot_studio_core::{
 };
 use dorobot_studio_plugin::*;
 
-use crate::runs::{self, LogFilter, LogLevel, LogLine, RunInfo};
+use crate::runs::{self, LogFilter, LogLevel, LogLine, PreparedFilter, RunInfo};
 
 const RUN_SLOTS: usize = 10;
 /// A Label with 5 000 lines is not a usable viewer. The full filtered set is
@@ -55,6 +55,9 @@ pub(crate) struct DiagnosticsPanel {
     /// Lines loaded for the selected run, before filtering.
     lines: Vec<LogLine>,
     filter: LogFilter,
+    /// `filter` with its keyword/source already lowercased. Rebuilt once per
+    /// UI event, never per line.
+    prepared: PreparedFilter,
     /// Current in-memory read limit for `dora.log`. Raised by "Load more".
     load_limit: usize,
     /// Whether older lines existed before the loaded window.
@@ -140,9 +143,7 @@ impl DiagnosticsPanel {
                     draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
             }
         });
-        let runs_dir = runs_dir_override
-            .clone()
-            .unwrap_or_else(runtime::runs);
+        let runs_dir = runs_dir_override.clone().unwrap_or_else(runtime::runs);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             export_dir: runs_dir.join("exports"),
@@ -152,6 +153,7 @@ impl DiagnosticsPanel {
             selected: None,
             lines: Vec::new(),
             filter: LogFilter::default(),
+            prepared: PreparedFilter::default(),
             load_limit: runs::DEFAULT_TAIL_LINES,
             log_truncated: false,
             log_byte_capped: false,
@@ -171,10 +173,7 @@ impl DiagnosticsPanel {
         // `runtime::runs()` resolves to the installed app's state directory, or
         // to the development checkout's tools directory when unbundled. Tests
         // and hosts can pin an explicit directory instead.
-        self.runs_dir = self
-            .runs_dir_override
-            .clone()
-            .unwrap_or_else(runtime::runs);
+        self.runs_dir = self.runs_dir_override.clone().unwrap_or_else(runtime::runs);
         self.export_dir = self.runs_dir.join("exports");
         let previous = self
             .selected
@@ -338,7 +337,7 @@ impl DiagnosticsPanel {
     }
 
     fn render_log(&mut self, cx: &mut Cx) {
-        let filtered = runs::filter_lines(&self.lines, &self.filter);
+        let filtered = runs::filter_lines(&self.lines, &self.prepared);
         let text = if self.selected.is_none() {
             format!(
                 "No studio-* runs found under {}.\nStart a simulation to create one; this panel only reads sessions that already exist.",
@@ -479,7 +478,7 @@ impl DiagnosticsPanel {
         };
         let run_id = run.run_id.clone();
         let directory = self.export_dir.clone();
-        let filtered = runs::filter_lines(&self.lines, &self.filter);
+        let filtered = runs::filter_lines(&self.lines, &self.prepared);
         if filtered.is_empty() {
             self.notice = "Nothing to export: no lines match the filter.".to_owned();
             self.root.label(cx, ids!(notice)).set_text(cx, &self.notice);
@@ -597,6 +596,7 @@ impl PluginPanel for DiagnosticsPanel {
         ] {
             if self.root.button(cx, path).clicked(actions) {
                 self.filter.min_level = level;
+                self.prepared = PreparedFilter::new(&self.filter);
                 self.levels_key = None;
                 self.render_levels(cx);
                 self.render_log(cx);
@@ -617,6 +617,8 @@ impl PluginPanel for DiagnosticsPanel {
         if keyword_changed || source_changed {
             self.filter.keyword = self.root.text_input(cx, ids!(keyword)).text();
             self.filter.source = self.root.text_input(cx, ids!(source)).text();
+            // One lowercase per keypress, not per displayed line.
+            self.prepared = PreparedFilter::new(&self.filter);
             self.render_log(cx);
             return true;
         }
