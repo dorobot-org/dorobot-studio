@@ -2019,9 +2019,12 @@ name = "dorobot-flex"
 version = "0.1.0-rc.2"
 dependencies = [
  "dorobot-plugin-aisle",
+ "dorobot-plugin-assembly-lab",
  "dorobot-plugin-collection",
  "dorobot-plugin-control",
  "dorobot-plugin-policy",
+ "dorobot-plugin-robot-manager",
+ "dorobot-plugin-training-lab",
  "dorobot-studio-core",
  "dorobot-studio-plugin",
  "dorobot-ux",
@@ -2042,6 +2045,14 @@ dependencies = [
  "dorobot-ux",
  "makepad-urdf-player",
  "serde_json",
+]
+
+[[package]]
+name = "dorobot-plugin-assembly-lab"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-robotics-ui",
+ "dorobot-studio-plugin",
 ]
 
 [[package]]
@@ -2077,6 +2088,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "dorobot-plugin-robot-manager"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-robotics-ui",
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "rfd",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "dorobot-plugin-training-lab"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-robotics-ui",
+ "dorobot-studio-plugin",
+]
+
+[[package]]
+name = "dorobot-robotics-ui"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "dorobot-ux",
+ "makepad-widgets",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "dorobot-studio-core"
 version = "0.1.0-rc.2"
 dependencies = [
@@ -2094,6 +2138,7 @@ dependencies = [
  "makepad-widgets",
  "parquet",
  "rfd",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",

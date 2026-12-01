@@ -1,0 +1,22 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -67,6 +67,7 @@
+ [dependencies]
+ # Used by the operational [[bin]] targets (bins cannot see dev-dependencies).
++serde_json = "=1.0.150"
+ nalgebra = { version = "0.35", optional = true }
+ async-std = { version = "1", features = ["attributes"], optional = true }
+ anyhow = { version = "1", optional = true }
+ cutile = { path = "../cutile-rs/cutile", optional = true }
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -5925,6 +5925,7 @@
+  "pollster",
+  "rapier3d",
+  "rayon",
+  "roxmltree",
++ "serde_json",
+  "vortx",
+  "wasm-bindgen",

@@ -12,5 +12,8 @@ pub fn builtin_plugins() -> PluginRegistry {
         .register(Box::new(dorobot_plugin_policy::PolicyPlugin))
         .expect("训练与推理插件注册失败");
     registry.register(Box::new(dorobot_plugin_aisle::AislePlugin)).expect("AISLE plugin registration");
+    registry.register(Box::new(dorobot_plugin_training_lab::TrainingLabPlugin)).expect("Training plugin registration");
+    registry.register(Box::new(dorobot_plugin_assembly_lab::AssemblyLabPlugin)).expect("Assembly plugin registration");
+    registry.register(Box::new(dorobot_plugin_robot_manager::RobotManagerPlugin)).expect("Robot manager plugin registration");
     registry
 }

@@ -10,6 +10,9 @@ dorobot-studio-core = { path = "../crates/dorobot-studio-core", default-features
 dorobot-studio-plugin = { path = "../crates/dorobot-studio-plugin" }
 dorobot-plugin-collection = { path = "../plugins/collection" }
 dorobot-plugin-aisle = { path = "../plugins/aisle" }
+dorobot-plugin-training-lab = { path = "../plugins/training-lab" }
+dorobot-plugin-assembly-lab = { path = "../plugins/assembly-lab" }
+dorobot-plugin-robot-manager = { path = "../plugins/robot-manager" }
 dorobot-plugin-policy = { path = "../plugins/policy" }
 dorobot-plugin-control = { path = "../plugins/control" }
 dorobot-ux = { workspace = true }

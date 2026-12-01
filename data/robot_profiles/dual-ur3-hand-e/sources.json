@@ -1,0 +1,70 @@
+{
+  "schema": "dorobot.robot-sources.v1",
+  "repository": "robotiq/robotiq-ros",
+  "revision": "2aa9724d6f74a24595ae1eadd9eae0176d447966",
+  "license": "BSD-3-Clause",
+  "arm_declaration": "data/robot_profiles/dual-ur3/sources.json",
+  "files": [
+    {
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/LICENSE",
+      "bytes": 1515,
+      "sha256": "376150a80f36fc6ca750935fb74f99b6a77b9942f1c6c5bf1d51a2adc853b096"
+    },
+    {
+      "path": "grippers/LICENSE",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/LICENSE",
+      "bytes": 1524,
+      "sha256": "a47544ef0ad645c587e46348dc10e68b89c3e74732bd124c005cfcd8ede3b3b8"
+    },
+    {
+      "path": "grippers/robotiq_description/package.xml",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/package.xml",
+      "bytes": 2277,
+      "sha256": "7951fdaedb7f312919fdcd67306ad2f901ed035ea3bf725cb4e98cab2c63f225"
+    },
+    {
+      "path": "grippers/robotiq_description/urdf/robotiq_hand_e_macro.urdf.xacro",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/urdf/robotiq_hand_e_macro.urdf.xacro",
+      "bytes": 8702,
+      "sha256": "098b04e01710176e1092840ddd48646082433fad74d2feb7eb10330ae55aa103"
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/hand_e/hand-e.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/hand_e/hand-e.stl",
+      "bytes": 477384,
+      "sha256": "c092d57becd499c15336303759d6dc7fc98036d4b49d3ac1a08bb3ef70c89611"
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/hand_e/left_finger.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/hand_e/left_finger.stl",
+      "bytes": 22084,
+      "sha256": "93e0c494a8e6fd5ba0db784bf54b797d48107157fc6ad7903ae5514d11fdd748"
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/hand_e/right_finger.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/hand_e/right_finger.stl",
+      "bytes": 59684,
+      "sha256": "a90a9e0ccf4a0a993dcf6d3969a1d161d0fbe1a3120a1ffdf672392a3ae8d150"
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/hand_e/hand-e.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/hand_e/hand-e.dae",
+      "bytes": 653264,
+      "sha256": "79eef68b55a0de9e682cfe87438481bc47196b850df5d1ba5735aa8c0a9bb524"
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/hand_e/left_finger.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/hand_e/left_finger.dae",
+      "bytes": 223318,
+      "sha256": "e7175e6928163e307e5803b022dda9c379ac6f548c09802df0b3c9e54eb2ac74"
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/hand_e/right_finger.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/hand_e/right_finger.dae",
+      "bytes": 429744,
+      "sha256": "d88385dc360cfc81a1b4914b99c3274f7b0313c0e71d86684629223a62cfae66"
+    }
+  ],
+  "scope": "Pinned standard 50 mm Hand-E ROS description. Vendor STEP and STEP-derived tessellations are excluded."
+}

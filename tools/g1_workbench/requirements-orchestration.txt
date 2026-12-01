@@ -1,0 +1,4 @@
+# Optional Dora transport for the task-module protocol; independent of training.
+dora-rs==1.0.1
+pyarrow==26.0.1
+PyYAML==6.0.4

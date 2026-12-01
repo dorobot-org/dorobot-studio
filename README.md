@@ -3,6 +3,8 @@
 Adora Nano simulation, SO-100/SO-101 LeRobot data collection and dataset review
 with the **Makepad** UI framework.
 
+**自有机器人插件：** [机器人管理、G1 训练与装配使用流程](#studio-robotics-plugins) · [当前架构与资源合同](ENGINEERING.md)
+
 **AISLE Studio** · [Nano and G1 simulation workbench, requirements, UX and verification](docs/product/aisle-studio/README.md)
 
 **SO-101 on Linux:** [live follower mirror](#physical-teleop-and-live-follower-mirror) ·
@@ -343,6 +345,114 @@ dataset/
 - **makepad-urdf-player**: URDF model loader and renderer
 - **ffmpeg-next**: Video decoding
 - **parquet/arrow**: Data file parsing
+
+## Studio Robotics Plugins
+
+本节仅适用于新增的 **机器人 / Robots、训练 / Training、装配 / Assembly** 插件。前文原有 Nano、SO-101、硬件、回放和插件说明保持适用；这些入口没有被替换。自有插件的架构、目录和平台边界见 [ENGINEERING.md](ENGINEERING.md)。以下命令均在仓库根执行。
+
+### 准备、构建与启动
+
+先安装并确认 `mise`、Git，以及本平台的 Rust/C/C++ 构建工具链。Windows 使用 x64 Python、MSVC Build Tools 与 Windows SDK；macOS 使用 Xcode Command Line Tools。Linux 的新增第三人称共享 GPU 显示进行中。
+
+```sh
+mise --version
+mise trust
+mise install
+mise run robotics:setup
+mise run robotics:setup --assets-only
+mise run robotics:assets
+mise run robotics:native --rl walk
+mise run robotics:status
+mise exec -- cargo build --locked --release --jobs 1 -p dorobot-flex --no-default-features
+mise exec -- cargo run --locked --release --jobs 1 -p dorobot-flex --no-default-features
+```
+
+`robotics:setup` 只安装轻量 worker 依赖；`--assets-only` 使用独立 CAD 资产环境；`robotics:assets` 准备固定 G1 资产；`robotics:native --rl walk` 构建物理、显示和行走运行/训练组件。要使用站立示例，再执行 `mise run robotics:native --rl stand`。首次准备需要下载固定版本依赖和上游资产，不能省略为复制一个可执行文件。准备和状态命令不启动常驻服务，只有最后的 `cargo run` 启动 Studio；无需另开 worker 或服务。
+
+上述构建是自有插件可用的无 FFmpeg 宿主构建。需要原有宿主视频解码/回放时，按前文安装 FFmpeg 开发库，再去掉 `--no-default-features` 构建和启动；原项目默认功能开关不变。自有插件仍需要实际支持的 GPU/驱动来运行原生物理与显示，选择 ACT 的 CPU 不会把物理引擎改为 CPU。
+
+ACT 模型推理和训练另需 PyTorch/LeRobot 环境，按所需设备选择其中一种安装方式：
+
+```sh
+mise run robotics:setup --training --wheel cpu
+# NVIDIA CUDA 环境可改用：mise run robotics:setup --training --wheel cuda
+```
+
+`auto` 使用可用 CUDA、MPS、CPU；CUDA wheel 不适用于 macOS。应用内 **Stop / 取消活动作业** 需等作业确认终态；退出 Studio 会关闭其拥有的 worker。普通切页保留后台状态和草稿，不会停止或重启作业。
+
+### 导入机器人描述与配置
+
+1. 打开 **机器人 / Robots → 导入新的机器人**，选择资产包根目录和已导出的 URDF，填写名称、来源与许可证；SRDF 可选。网格等引用需在所选目录包内。
+2. 点击 **校验并导入** 并确认。此入口不解压 ZIP、不运行 xacro、不下载资源，也不执行硬件插件。请先在自己的工程中导出 URDF 和资源闭包。
+3. 选择导入版本，查看预览与缺失适配提示，再保存固定/浮动基座配置及单主机器人场景。之后从训练或装配选择该场景。
+
+未知机器人当前支持导入与预览，仿真、采集、策略和硬件适配进行中。机器人描述模型与训练出的策略模型是两类资源。
+
+### 下载与导入策略示例
+
+Git clone 获取源程序、模型清单、合同和许可；策略权重通过公开 Hugging Face 模型仓库另行下载，无需 Git LFS。示例清单、文件大小、SHA-256 和固定执行参数见 [示例 manifest](data/robotics_examples/manifest.json)，上游许可见 [licenses](data/robotics_examples/licenses)。
+
+**Hugging Face 模型发布与下载接入进行中**：当前清单的 `distribution.repo_id` 和 `distribution.revision` 尚未配置。发布后将通过清单锁定的 commit revision 下载，并校验文件大小与 SHA-256；权重保存到 `data/robotics_examples`。当前取得与清单一致的权重后，可使用以下导入命令。这些是最小推理包，不含完整训练状态；保留包内合同、来源和许可文件。
+
+```sh
+mise run robotics:import --model data/robotics_examples/g1-walk23/policy.safetensors
+mise run robotics:import --model data/robotics_examples/g1-stand23/policy.safetensors
+mise run robotics:import --model data/robotics_examples/g1-woodblock-act4002
+```
+
+这些命令验证并复制所选文件，打印导入收据和 `model.path`；它们不启动策略，也不自动创建 UI 模型记录。接着在 **训练 → 任务 → 新建 / 导入 / 其它操作** 中创建对应的 **G1 平地行走 RL 示例定义**、**G1 站立 RL 示例定义** 或 **G1 固定木块单案例定义**。这些动作创建本体、场景和任务版本，随后按模型页主按钮加载资源。
+
+进入 **模型 → 导入 / 其它操作**，保留对应任务，填写一个新的稳定模型 ID，并把上述命令输出的 `model.path` 填入模型路径，再点击导入。此路径是当前工作区实际导入结果，不要复制另一台机器的路径。相邻合同、配置和归一化文件必须与权重一起保留；只拿一个不带合同的权重文件无法正确导入。
+
+### 运行和短训 RL 示例
+
+1. 选择与策略一致的站立或行走任务版本。模型页主按钮会按前置条件指向 **加载所选场景 → 加载所选模型 → 测试所选模型**。加载只准备资源，不执行策略。
+2. 执行独立测试，等待该作业结束并查看每回合观测与原始评估。站立示例使用零目标速度，行走示例的固定目标为 `0.3 m/s`；成功条件取所选 profile/模型合同。检查实际模拟时长、pass 结果、跌倒和复位记录，不能只看“作业完成”。示例按各自固定 profile 运行。
+3. **运行模型** 会持续控制当前场景；使用 **Stop** 并等取消终态。运行页显示当前模拟时间和执行动作计数。
+4. 需要短训时进入 **RL**，明确选择 **全新训练 / 权重初始化 / 优化器续训**。全新训练不使用上方所选模型；权重初始化使用所选精确版本的路径。可用 `新增迭代=1`、`计划终点=500` 和显式种子列表开始有限测试；先确认预算再提交。
+
+当前 Native RL 训练显示 **WebGPU · 自动选择 GPU**。`优化器续训` 需要来源声明的完整存档，并沿用原种子、计划终点和剩余预算；这些推理示例不含完整训练存档，不能用于优化器续训。高级 recipe 若与显式方式或来源冲突，需先消除冲突再提交。训练结束产生新模型版本后，重新选择它，独立加载和测试；不能把基模原有结果算到新模型上。
+
+### ACT 固定初态示例、采集与训练
+
+`g1-woodblock-act4002` 是 **固定来源单案例的诊断推理包**，不包含 `trainer.pt`，不支持从该包完整续训。使用范围为固定首例，不作为位置泛化模型。
+
+1. 创建并选择固定 G1 木块单案例任务，加载该确切场景。确认没有活动控制器，并卸载已加载的模型和能力。
+2. 在 **模型** 或 **能力** 页点击 **准备任务初态（首个样例）** 并确认，等待初态准备完成。它只把任务的首个固定样例准备好，不执行教师或策略，也不算任务成功。
+3. 选择 ACT 示例模型，明确勾选 **固定初态诊断**，选择合同记录的唯一来源回合标签，将 **执行步数 `n_action_steps` 设为 `10`**，选择实际可用的推理设备，再加载。该标签用于来源核对，不要求本机存在原训练回合文件。
+4. 做 **1 回合**测试。为从刚准备的当前现场测试，取消“测试每回合显式初始化场景”；需要重新测试时，先停止、卸载资源，再显式准备初态。检查该次观测的任务结果、XY 误差、稳定时长、抬升/释放与穿透等条件；完成和未评估均不能当作成功。
+
+采集自己的数据时，选择正确任务进入 **采集**，设置目标片段数和方法。程序示教会按计划生成并保存片段；手动采集才通过 **开始片段 → 结束并保存片段** 管理回合。等采集结束后进入 **数据**，选择实际 episode，用时间条定位帧，检查三路相机与帧号/模拟时间。录制图像属于所选片段，**回到现场** 才恢复当前第三人称场景。
+
+在数据页选择保留/排除片段，按需清理为新审阅版本，**校验 → 发布** 后再用于 ACT；原始采集“校验通过”不等于已发布训练集。ACT 页先选发布版本，确认新增优化器更新数、有效/微批量和设备。默认预训练 backbone 要求已准备的 ImageNet ResNet18 缓存；干净工作区没有该缓存时，可在高级 recipe 中明确使用 `{"random_backbone":true}` 做全新随机 backbone 训练。两种初始化的质量不能混同，推理示例本身不需要另外下载 ImageNet backbone。
+
+当前 ACT 界面的续训入口是**完整续训**，要求完整 checkpoint、原优化器/RNG、配方与同一发布数据合同；不能对推理示例勾选该选项。采集多个位置、清理数据或完成训练都不会自动升级模型能力；位置泛化必须用独立、未用于拟合的初态分别测试并记录实际结果。
+
+### 装配能力、顺序编排与可选 Agent
+
+**能力**页选择确切任务、本体和模型，保存能力版本，再明确启用。启用只改变可用状态；按主按钮提示加载绑定模型、加载能力资源，最后做单能力测试。已有能力使用它保存的固定模型引用。需要重新准备初态时先卸载能力和模型；装配执行使用当前现场，初始化通过单独动作显式触发。
+
+**编排**页添加并排序已启用的兼容能力，在中心步骤面板选择步骤后编辑同一组参数。主按钮依次是 **保存 → 校验 → 运行**；改动节点或绑定后需重新保存校验。逐步实测结果绑定当前编排和能力版本，需逐项检查。
+
+**Agent 为可选项**，单能力和顺序编排不要求 LLM。需要 Agent 时先准备有限的依赖和运行组件：
+
+```sh
+mise run robotics:setup --agent
+mise run robotics:native --agent
+```
+
+在 Agent 页填写用户自己的兼容 LLM endpoint、模型名和凭据**环境变量名**。密钥保留在启动 Studio 的用户环境中，不填入项目文件；本项目不附带默认服务或密钥。选择确切已启用工具、填写指令，按需转换自然语言条件，检查并采用结构化规则草稿，再保存、校验和测试。只有原始观测中的条件成立才算成功，LLM 回复“完成”不算。**最近执行 / 实测结果** 标明的是该作业结果；查看旧报告不会回放或控制当前场景。
+
+### 作业状态
+
+| 界面状态 | 能确认什么 |
+| --- | --- |
+| 模型预览 / 未运行 | 资产可显示；尚未开始物理执行 |
+| 资源已加载 / 能力已启用 | 前置资源已准备；没有自动执行 |
+| 运行中 | 作业或控制器仍在推进；尚不能推断任务完成 |
+| 作业完成 | 该操作已结束；还要看任务结果是否被评估 |
+| 观测通过 | 该作业、该任务版本和初态满足保存的可观察条件 |
+| 未评估 / 失败 / 已取消 | 按原状态处理，不能用旧报告或文字回复补成成功 |
 
 ## License
 

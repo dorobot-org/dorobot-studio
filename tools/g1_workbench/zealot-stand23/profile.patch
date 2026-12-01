@@ -1,0 +1,165 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -132,7 +132,7 @@
+ required-features = ["gpu", "biped_gpu"]
+ 
+ [[bin]]
+-name = "dorobot_walk23_train_v3"
++name = "dorobot_stand23_train"
+ path = "src/bin/biped_train_gpu.rs"
+ required-features = ["gpu", "biped_gpu"]
+ 
+--- a/src/bin/dorobot_walk23_worker.rs
++++ b/src/bin/dorobot_walk23_worker.rs
+@@ -4,6 +4,8 @@
+ mod biped_env_nexus;
+ #[path = "../biped/checkpoint_contract.rs"]
+ mod checkpoint_contract;
++#[path = "../biped/continuation.rs"]
++mod continuation;
+ 
+ use biped_env_nexus::{BipedNexusBatchEnv, default_mjcf_path};
+ use serde_json::{Value, json};
+@@ -29,7 +31,7 @@
+     assert_eq!(std::env::var("BIPED_GPU_OBS").as_deref(), Ok("0"), "host observations required");
+     let command: Vec<f32> = std::env::var("BIPED_EVAL_CMD").expect("explicit command required")
+         .split(',').map(|v| v.parse().expect("invalid command")).collect();
+-    assert_eq!(command, [0.3,0.,0.]);
++    assert_eq!(command, [0.,0.,0.]);
+     let xml = std::fs::read_to_string(default_mjcf_path()).expect("read locked robot");
+     pollster::block_on(async {
+         let seed = std::env::var("BIPED_DRIVE_SEED").unwrap().parse().expect("seed");
+@@ -46,7 +48,7 @@
+         let mut fell = false;
+         let mut reward = 0f32;
+         let mut action = [0f32; NUM_JOINTS];
+-        emit(json!({"protocol":"dorobot.zealot-walk23-worker.v2","kind":"ready","pid":std::process::id(),
++        emit(json!({"protocol":"dorobot.zealot-stand23-worker.v1","kind":"ready","pid":std::process::id(),
+             "checkpoint_tag":checkpoint_contract::PACKAGE_ID,"body_count":24,"physical_joints":23,"critic_observation_dim":90,"observation_dim":79,"action_dim":NUM_JOINTS,"dt":0.02}));
+         let stdin = io::stdin();
+         let mut reader = stdin.lock();
+@@ -102,8 +104,10 @@
+                 || !positions.iter().flatten().chain(rotations.iter().flatten()).all(|v| v.is_finite()) {
+                 emit(json!({"kind":"error","id":id,"error":"nonfinite physical state"})); break;
+             }
++            let (completed_ticks, physical_time)=env.stand_clock(0);
++            assert_eq!(sequence, u64::from(completed_ticks), "wire sequence must match completed physical ticks");
+             emit(json!({"kind":"state","id":id,"epoch":epoch,"sequence":sequence,
+-                "sim_time":sequence as f64 * 0.02,"terminal":terminal,"fell":fell,"reward":reward,
++                "sim_time":physical_time,"terminal":terminal,"fell":fell,"reward":reward,
+                 "base_position":position,"base_rotation_xyzw":rotation,
+                 "joint_names":joint_names,"joint_positions":joints.to_vec(),
+                 "body_names":names,"body_positions":positions,"body_rotations_xyzw":rotations,
+--- a/src/bin/dorobot_walk23_eval.rs
++++ b/src/bin/dorobot_walk23_eval.rs
+@@ -4,6 +4,8 @@
+ mod biped_env_nexus;
+ #[path = "../biped/checkpoint_contract.rs"]
+ mod checkpoint_contract;
++#[path = "../biped/continuation.rs"]
++mod continuation;
+ use biped_env_nexus::{BipedNexusBatchEnv,default_mjcf_path};
+ use serde_json::json;
+ 
+@@ -39,7 +41,7 @@
+         println!("SPHERE {}",geometry);
+         assert_eq!(obs.len(),79);
+         let (names,_,_)=env.skeleton();
+-        let max_steps=if std::env::var("DOROBOT_23_TORQUE_TASK").as_deref()==Ok("static"){50}else{500};
++        let max_steps=500; // Ten physical seconds for the standing product gate.
+         for seq in 0..=max_steps{
+             let mut done=false;let mut fell=false;let mut reward=0.;
+             let mut action=[0.;12];let mut body_velocity=None;
+@@ -65,7 +67,9 @@
+             let initial_vel=if seq==0{
+                 Some(env.dbg_mb_dof_state_and_lu().await.0[..29].to_vec())
+             }else{None};
+-            let row=json!({"sequence":seq,"seed":seed,"sim_time":seq as f32*0.02,"reset_count":0,
++            let (completed_ticks, physical_time)=env.stand_clock(0);
++            assert_eq!(seq, completed_ticks, "evaluation sequence must match completed physical ticks");
++            let row=json!({"sequence":completed_ticks,"seed":seed,"sim_time":physical_time,"reset_count":0,
+                 "source":if actor.is_some(){"closed-loop-actor"}else{"inverse-dynamics-physical-zero-residual"},
+                 "critic_observation":critic,"observation":obs,"action":if seq>0{Some(action)}else{None},"next_phase_position_reference_only":commanded,
+                 "initial_native_root_and_joint_vel":initial_vel,"reward":reward,"terminal":done,"fell":fell,
+--- a/src/bin/biped_train_gpu.rs
++++ b/src/bin/biped_train_gpu.rs
+@@ -781,7 +781,7 @@
+     let origin=loaded.as_ref().map_or(0,|s|s.manifest.completed_updates);
+     let seed=u64::from(request.seed);
+     biped_env_nexus::assert_walk_profile();
+-    assert_eq!(std::env::var("DOROBOT_23_TORQUE_TASK").as_deref(), Ok("walk"));
++    assert_eq!(std::env::var("DOROBOT_23_TORQUE_TASK").as_deref(), Ok("static"));
+     assert!(std::env::var_os("DOROBOT_23_HELDOUT").is_none());
+     let xml = std::fs::read_to_string(default_mjcf_path()).expect("read mjcf");
+ 
+--- a/src/biped/continuation.rs
++++ b/src/biped/continuation.rs
+@@ -4,7 +4,7 @@
+ use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
+ use zealot_rl::{ActorCritic, trainstate::TrainState};
+ 
+-pub const RECIPE: &str = "dorobot.zealot-walk23-ppo.v3";
++pub const RECIPE: &str = "dorobot.zealot-stand23-ppo.v1";
+ pub const MODES: [&str; 3] = ["fresh", "warm_start", "optimizer_resume_new_episodes"];
+ const FILES: [&str; 3] = ["policy.safetensors", "optimizer.safetensors", "continuation.json"];
+ const MAX_FILE: u64 = 16*1024*1024;
+--- a/src/biped/walk_members.rs
++++ b/src/biped/walk_members.rs
+@@ -39,6 +39,10 @@
+ }
+ fn walk_address(steps:u32)->usize{if torque_static(){0}else{(steps as usize % 40)*4}}
+ impl BipedNexusBatchEnv{
++    pub fn stand_clock(&self,e:usize)->(u32,f64){
++        let ticks=self.step_count[e];
++        (ticks,stand_completed_time_s(ticks,self.task.decimation,self.task.sim_dt))
++    }
+     pub fn walk_phase_targets(&self, action:&[f32;12])->([f32;12],[f32;23]){
+         (self.walk_targets(0,action), WALK.q[walk_address(self.step_count[0] as u32+1)])
+     }
+@@ -83,6 +87,7 @@
+         o[77]=WALK.support[phase][0] as u8 as f32;
+         o[78]=WALK.support[phase][1] as u8 as f32;
+         c[43..45].copy_from_slice(&o[43..45]);c[53..79].copy_from_slice(&o[53..79]);
++        stand_reference_cues(o,c);
+     }
+     fn walk_initial_vel(&self,template:usize)->Vec<f32>{
+         let mut v=vec![0.;29];if torque_static(){return v;}
+@@ -96,7 +101,7 @@
+         v
+     }
+     pub async fn walk_reset_all(&mut self)->(Vec<Vec<f32>>,Vec<Vec<f32>>){
+-        let _=self.initial_obs().await;
++        if self.template_spawn_obs.is_empty(){let _=self.initial_obs().await;}
+         let ids:Vec<_>=(0..self.n).collect();
+         self.reset_envs(&ids).await.into_iter().unzip()
+     }
+--- a/src/biped/biped_env_nexus.rs
++++ b/src/biped/biped_env_nexus.rs
+@@ -7664,6 +7664,8 @@
+ }
+ 
+ include!("walk_members.rs");
++include!("stand_reference.rs");
++include!("stand_clock.rs");
+ 
+ fn walk23_sole_spheres(name:&str)->&'static [[f32;4]] {
+         match name {
+--- a/src/biped/torque_members.rs
++++ b/src/biped/torque_members.rs
+@@ -88,14 +88,14 @@
+             let measured=self.gpu.slow_read_vec(self.state.multibodies().walk_motor_efforts().buffer()).await.unwrap();
+             for e in 0..n {
+                 for d in 0..6 {assert_eq!(measured[d*n+e],0.0);}
+-                let phase=(walk_address(self.step_count[e] as u32)+sub as usize)%160;
++                let phase=0; // Static reference at every audited motor substep.
+                 for (j,name) in TORQUE_REF.joint_names.iter().enumerate() {
+                     let k=self.robot.joints.iter().position(|spec|spec.name==name);
+                     let residual=k.map_or(0.0,|k| actions[e][k].clamp(-3.0,3.0));
+                     let target=(WALK.q[phase][j]+0.30*residual).clamp(TORQUE_REF.position_limits[j][0],TORQUE_REF.position_limits[j][1]);
+                     let q=ws[((j+1)*WS_QUADS as usize+WS_COORDS as usize+1)*n+e].y;
+                     let qd=vel[(6+j)*n+e];
+-                    let raw=TORQUE_REF.tau_walk[phase][j]+TORQUE_REF.kp[j]*(target-q)+TORQUE_REF.kd[j]*(WALK.qd[phase][j]-qd);
++                    let raw=TORQUE_REF.tau_static[j]+TORQUE_REF.kp[j]*(target-q)-TORQUE_REF.kd[j]*qd;
+                     assert!((measured[(6+j)*n+e]-raw.clamp(-TORQUE_REF.effort[j],TORQUE_REF.effort[j])).abs()<0.0002);
+                 }
+             }

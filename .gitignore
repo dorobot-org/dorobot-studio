@@ -33,6 +33,7 @@ dataset/
 data/g1/meshes/
 
 # Tool caches
+/.cache/
 **/.lafan1-cache/
 .venv-capture/
 
@@ -46,11 +47,13 @@ data/g1/meshes/
 id_rsa*
 id_ed25519*
 *.local.json
+/mise.local.toml
 .venv*/
 __pycache__/
 *.pyc
 *.log
 /datasets/
+/workbench-data/
 /recordings/
 /docs/completion-evidence/
 /docs/audit-*/
@@ -62,3 +65,6 @@ __pycache__/
 
 # Release staging and distributables
 /dist/
+
+# Example weights are distributed separately through Hugging Face.
+/data/robotics_examples/**/*.safetensors

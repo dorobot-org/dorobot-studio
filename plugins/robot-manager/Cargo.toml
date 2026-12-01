@@ -1,0 +1,15 @@
+[package]
+name = "dorobot-plugin-robot-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dorobot-studio-core = { path = "../../crates/dorobot-studio-core", default-features = false }
+dorobot-studio-plugin = { path = "../../crates/dorobot-studio-plugin" }
+dorobot-robotics-ui = { path = "../../crates/dorobot-robotics-ui" }
+serde_json.workspace = true
+rfd.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

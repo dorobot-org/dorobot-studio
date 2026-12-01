@@ -1,0 +1,33 @@
+[tools]
+python = "3.12.16"
+rust = "1.100.0"
+"github:dora-rs/dora" = "1.0.1"
+
+[env]
+UV_CACHE_DIR = "{{config_root}}/.cache/uv"
+HF_HOME = "{{config_root}}/.cache/huggingface"
+PIP_CACHE_DIR = "{{config_root}}/.cache/pip"
+
+[tasks."robotics:setup"]
+description = "Prepare isolated robotics dependencies (--training, --agent or --assets-only)"
+run = "python tools/studio_robotics_setup.py setup"
+
+[tasks."robotics:status"]
+description = "Report Studio robotics dependencies, roots and owned runtime status"
+run = "python tools/studio_robotics_setup.py status"
+
+[tasks."robotics:assets"]
+description = "Prepare the pinned Studio robotics assets without starting a runtime"
+run = "python tools/studio_robotics_setup.py assets"
+
+[tasks."robotics:native"]
+description = "Build Studio-owned native engines (--rl stand|walk|straight|all or --agent)"
+run = "python tools/studio_robotics_setup.py native"
+
+[tasks."robotics:probe"]
+description = "Run a finite Studio robotics compatibility probe (--native explicitly includes GPU physics)"
+run = "python tools/studio_robotics_setup.py probe"
+
+[tasks."robotics:import"]
+description = "Import explicitly selected source assets, models or bundles into Studio robotics"
+run = "python tools/studio_robotics_setup.py import"

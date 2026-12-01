@@ -1,0 +1,13 @@
+diff --git a/crates/khal/src/backend/webgpu.rs b/crates/khal/src/backend/webgpu.rs
+--- a/crates/khal/src/backend/webgpu.rs
++++ b/crates/khal/src/backend/webgpu.rs
+@@ -144,6 +144,9 @@ impl WebGpu {
+             })
+             .await
+             .map_err(|_| anyhow::anyhow!("Failed to initialize gpu adapter."))?;
++        if std::env::var_os("DOROBOT_GPU_DIAGNOSTICS").is_some() {
++            eprintln!("[dorobot-gpu] {:?}; limits={:?}", adapter.get_info(), adapter.limits());
++        }
+         #[cfg(feature = "push_constants")]
+         {
+             features = features | wgpu::Features::PUSH_CONSTANTS | wgpu::Features::SUBGROUP;

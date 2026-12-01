@@ -1,0 +1,42 @@
+[package]
+name = "nexus-presentation"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Deliberately independent while the narrow presentation API is evaluated.
+[workspace]
+
+[lib]
+name = "nexus_presentation"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+gpu-display = ["dep:windows", "dep:objc2-metal", "dep:objc2-io-surface"]
+
+[dependencies]
+kiss3d = "=0.47.0"
+pollster = "1"
+pyo3 = { version = "0.29", features = ["abi3-py39", "extension-module"] }
+glamx = "0.3"
+image = "0.25"
+bytemuck = "1"
+wgpu = "30"
+nexus-editor-grid = { path = "../nexus-editor-grid" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "objc2-io-surface"] }
+objc2-io-surface = { version = "=0.3.2", optional = true, default-features = false, features = ["std", "IOSurfaceRef", "IOSurfaceTypes", "objc2-core-foundation"] }
+
+[build-dependencies]
+pyo3-build-config = "0.29"
+
+# Presentation-only patch: SSAO reads the existing geometric normal G-buffer
+# instead of differentiating quantized half-float view-space positions.
+[patch.crates-io]
+kiss3d = { path = "vendor/kiss3d" }

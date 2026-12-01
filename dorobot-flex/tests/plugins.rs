@@ -157,6 +157,7 @@ fn independent_panel_mounts_without_a_new_screen_variant_and_reuses_its_instance
     registry.sync(
         &mut cx,
         &PanelContext {
+            language: dorobot_flex::i18n::Language::English,
             backend: &backend,
             rig_editing: false,
             show_help: false,
@@ -172,6 +173,7 @@ fn independent_panel_mounts_without_a_new_screen_variant_and_reuses_its_instance
     registry.sync(
         &mut cx,
         &PanelContext {
+            language: dorobot_flex::i18n::Language::English,
             backend: &backend,
             rig_editing: false,
             show_help: false,
@@ -220,11 +222,13 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 4, "侧栏应按插件分组，不逐个展开面板");
+    assert_eq!(children.len(), 7, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
     assert_eq!(children[3].1.text(), "AISLE Studio");
+    assert_eq!(children[4].1.text(), "训练 / Training");
+    assert_eq!(children[5].1.text(), "装配 / Assembly");
 }
 
 #[test]
@@ -427,6 +431,7 @@ fn disconnected_operate_panel_respects_the_hosts_setup_gate() {
     backend.dispatch(Intent::Navigate(dorobot_flex::api::Screen::Live));
     assert!(backend.playback().live.is_some());
     let context = PanelContext {
+        language: dorobot_flex::i18n::Language::English,
         backend: &backend,
         rig_editing: false,
         show_help: false,
@@ -631,4 +636,26 @@ fn one_policy_plugin_contains_training_and_rollout_with_native_actions() {
         let panel = cx.with_vm(|vm| registry.create_instance(id, vm)).unwrap();
         assert!(!panel.root().button(&mut cx, action).is_empty());
     }
+}
+
+#[test]
+fn robot_manager_is_an_independent_sdk_page_with_its_own_preview_and_context() {
+    let (mut cx,registry)=setup();
+    assert_eq!(registry.panel_owner("robot_manager"),Some("dorobot.robot_manager"));
+    let first=cx.with_vm(|vm|registry.create_instance("robot_manager",vm)).unwrap();
+    let second=cx.with_vm(|vm|registry.create_instance("robot_manager",vm)).unwrap();
+    assert_ne!(first.root().widget_uid(),second.root().widget_uid());
+    for path in [ids!(rm_viewport) as &[LiveId],ids!(rm_context),ids!(rm_assets)] {assert!(!first.root().widget(&cx,path).is_empty());}
+    assert!(!first.root().button(&mut cx,ids!(rm_new)).is_empty());
+    assert!(first.root().text_input(&mut cx,ids!(robotics_json_editor)).is_empty());
+    cx.with_vm(|vm|assert!(vm.take_errors().is_empty()));
+}
+#[test]
+fn builtin_periodic_sync_is_panel_capability_and_not_a_new_host_id_whitelist() {
+    let (mut cx,registry)=setup();
+    for name in ["robot_manager","robotics_training_lab","robotics_assembly_lab"] {
+        let panel=cx.with_vm(|vm|registry.create_instance(name,vm)).unwrap();assert!(panel.wants_periodic_sync(),"{name}");
+    }
+    let original=cx.with_vm(|vm|registry.create_instance("page_hardware",vm)).unwrap();assert!(!original.wants_periodic_sync());
+    assert!(!registry.wants_periodic_sync(),"Creating detached instances must not activate timer sync");
 }

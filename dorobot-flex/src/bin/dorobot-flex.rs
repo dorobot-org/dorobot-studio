@@ -398,8 +398,15 @@ impl App {
         let live_controls = self.backend.screen() != Screen::Live || self.external_stream
             || self.backend.hardware().nano.is_some()
             || self.backend.live_connection().is_some_and(|c| c.phase.active());
-        self.plugins.sync(cx, &PanelContext { backend: &*self.backend, rig_editing: self.rig_editing,
+        self.plugins.sync(cx, &PanelContext { backend: &*self.backend, language: self.language, rig_editing: self.rig_editing,
             show_help: self.workflow_help, show_details: self.workflow_more, live_controls });
+    }
+    fn sync_periodic_plugins(&mut self, cx: &mut Cx) -> bool {
+        let live_controls = self.backend.screen() != Screen::Live || self.external_stream
+            || self.backend.hardware().nano.is_some()
+            || self.backend.live_connection().is_some_and(|c| c.phase.active());
+        self.plugins.sync_periodic(cx, &PanelContext { backend: &*self.backend, language: self.language, rig_editing: self.rig_editing,
+            show_help: self.workflow_help, show_details: self.workflow_more, live_controls })
     }
     fn localize(&mut self, cx: &mut Cx) {
         let mut protected = std::collections::HashSet::new();
@@ -437,6 +444,8 @@ impl App {
             if self.backend.playback().live.is_none() { protect(&format!("{page}.upper.side.side_body.task_t")); }
             for i in 0..3 { protect(&format!("{page}.upper.tree.tree_body.grp_{i}")); }
         }
+        // This SDK panel consumes PanelContext.language itself, including dynamic user names.
+        protect("robot_manager");
         self.localizer.apply(cx, &self.ui, self.language, &protected);
     }
 
@@ -914,6 +923,8 @@ impl MatchEvent for App {
         }
         if nexus_finished || screen_before != self.backend.screen() || nexus_record_before != self.nexus_record() {
             self.sync(cx);
+        } else if self.plugins.wants_periodic_sync() {
+            self.sync_periodic_plugins(cx);
         } else if self.plugins.selected() == Some("hardware_live_mirror") {
             self.sync_plugins(cx);
         } else {
@@ -1707,6 +1718,10 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if matches!(event, Event::Shutdown) {
+            self.plugins.shutdown();
+            self.backend.shutdown();
+        }
         if matches!(event, Event::Shutdown | Event::WindowClosed(_)) {
             self.save_session();
         }
