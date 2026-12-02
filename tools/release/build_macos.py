@@ -19,6 +19,25 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = json.loads((ROOT / "tools/release/release-config.json").read_text())
 
+# The native runtime's manifest pins the dora-node-api release it links; the
+# packaged CLI must be exactly that release. A CLI one minor away is not the
+# pair anyone tested, and the mismatch surfaces as a Dora protocol failure on
+# the user's machine. Refuse to build a bundle that would ship it.
+def runtime_dora_pin():
+    manifest = (ROOT / "runtime/Cargo.toml").read_text()
+    match = re.search(r'^dora-node-api\s*=\s*\{[^}]*version\s*=\s*"=([\d.]+)"', manifest, re.M)
+    if not match:
+        raise SystemExit("runtime/Cargo.toml must pin dora-node-api to an exact version")
+    if match.group(1) != CONFIG["dora"]:
+        raise SystemExit(
+            f"runtime/Cargo.toml links dora-node-api {match.group(1)} but "
+            f"release-config.json declares Dora {CONFIG['dora']}; align both before packaging"
+        )
+    return match.group(1)
+
+
+EXPECTED_DORA = "dora-cli " + runtime_dora_pin()
+
 
 def run(*args, **kwargs):
     return subprocess.run([str(x) for x in args], check=True, **kwargs)
@@ -83,7 +102,7 @@ def relocate_ffmpeg(binary, frameworks):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--dora", type=Path, required=True, help="Native dora-cli 1.0.1 binary")
+    p.add_argument("--dora", type=Path, required=True, help=f"Native {EXPECTED_DORA} binary")
     p.add_argument("--target", type=Path, default=ROOT / "target/rc")
     p.add_argument("--out", type=Path, default=ROOT / "dist")
     p.add_argument("--build-root", type=Path, default=Path("/tmp/dorobot-rc-build"))
@@ -92,8 +111,9 @@ def main():
     a = p.parse_args()
     if sys.platform != "darwin" or platform.machine() != "arm64":
         p.error("Build this target on macOS Apple Silicon")
-    if output(a.dora, "--version") != "dora-cli 1.0.1" or not macho(a.dora):
-        p.error("Provide the native dora-cli 1.0.1 executable")
+    found = output(a.dora, "--version") if a.dora.exists() else "missing"
+    if found != EXPECTED_DORA or not macho(a.dora):
+        p.error(f"Provide the native {EXPECTED_DORA} executable (found {found!r})")
     a.out = a.out.resolve()
     a.target = a.target.resolve()
     env = os.environ.copy()

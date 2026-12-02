@@ -92,7 +92,16 @@ impl SimulationRuntime {
         let socket = PathBuf::from(format!("/tmp/dorobot-sim-{stamp}.sock"));
         let log_path = std::env::temp_dir().join(format!("dorobot-sim-{stamp}.log"));
         let log = fs::File::create(&log_path).map_err(|e| e.to_string())?;
+        // Right-arm teleop is opt-in by environment so an unset shell keeps the
+        // gamepad take byte for byte. See docs/NANO_RIGHT_ARM_TELEOP.md.
+        let teleop = std::env::var("DOROBOT_NANO_TELEOP").unwrap_or_default();
+        if !matches!(teleop.as_str(), "" | "off" | "f710" | "so101") {
+            return Err(format!(
+                "DOROBOT_NANO_TELEOP must be off, f710 or so101 (found {teleop:?})"
+            ));
+        }
         let mut cmd = Command::new(crate::runtime::native());
+        // Flags belong to the `sim` subcommand, so they follow it.
         cmd.arg("sim")
             .arg("--model")
             .arg(repo.join("data/adora_nano/adora_nano.urdf"))
@@ -101,7 +110,19 @@ impl SimulationRuntime {
             .arg("--socket")
             .arg(&socket)
             .arg("--owner-pid")
-            .arg(std::process::id().to_string())
+            .arg(std::process::id().to_string());
+        if !teleop.is_empty() {
+            cmd.args(["--teleop", &teleop]);
+        }
+        for (key, flag) in [
+            ("DOROBOT_NANO_ROBOT_ID", "--robot-id"),
+            ("DOROBOT_NANO_TELEOP_MAP", "--teleop-map"),
+        ] {
+            if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                cmd.arg(flag).arg(value);
+            }
+        }
+        cmd
             .current_dir(&repo)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)

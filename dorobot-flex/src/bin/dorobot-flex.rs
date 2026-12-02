@@ -555,6 +555,25 @@ impl App {
             let phase = &self.backend.playback().stats.task;
             let mapping = if phase.starts_with("AISLE autonomous") {
                 if self.language == Language::Chinese { "AISLE · 自主仿真" } else { "AISLE · Autonomous simulation" }
+            } else if phase.contains("SO-101 leader · Right arm") {
+                // The runtime prefixes "Recording"/"Preview only", so match on
+                // the controller words. The leader arm is not a gamepad: no
+                // enable hold and no mode button, so the pad prompts below
+                // would be a lie. A stopped stream holds; it is not a stop.
+                if self.language == Language::Chinese {
+                    "主臂跟随 · 主臂停发即保持位姿 · 无需按键"
+                } else {
+                    "Leader arm following · if it stops publishing, the arm holds · no buttons"
+                }
+            } else if phase.contains("F710 · Right arm") {
+                // Pinned to the right arm (no R1 mode cycling). Releasing L1
+                // stops motion but the pad keeps publishing, so the arm holds
+                // instead of timing out.
+                if self.language == Language::Chinese {
+                    "按住 L1 移动 · 松手停动（仍在发送）· 左摇杆 J1/J2 · 右摇杆 J3/J4 · 十字键 J5 · B/A 夹爪"
+                } else {
+                    "Hold L1 to move · release stops motion (still publishing) · Left stick: J1/J2 · Right stick: J3/J4 · D-pad: J5 · B/A: gripper"
+                }
             } else if !self.workflow_help { "Hold L1 to move · Release to stop · R1 mode" } else if phase.contains("Left arm") || phase.contains("Right arm") {
                 dorobot_flex::ui::play::ARM_CONTROL_MAP
             } else if phase.contains("Head") {

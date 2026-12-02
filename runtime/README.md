@@ -1,7 +1,7 @@
 # Native Studio runtime
 
 Studio launches `dorobot-nano-runtime` for Nano. The executable supervises a native Dora
-1.0.1 graph; it does not invoke Python, uv, OpenCV or the AISLE Python package.
+1.1.0 graph; it does not invoke Python, uv, OpenCV or the AISLE Python package.
 
 Simulation graph:
 
@@ -21,6 +21,8 @@ contact audit; vendor workspace membership and local dependency patches are adju
 Studio and the Nano runtime use Rust for the application, nodes, serial
 control and recording. Video codecs use dynamically linked FFmpeg. On macOS
 the app also uses Metal and AVFoundation.
+
+For Nano right-arm control and recording from a calibrated leader or F710, see the [right-arm teleoperation guide](../docs/NANO_RIGHT_ARM_TELEOP.md).
 
 ## Build
 
@@ -81,11 +83,11 @@ AISLE's native `aisle-nano rollout` supervisor. It loads a supplied furnished
 scene and connects typed Arrow RGB/depth, camera transforms and measured joint
 state to AISLE's Rust perception/IK policy. A separate guard supplies the only
 motion input; an independent judge receives object/contact truth. The complete
-robot rollout uses Rust and Dora 1.0.1.
+robot rollout uses Rust and Dora 1.1.0.
 
 Use AISLE's `feat/nano-rust-indoor` branch and its `docs/nano-native.md` guide.
 Supply this checkout's `data/adora_nano/adora_nano.urdf`, the built native runtime,
-and Dora CLI 1.0.1 to the AISLE launcher. `aisle-node` itself expects the generated
+and Dora CLI 1.1.0 to the AISLE launcher. `aisle-node` itself expects the generated
 Dora environment and is not a standalone command to drive physical hardware.
 
 Each observation waits for a guarded command and judge acknowledgement. Missing
