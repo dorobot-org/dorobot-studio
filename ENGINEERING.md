@@ -1,6 +1,6 @@
 # Studio Robotics Plugins — Engineering
 
-本文只说明本仓库新增的机器人管理、训练和装配插件。原有 Nano、SO-101、采集、回放、硬件控制及宿主功能继续由原有模块和文档说明。安装和操作顺序见 [README 的自有插件流程](README.md#studio-robotics-plugins)。
+本文只说明本仓库新增的机器人管理、训练和装配插件。原有 Nano、SO-101、采集、回放、硬件控制及宿主功能继续由原有模块和文档说明。安装和操作顺序见 [机器人管理、训练与装配插件使用流程](ROBOTS_TRAINING_ASSEMBLY_GUIDE.md)。
 
 ## 代码边界与运行结构
 
@@ -71,7 +71,7 @@ flowchart LR
 
 模型权重不进入 Git；git clone 只获取源码和模型元数据，无需 Git LFS。`manifest.json` 顶层的 `distribution` 指定 `provider: "huggingface"`，各模型的 `files` 固定文件大小与 SHA-256。**Hugging Face 模型发布进行中**：当前 `repo_id`、`revision` 为 `null`。现在可运行 `mise run robotics:models --status` 只读检查本地状态，不联网。
 
-公开仓库发布并配置完整的 40 位 commit revision 后，`mise run robotics:models` 按 `<模型ID>/<文件名>` 下载并校验权重；`--only g1-walk23` 可只准备一个示例。已有且校验正确的文件可离线复用；已有不同内容不会被覆盖。缺少权重且发布来源未配置时明确提示发布进行中，不发起下载。公开模型无需 Hugging Face 账号或 token，下载器不读取或传送用户凭据。下载暂存仅使用 `.cache/robotics-model-download`，最终权重仍在 `data/robotics_examples`；准备后沿用 README 的三条 `robotics:import` 命令。
+公开仓库发布并配置完整的 40 位 commit revision 后，`mise run robotics:models` 按 `<模型ID>/<文件名>` 下载并校验权重；`--only g1-walk23` 可只准备一个示例。已有且校验正确的文件可离线复用；已有不同内容不会被覆盖。缺少权重且发布来源未配置时明确提示发布进行中，不发起下载。公开模型无需 Hugging Face 账号或 token，下载器不读取或传送用户凭据。下载暂存仅使用 `.cache/robotics-model-download`，最终权重仍在 `data/robotics_examples`；准备后按[使用流程](ROBOTS_TRAINING_ASSEMBLY_GUIDE.md#examples)执行对应的 `robotics:import` 命令。
 
 原生模型使用策略文件和相邻 JSON 合同。完整优化器续训还需要模型声明的已提交训练存档；只有权重的推理示例不能承诺完整续训。ACT 示例推理目录不含 `trainer.pt`，也不包含完整优化器/RNG 状态。不要把推理文件目录、训练状态存档和数据发布 bundle 当作同一种导入格式。
 
