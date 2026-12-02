@@ -12,6 +12,8 @@ dorobot-plugin-collection = { path = "../plugins/collection" }
 dorobot-plugin-aisle = { path = "../plugins/aisle" }
 dorobot-plugin-policy = { path = "../plugins/policy" }
 dorobot-plugin-control = { path = "../plugins/control" }
+dorobot-plugin-dviz = { path = "../plugins/dviz" }
+dorobot-plugin-slam-nav-console = { path = "../plugins/slam_nav_console" }
 dorobot-plugin-diagnostics = { path = "../plugins/diagnostics" }
 dorobot-ux = { workspace = true }
 makepad-widgets = { workspace = true }
@@ -21,8 +23,9 @@ env_logger = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-default = ["video"]
+default = ["video", "rerun"]
 video = ["dorobot-studio-core/video"]
+rerun = ["dorobot-plugin-dviz/rerun"]
 
 [dev-dependencies]
 tempfile = "3"

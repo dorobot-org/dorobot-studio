@@ -220,12 +220,582 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 5, "侧栏应按插件分组，不逐个展开面板");
+    assert_eq!(children.len(), 7, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
     assert_eq!(children[3].1.text(), "AISLE Studio");
-    assert_eq!(children[4].1.text(), "Run diagnostics");
+    assert_eq!(children[4].1.text(), "Dviz");
+    assert_eq!(children[5].1.text(), "SLAM Nav");
+    assert_eq!(children[6].1.text(), "Run diagnostics");
+}
+
+#[test]
+fn dviz_panel_is_registered_and_creates_independent_views() {
+    let (mut cx, registry) = setup();
+    assert_eq!(registry.panel_owner("dviz_view"), Some("dorobot.dviz"));
+    let first = cx
+        .with_vm(|vm| registry.create_instance("dviz_view", vm))
+        .unwrap();
+    let second = cx
+        .with_vm(|vm| registry.create_instance("dviz_view", vm))
+        .unwrap();
+    assert_ne!(first.root().widget_uid(), second.root().widget_uid());
+}
+
+#[test]
+fn slam_nav_console_registers_alongside_dviz() {
+    let (mut cx, registry) = setup();
+    assert_eq!(registry.panel_owner("dviz_view"), Some("dorobot.dviz"));
+    assert_eq!(registry.panel_owner("dviz_nav"), Some("dorobot.dviz"));
+    assert_eq!(
+        registry.panel_owner("slam_nav_console"),
+        Some("dorobot.slam_nav_console"),
+    );
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("slam_nav_console", vm))
+        .unwrap();
+    let independent = cx
+        .with_vm(|vm| registry.create_instance("slam_nav_console", vm))
+        .unwrap();
+    let root = panel.root();
+    assert_ne!(root.widget_uid(), independent.root().widget_uid());
+    let mapping = root.button(&mut cx, ids!(mapping_tab));
+    let navigation = root.button(&mut cx, ids!(navigation_tab));
+    assert!(!mapping.is_empty());
+    assert!(!navigation.is_empty());
+    let replay = root.button(&mut cx, ids!(start_replay));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(replay.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    let mut backend = MockBackend::new();
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    assert!(root.label(&mut cx, ids!(mapping_summary)).text().contains("map points"));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            navigation.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    assert!(root.widget(&cx, ids!(navigation_page)).visible());
+    assert!(!root.widget(&cx, ids!(mapping_page)).visible());
+    assert!(root.widget(&cx, ids!(replay_notice)).visible());
+    assert!(!root.widget(&cx, ids!(live_navigation)).visible());
+    let e_stop = root.button(&mut cx, ids!(estop));
+    let e_stop_actions = cx.capture_actions(|cx| {
+        cx.widget_action(e_stop.widget_uid(), ButtonAction::Pressed(KeyModifiers::default()))
+    });
+    assert!(!panel.handle_actions(&mut cx, &e_stop_actions, &mut backend));
+    let live = root.button(&mut cx, ids!(use_live_navigation));
+    let live_actions = cx.capture_actions(|cx| {
+        cx.widget_action(live.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &live_actions, &mut backend));
+    assert!(root.widget(&cx, ids!(live_navigation)).visible());
+    let form = root.widget(&cx, ids!(connection));
+    assert!(!form.visible());
+    let settings = root.button(&mut cx, ids!(connection_settings));
+    assert!(!settings.is_empty());
+    let settings_actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            settings.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &settings_actions, &mut backend));
+    assert!(form.visible());
+    let mode = root.text_input(&mut cx, ids!(nav_mode));
+    let applied_mode = mode.text();
+    mode.set_text(&mut cx, "invalid-mode");
+    let connect = root.button(&mut cx, ids!(nav_connect));
+    let invalid_connect = cx.capture_actions(|cx| {
+        cx.widget_action(connect.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &invalid_connect, &mut backend));
+    assert_eq!(mode.text(), applied_mode);
+    let error = root.widget(&cx, ids!(connection_error));
+    assert!(error.visible() && error.text().contains("mode"));
+    assert!(panel.handle_actions(&mut cx, &settings_actions, &mut backend));
+    assert!(!form.visible());
+    assert!(!error.visible());
+    for light in [1.0, 0.0] {
+        dorobot_flex::ui::frame::set_light_mode(light);
+        panel.sync(&mut cx, &PanelContext {
+            backend: &backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        });
+    }
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+fn slam_nav_console_exposes_the_complete_sidebar_and_settings() {
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("slam_nav_console", vm))
+        .unwrap();
+    let root = panel.root();
+    let mut backend = MockBackend::new();
+    let click = |cx: &mut Cx, panel: &mut dyn PluginPanel, backend: &mut MockBackend, path| {
+        let button = root.button(cx, path);
+        assert!(!button.is_empty(), "{path:?}");
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                button.widget_uid(),
+                ButtonAction::Clicked(KeyModifiers::default()),
+            )
+        });
+        assert!(panel.handle_actions(cx, &actions, backend), "{path:?}");
+    };
+    let pages = [
+        (ids!(mapping_tab), ids!(mapping_page), "Mapping"),
+        (ids!(playback_tab), ids!(playback_page), "Playback"),
+        (ids!(maps_tab), ids!(maps_page), "Maps"),
+        (ids!(navigation_tab), ids!(navigation_page), "Navigation"),
+        (ids!(evaluation_tab), ids!(evaluation_page), "Evaluation"),
+        (ids!(monitor_tab), ids!(monitor_page), "Monitor"),
+        (ids!(plugins_tab), ids!(plugins_page), "Plugins"),
+        (ids!(settings_tab), ids!(settings_page), "Settings"),
+    ];
+    let sidebar = root.widget(&cx, ids!(sidebar));
+    let rail_width = sidebar.borrow::<View>().unwrap().walk.width;
+    for (tab, page, text) in pages {
+        assert_eq!(root.button(&mut cx, tab).text(), text);
+        click(&mut cx, panel.as_mut(), &mut backend, tab);
+        panel.sync(&mut cx, &PanelContext {
+            backend: &backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        });
+        for (_, widget, _) in pages {
+            assert_eq!(root.widget(&cx, widget).visible(), widget == page, "{widget:?}");
+        }
+        assert_eq!(sidebar.borrow::<View>().unwrap().walk.width, rail_width);
+    }
+    assert_eq!(root.label(&cx, ids!(mapping_number)).text(), "01");
+    assert_eq!(root.label(&cx, ids!(evaluation_number)).text(), "05");
+    let show_numbers = root.check_box(&cx, ids!(show_numbers));
+    for show in [false, true] {
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(show_numbers.widget_uid(), CheckBoxAction::Change(show));
+        });
+        assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+        assert_eq!(root.widget(&cx, ids!(mapping_number)).visible(), show);
+        assert_eq!(root.widget(&cx, ids!(evaluation_number)).visible(), show);
+    }
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_network_tab));
+    assert!(root.widget(&cx, ids!(settings_network_section)).visible());
+    assert!(!root.widget(&cx, ids!(settings_general_section)).visible());
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_back));
+    assert!(root.widget(&cx, ids!(plugins_page)).visible());
+    assert!(!root.widget(&cx, ids!(settings_page)).visible());
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(mapping_tab));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(start_replay));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_tab));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_network_tab));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_open_connection));
+    assert!(root.widget(&cx, ids!(navigation_page)).visible());
+    assert!(root.widget(&cx, ids!(connection)).visible());
+    assert!(root.widget(&cx, ids!(replay_notice)).visible());
+    assert!(!root.widget(&cx, ids!(live_navigation)).visible());
+    let live_navigation = root.widget(&cx, ids!(live_navigation));
+    assert!(live_navigation
+        .borrow::<View>()
+        .unwrap()
+        .children
+        .iter()
+        .all(|(id, _)| *id != live_id!(connection)));
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+fn slam_nav_attaches_ros_without_routing_dviz_commands() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "GET /api/status HTTP/1.1");
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        let body = r#"{"type":"status","stacks":[]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("slam_nav_console", vm))
+        .unwrap();
+    let root = panel.root();
+    let mut backend = MockBackend::new();
+    let click = |cx: &mut Cx, panel: &mut dyn PluginPanel, backend: &mut MockBackend, path| {
+        let button = root.button(cx, path);
+        assert!(!button.is_empty());
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                button.widget_uid(),
+                ButtonAction::Clicked(KeyModifiers::default()),
+            )
+        });
+        assert!(panel.handle_actions(cx, &actions, backend));
+    };
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_tab));
+    click(
+        &mut cx,
+        panel.as_mut(),
+        &mut backend,
+        ids!(settings_network_tab),
+    );
+    root.text_input(&mut cx, ids!(nav_address))
+        .set_text(&mut cx, &endpoint);
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(nav_attach));
+    let app = root.widget(&cx, ids!(service_navigation));
+    let legacy = root.widget(&cx, ids!(live_navigation));
+    let until = Instant::now() + Duration::from_secs(3);
+    while !app.visible() && Instant::now() < until {
+        panel.sync(
+            &mut cx,
+            &PanelContext {
+                backend: &backend,
+                rig_editing: false,
+                show_help: false,
+                show_details: false,
+                live_controls: false,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.visible());
+    assert!(!legacy.visible());
+    server.join().unwrap();
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_back));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(navigation_tab));
+    let estop = legacy.button(&cx, ids!(estop));
+    assert!(!estop.is_empty());
+    let pressed = cx.capture_actions(|cx| {
+        cx.widget_action(
+            estop.widget_uid(),
+            ButtonAction::Pressed(KeyModifiers::default()),
+        )
+    });
+    assert!(!panel.handle_actions(&mut cx, &pressed, &mut backend));
+}
+
+#[test]
+fn dviz_panel_syncs_in_both_themes_without_script_errors() {
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("dviz_view", vm))
+        .unwrap();
+    let backend = MockBackend::new();
+    for light in [1.0, 0.0] {
+        dorobot_flex::ui::frame::set_light_mode(light);
+        panel.sync(
+            &mut cx,
+            &PanelContext {
+                backend: &backend,
+                rig_editing: false,
+                show_help: false,
+                show_details: false,
+                live_controls: false,
+            },
+        );
+    }
+    let root = panel.root();
+    for path in [ids!(connect), ids!(disconnect), ids!(open_viewer)] {
+        assert!(!root.button(&mut cx, path).is_empty(), "{path:?}");
+    }
+    assert_eq!(root.text_input(&mut cx, ids!(mode)).text(), "peer");
+    assert_eq!(root.text_input(&mut cx, ids!(endpoint)).text(), "");
+    assert_eq!(root.text_input(&mut cx, ids!(prefix)).text(), "dviz");
+    let status = root.widget(&mut cx, ids!(status)).text();
+    assert!(status.starts_with("Not connected"), "{status}");
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+/// The `light` instance one draw holds, as its shader reads it; NaN when the
+/// draw declares no `light`, that is when the theme cannot reach it.
+fn light_of(cx: &mut Cx, draw: &DrawVars) -> f32 {
+    let mut light = [f32::NAN];
+    draw.get_instance(cx, live_id!(light), &mut light);
+    light[0]
+}
+
+/// Where the theme reached the dviz panel: the `connection` card, the
+/// `status` label, the `connect` button and, given an entity, the count label
+/// of its row.
+fn dviz_theme(cx: &mut Cx, root: &WidgetRef, entity: Option<&str>) -> Vec<(&'static str, f32)> {
+    let mut seen = Vec::new();
+    let card = root.widget(cx, ids!(connection));
+    seen.push((
+        "connection card",
+        light_of(cx, &card.borrow::<View>().unwrap().draw_bg),
+    ));
+    let status = root.widget(cx, ids!(status));
+    seen.push((
+        "status label",
+        light_of(cx, &status.borrow::<Label>().unwrap().draw_text),
+    ));
+    let connect = root.widget(cx, ids!(connect));
+    seen.push((
+        "connect button",
+        light_of(cx, &connect.borrow::<Button>().unwrap().draw_bg),
+    ));
+    if let Some(entity) = entity {
+        let count = root.widget(
+            cx,
+            &[
+                live_id!(entities),
+                LiveId::from_str(entity),
+                live_id!(count),
+            ],
+        );
+        let count = count
+            .borrow::<Label>()
+            .unwrap_or_else(|| panic!("no row for {entity}"));
+        seen.push(("entity row count", light_of(cx, &count.draw_text)));
+    }
+    seen
+}
+
+fn assert_dviz_theme(cx: &mut Cx, root: &WidgetRef, entity: Option<&str>, light: f64) {
+    for (part, value) in dviz_theme(cx, root, entity) {
+        assert_eq!(value, light as f32, "{part} at light {light}");
+    }
+    // The connection fields are the stylesheet's own TextInput, as in P1
+    // (white field, dark text, in either theme): a themed field could not be
+    // typed into on the desktop. They carry no `light`.
+    for path in [ids!(mode), ids!(endpoint), ids!(prefix)] {
+        let field = root.widget(cx, path);
+        let input = field.borrow::<TextInput>().unwrap();
+        let (well, text) = (light_of(cx, &input.draw_bg), light_of(cx, &input.draw_text));
+        assert!(well.is_nan() && text.is_nan(), "{path:?} carries light {well} / {text}");
+    }
+}
+
+#[test]
+fn dviz_panel_follows_theme_round_trip() {
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("dviz_view", vm))
+        .unwrap();
+    let backend = MockBackend::new();
+    // Entities in the panel's (shared) session give it rows, as their first
+    // messages would. The second arrives with the switch to light, so the
+    // rows are made anew in the same sync that changes the theme.
+    let session = dorobot_plugin_dviz::DvizSession::global();
+    for (light, arriving) in [
+        (0.0, Some("theme/first")),
+        (1.0, Some("theme/second")),
+        (0.0, None),
+    ] {
+        if let Some(entity) = arriving {
+            session.set_entity_enabled(entity, true);
+        }
+        dorobot_flex::ui::frame::set_light_mode(light);
+        panel.sync(
+            &mut cx,
+            &PanelContext {
+                backend: &backend,
+                rig_editing: false,
+                show_help: false,
+                show_details: false,
+                live_controls: false,
+            },
+        );
+        assert_dviz_theme(&mut cx, &panel.root(), Some("theme/first"), light);
+    }
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+/// A theme switch reloads the stylesheet. The host syncs the visible panel at
+/// once; the reload (`Event::LiveEdit`, a new `reload_generation`) then
+/// replays every panel's source (`PluginRegistry::reapply`), which puts each
+/// `light` back to its default, and the host syncs again. The panel must come
+/// out of that in the new theme, the List / Graph buttons included.
+#[test]
+fn dviz_panel_keeps_its_theme_across_the_style_reload() {
+    let (mut cx, mut registry) = setup();
+    let pages = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount(&mut cx, &pages).unwrap();
+    registry.select("dviz_view").unwrap();
+    let root = pages.widget(&cx, ids!(dviz_view));
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    for light in [1.0, 0.0, 1.0] {
+        dorobot_flex::ui::frame::set_light_mode(light);
+        registry.sync(&mut cx, &context);
+        cx.reload_generation += 1;
+        registry.reapply(&mut cx);
+        registry.sync(&mut cx, &context);
+        assert_dviz_theme(&mut cx, &root, None, light);
+        let list = root.widget(&cx, ids!(node_list));
+        let list = list.borrow::<Button>().unwrap();
+        let mut on = [f32::NAN];
+        list.draw_bg.get_instance(&mut cx, live_id!(on), &mut on);
+        assert_eq!(on[0], 1.0, "List shows as selected at light {light}");
+        drop(list);
+    }
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+fn nav_panel_registered_and_independent() {
+    let (mut cx, registry) = setup();
+    let dviz = registry
+        .descriptors()
+        .into_iter()
+        .find(|plugin| plugin.id == "dorobot.dviz")
+        .unwrap();
+    // The dviz plugin now has two panels: the P1 view and the 2D map.
+    let panels: Vec<_> = dviz.panels.iter().map(|p| (p.id, p.title)).collect();
+    assert_eq!(
+        panels,
+        [("dviz_view", "Visualization"), ("dviz_nav", "Navigation")]
+    );
+    assert!(dviz.panels.iter().all(|p| p.legacy_screen.is_none()));
+    assert_eq!(registry.panel_owner("dviz_nav"), Some("dorobot.dviz"));
+    let first = cx
+        .with_vm(|vm| registry.create_instance("dviz_nav", vm))
+        .unwrap();
+    let second = cx
+        .with_vm(|vm| registry.create_instance("dviz_nav", vm))
+        .unwrap();
+    assert_ne!(first.root().widget_uid(), second.root().widget_uid());
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+/// Where the theme reached the nav panel: the legend card and its label, the
+/// heading, the status line, the disclaimer and the two buttons. The map is
+/// not themed: its canvas is the same dark grey in both themes, as RViz's.
+fn nav_theme(cx: &mut Cx, root: &WidgetRef) -> Vec<(&'static str, f32)> {
+    let mut seen = Vec::new();
+    let legend = root.widget(cx, ids!(legend));
+    seen.push((
+        "legend card",
+        light_of(cx, &legend.borrow::<View>().unwrap().draw_bg),
+    ));
+    for (part, path) in [
+        ("heading", ids!(heading)),
+        ("status line", ids!(status)),
+        ("disclaimer", ids!(disclaimer)),
+        ("legend label", ids!(legend_label)),
+    ] {
+        let label = root.widget(cx, path);
+        let label = label
+            .borrow::<Label>()
+            .unwrap_or_else(|| panic!("no label {part}"));
+        seen.push((part, light_of(cx, &label.draw_text)));
+    }
+    for (part, path) in [("fit button", ids!(fit)), ("follow button", ids!(follow))] {
+        let button = root.widget(cx, path);
+        let button = button.borrow::<Button>().unwrap();
+        seen.push((part, light_of(cx, &button.draw_bg)));
+        seen.push((part, light_of(cx, &button.draw_text)));
+    }
+    seen
+}
+
+/// Like the dviz view: the theme is on every part after a switch, and again
+/// after the style reload that replays the panel's source.
+#[test]
+fn nav_panel_syncs_in_both_themes() {
+    let (mut cx, mut registry) = setup();
+    let pages = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount(&mut cx, &pages).unwrap();
+    registry.select("dviz_nav").unwrap();
+    let root = pages.widget(&cx, ids!(dviz_nav));
+    assert!(!root.is_empty());
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    for light in [1.0, 0.0, 1.0] {
+        dorobot_flex::ui::frame::set_light_mode(light);
+        registry.sync(&mut cx, &context);
+        for (part, value) in nav_theme(&mut cx, &root) {
+            assert_eq!(value, light as f32, "{part} at light {light}");
+        }
+        cx.reload_generation += 1;
+        registry.reapply(&mut cx);
+        registry.sync(&mut cx, &context);
+        for (part, value) in nav_theme(&mut cx, &root) {
+            assert_eq!(
+                value, light as f32,
+                "{part} at light {light} after the reload"
+            );
+        }
+        // The session is not connected: the line says so, and where to connect.
+        // The Dviz session is process-wide, so a test running in parallel
+        // (the SLAM Nav console's invalid-mode Connect) may have left its
+        // last error on it; the line then names that error before the hint.
+        let status = root.widget(&cx, ids!(status)).text();
+        assert!(
+            status.starts_with("Not connected")
+                && status.ends_with("Mode and Endpoint on the Visualization tab and press Connect"),
+            "{status}"
+        );
+    }
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
 }
 
 #[test]
@@ -636,6 +1206,148 @@ fn one_policy_plugin_contains_training_and_rollout_with_native_actions() {
     ] {
         let panel = cx.with_vm(|vm| registry.create_instance(id, vm)).unwrap();
         assert!(!panel.root().button(&mut cx, action).is_empty());
+    }
+}
+
+/// The panel mounted and drawn as the host does it, headless (no window): the
+/// root holding every mounted panel, the panel selected, a pass to draw into.
+/// Input goes through `Cx::dispatch_studio_msg`, the platform's own path for
+/// a hosted app's mouse and keyboard: the finger bookkeeping before and after
+/// each event, the event to the app (here: the root), then the key focus
+/// asked for while handling it.
+struct Drawn {
+    cx: Cx,
+    registry: PluginRegistry,
+    pages: WidgetRef,
+    target: ui_checks::UiCheckTarget,
+    time: f64,
+}
+
+const DRAWN_SIZE: Vec2d = Vec2d { x: 1200.0, y: 900.0 };
+
+impl Drawn {
+    fn new(panel: &str) -> Drawn {
+        let slot: std::rc::Rc<std::cell::RefCell<Option<WidgetRef>>> = Default::default();
+        let app = slot.clone();
+        let mut cx = Cx::new(Box::new(move |cx, event| {
+            let root = app.borrow().clone();
+            if let Some(root) = root {
+                root.handle_event(cx, event, &mut Scope::empty());
+            }
+        }));
+        cx.init_cx_os();
+        let mut registry = dorobot_flex::plugins::builtin_plugins();
+        cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            registry.register_widgets(vm);
+            assert!(vm.take_errors().is_empty());
+        });
+        let pages = cx.with_vm(|vm| {
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.* View{width: Fill height: Fill}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        registry.mount(&mut cx, &pages).unwrap();
+        registry.select(panel).unwrap();
+        *slot.borrow_mut() = Some(pages.clone());
+        let target = ui_checks::UiCheckTarget::new(&mut cx);
+        let mut drawn = Drawn { cx, registry, pages, target, time: 1.0 };
+        drawn.frame();
+        drawn
+    }
+
+    /// One host frame: the visible panel's sync, then a draw.
+    fn frame(&mut self) {
+        let backend = MockBackend::new();
+        let context = PanelContext {
+            backend: &backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        self.registry.sync(&mut self.cx, &context);
+        self.target.draw(&mut self.cx, &self.pages, DRAWN_SIZE);
+        self.target.draw(&mut self.cx, &self.pages, DRAWN_SIZE);
+    }
+
+    fn send(&mut self, msg: studio::StudioToApp) {
+        self.cx.dispatch_studio_msg(msg, CxWindowPool::id_zero(), Vec2d::default());
+    }
+
+    /// A left click in the middle of `path` (from the panel's root).
+    fn click(&mut self, panel: &[LiveId], path: &[LiveId]) {
+        let root = self.pages.widget(&self.cx, panel);
+        let rect = root.widget(&self.cx, path).area().rect(&self.cx);
+        assert!(rect.size.x > 0.0 && rect.size.y > 0.0, "{path:?} not drawn: {rect:?}");
+        let at = rect.pos + rect.size / 2.0;
+        // Well apart, so no click counts as a double click.
+        self.time += 2.0;
+        let button_raw_bits = MouseButton::PRIMARY.bits();
+        self.send(studio::StudioToApp::MouseDown(studio::RemoteMouseDown {
+            button_raw_bits,
+            x: at.x,
+            y: at.y,
+            time: self.time,
+            modifiers: Default::default(),
+        }));
+        self.send(studio::StudioToApp::MouseUp(studio::RemoteMouseUp {
+            time: self.time + 0.05,
+            button_raw_bits,
+            x: at.x,
+            y: at.y,
+            modifiers: Default::default(),
+        }));
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.send(studio::StudioToApp::TextInput(TextInputEvent {
+            input: text.into(),
+            ..Default::default()
+        }));
+    }
+
+    /// What the host does on `Event::LiveEdit` / `ScriptReapply` (a theme
+    /// switch, or the appearance sync at startup): a new reload generation,
+    /// every mounted panel's source replayed, the panels mounted again.
+    fn style_reload(&mut self) {
+        self.cx.reload_generation += 1;
+        self.registry.reapply(&mut self.cx);
+        self.registry.mount(&mut self.cx, &self.pages).unwrap();
+        self.frame();
+    }
+}
+
+/// The user's desktop check: a click on a connection field, then typing,
+/// must change its text, with the host's syncs and draws in between, in both
+/// themes, before and after a style reload.
+#[test]
+fn dviz_connection_fields_take_typed_text() {
+    for (light, reload) in [(0.0, false), (1.0, false), (1.0, true), (0.0, true)] {
+        dorobot_flex::ui::frame::set_light_mode(light);
+        let mut host = Drawn::new("dviz_view");
+        if reload {
+            host.style_reload();
+        }
+        let panel = ids!(dviz_view);
+        for (field, typed) in [
+            (ids!(endpoint), "tcp/192.168.1.160:7450"),
+            (ids!(mode), "x"),
+            (ids!(prefix), "y"),
+        ] {
+            host.click(panel, field);
+            host.frame();
+            host.type_text(typed);
+            host.frame();
+            let root = host.pages.widget(&host.cx, panel);
+            let text = root.text_input(&mut host.cx, field).text();
+            assert!(text.contains(typed), "{field:?} at light {light}, reload {reload}: {text:?}");
+        }
+        host.cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
     }
 }
 

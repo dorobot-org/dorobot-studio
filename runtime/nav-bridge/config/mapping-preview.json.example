@@ -1,0 +1,8 @@
+{
+  "robot_id": "tracer",
+  "profile": "tracer_mini",
+  "frame": "<Super-LIO odometry header.frame_id>",
+  "listen": "tcp/127.0.0.1:7461",
+  "voxel_size": 0.15,
+  "point_budget": 100000
+}
