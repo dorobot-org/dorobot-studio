@@ -1,5 +1,7 @@
 # Nano virtual right arm: leader teleop over the Studio Zenoh session
 
+[中文操作指南](NANO_RIGHT_ARM_TELEOP_ZH.md)
+
 The Nano simulation can be driven by a **calibrated SO-101 master arm** or by an
 **F710 gamepad**, and only the **right six joints** follow. The base, the left arm
 and the head are not touched by teleop. Studio's existing **Operate → Record →
