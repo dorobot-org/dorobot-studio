@@ -12,26 +12,7 @@ import zipfile
 
 from dataset import Store, atomic_json, identifier
 from data_releases import DataWorkspace, resolve_training_snapshot
-
-
-def _io_path(value):
-    """Use Windows extended-length IO, preserving portable payload names.
-
-    Both sides of containment checks use this same absolute representation.
-    Carry it through verification and return it to the learner, whose Path
-    readers must be able to open the same long extracted payloads.
-    """
-    path = Path(value)
-    if os.name != 'nt':
-        return path
-    absolute = os.path.abspath(os.fspath(path))
-    if absolute.startswith('\\\\.\\'):
-        raise ValueError('Windows device paths are not training directories')
-    if absolute.startswith('\\\\?\\'):
-        return Path(absolute)
-    if absolute.startswith('\\\\'):
-        return Path('\\\\?\\UNC\\' + absolute[2:])
-    return Path('\\\\?\\' + absolute)
+from local_paths import io_path as _io_path
 
 
 def _read(path):

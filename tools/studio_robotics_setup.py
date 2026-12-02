@@ -371,6 +371,10 @@ def main():
     setup_mode.add_argument('--agent',action='store_true')
     setup.add_argument('--wheel',choices=('auto','cpu','cuda'),default='auto')
     commands.add_parser('status')
+    models=commands.add_parser('models',help='Public HF example weights: pinned revision/SHA256; pending until configured',
+        description='Prepare public Hugging Face example weights locked to a full commit and SHA256. Publication stays pending until repo_id/revision are configured; verified local files are reused offline.')
+    models.add_argument('--only',help='Only prepare this example model ID')
+    models.add_argument('--status',action='store_true',help='Read-only distribution and local checksum status; no network')
     commands.add_parser('assets')
     native=commands.add_parser('native');native.add_argument('--rl',choices=('stand','walk','straight','all'),
         help='Prepare selected RL worker, evaluation and training artifacts');native.add_argument('--contact',action='store_true');native.add_argument('--agent',action='store_true')
@@ -378,6 +382,9 @@ def main():
     probe=commands.add_parser('probe');probe.add_argument('--native',action='store_true')
     args=parser.parse_args()
     if not shutil.which('mise'):raise RuntimeError('mise is required for Studio robotics setup')
+    if args.command=='models':
+        from studio_model_download import download_models,model_status
+        print(json.dumps((model_status if args.status else download_models)(PROJECT,only=args.only),indent=2));return
     if args.command=='setup':
         if args.agent:
             if args.wheel!='auto':raise ValueError('--wheel applies to training, not agent setup')
@@ -397,9 +404,10 @@ def main():
         if args.training:subprocess.run([str(PYTHON),'-c',"import torch; print({'torch':torch.__version__,'cuda_runtime':torch.version.cuda,'cuda_available':torch.cuda.is_available()})"],check=True,cwd=PROJECT,env=environment())
         return
     if args.command=='status':
+        from studio_model_download import model_status
         status=DATA/'worker-status.json'
         print(json.dumps(dict(runtime_version='studio-robotics-v1',python=str(PYTHON),python_available=PYTHON.is_file(),project_root=str(PROJECT),data_root=str(DATA),
-            worker=json.loads(status.read_text(encoding='utf-8')) if status.is_file() else dict(phase='not_started'),agent=agent_status()),indent=2));return
+            worker=json.loads(status.read_text(encoding='utf-8')) if status.is_file() else dict(phase='not_started'),agent=agent_status(),models=model_status(PROJECT)),indent=2));return
     if args.command=='import':
         if not PYTHON.is_file():raise RuntimeError('Run mise run robotics:setup first')
         if Path(sys.executable).resolve()!=PYTHON.resolve():

@@ -392,7 +392,20 @@ mise run robotics:setup --training --wheel cpu
 
 Git clone 获取源程序、模型清单、合同和许可；策略权重通过公开 Hugging Face 模型仓库另行下载，无需 Git LFS。示例清单、文件大小、SHA-256 和固定执行参数见 [示例 manifest](data/robotics_examples/manifest.json)，上游许可见 [licenses](data/robotics_examples/licenses)。
 
-**Hugging Face 模型发布与下载接入进行中**：当前清单的 `distribution.repo_id` 和 `distribution.revision` 尚未配置。发布后将通过清单锁定的 commit revision 下载，并校验文件大小与 SHA-256；权重保存到 `data/robotics_examples`。当前取得与清单一致的权重后，可使用以下导入命令。这些是最小推理包，不含完整训练状态；保留包内合同、来源和许可文件。
+**Hugging Face 模型发布进行中**：当前清单的 `distribution.provider` 为 `huggingface`，`repo_id` 和 `revision` 为 `null`。现在可以先检查本地文件状态；此命令只读、不联网，只需 Python 标准库：
+
+```sh
+mise run robotics:models --status
+```
+
+公开仓库发布并配置完整的 40 位 commit revision 后，使用以下命令下载全部权重，或只准备一个示例。下载会校验清单中的文件大小和 SHA-256，保存到原 `data/robotics_examples` 目录；已有且校验正确的权重可离线复用，公开模型无需 Hugging Face 账号或 token。
+
+```sh
+mise run robotics:models
+mise run robotics:models --only g1-walk23
+```
+
+缺少权重且发布来源未配置时，命令会明确提示模型发布进行中，不发起下载。下载暂存位于 `.cache/robotics-model-download`；权重保留在本地，不纳入 Git。取得与清单一致的权重后，沿用以下导入命令。这些是最小推理包，不含完整训练状态；保留包内合同、来源和许可文件。
 
 ```sh
 mise run robotics:import --model data/robotics_examples/g1-walk23/policy.safetensors

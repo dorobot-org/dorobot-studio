@@ -31,6 +31,12 @@ class DistributedExamples(unittest.TestCase):
     def setUpClass(cls):
         cls.manifest=json.loads((EXAMPLES/'manifest.json').read_text(encoding='utf-8'))
 
+    def setUp(self):
+        if self._testMethodName=='test_import_command_delegates_to_prepared_runtime_python':return
+        missing=[entry['id']+'/'+name for entry in self.manifest['examples'] for name in entry['files']
+                 if name.endswith('.safetensors') and not _io_path(EXAMPLES/entry['id']/name).is_file()]
+        if missing:self.skipTest('Example weights are not prepared; use mise run robotics:models after HF publication is configured (no implicit download): '+', '.join(missing))
+
     def test_exact_inference_closure_hashes_and_portable_metadata(self):
         self.assertEqual(self.manifest['schema'],'dorobot.studio-robotics-examples.v1')
         def portable(value):
@@ -47,7 +53,7 @@ class DistributedExamples(unittest.TestCase):
             self.assertEqual({p.name for p in directory.iterdir()},set(entry['files']))
             for name,expected in entry['files'].items():
                 path=directory/name
-                self.assertEqual(path.stat().st_size,expected['bytes'],'Missing LFS payload; run git lfs pull: '+str(path))
+                self.assertEqual(path.stat().st_size,expected['bytes'],'Model payload differs from its locked manifest: '+str(path))
                 self.assertEqual(sha(path),expected['sha256'])
                 if path.suffix=='.json':portable(json.loads(path.read_text(encoding='utf-8')))
             self.assertFalse((directory/'trainer.pt').exists())
@@ -140,6 +146,8 @@ class DistributedExamples(unittest.TestCase):
             imported.assert_not_called()
 
     def test_act_strict_cpu_load_with_empty_caches_and_downloads_blocked(self):
+        if importlib.util.find_spec('torch') is None or importlib.util.find_spec('lerobot') is None:
+            self.skipTest('ACT CPU construction requires the explicit robotics:setup --training dependencies')
         scratch=ROOT/'tmp/robotics-distribution-audit/cpu-load';scratch.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=scratch) as temporary:
             cache=Path(temporary)

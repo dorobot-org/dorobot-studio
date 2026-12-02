@@ -31,3 +31,7 @@ run = "python tools/studio_robotics_setup.py probe"
 [tasks."robotics:import"]
 description = "Import explicitly selected source assets, models or bundles into Studio robotics"
 run = "python tools/studio_robotics_setup.py import"
+
+[tasks."robotics:models"]
+description = "Verify/download public example weights pinned by HF commit and SHA256 (--status, --only ID)"
+run = "python tools/studio_robotics_setup.py models"
