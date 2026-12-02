@@ -4,6 +4,8 @@
 //! lacks: curation actions, and an honest timeline that shows video/parquet
 //! drift instead of assuming `frame / fps`.
 
+use std::path::PathBuf;
+
 use makepad_widgets::*;
 
 use crate::api::{Intent, PlaybackState, PlotChannel, Tag};
@@ -643,6 +645,8 @@ pub struct PlayScreen {
     #[rust]
     loaded_dataset: String,
     #[rust]
+    loaded_dataset_root: Option<PathBuf>,
+    #[rust]
     model_loader: crate::data::robot_model::RobotModelLoader,
     #[rust]
     model_pose: ModelPose,
@@ -1135,11 +1139,13 @@ impl PlayScreenRef {
 
         // Media is opened once per selection, so the decision is taken before
         // the view is borrowed.
-        let need_media =
-            inner.loaded_episode != st.selected || inner.loaded_dataset != st.dataset_name;
+        let need_media = inner.loaded_episode != st.selected
+            || inner.loaded_dataset != st.dataset_name
+            || inner.loaded_dataset_root != st.dataset_root;
         if need_media {
             inner.loaded_episode = st.selected;
             inner.loaded_dataset = st.dataset_name.clone();
+            inner.loaded_dataset_root = st.dataset_root.clone();
             inner.signal_order = signal_order(&st.state_series, &st.action_series);
             inner.signal_first = 0;
             inner.loaded_signal_first = None;
@@ -1544,9 +1550,6 @@ impl PlayScreenRef {
                         }
                     }
                     if hardware_camera {
-                        rv.set_camera_target(cx, [0., 0., 0.]);
-                        rv.set_view_angles(cx, 0., -1.55);
-                        rv.set_view_distance(cx, 16.0);
                         super::replay_scene::show_trace(cx, &mut rv, scene, frame_idx as usize);
                     } else {
                         super::replay_scene::show(cx, &mut rv, scene, frame_idx as usize);
@@ -1772,25 +1775,27 @@ impl PlayScreenRef {
             }
         }
 
+        let hardware_camera = root.flex_panels(cx, ids!(upper.grid)).is_hardware_camera();
         let viewer = root.widget(cx, ids!(stage_3d));
         if st.robot_urdf.is_some() {
             if let Some(mut rv) = viewer.borrow_mut::<makepad_urdf_player::robot_view::RobotView>()
             {
                 rv.clear_external(cx);
                 rv.set_base_pose(cx, [0., 0., 0.], [0., 0., 0., 1.]);
-                if st.scene.is_some() {
+                if let Some(scene) = &st.scene {
                     super::replay_scene::load(cx, &mut rv);
-                    let room = st.scene.as_ref().is_some_and(|s| s.version == 2);
-                    rv.set_camera_target(
-                        cx,
-                        if room {
-                            [0.0, 1.0, 0.3]
-                        } else {
-                            [0.32, 0.0, 0.24]
-                        },
-                    );
-                    rv.set_view_angles(cx, -0.95, if room { if follow_robot { -0.65 } else { -0.85 } } else { -0.42 });
-                    rv.set_view_distance(cx, if room { if follow_robot { 2.6 } else { 9.0 } } else { 1.15 });
+                    // Frame a new scene once, leaving orbit and zoom to the viewer.
+                    let (target, yaw, pitch, distance) = if hardware_camera {
+                        ([0.0, 0.0, 0.0], 0.0, -1.55, 16.0)
+                    } else if scene.version == 2 {
+                        let (pitch, distance) = if follow_robot { (-0.65, 2.6) } else { (-0.85, 9.0) };
+                        ([0.0, 1.0, 0.3], -0.95, pitch, distance)
+                    } else {
+                        ([0.32, 0.0, 0.24], -0.95, -0.42, 1.15)
+                    };
+                    rv.set_camera_target(cx, target);
+                    rv.set_view_angles(cx, yaw, pitch);
+                    rv.set_view_distance(cx, distance);
                 }
             }
         }
@@ -2050,6 +2055,76 @@ fn named_pose(source: &[String], values: &[f32], target: &[String]) -> Vec<f32> 
             indices.iter().map(|i| values[*i]).collect()
         }
         _ => values.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use crate::api::{files::FileBackend, Backend};
+    use crate::data::lerobot_writer::{DatasetSpec, DatasetWriter, FrameRecord};
+    use crate::widgets::video_player::VideoPlayer;
+
+    #[test]
+    fn opening_another_dataset_with_the_same_name_clears_the_previous_camera_frame() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first/dataset");
+        let second = temp.path().join("second/dataset");
+        for directory in [&first, &second] {
+            let mut writer = DatasetWriter::create(
+                directory,
+                DatasetSpec {
+                    robot_type: "fixture".into(),
+                    fps: 5.0,
+                    camera_keys: vec![],
+                    joint_names: vec!["joint".into()],
+                },
+            )
+            .unwrap();
+            let mut episode = writer.begin_episode("test").unwrap();
+            episode
+                .push(FrameRecord {
+                    state: vec![0.0],
+                    action: vec![0.0],
+                })
+                .unwrap();
+            writer.commit(episode).unwrap();
+        }
+
+        let mut backend = FileBackend::new(&first);
+        assert_eq!(backend.playback().dataset_name, "dataset");
+        assert_eq!(backend.playback().selected, Some(0));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let view = cx.with_vm(|vm| {
+            crate::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                PlayScreen{}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let replay = view.as_play_screen();
+        replay.sync(&mut cx, backend.playback());
+        let camera = view.widget(&cx, ids!(stage_a));
+        camera
+            .borrow_mut::<VideoPlayer>()
+            .unwrap()
+            .set_frame(&mut cx, 8, 8, &[128; 8 * 8 * 3]);
+        let image = camera.widget(&cx, ids!(video_area.frame_image));
+        assert!(image.visible());
+        replay.sync(&mut cx, backend.playback());
+        assert!(image.visible());
+
+        backend.dispatch(Intent::OpenFolder(second));
+        assert_eq!(backend.playback().dataset_name, "dataset");
+        assert_eq!(backend.playback().selected, Some(0));
+        replay.sync(&mut cx, backend.playback());
+        assert!(
+            !image.visible(),
+            "Replay retained a frame from a different dataset"
+        );
     }
 }
 

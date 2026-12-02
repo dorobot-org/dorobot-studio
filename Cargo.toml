@@ -13,6 +13,7 @@ members = [
     "plugins/dviz",
     "plugins/slam_nav_console",
     "plugins/policy",
+    "plugins/aisle",
 ]
 
 [workspace.package]
