@@ -1,5 +1,5 @@
 //! The publisher and Studio client use the same v1 contract over real loopback TCP.
-#[path = "../../../plugins/slam_autonav_console/src/mapping_client.rs"]
+#[path = "../../../plugins/slam_nav_console/src/mapping_client.rs"]
 mod mapping_client;
 
 use dorobot_nav_bridge::mapping::{MappingConfig, MappingPublisher, VoxelMap};

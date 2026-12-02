@@ -15,7 +15,7 @@ pub fn builtin_plugins() -> PluginRegistry {
         .register(Box::new(dorobot_plugin_dviz::DvizPlugin))
         .expect("3D 可视化插件注册失败");
     registry
-        .register(Box::new(dorobot_plugin_slam_autonav_console::SlamAutonavConsolePlugin))
-        .expect("SLAM & AutoNav Console registration failed");
+        .register(Box::new(dorobot_plugin_slam_nav_console::SlamNavConsolePlugin))
+        .expect("SLAM Nav Console registration failed");
     registry
 }

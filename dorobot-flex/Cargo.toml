@@ -12,7 +12,7 @@ dorobot-plugin-collection = { path = "../plugins/collection" }
 dorobot-plugin-policy = { path = "../plugins/policy" }
 dorobot-plugin-control = { path = "../plugins/control" }
 dorobot-plugin-dviz = { path = "../plugins/dviz" }
-dorobot-plugin-slam-autonav-console = { path = "../plugins/slam_autonav_console" }
+dorobot-plugin-slam-nav-console = { path = "../plugins/slam_nav_console" }
 dorobot-ux = { workspace = true }
 makepad-widgets = { workspace = true }
 makepad-urdf-player = { git = "https://github.com/dorobot-org/makepad-urdf-viewer", rev = "283d303df6d3e158bac2c281a190ac1f749b5bd5" }

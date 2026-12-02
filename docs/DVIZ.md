@@ -1,4 +1,4 @@
-# 3D visualization（dviz 插件）
+# Dviz
 
 插件 `dorobot.dviz`（crate `plugins/dviz`，`dorobot-plugin-dviz`）把机器人通过 Zenoh 发布的 dviz 消息显示出来：3D 内容（点云、位姿、路径、箭头、方框、文字、标量）送进独立的 Rerun 查看器，日志和数据流图显示在 Studio 的“Visualization”面板里。协议和 Rerun 写入逻辑来自 dviz 仓库（见仓库根的 `NOTICE`），本插件按 Apache-2.0 分发。
 
@@ -10,7 +10,7 @@
 
 ## 连接
 
-在侧栏进入“3D visualization”，面板“Visualization”里有三个输入：
+在侧栏进入“Dviz”，面板“Visualization”里有三个输入：
 
 | 输入 | 含义 |
 |---|---|
@@ -52,7 +52,7 @@ Mode、Endpoint 或 Prefix 和上次 Connect 不同（比如从仿真车换到�
 
 在 Studio 里：
 
-1. "3D visualization" → "Visualization" 标签：Mode 填 `client`，Endpoint 填 `tcp/<Orin 的 IP>:7450`，Prefix 保持 `dviz`，点 "Connect"。
+1. "Dviz" → "Visualization" 标签：Mode 填 `client`，Endpoint 填 `tcp/<Orin 的 IP>:7450`，Prefix 保持 `dviz`，点 "Connect"。
    - Orin 的 Wi-Fi 地址由 DHCP 分配，会变（2026-11-23 是 `192.168.1.160`），在 Orin 上用 `ip -4 -br addr` 查。
    - 不要用组播模式连车：车上的 Dora 节点自己也在用 Zenoh 组播，会显示 "Connected" 却收不到 dviz 数据。
 2. 需要 3D 时点 "Open 3D window"。
@@ -195,7 +195,7 @@ cargo run --locked -p dorobot-plugin-dviz --example fake_publisher -- \
 
 1. 先装好 Rerun 0.28 查看器（`rerun-sdk==0.28.2`），再启动发布器（见上）。
 2. 启动 Studio：`cargo run --locked -p dorobot-flex`（默认特性）。
-3. 进入“3D visualization”，Mode `client`，Endpoint 填发布器地址，点“Connect”。状态变为 “Connected”。
+3. 进入“Dviz”，Mode `client`，Endpoint 填发布器地址，点“Connect”。状态变为 “Connected”。
 4. 点“Open 3D window”：状态栏先显示 “3D window: starting…”，再变成 “3D window: open (Rerun 0.28.x)”。Rerun 窗口里能看到点云（`world/lidar`）、车的位姿（`world/vehicle`）和路径（`world/path`），`imu/*` 是随时间变化的曲线（时间序列视图）。
 5. 面板里：Displays 有 4 个以上实体且计数增长；Logs 每秒新增一行；Nodes 里有 `sim`、`planner`、`bridge` 三个节点。
 6. 切换“List / Graph”：两种视图都能切换。

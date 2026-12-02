@@ -435,7 +435,7 @@ source timestamp. An explicit frame mismatch clears the preview and waits for a
 newer pose in the configured frame before rebuilding it.
 
 The example listens on loopback. For a remote Studio desktop, set `listen` to the
-robot’s appropriate interface and TCP port. In Studio, open **SLAM & AutoNav Console**,
+robot’s appropriate interface and TCP port. In Studio, open **SLAM Nav Console**,
 choose **Mapping**, enter the reachable `tcp/<host>:<port>` endpoint and matching
 robot ID, then connect. Each endpoint and robot ID pair serves one mapping run at a
 time. The observer and Studio’s Mapping connection are independent of DViz navigation.

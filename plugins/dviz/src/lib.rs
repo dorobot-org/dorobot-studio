@@ -75,7 +75,7 @@ impl StudioPlugin for DvizPlugin {
     fn descriptor(&self) -> PluginDescriptor {
         PluginDescriptor {
             id: "dorobot.dviz",
-            title: "3D visualization",
+            title: "Dviz",
             api_version: API_VERSION,
             panels: &[
                 PanelDescriptor {

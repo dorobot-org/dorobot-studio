@@ -224,8 +224,8 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
-    assert_eq!(children[3].1.text(), "3D visualization");
-    assert_eq!(children[4].1.text(), "SLAM & AutoNav");
+    assert_eq!(children[3].1.text(), "Dviz");
+    assert_eq!(children[4].1.text(), "SLAM Nav");
 }
 
 #[test]
@@ -242,19 +242,19 @@ fn dviz_panel_is_registered_and_creates_independent_views() {
 }
 
 #[test]
-fn slam_autonav_console_registers_alongside_dviz() {
+fn slam_nav_console_registers_alongside_dviz() {
     let (mut cx, registry) = setup();
     assert_eq!(registry.panel_owner("dviz_view"), Some("dorobot.dviz"));
     assert_eq!(registry.panel_owner("dviz_nav"), Some("dorobot.dviz"));
     assert_eq!(
-        registry.panel_owner("slam_autonav_console"),
-        Some("dorobot.slam_autonav_console"),
+        registry.panel_owner("slam_nav_console"),
+        Some("dorobot.slam_nav_console"),
     );
     let mut panel = cx
-        .with_vm(|vm| registry.create_instance("slam_autonav_console", vm))
+        .with_vm(|vm| registry.create_instance("slam_nav_console", vm))
         .unwrap();
     let independent = cx
-        .with_vm(|vm| registry.create_instance("slam_autonav_console", vm))
+        .with_vm(|vm| registry.create_instance("slam_nav_console", vm))
         .unwrap();
     let root = panel.root();
     assert_ne!(root.widget_uid(), independent.root().widget_uid());
@@ -334,10 +334,10 @@ fn slam_autonav_console_registers_alongside_dviz() {
 }
 
 #[test]
-fn slam_autonav_console_exposes_the_complete_sidebar_and_settings() {
+fn slam_nav_console_exposes_the_complete_sidebar_and_settings() {
     let (mut cx, registry) = setup();
     let mut panel = cx
-        .with_vm(|vm| registry.create_instance("slam_autonav_console", vm))
+        .with_vm(|vm| registry.create_instance("slam_nav_console", vm))
         .unwrap();
     let root = panel.root();
     let mut backend = MockBackend::new();
@@ -353,15 +353,17 @@ fn slam_autonav_console_exposes_the_complete_sidebar_and_settings() {
         assert!(panel.handle_actions(cx, &actions, backend), "{path:?}");
     };
     let pages = [
-        (ids!(mapping_tab), ids!(mapping_page), "01   Mapping"),
-        (ids!(playback_tab), ids!(playback_page), "02   Playback"),
-        (ids!(maps_tab), ids!(maps_page), "03   Maps"),
-        (ids!(navigation_tab), ids!(navigation_page), "04   Navigation"),
-        (ids!(evaluation_tab), ids!(evaluation_page), "05   Evaluation"),
+        (ids!(mapping_tab), ids!(mapping_page), "Mapping"),
+        (ids!(playback_tab), ids!(playback_page), "Playback"),
+        (ids!(maps_tab), ids!(maps_page), "Maps"),
+        (ids!(navigation_tab), ids!(navigation_page), "Navigation"),
+        (ids!(evaluation_tab), ids!(evaluation_page), "Evaluation"),
         (ids!(monitor_tab), ids!(monitor_page), "Monitor"),
         (ids!(plugins_tab), ids!(plugins_page), "Plugins"),
         (ids!(settings_tab), ids!(settings_page), "Settings"),
     ];
+    let sidebar = root.widget(&cx, ids!(sidebar));
+    let rail_width = sidebar.borrow::<View>().unwrap().walk.width;
     for (tab, page, text) in pages {
         assert_eq!(root.button(&mut cx, tab).text(), text);
         click(&mut cx, panel.as_mut(), &mut backend, tab);
@@ -375,6 +377,18 @@ fn slam_autonav_console_exposes_the_complete_sidebar_and_settings() {
         for (_, widget, _) in pages {
             assert_eq!(root.widget(&cx, widget).visible(), widget == page, "{widget:?}");
         }
+        assert_eq!(sidebar.borrow::<View>().unwrap().walk.width, rail_width);
+    }
+    assert_eq!(root.label(&cx, ids!(mapping_number)).text(), "01");
+    assert_eq!(root.label(&cx, ids!(evaluation_number)).text(), "05");
+    let show_numbers = root.check_box(&cx, ids!(show_numbers));
+    for show in [false, true] {
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(show_numbers.widget_uid(), CheckBoxAction::Change(show));
+        });
+        assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+        assert_eq!(root.widget(&cx, ids!(mapping_number)).visible(), show);
+        assert_eq!(root.widget(&cx, ids!(evaluation_number)).visible(), show);
     }
     click(&mut cx, panel.as_mut(), &mut backend, ids!(settings_network_tab));
     assert!(root.widget(&cx, ids!(settings_network_section)).visible());
@@ -405,7 +419,7 @@ fn slam_autonav_console_exposes_the_complete_sidebar_and_settings() {
 }
 
 #[test]
-fn slam_autonav_attaches_ros_without_routing_dviz_commands() {
+fn slam_nav_attaches_ros_without_routing_dviz_commands() {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -436,7 +450,7 @@ fn slam_autonav_attaches_ros_without_routing_dviz_commands() {
     });
     let (mut cx, registry) = setup();
     let mut panel = cx
-        .with_vm(|vm| registry.create_instance("slam_autonav_console", vm))
+        .with_vm(|vm| registry.create_instance("slam_nav_console", vm))
         .unwrap();
     let root = panel.root();
     let mut backend = MockBackend::new();
@@ -458,9 +472,9 @@ fn slam_autonav_attaches_ros_without_routing_dviz_commands() {
         &mut backend,
         ids!(settings_network_tab),
     );
-    root.text_input(&mut cx, ids!(autonav_address))
+    root.text_input(&mut cx, ids!(nav_address))
         .set_text(&mut cx, &endpoint);
-    click(&mut cx, panel.as_mut(), &mut backend, ids!(autonav_attach));
+    click(&mut cx, panel.as_mut(), &mut backend, ids!(nav_attach));
     let app = root.widget(&cx, ids!(service_navigation));
     let legacy = root.widget(&cx, ids!(live_navigation));
     let until = Instant::now() + Duration::from_secs(3);

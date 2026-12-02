@@ -11,7 +11,7 @@ members = [
     "plugins/collection",
     "plugins/control",
     "plugins/dviz",
-    "plugins/slam_autonav_console",
+    "plugins/slam_nav_console",
     "plugins/policy",
 ]
 

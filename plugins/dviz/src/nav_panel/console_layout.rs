@@ -48,22 +48,22 @@ pub(super) fn create(vm: &mut ScriptVm) -> ScriptValue {
 
         let Card = mod.widgets.ux.Card{draw_bg +: {border_radius: 13.0}}
         let Bar = mod.widgets.ux.Card{draw_bg +: {border_radius: 9.0}}
-        let Step = View{width: Fill height: Fit flow: Down spacing: 6.0}
-        let Row = View{width: Fill height: Fit flow: Right spacing: 6.0 align: Align{y: 0.5}}
+        let Step = View{width: Fill height: Fit flow: Down spacing: 8.0}
+        let Row = View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}}
         let Space = View{width: Fill height: 1.0}
         let Caption = mod.widgets.DvizLabel{padding: 0.0 draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{font_size: 10.0}}}
-        let Title = mod.widgets.DvizLabel{padding: 0.0 draw_text +: {text_style: mod.widgets.ux.TEXT_TITLE{font_size: 11.0}}}
+        let Title = mod.widgets.DvizLabel{padding: 0.0 draw_text +: {text_style: mod.widgets.ux.TEXT_TITLE{}}}
         let Subtle = Caption{draw_text +: {
             get_color: fn() {return mix(#xA9B5C6, #x66758D, self.light)}
         }}
+        let Detail = Subtle{draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{}}}
+        let Value = Caption{draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{}}}
         let Layer = mod.widgets.DvizCheckBox{padding: 0.0 spacing: 4.0
             draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{font_size: 10.0}}}
         let LegendRow = View{width: Fill height: Fit flow: Right spacing: 5.0 align: Align{y: 0.5}}
         let Swatch = mod.widgets.SolidView{width: 9.0 height: 3.0}
         let Rule = mod.widgets.SolidView{width: Fill height: 1.0 draw_bg +: {color: #xC9D2DF60}}
-        let StepButton = mod.widgets.ux.SegmentButton{width: Fill height: 25.0 min_height: 25.0
-            padding: Inset{left: 4.0 right: 4.0 top: 0.0 bottom: 0.0}
-            draw_text +: {text_style: mod.widgets.ux.TEXT_BODY{font_size: 10.0}}}
+        let StepButton = mod.widgets.ux.SegmentButton{width: Fill}
         let Disabled = StepButton{enabled: false
             draw_text +: {get_color: fn() {return mix(#x98A5B7, #x738094, self.light)}}}
         let Emergency = mod.widgets.nx.HotBtn{
@@ -90,7 +90,7 @@ pub(super) fn create(vm: &mut ScriptVm) -> ScriptValue {
                         layer_costmap := Layer{text: "Global cost" active: false}
                         local_cost := Subtle{text: "□ Local cost"}
                         Space{}
-                        fit := StepButton{width: Fit text: "Fit"}
+                        fit := StepButton{width: Fit height: 25.0 min_height: 25.0 text: "Fit"}
                     }
                     map := mod.widgets.DvizMap2D{reference_style: true}
                     legend := Bar{width: Fill height: Fit flow: Down padding: 5.0 spacing: 2.0
@@ -113,28 +113,28 @@ pub(super) fn create(vm: &mut ScriptVm) -> ScriptValue {
                     }
                 }
                 viewport_mount := View{width: Fill height: Fill}
-                navigation_steps := Card{width: 242.0 height: Fill padding: 14.0
-                    ScrollYView{width: Fill height: Fill flow: Down spacing: 12.0
+                navigation_steps := Card{width: 276.0 height: Fill padding: Inset{left: 14.0 right: 6.0 top: 14.0 bottom: 14.0}
+                    ScrollYView{width: Fill height: Fill flow: Down spacing: 12.0 padding: Inset{right: 8.0}
                         map_step := Step{
                             map_heading := Title{text: "① Choose a map"}
                             map_source := Disabled{text: "Waiting for map"}
                             map_import := Disabled{text: "Import your own map"}
-                            Row{extent_label := Subtle{text: "Extent"} Space{} map_extent := Caption{text: "—"}}
-                            Row{resolution_label := Subtle{text: "Resolution"} Space{} map_resolution := Caption{text: "—"}}
-                            Row{source_label := Subtle{text: "Source"} Space{} map_robot := Caption{text: "—"}}
-                            Row{points_label := Subtle{text: "3D points"} Space{} map_points := Caption{text: "—"}}
+                            Row{extent_label := Detail{text: "Extent"} Space{} map_extent := Value{text: "—"}}
+                            Row{resolution_label := Detail{text: "Resolution"} Space{} map_resolution := Value{text: "—"}}
+                            Row{source_label := Detail{text: "Source"} Space{} map_robot := Value{text: "—"}}
+                            Row{points_label := Detail{text: "3D points"} Space{} map_points := Value{text: "—"}}
                         }
                         Rule{}
                         simulation_step := Step{
-                            Row{simulation_heading := Title{text: "② Simulation"} Space{} simulation_state := Subtle{text: "Unavailable"}}
-                            Row{world_label := Subtle{text: "World"} Space{} world_value := Caption{text: "—"}}
-                            Row{started_label := Subtle{text: "Started on"} Space{} started_value := Caption{text: "—"}}
+                            Row{simulation_heading := Title{text: "② Simulation"} Space{} simulation_state := Detail{text: "Unavailable"}}
+                            Row{world_label := Detail{text: "World"} Space{} world_value := Value{text: "—"}}
+                            Row{started_label := Detail{text: "Started on"} Space{} started_value := Value{text: "—"}}
                             start_simulation := Disabled{text: "Start simulation"}
                         }
                         Rule{}
                         navigation_step := Step{
-                            Row{navigation_heading := Title{text: "③ Start navigation"} Space{} navigation_state := Subtle{text: "Idle"}}
-                            Row{variant_label := Subtle{text: "Parameter variant"} Space{} variant_value := Caption{text: "—"}}
+                            Row{navigation_heading := Title{text: "③ Start navigation"} Space{} navigation_state := Detail{text: "Idle"}}
+                            Row{variant_label := Detail{text: "Parameter variant"} Space{} variant_value := Value{text: "—"}}
                             start_navigation := Disabled{text: "Start navigation"}
                             status := mod.widgets.DvizNavStatus{width: Fill max_lines: 3 text: "Waiting for nav status"}
                         }
@@ -150,7 +150,7 @@ pub(super) fn create(vm: &mut ScriptVm) -> ScriptValue {
                             command := mod.widgets.DvizNavCommand{width: Fill max_lines: 2 text: "" visible: false}
                             tool_reason := mod.widgets.DvizNavCommand{width: Fill max_lines: 2 text: "" visible: false}
                             speed_group := Bar{width: Fill height: Fit flow: Down spacing: 4.0 padding: 7.0
-                                Row{speed_label := Subtle{text: "Navigation speed"} Space{} speed_value := Caption{text: "Unavailable"}}
+                                Row{speed_label := Detail{text: "Navigation speed"} Space{} speed_value := Value{text: "Unavailable"}}
                             }
                             follow := StepButton{text: "Follow robot on map"}
                             disclaimer := Subtle{width: Fill max_lines: 3 text: "Wi-Fi e-stop is not a safety device; switch the remote to RC."}
