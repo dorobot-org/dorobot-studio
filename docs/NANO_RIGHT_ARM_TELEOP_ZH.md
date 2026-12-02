@@ -64,6 +64,10 @@ python3 tools/teleop_source/bridge.py --robot-id nano-pc --mode client \
 3. 在 **Data workspace → Replay** 打开刚保存的 episode，查看 3D 模型、头部和左右腕相机。需要核对控制效果时，比较同一帧的 `action` 与 `observation.state`。
 4. 数据沿用 Studio 的 LeRobot v2.1 格式。`meta/info.json` 中两个关节字段各有 17 个具名维度；本模式只控制 `right_j1_yaw` 至 `right_j6_gripper` 六轴，其余 11 轴目标保持。三路视频各自的解码帧数应与 Parquet 行数相等。
 
+![Studio 录制中的 Nano 虚拟右臂、关节角度和三个相机视角](images/nano-right-arm-record.png)
+
+截图取自 PC 仿真联验。截图时录到了第 12 帧，停止并保存后共 14 帧。
+
 ## 验证范围与日志
 
 Linux PC 上已用 Dora 1.1.0、真实 Zenoh TCP 和合成输入验证主臂格式与 F710 事件两条路径。通过 Studio 界面完成的一次录制保存了 14 帧，三路视频各解码出 14 帧，数据集已在 Replay 打开。实体主臂、真实 F710 的手感与方向，以及板到 PC 的现场网络仍待验证。
