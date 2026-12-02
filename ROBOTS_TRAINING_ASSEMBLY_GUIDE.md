@@ -107,20 +107,20 @@ Git 保存程序、示例定义、合同和许可，权重单独下载。文件�
 | `g1-walk23` | 浮动基座 G1，平地行走，固定目标速度 `0.3 m/s` | `policy.safetensors` 及相邻合同 |
 | `g1-woodblock-act4002` | 固定基座 G1、双夹爪、头部及双腕相机，固定首例木块抓放 | 完整 ACT 推理目录及归一化文件 |
 
-**Hugging Face 模型发布进行中。** 当前清单的 `distribution.repo_id` 和 `revision` 为 `null`。先检查本地是否已有符合清单的文件：
+示例权重已发布到 [Hugging Face](https://huggingface.co/Ace2022/dorobot-studio-robotics-examples)，清单锁定仓库和完整提交版本。先检查本地是否已有符合清单的文件：
 
 ```sh
 mise run robotics:models --status
 ```
 
-此命令只读、不联网。公开模型仓库发布并配置固定提交后，下载全部模型或选择一个示例：
+此命令只读、不联网。下载全部模型或选择一个示例：
 
 ```sh
 mise run robotics:models
 mise run robotics:models --only g1-walk23
 ```
 
-下载器校验文件大小和 SHA-256，复用已有正确文件，并拒绝覆盖内容不同的文件。公开模型无需账号或 token。来源尚未配置且本地缺少权重时，会提示发布进行中，不会开始下载。
+下载器校验文件大小和 SHA-256，复用已有正确文件，并拒绝覆盖内容不同的文件。公开模型无需账号或 token。
 
 取得符合清单的文件后，按需执行对应导入命令：
 

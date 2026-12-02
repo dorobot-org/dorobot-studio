@@ -69,9 +69,9 @@ flowchart LR
 
 改用 `DOROBOT_ROBOTICS_DATA_ROOT` 后，上表 `workbench-data/robotics` 下的路径随之迁移。数据库里的文件引用不等于文件内容已随 JSON 搬迁。可移植导入复制显式选择的文件、校验哈希，并保存导入收据。原始数据清理/排除形成新审阅版本，发布时固定 episode、帧范围和文件闭包；已发布版本不可原地修改。
 
-模型权重不进入 Git；git clone 只获取源码和模型元数据，无需 Git LFS。`manifest.json` 顶层的 `distribution` 指定 `provider: "huggingface"`，各模型的 `files` 固定文件大小与 SHA-256。**Hugging Face 模型发布进行中**：当前 `repo_id`、`revision` 为 `null`。现在可运行 `mise run robotics:models --status` 只读检查本地状态，不联网。
+模型权重不进入 Git；git clone 只获取源码和模型元数据，无需 Git LFS。示例模型发布在 [Hugging Face 仓库](https://huggingface.co/Ace2022/dorobot-studio-robotics-examples)。`manifest.json` 顶层的 `distribution` 指定 `provider: "huggingface"`、公开仓库及完整 40 位 commit revision，各模型的 `files` 固定文件大小与 SHA-256。运行 `mise run robotics:models --status` 只读检查分发配置和本地文件，不联网。
 
-公开仓库发布并配置完整的 40 位 commit revision 后，`mise run robotics:models` 按 `<模型ID>/<文件名>` 下载并校验权重；`--only g1-walk23` 可只准备一个示例。已有且校验正确的文件可离线复用；已有不同内容不会被覆盖。缺少权重且发布来源未配置时明确提示发布进行中，不发起下载。公开模型无需 Hugging Face 账号或 token，下载器不读取或传送用户凭据。下载暂存仅使用 `.cache/robotics-model-download`，最终权重仍在 `data/robotics_examples`；准备后按[使用流程](ROBOTS_TRAINING_ASSEMBLY_GUIDE.md#examples)执行对应的 `robotics:import` 命令。
+`mise run robotics:models` 按清单锁定的 commit 和 `<模型ID>/<文件名>` 下载并校验权重；`--only g1-walk23` 可只准备一个示例。已有且校验正确的文件可离线复用；已有不同内容不会被覆盖。公开模型无需 Hugging Face 账号或 token，下载器不读取或传送用户凭据。下载暂存仅使用 `.cache/robotics-model-download`，最终权重仍在 `data/robotics_examples`；准备后按[使用流程](ROBOTS_TRAINING_ASSEMBLY_GUIDE.md#examples)执行对应的 `robotics:import` 命令。
 
 原生模型使用策略文件和相邻 JSON 合同。完整优化器续训还需要模型声明的已提交训练存档；只有权重的推理示例不能承诺完整续训。ACT 示例推理目录不含 `trainer.pt`，也不包含完整优化器/RNG 状态。不要把推理文件目录、训练状态存档和数据发布 bundle 当作同一种导入格式。
 

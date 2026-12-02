@@ -3,8 +3,8 @@
   "version": 1,
   "distribution": {
     "provider": "huggingface",
-    "repo_id": null,
-    "revision": null
+    "repo_id": "Ace2022/dorobot-studio-robotics-examples",
+    "revision": "3a9b1fe362c169e9932eadca34983a732a320efc"
   },
   "license": "MIT",
   "license_declaration": "Cargo.toml workspace.package.license; original upstream notices retained in licenses/",
