@@ -32,7 +32,14 @@ fn find_gamepad_source(runs: &std::path::Path) -> Option<PathBuf> {
             let modified = std::fs::metadata(root.join("progress.json")).ok()?.modified().ok()?;
             if modified.elapsed().ok()? > Duration::from_secs(5) { return None; }
             let info: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("scene-info.json")).ok()?).ok()?;
-            if !info["session"].as_str()?.starts_with("Nano gamepad") || info["mode"] != "simulation" { return None; }
+            // The same preview transport serves a gamepad take and a right-arm
+            // teleop take; both are the Nano simulation.
+            let session = info["session"].as_str()?;
+            if !(session.starts_with("Nano gamepad") || session.starts_with("Nano right arm"))
+                || info["mode"] != "simulation"
+            {
+                return None;
+            }
             let config: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("config.json")).ok()?).ok()?;
             let socket = PathBuf::from(config["socket"].as_str()?);
             if !socket.is_absolute() || !std::fs::metadata(&socket).ok()?.file_type().is_socket() { return None; }
@@ -497,6 +504,8 @@ mod tests {
         fs::write(run.join("config.json"), serde_json::json!({"socket":socket}).to_string()).unwrap();
         fs::write(run.join("progress.json"), "{}").unwrap();
         fs::write(run.join("scene-info.json"), r#"{"session":"Nano gamepad · test","mode":"simulation"}"#).unwrap();
+        assert_eq!(super::find_gamepad_source(&root), Some(socket.clone()));
+        fs::write(run.join("scene-info.json"), r#"{"session":"Nano right arm · test","mode":"simulation"}"#).unwrap();
         assert_eq!(super::find_gamepad_source(&root), Some(socket.clone()));
         fs::write(run.join("scene-info.json"), r#"{"session":"Nano gamepad · test","mode":"hardware"}"#).unwrap();
         assert!(super::find_gamepad_source(&root).is_none());

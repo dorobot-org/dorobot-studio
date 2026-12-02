@@ -65,6 +65,18 @@ struct Session {
     port: Option<String>,
     #[arg(long)]
     self_test: bool,
+    /// `off`, `f710` (gamepad pinned to the right arm) or `so101` (leader input).
+    #[arg(long, default_value = "off")]
+    teleop: String,
+    /// Gain/offset trim file for the six leader joints.
+    #[arg(long)]
+    teleop_map: Option<PathBuf>,
+    /// Local socket the leader publisher writes to; defaults to `<output>/teleop.sock`.
+    #[arg(long)]
+    teleop_socket: Option<PathBuf>,
+    /// `robot_id` in `dviz/<robot_id>/teleop/right_arm`.
+    #[arg(long, default_value = "nano-pc")]
+    robot_id: String,
 }
 fn dora() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("DOROBOT_DORA") {
@@ -93,6 +105,19 @@ fn supervisor(args: Session, base: bool) -> Result<()> {
         base || !args.output.exists(),
         "Use a new simulation output folder"
     );
+    ensure!(
+        matches!(args.teleop.as_str(), "off" | "f710" | "so101"),
+        "Choose --teleop off, f710 or so101"
+    );
+    ensure!(
+        !base || args.teleop == "off",
+        "Teleop drives the simulated right arm only; a real base take stays --teleop off"
+    );
+    // Validate the key expression before a run directory is created.
+    let _ = dorobot_nano_runtime::teleop::key(&args.robot_id)?;
+    if let Some(path) = &args.teleop_map {
+        ensure!(path.is_file(), "Teleop mapping file is missing: {}", path.display());
+    }
     fs::create_dir_all(&args.output)?;
     let output = args.output.canonicalize()?;
     let socket = args.socket.unwrap_or_else(|| {
@@ -106,7 +131,15 @@ fn supervisor(args: Session, base: bool) -> Result<()> {
         .join("../../studio/data/adora_nano/adora_nano.urdf");
     let model = args.model.unwrap_or(default_model);
     ensure!(base || model.is_file(), "Nano URDF is missing");
-    let config = Config {
+    let teleop_socket = match args.teleop.as_str() {
+        "so101" => Some(
+            args.teleop_socket
+                .clone()
+                .unwrap_or_else(|| dorobot_nano_runtime::teleop::default_socket(&output)),
+        ),
+        _ => args.teleop_socket.clone(),
+    };
+    let mut config = Config {
         model,
         output: output.clone(),
         socket,
@@ -117,17 +150,35 @@ fn supervisor(args: Session, base: bool) -> Result<()> {
         mock: args.mock,
         port: args.port,
         self_test: args.self_test,
+        teleop: args.teleop.clone(),
+        teleop_socket,
+        teleop_map: args.teleop_map.clone(),
+        robot_id: args.robot_id.clone(),
+        dora_cli: None,
     };
     let cli = dora()?;
     let version = Command::new(&cli)
         .arg("--version")
         .output()
         .context("Native Dora CLI is missing")?;
+    let text = String::from_utf8_lossy(&version.stdout).trim().to_string();
     ensure!(
-        version.status.success()
-            && String::from_utf8_lossy(&version.stdout).trim() == "dora-cli 1.0.1",
-        "Native Dora CLI 1.0.1 is required"
+        version.status.success(),
+        "Native Dora CLI failed to report its version: {cli:?}"
     );
+    // The CLI must be the release the linked node library is tested against.
+    // Accepting another minor only moves the mismatch out of sight: Dora's
+    // node protocol is what actually breaks, and the run would still be
+    // recorded as if it had passed.
+    ensure!(
+        text == dorobot_nano_runtime::protocol::DORA_CLI,
+        "This runtime links dora-node-api {} and needs {}, found {text:?}. \
+         Install the matching dora-cli (see runtime/README.md); a 1.0.x install \
+         must use a build from the previous manifest, not this one.",
+        dorobot_nano_runtime::protocol::DORA_NODE_API,
+        dorobot_nano_runtime::protocol::DORA_CLI
+    );
+    config.dora_cli = Some(text);
     let config_path = output.join("config.json");
     write_json(&config_path, &config)?;
     let timer =
