@@ -781,10 +781,14 @@ fn nav_panel_syncs_in_both_themes() {
             );
         }
         // The session is not connected: the line says so, and where to connect.
+        // The Dviz session is process-wide, so a test running in parallel
+        // (the SLAM Nav console's invalid-mode Connect) may have left its
+        // last error on it; the line then names that error before the hint.
         let status = root.widget(&cx, ids!(status)).text();
-        assert_eq!(
-            status,
-            "Not connected — set Mode and Endpoint on the Visualization tab and press Connect"
+        assert!(
+            status.starts_with("Not connected")
+                && status.ends_with("Mode and Endpoint on the Visualization tab and press Connect"),
+            "{status}"
         );
     }
     cx.with_vm(|vm| {

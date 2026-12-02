@@ -579,10 +579,13 @@ mod tests {
         assert_eq!(state.nav.updated, before);
         assert_eq!(state.malformed, 1, "{:?}", result.is_some());
         assert!(result.is_none());
-        // The overflow parses as infinity, so it is the origin check that refuses it.
-        let header: Grid2DHeader =
-            serde_json::from_str(&text[text.find("\"data\":").unwrap() + 7..text.len() - 1])
-                .unwrap();
-        assert!(header.origin[0].is_infinite());
+        // Without serde_json's `float_roundtrip` the overflow parses as
+        // infinity and the origin check refuses it; with it (the workspace
+        // enables it through dorobot-studio-core) the parse itself fails.
+        // Either way the frame is malformed, as asserted above.
+        let header = serde_json::from_str::<Grid2DHeader>(
+            &text[text.find("\"data\":").unwrap() + 7..text.len() - 1],
+        );
+        assert!(header.map_or(true, |h| h.origin[0].is_infinite()));
     }
 }
