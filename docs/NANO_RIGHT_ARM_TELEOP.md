@@ -1,5 +1,7 @@
 # Nano virtual right arm: leader teleop over the Studio Zenoh session
 
+This feature was developed from the `feat/dviz-p2` branch of `dorobot-org/dorobot-studio` at commit [7714b6052c3d116b9bf79c201cb30ff004bab8c7](https://github.com/dorobot-org/dorobot-studio/commit/7714b6052c3d116b9bf79c201cb30ff004bab8c7).
+
 [中文操作指南](NANO_RIGHT_ARM_TELEOP_ZH.md)
 
 The Nano simulation can be driven by a **calibrated SO-101 master arm** or by an
