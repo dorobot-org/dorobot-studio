@@ -122,19 +122,19 @@ script_mod! {
                     flow: Right width: Fill height: Fill
                     show_bg: true draw_bg.color: mod.theme.color_bg_app
                     sidebar := View{
-                        width: 196 height: Fill flow: Down padding: 12.0 spacing: 12.0
+                        width: 196 height: Fill flow: Down padding: 12.0 spacing: 8.0
                         show_bg: true draw_bg.color: mod.theme.color_bg_container
-                        Label{ width: Fill height: Fit margin: Inset{left: 8. top: 8. bottom: 12.} text: "DoRobot Studio"
-                            draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.TEXT_TITLE{}} }
-                        Label{width: Fill text: "Plugins" padding: Inset{left: 12. top: 6. bottom: 0.}
-                            draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}}}
+                        View{width: Fill height: Fit padding: Inset{left: 12. top: 8. bottom: 12.}
+                            Label{padding: 0.0 text: "DoRobot Studio"
+                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.TEXT_TITLE{}}}
+                        }
+                        View{width: Fill height: Fit padding: Inset{left: 12. top: 4.}
+                            Label{padding: 0.0 text: "Plugins"
+                                draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}}}
+                        }
                         plugin_tools := View{width: Fill height: Fit flow: Down spacing: 4.}
                         View{width: Fill height: 1 show_bg: true draw_bg.color: mod.theme.color_bg_app}
-                        data_workspace := mod.widgets.ux.QuietButton{
-                            width: Fill height: 40 min_height: 40 text: "Data workspace"
-                            align: Align{x: 0.0 y: 0.5} padding: Inset{left: 12. right: 12.}
-                            draw_text +: {text_style: mod.widgets.ux.TEXT_NAV{}}
-                        }
+                        data_workspace := mod.widgets.ux.SidebarButton{text: "Data workspace"}
                         Filler{}
                         sidebar_tools := View{width: Fill height: 32 flow: Right spacing: 4.
                             language_toggle := mod.widgets.ux.QuietButton{
