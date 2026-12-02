@@ -52,6 +52,8 @@ for runtime versions, source editing and tested limits.
 
 ### Adora Nano preview
 
+[Nano 虚拟右臂遥操与数采（中文操作指南）](docs/NANO_RIGHT_ARM_TELEOP_ZH.md)
+
 Nano's Feetech mobile base is also a supported robot in **Robot control → Robot setup → Real robot → Adora Nano**. It has a simulated-bus test mode and an explicit USB connection
 for PS4/PS5 control through Dora. See the [driver guide](robots/adora_nano_feetech/README.md)
 for setup, supported capabilities and validation. This driver covers the base;
