@@ -1,5 +1,7 @@
 # Nano 虚拟右臂遥操与数采
 
+**开发基线**：本功能基于 `dorobot-org/dorobot-studio` 的 `feat/dviz-p2` 分支，起点提交为 [7714b6052c3d116b9bf79c201cb30ff004bab8c7](https://github.com/dorobot-org/dorobot-studio/commit/7714b6052c3d116b9bf79c201cb30ff004bab8c7)。
+
 本指南适用于 Linux 上带单右臂遥操功能的 DoRobot Studio。可以把 Logitech F710 直接接到 PC，也可以把已标定的 SO-101 主臂或 F710 接到板上，通过 Zenoh 控制 PC 中的 Nano 虚拟右臂。录制保存仿真目标、仿真关节反馈和仿真相机画面。
 
 ## 准备 Studio
