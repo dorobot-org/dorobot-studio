@@ -1,0 +1,4 @@
+{
+  "node": "sim",
+  "error": "failed to step the simulation: motor timeout while stepping"
+}

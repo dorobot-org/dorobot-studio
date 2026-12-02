@@ -220,13 +220,14 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 6, "侧栏应按插件分组，不逐个展开面板");
+    assert_eq!(children.len(), 7, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
     assert_eq!(children[3].1.text(), "AISLE Studio");
     assert_eq!(children[4].1.text(), "Dviz");
     assert_eq!(children[5].1.text(), "SLAM Nav");
+    assert_eq!(children[6].1.text(), "Run diagnostics");
 }
 
 #[test]
@@ -992,8 +993,8 @@ fn disconnected_operate_panel_respects_the_hosts_setup_gate() {
     let mut panel = cx
         .with_vm(|vm| registry.create_instance("hardware_teleop", vm))
         .unwrap();
-    let root = std::env::temp_dir().join(format!("dorobot-plugin-empty-{}", std::process::id()));
-    let mut backend = dorobot_flex::api::files::FileBackend::new(root);
+    let temp = tempfile::tempdir().unwrap();
+    let mut backend = dorobot_flex::api::files::FileBackend::new(temp.path().join("root"));
     backend.dispatch(Intent::Navigate(dorobot_flex::api::Screen::Live));
     assert!(backend.playback().live.is_some());
     let context = PanelContext {
@@ -1015,7 +1016,8 @@ fn hardware_model_switch_returns_before_parsing_and_only_displays_the_latest_cho
         .unwrap();
     let root = panel.root();
     let stage = root.widget(&cx, ids!(content.robot_panel.content.mirror.viewport));
-    let dir = std::env::temp_dir().join(format!("dorobot-async-model-{}", std::process::id()));
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     for name in ["first", "latest"] {
         std::fs::write(dir.join(format!("{name}.urdf")), format!(
@@ -1067,7 +1069,6 @@ fn hardware_model_switch_returns_before_parsing_and_only_displays_the_latest_cho
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn check_submenu_model_loading(panel_id: &str) {
@@ -1078,8 +1079,8 @@ fn check_submenu_model_loading(panel_id: &str) {
         .with_vm(|vm| registry.create_instance(panel_id, vm))
         .unwrap();
     let root = panel.root();
-    let dir =
-        std::env::temp_dir().join(format!("dorobot-submenu-{panel_id}-{}", std::process::id()));
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("model.urdf");
     std::fs::write(
@@ -1165,7 +1166,6 @@ fn check_submenu_model_loading(panel_id: &str) {
     }
     drop(viewer);
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1181,8 +1181,12 @@ fn operate_and_replay_submenu_loads_models_without_blocking_its_first_sync() {
 #[test]
 fn live_mirror_registers_without_replacing_operate() {
     let (mut cx, registry) = setup();
-    assert!(cx.with_vm(|vm| registry.create_instance("hardware_teleop", vm)).is_ok());
-    let mirror = cx.with_vm(|vm| registry.create_instance("hardware_live_mirror", vm)).unwrap();
+    assert!(cx
+        .with_vm(|vm| registry.create_instance("hardware_teleop", vm))
+        .is_ok());
+    let mirror = cx
+        .with_vm(|vm| registry.create_instance("hardware_live_mirror", vm))
+        .unwrap();
     assert!(!mirror.root().button(&mut cx, ids!(next_source)).is_empty());
 }
 
@@ -1190,7 +1194,9 @@ fn live_mirror_registers_without_replacing_operate() {
 fn one_policy_plugin_contains_training_and_rollout_with_native_actions() {
     let (mut cx, registry) = setup();
     let plugins = registry.descriptors();
-    let policy = plugins.iter().find(|descriptor| descriptor.id == "dorobot.policy")
+    let policy = plugins
+        .iter()
+        .find(|descriptor| descriptor.id == "dorobot.policy")
         .expect("policy toolbox is registered");
     let tabs: Vec<_> = policy.panels.iter().map(|panel| panel.id).collect();
     assert_eq!(tabs, ["nexus_train", "nexus_rollout"]);
@@ -1343,4 +1349,119 @@ fn dviz_connection_fields_take_typed_text() {
             assert!(errors.is_empty(), "{errors:?}");
         });
     }
+}
+
+#[test]
+fn diagnostics_panel_syncs_read_only_without_script_errors() {
+    let (mut cx, _registry) = setup();
+    // Pin an empty temp runs directory: without the override this test would
+    // read (and potentially race) the developer's real runs/ directory.
+    // `TempDir` removes it on drop, even when an assertion fails.
+    let temp = tempfile::tempdir().unwrap();
+    let runs_dir = temp.path().to_path_buf();
+
+    let plugin = dorobot_plugin_diagnostics::DiagnosticsPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_runs_dir("page_diagnostics", vm, Some(runs_dir.clone())))
+        .unwrap();
+    assert!(!panel.root().is_empty());
+    let backend = MockBackend::new();
+    let context = PanelContext {
+        backend: &backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    // An empty or missing runs directory is the first-launch path: it must
+    // render guidance instead of reading files or failing the frame.
+    panel.sync(&mut cx, &context);
+    let head = panel.root().label(&mut cx, ids!(head_status)).text();
+    assert!(head.contains("0 runs"), "head status was {head:?}");
+    assert!(
+        head.contains(&runs_dir.display().to_string()),
+        "head status was {head:?}"
+    );
+    let log = panel.root().label(&mut cx, ids!(log_view)).text();
+    assert!(
+        log.contains("No studio-* runs found"),
+        "log view was {log:?}"
+    );
+    assert!(
+        log.contains(&runs_dir.display().to_string()),
+        "log view was {log:?}"
+    );
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+}
+
+#[test]
+fn diagnostics_blocks_replay_while_a_session_is_active() {
+    let (mut cx, _registry) = setup();
+    let temp = tempfile::tempdir().unwrap();
+    let runs_dir = temp.path().join("runs");
+    let run_dir = runs_dir.join("studio-1");
+    let dataset = temp.path().join("dataset");
+    std::fs::create_dir_all(dataset.join("meta")).unwrap();
+    std::fs::write(dataset.join("meta/info.json"), "{}").unwrap();
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::write(run_dir.join("dora.log"), "").unwrap();
+    std::fs::write(
+        run_dir.join("recording-status.json"),
+        serde_json::json!({
+            "phase": "recording",
+            "saved": 1,
+            "dataset": dataset,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let plugin = dorobot_plugin_diagnostics::DiagnosticsPlugin;
+    let mut panel = cx
+        .with_vm(|vm| plugin.create_with_runs_dir("page_diagnostics", vm, Some(runs_dir)))
+        .unwrap();
+    let idle = MockBackend::new();
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &idle,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+
+    // A running recording must not replace the library root mid-session.
+    let mut recording = MockBackend::new();
+    recording.dispatch(Intent::RecordStart);
+    let button = panel.root().button(&mut cx, ids!(replay));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            button.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut recording));
+    let notice = panel.root().label(&mut cx, ids!(notice)).text();
+    assert!(
+        notice.contains("Stop the running session before opening replay"),
+        "notice was {notice:?}"
+    );
+
+    // An idle backend may open the saved dataset.
+    let mut idle = MockBackend::new();
+    let button = panel.root().button(&mut cx, ids!(replay));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            button.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut idle));
+    let notice = panel.root().label(&mut cx, ids!(notice)).text();
+    assert!(notice.contains("Opening"), "notice was {notice:?}");
 }

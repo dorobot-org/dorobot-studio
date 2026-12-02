@@ -19,4 +19,7 @@ pub fn builtin_plugins() -> PluginRegistry {
         .register(Box::new(dorobot_plugin_slam_nav_console::SlamNavConsolePlugin))
         .expect("SLAM Nav Console registration failed");
     registry
+        .register(Box::new(dorobot_plugin_diagnostics::DiagnosticsPlugin))
+        .expect("run diagnostics plugin registration");
+    registry
 }
