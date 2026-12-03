@@ -1,0 +1,40 @@
+--- a/src_rbd/dynamics/multibody/multibody_from_rapier.rs
++++ b/src_rbd/dynamics/multibody/multibody_from_rapier.rs
+@@ -647,7 +647,7 @@
+             joint_constraints: Tensor::vector(
+                 backend,
+                 vec![MultibodyJointConstraint::default(); (cons_cap * num_batches) as usize],
+-                storage,
++                storage | BufferUsages::COPY_SRC,
+             )
+             .unwrap(),
+             joint_constraint_columns: Tensor::vector(
+@@ -737,7 +737,7 @@
+             contact_jac_cols: Tensor::vector(
+                 backend,
+                 vec![0.0f32; 2 * contact_cons_col_cap as usize],
+-                storage,
++                storage | BufferUsages::COPY_SRC,
+             )
+             .unwrap(),
+             // Impulse-joint buffers are sized for "no MB-touching joints" by
+--- a/src_rbd/dynamics/multibody/multibody_set.rs
++++ b/src_rbd/dynamics/multibody/multibody_set.rs
+@@ -980,7 +980,7 @@
+         )
+         .unwrap();
+         self.contact_jac_cols =
+-            Tensor::vector(backend, vec![0.0f32; 2 * cols as usize], storage).unwrap();
++            Tensor::vector(backend, vec![0.0f32; 2 * cols as usize], storage | BufferUsages::COPY_SRC).unwrap();
+         self.contact_constraints_capacity = n;
+     }
+ 
+@@ -1061,7 +1061,7 @@
+         self.joint_constraints = Tensor::vector(
+             backend,
+             vec![MultibodyJointConstraint::default(); cons_cap as usize * nb],
+-            storage,
++            storage | BufferUsages::COPY_SRC,
+         )
+         .unwrap();
+         self.joint_constraint_columns =

@@ -1,0 +1,173 @@
+name: Robotics native crates
+
+on:
+  pull_request:
+    paths:
+      - 'crates/nexus-*/**'
+      - 'crates/dorobot-octos-runtime/**'
+      - 'vendor/kiss3d/**'
+      - 'tools/g1_workbench/**'
+      - 'patches/nexus-contact*.patch'
+      - 'mise.toml'
+      - '.github/workflows/robotics-native.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/nexus-*/**'
+      - 'crates/dorobot-octos-runtime/**'
+      - 'vendor/kiss3d/**'
+      - 'tools/g1_workbench/**'
+      - 'patches/nexus-contact*.patch'
+      - 'mise.toml'
+      - '.github/workflows/robotics-native.yml'
+  workflow_dispatch:
+    inputs:
+      contact_build:
+        description: Also compile and attest the optional patched contact runtime (no GPU execution)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: robotics-native-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  independent:
+    name: Independent ${{ matrix.crate }} compile and CPU tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [nexus-editor-grid, dorobot-octos-runtime]
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.cache/native-ci/cargo
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native-ci/${{ matrix.crate }}
+      TMPDIR: ${{ github.workspace }}/tmp/native-ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare project-local scratch and Linux headers
+        run: |
+          mkdir -p tmp/native-ci
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: python@3.12.16 rust@1.100.0
+          cache: false
+      - name: Compile independent crate and run CPU tests
+        shell: bash
+        run: |
+          set -o pipefail
+          mise exec rust@1.100.0 -- cargo test --locked --manifest-path crates/${{ matrix.crate }}/Cargo.toml 2>&1 | tee tmp/native-ci/${{ matrix.crate }}.log
+
+  presentation:
+    name: Presentation gpu-display compile and CPU tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.cache/native-ci/cargo
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native-ci/presentation
+      TMPDIR: ${{ github.workspace }}/tmp/native-ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare project-local scratch
+        shell: bash
+        run: |
+          mkdir -p tmp/native-ci
+          echo "TEMP=$GITHUB_WORKSPACE/tmp/native-ci" >> "$GITHUB_ENV"
+          echo "TMP=$GITHUB_WORKSPACE/tmp/native-ci" >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: python@3.12.16 rust@1.100.0
+          cache: false
+      - name: Compile platform display adapter and run CPU contracts
+        shell: bash
+        run: |
+          set -o pipefail
+          mise exec rust@1.100.0 python@3.12.16 -- cargo build --locked --features gpu-display --manifest-path crates/nexus-presentation/Cargo.toml 2>&1 | tee tmp/native-ci/presentation-build.log
+          # Link Python normally for test executables; the production cdylib above
+          # uses extension-module. Tests do not open a display or request a GPU.
+          mise exec rust@1.100.0 python@3.12.16 -- cargo test --locked --lib --no-default-features --features gpu-display --manifest-path crates/nexus-presentation/Cargo.toml 2>&1 | tee tmp/native-ci/presentation-test.log
+
+  simulation:
+    name: Standard Nexus shader build and CPU runtime tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          mkdir -p tmp/native-ci
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang cmake pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: python@3.12.16 rust@1.100.0
+          cache: false
+      - name: Build pinned cargo-gpu nightly shaders and run CPU contracts
+        shell: bash
+        run: |
+          set -o pipefail
+          mise exec rust@1.100.0 python@3.12.16 -- python - <<'PY' 2>&1 | tee tmp/native-ci/simulation.log
+          import pathlib, subprocess, sys
+          root = pathlib.Path.cwd()
+          sys.path.insert(0, str(root / 'tools/g1_workbench'))
+          from rust_toolchain import ensure_rust_toolchain
+          crate = root / 'crates/nexus-sim-runtime/Cargo.toml'
+          # The shared finite setup installs cargo-gpu 0.10.0 and its required
+          # nightly; neither compile nor CPU tests starts a runtime process.
+          env = ensure_rust_toolchain(root, crate.parent)
+          for operation in ('build', 'test'):
+              subprocess.run(['mise', 'exec', 'rust@1.100.0', '--', 'cargo', operation,
+                              '--release', '--locked', '--manifest-path', str(crate)],
+                             env=env, check=True)
+          PY
+
+  contact:
+    name: Optional patched Nexus shader build and CPU attestation
+    if: github.event_name == 'workflow_dispatch' && inputs.contact_build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          mkdir -p tmp/native-ci
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang cmake pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: python@3.12.16 rust@1.100.0
+          cache: false
+      - name: Compile and attest optional contact variant without GPU execution
+        shell: bash
+        run: |
+          set -o pipefail
+          mise exec rust@1.100.0 python@3.12.16 -- python - <<'PY' 2>&1 | tee tmp/native-ci/contact-build.log
+          import pathlib, sys
+          sys.path.insert(0, str(pathlib.Path.cwd() / 'tools/g1_workbench'))
+          import native_collision_build
+          native_collision_build.build_locked()
+          PY
