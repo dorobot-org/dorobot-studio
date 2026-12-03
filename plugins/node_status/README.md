@@ -1,7 +1,14 @@
 # 节点状态与日志插件
 
-Studio 侧栏「Node status」的实现：看一次运行里哪些节点在跑、哪个节点失败、以及
-那次运行的日志。面板有两条**互不冒充**的数据来源：
+节点状态的实现：看一次运行里哪些节点在跑、哪个节点失败、以及那次运行的日志。
+
+**入口**（D-091）：它**不在**侧栏。日常入口是宿主底部状态条（D-089）——任何业务
+页都在，未连板时也显示；展开后点「详情」打开本插件的面板。侧栏因此从 8 项变 7 项。
+插件照旧注册、面板照旧可以创建（`StudioPlugin::show_in_toolbox()` 只关侧栏按钮），
+所以缓存详情与离线历史导入都还在。`PluginDescriptor` 没有为此加字段：那是公开结构
+体，加必填字段会让既有第三方插件编译失败。
+
+面板有两条**互不冒充**的数据来源：
 
 | 来源 | 数据从哪来 | 界面标识 |
 | --- | --- | --- |
@@ -53,7 +60,8 @@ cargo build --locked -p dorobot-flex --no-default-features
 复验离线导入：
 
 1. `cargo run --locked -p dorobot-flex --no-default-features`
-2. 侧栏 **Node status** → 输入框填测试记录仓 `pilot-1`（单独检出）里
+2. 底部状态条 → **Expand** → **Details**（侧栏已经没有这一项了；这条路径在从未
+   连板、未选运行的新进程上同样成立）→ 输入框填测试记录仓 `pilot-1`（单独检出）里
    `tests/F-07.2/inputs/mismatch` 的绝对路径（内含 `meta.json` 的那一层叶目录）→ **Load folder**
 3. 预期：来源行 `Offline export · …`，采集状态 `Capture ok · run outcome not_evaluated`，
    失败卡片 `▲ f071_sink failed` 与 `mismatch on ['correlation_id']`，日志标题 `Logs · f071_sink`。
