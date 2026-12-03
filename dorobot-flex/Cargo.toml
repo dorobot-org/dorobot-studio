@@ -31,3 +31,7 @@ rerun = ["dorobot-plugin-dviz/rerun"]
 [dev-dependencies]
 tempfile = "3"
 urdf-rs = "0.9"
+# 实时面板的宿主回归测试要自己起一块真 Zenoh 板（pub/sub + 存活令牌 + 快照
+# queryable）。与 `crates/dorobot-studio-core` 里定的是同一个版本与同一组
+# feature，所以 Cargo.lock 里不会多出任何一个包。
+zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tcp"] }

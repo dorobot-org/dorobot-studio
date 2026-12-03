@@ -1642,17 +1642,188 @@ fn node_status_panel_imports_an_export_and_shows_the_failed_node_and_its_logs() 
     std::fs::remove_dir_all(&base).unwrap();
 }
 
-/// 实时订阅的整条链路：一个本地回环中继（说 `dorobot-live-status/1`）→ 面板
-/// `sync` 读 socket → 用与离线导入相同的根标签路径写字。
+/// 实时订阅的整条链路：一块**真的 Zenoh 板**（pub/sub + 存活令牌 + 具体 key
+/// 的 `snapshot` queryable）→ 面板 `sync` 读共享订阅 → 用与离线导入相同的
+/// 根标签路径写字。
 ///
-/// 这条测试针对的是真实联验暴露的故障：连接建立、数据到达，但面板一直停在
-/// `OFFLINE`。它不依赖真实板端，只依赖一个遵守协议的 TCP 对端，因此可以在宿主机
-/// 上跑；板端程序与板端测试仍只由外环在板上执行。
-#[test]
-fn node_status_panel_follows_a_live_relay_and_shows_the_failed_node() {
-    use std::io::Write;
-    use std::net::TcpListener;
+/// 这条测试针对真实联验暴露的故障：连接建立、数据到达，但面板一直停在
+/// `OFFLINE`。它不依赖真实板端，只依赖一个遵守 D-090 协议的 Zenoh 对端，因此
+/// 在宿主机上跑得通；板端程序与板端测试仍只由外环在板上执行。
+///
+/// 早先这条用例自己写了一个裸 TCP 中继喂 `dorobot-live-status/1` 四行。D-090
+/// 把那条通道整个撤掉了，用例却还在跑：绿灯只证明旧路还在，证明不了产品用的那
+/// 条路通——所以这里改成真 Zenoh peer，接线方式与 `zenoh_board.py` 相同。
+mod zenoh_board {
+    use serde_json::{json, Value};
+    use std::{
+        any::Any,
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    use zenoh::{qos::CongestionControl, Wait};
 
+    /// 订阅与查询都要一点时间在 peer 之间传播。
+    const SETTLE: Duration = Duration::from_secs(5);
+
+    fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if done() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 一块冒充板子的 Zenoh peer：监听一个端口，并按 D-090 的 key 约定开三个出口。
+    pub struct Board {
+        session: zenoh::Session,
+        port: u16,
+        robot: String,
+        /// 存活令牌与快照 queryable 的句柄。
+        ///
+        /// **必须留着**：Zenoh 的声明在句柄被丢弃时隐式撤销。当临时值丢掉，
+        /// 板子就只剩一个空的监听端口——查询回不了话、令牌也不存在。
+        _handles: Vec<Box<dyn Any>>,
+    }
+
+    impl Board {
+        pub fn new(robot: &str) -> Self {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut config = zenoh::Config::default();
+            config.insert_json5("mode", r#""peer""#).unwrap();
+            config
+                .insert_json5("listen/endpoints", &format!(r#"["tcp/127.0.0.1:{port}"]"#))
+                .unwrap();
+            config.insert_json5("connect/endpoints", "[]").unwrap();
+            config
+                .insert_json5("scouting/multicast/enabled", "false")
+                .unwrap();
+            config
+                .insert_json5("transport/shared_memory/enabled", "false")
+                .unwrap();
+            let session = zenoh::open(config).wait().unwrap();
+
+            let router = format!("dviz/{robot}/f072");
+            let mut handles: Vec<Box<dyn Any>> = Vec::new();
+
+            // 存活令牌：板端发布器在跑。PC 靠它区分「没人发」与「安静」。
+            let token = session
+                .liveliness()
+                .declare_token(format!("{router}/alive"))
+                .wait()
+                .unwrap();
+            handles.push(Box::new(token));
+
+            // 快照：一份空摘要。所有事实都走实时消息，两种来源不会在同一组断言
+            // 里打架；快照这条路径另有专门的用例。
+            let key = format!("{router}/snapshot");
+            let body = json!({
+                "schema": "dorobot-live-status/2",
+                "host": robot,
+                "state": "streaming",
+                "runs": [],
+                "notices": [],
+            })
+            .to_string();
+            // 回包用自己声明的那个具体 key：PC 会校验回复 key 是不是本设备的。
+            let reply_key = key.clone();
+            let queryable = session
+                .declare_queryable(key)
+                .callback(move |query| {
+                    let _ = query
+                        .reply(reply_key.clone(), body.clone().into_bytes())
+                        .wait();
+                })
+                .wait()
+                .unwrap();
+            handles.push(Box::new(queryable));
+
+            Self {
+                session,
+                port,
+                robot: robot.to_string(),
+                _handles: handles,
+            }
+        }
+
+        /// 面板要填的地址：设备名写死，不让面板去猜这个 endpoint 上还有谁。
+        pub fn address(&self) -> String {
+            format!("{}@127.0.0.1:{}", self.robot, self.port)
+        }
+
+        /// 一条 dora 记录 → dviz `log` 信封，发到这块板的 `.../logs`。
+        ///
+        /// 等订阅者出现再发：订阅是面板连上之后才声明的，早发就打在空气里。
+        pub fn log(&self, node: &str, flow: &str, level: &str, message: &str) {
+            let key = format!("dviz/{}/f072/logs", self.robot);
+            let publisher = self
+                .session
+                .declare_publisher(key.clone())
+                .congestion_control(CongestionControl::Block)
+                .wait()
+                .unwrap();
+            assert!(
+                wait_until(SETTLE, || publisher
+                    .matching_status()
+                    .wait()
+                    .is_ok_and(|status| status.matching())),
+                "日志订阅者没有出现：{key}"
+            );
+            let daemon = level.eq_ignore_ascii_case("ERROR");
+            let payload = json!({
+                "type": "log",
+                "timestamp": Value::Null,
+                "data": {
+                    "level": level,
+                    "message": message,
+                    "node_id": node,
+                    "metadata": {
+                        "dataflow_id": flow,
+                        "target": if daemon { "daemon" } else { "node" },
+                        "timestamp": "2026-12-03T07:29:10.264Z",
+                        "stream": if daemon { "stderr" } else { "stdout" },
+                    },
+                },
+            })
+            .to_string();
+            publisher.put(payload.into_bytes()).wait().unwrap();
+        }
+
+        /// 在 `.../state` 上宣告：还在跑 / 结束了 / 关掉了。
+        ///
+        /// stdin EOF 之后发布器还会留着快照一段时间，那段安静是正常收尾；板端
+        /// 讲清楚，PC 才不用靠「多久没消息」去猜。
+        pub fn announce(&self, state: &str, ended_by: Option<&str>) {
+            let key = format!("dviz/{}/f072/state", self.robot);
+            let publisher = self.session.declare_publisher(key.clone()).wait().unwrap();
+            assert!(
+                wait_until(SETTLE, || publisher
+                    .matching_status()
+                    .wait()
+                    .is_ok_and(|status| status.matching())),
+                "状态订阅者没有出现：{key}"
+            );
+            let mut body = json!({ "schema": "dorobot-live-status/2", "state": state });
+            if let Some(ended_by) = ended_by {
+                body["ended_by"] = json!(ended_by);
+            }
+            publisher.put(body.to_string().into_bytes()).wait().unwrap();
+        }
+    }
+}
+
+/// 面板从 `OFFLINE` 走到 `LIVE`，再到「已结束但内容留着」，最后交还离线导入。
+#[test]
+fn node_status_panel_follows_a_live_board_and_shows_the_failed_node() {
     let (mut cx, registry) = setup();
     let mut panel = cx
         .with_vm(|vm| registry.create_instance("node_status", vm))
@@ -1676,29 +1847,12 @@ fn node_status_panel_follows_a_live_relay_and_shows_the_failed_node() {
     assert!(badge.contains("OFFLINE"), "{badge}");
     assert!(!panel.wants_frame(), "空闲时不该向宿主申请帧");
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let board = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let lines = [
-            r#"{"schema":"dorobot-live-status/1","kind":"hello","host":"tdpi","source":"dora run --log-format json"}"#,
-            r#"{"dataflow_id":"01a23ace-97cf-7260-a9ad-56d03a6f09df","node_id":"f071_source","level":"stdout","message":"[source] emitted seq=0","timestamp":"2026-12-03T07:29:10.100Z"}"#,
-            r#"{"dataflow_id":"01a23ace-97cf-7260-a9ad-56d03a6f09df","node_id":"f071_sink","level":"stdout","message":"[sink] FAIL seq=0 mismatch_on=['correlation_id']","timestamp":"2026-12-03T07:29:10.264Z"}"#,
-            r#"{"dataflow_id":"01a23ace-97cf-7260-a9ad-56d03a6f09df","node_id":"f071_sink","level":"ERROR","target":"daemon","message":"exited with code 1 with stderr output:\nRuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']\n","timestamp":"2026-12-03T07:29:10.472Z"}"#,
-        ];
-        for line in lines {
-            stream.write_all(line.as_bytes()).unwrap();
-            stream.write_all(b"\n").unwrap();
-        }
-        stream.flush().unwrap();
-        // 保持连接，让面板在「链路仍活」的状态下读到这批行。
-        std::thread::sleep(std::time::Duration::from_millis(400));
-    });
-
+    // 板子先起来：`Board::new` 的 `open().wait()` 返回时监听已经就位。
+    let board = zenoh_board::Board::new("tdpi");
     panel
         .root()
         .text_input(&mut cx, ids!(live_addr))
-        .set_text(&mut cx, &address);
+        .set_text(&mut cx, &board.address());
     let connect_uid = panel.root().button(&mut cx, ids!(live_connect)).widget_uid();
     let actions = cx.capture_actions(|cx| {
         cx.widget_action(connect_uid, ButtonAction::Clicked(KeyModifiers::default()))
@@ -1706,9 +1860,26 @@ fn node_status_panel_follows_a_live_relay_and_shows_the_failed_node() {
     assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
     panel.sync(&mut cx, &context(&backend));
 
-    // 读 socket 限频 200 ms，所以用有界的轮询等待，而不是假定一帧就到。
+    // 板端发三条记录：源节点的一行、失败节点自己的一行、daemon 的退出记录。
+    // 每条都等订阅者匹配上再发——订阅是面板连上之后才声明的。
+    const FLOW: &str = "01a23ace-97cf-7260-a9ad-56d03a6f09df";
+    board.log("f071_source", FLOW, "INFO", "[source] emitted seq=0");
+    board.log(
+        "f071_sink",
+        FLOW,
+        "INFO",
+        "[sink] FAIL seq=0 mismatch_on=['correlation_id']",
+    );
+    board.log(
+        "f071_sink",
+        FLOW,
+        "ERROR",
+        "exited with code 1 with stderr output:\nTraceback (most recent call last):\n  File \"/root/f071_sink.py\", line 42, in <module>\n    raise RuntimeError(f\"sink verification failed: mismatch on {mismatch}\")\nRuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']\n",
+    );
+
+    // 泵线程 100 ms 一轮、Zenoh 建链还要传播一会儿，所以有界轮询而不是假定一帧就到。
     let mut seen = String::new();
-    for _ in 0..100 {
+    for _ in 0..300 {
         panel.sync(&mut cx, &context(&backend));
         seen = panel.root().label(&mut cx, ids!(badge)).text();
         if seen.contains("LIVE") {
@@ -1743,10 +1914,10 @@ fn node_status_panel_follows_a_live_relay_and_shows_the_failed_node() {
         assert!(errors.is_empty(), "{errors:?}");
     });
 
-    // 板端结束：内容保留，但不得再宣称实时。
-    board.join().unwrap();
+    // 板端宣告结束：内容保留，但不得再宣称实时。
+    board.announce("ended", Some("upstream ended · stdin EOF"));
     let mut ended = String::new();
-    for _ in 0..100 {
+    for _ in 0..300 {
         panel.sync(&mut cx, &context(&backend));
         ended = panel.root().label(&mut cx, ids!(badge)).text();
         if !ended.contains("LIVE") {
@@ -1756,11 +1927,15 @@ fn node_status_panel_follows_a_live_relay_and_shows_the_failed_node() {
     }
     assert!(
         !ended.contains("LIVE"),
-        "对端关闭后不得继续标实时，实际是 {ended:?}"
+        "板端说结束后不得继续标实时，实际是 {ended:?}"
     );
     assert!(
-        panel.root().label(&mut cx, ids!(nodes)).text().contains("f071_sink"),
-        "断线前的失败节点仍要留在屏幕上"
+        panel
+            .root()
+            .label(&mut cx, ids!(nodes))
+            .text()
+            .contains("f071_sink"),
+        "结束前的失败节点仍要留在屏幕上"
     );
 
     // 用户断开之后不再需要新帧。
