@@ -348,7 +348,10 @@ fn node_rows_without_the_expected_fields_still_display_their_status() {
     assert_eq!(record.nodes[1].health(), NodeHealth::Failed);
     let text = report::node_text(&record);
     assert!(text.contains("? a   unknown"), "{text}");
-    assert!(text.contains("—"), "缺失字段用破折号，不编数字：{text}");
+    assert!(text.contains("—"), "缺失的读数用破折号，不编数字：{text}");
+    // 重启次数单独说 "unknown"：导出没有这一列时，写 0 会把「没观测到」
+    // 说成「观测到 0 次重启」。
+    assert!(text.contains("restarts unknown"), "{text}");
 }
 
 #[test]

@@ -152,11 +152,15 @@ impl LiveEvent {
             level,
             target: string_field(object, "target"),
             timestamp: string_field(object, "timestamp"),
-            message: object
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            // 板端可能带终端颜色/光标控制符（daemon 的报错正文会给 TTY 上色）。
+            // 在这里一次性剥掉：下游的 match/mismatch 取行、失败卡片、日志区
+            // 都从 `message` 派生，剥一次就够，界面与单元测试看到的都是纯文本。
+            message: plain(
+                object
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
         })
     }
 
@@ -729,13 +733,12 @@ fn classify(raw: &str) -> Incoming {
                 source: string_field(object, "source"),
             },
             Some("heartbeat") => Envelope::Heartbeat,
-            Some("notice") => Envelope::Notice(
+            Some("notice") => Envelope::Notice(plain(
                 object
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
+                    .unwrap_or_default(),
+            )),
             _ => Envelope::UnknownKind,
         });
     }
@@ -747,10 +750,59 @@ fn classify(raw: &str) -> Incoming {
 }
 
 fn clip(text: &str, limit: usize) -> String {
-    let trimmed = text.trim();
+    // 先剥控制符再截断：否则一条彩色输出会因为看不见的字节占满额度。
+    let plain = plain(text);
+    let trimmed = plain.trim();
     let mut out: String = trimmed.chars().take(limit).collect();
     if trimmed.chars().count() > limit {
         out.push('…');
+    }
+    out
+}
+
+/// 去掉终端转义序列与其余 C0 控制符（保留换行与制表）。
+///
+/// 板端把 `dora run` 的 stderr 转发过来时，daemon 的报错正文可能带着 ANSI：
+/// `\x1b[31m`、`\x1b[1m`、OSC 标题、`\x1b[K` 之类。它们既不是数据也不是
+/// 排版意图，落到标签里只会变成方块或让截断错位。
+///
+/// 只处理 ESC 引导的序列（CSI/OSC/DCS/单字符），以及单独的 `\r`；其余可打印
+/// 字符一律原样保留——日志正文属于观测证据，不做任何“美化”。
+pub(crate) fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI：参数/中间字节，直到 @ ~ 的终止字节。
+                Some('[') => {
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC：直到 BEL 或 ST（ESC \）。
+                Some(']') => {
+                    while let Some(next) = chars.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 其余两字节转义（含 DCS `P`、`\` 本身等）。
+                Some(_) => {}
+                None => {}
+            },
+            '\r' => {}
+            '\u{7}' => {}
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => out.push(c),
+        }
     }
     out
 }
@@ -1326,6 +1378,57 @@ mod tests {
         run.disconnect("测试结束");
         assert!(!run.state().is_live());
         assert!(run.has_data(), "断线后已收到的故障仍然可见");
+    }
+
+    #[test]
+    fn ansi_escapes_never_reach_the_labels() {
+        // daemon 的报错正文在 TTY 下会带上颜色与光标控制符。它们不是数据：
+        // 落到标签里会变成方块，也会让 mismatch 取行与截断错位。
+        let colored = "\u{1b}[31mRuntimeError: sink verification failed for seq=0: \
+             mismatch on ['correlation_id']\u{1b}[0m\u{1b}[K";
+        let raw = event("f071_sink", "flow-1", "ERROR", Some("daemon"), colored);
+        let parsed = LiveEvent::parse(&raw).expect("日志记录");
+        assert!(
+            !parsed.message.contains('\u{1b}'),
+            "message 里不该留转义序列：{:?}",
+            parsed.message
+        );
+        assert!(parsed.message.contains("correlation_id"));
+        assert_eq!(
+            parsed.mismatch_line().as_deref(),
+            Some("RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']")
+        );
+
+        // OSC 标题（ESC ] ... BEL）与单独的 CR 也一起剥掉，换行保留。
+        assert_eq!(plain("\u{1b}]0;title\u{7}a\rb"), "ab");
+        assert_eq!(plain("one\ntwo"), "one\ntwo");
+    }
+
+    #[test]
+    fn a_live_board_never_claims_a_restart_count_it_was_not_told() {
+        // 板端只转发日志，没有重启次数。写成 `0 restarts` 等于把「没观测到」
+        // 说成「观测到 0 次」；节点表与故障卡必须一致地写 unknown。
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7401", Instant::now());
+        run.accept_line(&hello(), Instant::now());
+        run.accept_line(
+            &event(
+                "f071_sink",
+                "flow-1",
+                "ERROR",
+                Some("daemon"),
+                "exited with code 1 with stderr output:\nRuntimeError: mismatch on ['correlation_id']",
+            ),
+            Instant::now(),
+        );
+        let record = run.snapshot();
+        let table = crate::report::node_text(&record);
+        assert!(table.contains("restarts unknown"), "{table}");
+        assert!(!table.contains("restarts 0"), "{table}");
+        let failure = crate::report::failure_text(&record);
+        assert!(failure.contains("restarts unknown"), "{failure}");
+        assert!(!failure.contains("0 restarts"), "{failure}");
+        assert!(!failure.contains("pid 0"), "pid 未知要写 unknown：{failure}");
     }
 
     #[test]

@@ -709,7 +709,7 @@ impl PluginPanel for NodeStatusPanel {
     /// 文件夹对话框是异步的（Cocoa 下用户可能切走后才返回结果）。宿主只把
     /// action 发给可见面板，若不在这里清掉，这个标记会残留；之后别处发起的
     /// FolderSelected 就会被当成本面板的选择加载。
-    fn on_disable(&mut self, cx: &mut Cx) {
+    fn on_disable(&mut self, _cx: &mut Cx) {
         self.awaiting_pick = false;
         // 面板不可见时继续读 socket 没有意义：明确断开并保留已收到的内容，
         // 这样切回来看到的是「已断开 · 不是实时」而不是假装还在收。

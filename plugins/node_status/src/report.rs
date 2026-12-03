@@ -130,7 +130,9 @@ pub fn node_text(record: &ExportRecord) -> String {
                 pid = if row.pid.trim().is_empty() { "—" } else { row.pid.as_str() },
                 cpu = if row.cpu.trim().is_empty() { "—" } else { row.cpu.as_str() },
                 memory = if row.memory.trim().is_empty() { "—" } else { row.memory.as_str() },
-                restarts = if row.restarts.trim().is_empty() { "—" } else { row.restarts.as_str() },
+                // 板端不给重启次数：写 unknown，不写 0——0 是一次观测结果，
+                // 「没有这个数」不是。
+                restarts = if row.restarts.trim().is_empty() { "unknown" } else { row.restarts.as_str() },
                 logs = counts.get(row.node.as_str()).copied().unwrap_or(0),
             )
         })
@@ -154,14 +156,18 @@ pub fn failure_text(record: &ExportRecord) -> String {
     let mut blocks = Vec::new();
     for row in failed {
         let mut block = format!(
-            "▲ {} failed · pid {} · {} restarts",
+            "▲ {} failed · pid {} · restarts {}",
             row.node,
             if row.pid.trim().is_empty() || row.pid.trim() == "0" {
-                "—"
+                "unknown"
             } else {
                 row.pid.trim()
             },
-            if row.restarts.trim().is_empty() { "0" } else { row.restarts.trim() }
+            if row.restarts.trim().is_empty() {
+                "unknown"
+            } else {
+                row.restarts.trim()
+            }
         );
         let tail: Vec<&str> = record
             .logs

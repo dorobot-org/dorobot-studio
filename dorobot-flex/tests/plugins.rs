@@ -1658,13 +1658,17 @@ fn node_status_panel_follows_a_live_relay_and_shows_the_failed_node() {
         .with_vm(|vm| registry.create_instance("node_status", vm))
         .unwrap();
     let mut backend = MockBackend::new();
-    let context = |backend: &MockBackend| PanelContext {
-        backend,
-        rig_editing: false,
-        show_help: false,
-        show_details: false,
-        live_controls: false,
-    };
+    // 写成自由函数而不是闭包：闭包推断不出「返回值里的引用来自参数」，
+    // 会被要求 `'1: '2`（宿主报 `lifetime may not live long enough`）。
+    fn context(backend: &MockBackend) -> PanelContext<'_> {
+        PanelContext {
+            backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        }
+    }
 
     // 未连接：离线空态，且不申请帧（空闲不得空转）。
     panel.sync(&mut cx, &context(&backend));
