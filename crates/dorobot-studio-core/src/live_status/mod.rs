@@ -36,6 +36,8 @@ pub use run::{
     LiveRun, LiveState, SeedNode, SeedRun, SnapshotSeed, CONNECT_TIMEOUT, DEFAULT_PORT, PROTOCOL,
     STALL_AFTER,
 };
-pub use session::{clear_details, details_pending, request_details, take_details, StripSession};
+pub use session::{
+    clear_details, details_pending, request_details, take_details, DetailsRequest, StripSession,
+};
 pub use strip::{StripInputs, StripModel, StripView, MAX_PICKER_SLOTS, MAX_STRIP_LOGS};
 pub use zen::{open as open_zen, Arrival, BoardState, Link as ZenLink, Opened as ZenOpened, APP};

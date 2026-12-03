@@ -1805,11 +1805,10 @@ impl MatchEvent for App {
             .button(cx, ids!(node_strip.strip_body.strip_actions.strip_details))
             .clicked(actions)
         {
-            if let (Some(address), Some(flow)) =
-                (self.strip.address(), self.strip.selection().map(str::to_string))
-            {
-                // 把眼下这条点过去：详情页认它，不认自己的「第一条」。
-                live_status::request_details(&address, &flow);
+            // 把眼下这条**连同它此刻的事实**点过去：详情页认它，不认自己的
+            // 「第一条」；发布者已经退出时也照旧看得到那一屏，不必重新连接。
+            if let Some(request) = self.strip.details_request() {
+                live_status::request_details(request);
             }
             self.open_panel(PanelDescriptor {
                 id: "node_status",

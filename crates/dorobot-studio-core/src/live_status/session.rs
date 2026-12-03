@@ -266,9 +266,13 @@ impl StripSession {
         self.model_with(view, None)
     }
 
-    /// 额外挂一条提示（例如「这条地址连不上」），与链路说明分开写。
-    pub fn model_with(&self, view: StripView, extra: Option<&str>) -> StripModel {
-        let (address, flows, run, state) = match (&self.link, &self.last) {
+    /// 这一帧的事实：地址、链路上的运行摘要、选中那条运行、链路状态。
+    ///
+    /// 取一次给两个调用方用：`model_with` 拿它铺底部状态条，`details_request`
+    /// 拿它给详情页。两边必须是同一份事实，否则「条上写着故障、点进去却是空屏」
+    /// 这种自相矛盾就会回来。
+    fn facts(&self) -> (Option<String>, Vec<FlowSummary>, Option<LiveRun>, LiveState) {
+        match (&self.link, &self.last) {
             (Some(link), _) => {
                 let address = link.address();
                 let flows = link.flows();
@@ -288,7 +292,12 @@ impl StripSession {
                 snapshot.state.clone(),
             ),
             (None, None) => (None, Vec::new(), None, LiveState::Idle),
-        };
+        }
+    }
+
+    /// 额外挂一条提示（例如「这条地址连不上」），与链路说明分开写。
+    pub fn model_with(&self, view: StripView, extra: Option<&str>) -> StripModel {
+        let (address, flows, run, state) = self.facts();
 
         let mut model = StripModel::build(super::strip::StripInputs {
             address: address.as_deref(),
@@ -333,6 +342,22 @@ impl StripSession {
         self.error.as_deref()
     }
 
+    /// 给详情页准备一次跳转：用户点名的那条运行 + 它此刻的内存快照。
+    ///
+    /// 还没选中运行、或从来没连过地址时返回 `None`（此时「看详情」本来就无意义）。
+    /// 快照取的是与底部状态条**同一份**事实（[`Self::facts`]）：条上写着什么，
+    /// 点进去第一屏就是什么，不靠重新连接去把它再取一遍。
+    pub fn details_request(&self) -> Option<DetailsRequest> {
+        let flow = self.selection.clone()?;
+        let (address, _flows, view, state) = self.facts();
+        let address = address?;
+        Some(DetailsRequest {
+            address,
+            flow,
+            view,
+            state,
+        })
+    }
 }
 
 /// 从链路上摘出「内容比缓存新」的那几条。
@@ -362,22 +387,39 @@ fn fresh_runs(link: &Link, seen: &[(String, u64)]) -> Vec<(String, u64, LiveRun)
 /// 详情页原本自己挑「链路上第一条 flow」，那在双流现场正好会挑错：用户看的可能
 /// 是第二条健康流，跳过去却显示另一条。所以跳转时把**用户眼下明确选中的那条**
 /// 一起送过去；详情页认这条，不认自己的默认。
-static PENDING_DETAILS: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+/// 跳转时带过去的东西：地址、用户点名的那条运行、以及**这一刻它的事实**。
+///
+/// 只带 `(address, flow)` 不够。发布者退出、用户断开、或详情面板被重新创建之后，
+/// 那个地址上已经没有在册会话了，详情页照着地址去订阅只能拿到「连不上」——而
+/// 用户要看的那屏故障明明还在状态条的内存里。所以把选中那条运行的内存快照一并
+/// 带走：详情页先把它放到屏上。只有地址上**真的还有活着的会话**时才接上去收
+/// 实时（那只是同一条会话多一个观察者，不开新连接）。
+pub struct DetailsRequest {
+    pub address: String,
+    pub flow: String,
+    /// 用户点名的那条运行此刻的内存快照（主机名、节点、日志、故障）。
+    /// `None` 表示跳转前这条运行一行数据都没到过。
+    pub view: Option<LiveRun>,
+    /// 跳转那一刻链路自己的状态。决定详情页第一屏写「实时」还是「已结束」。
+    pub state: LiveState,
+}
 
-fn details_slot() -> &'static Mutex<Option<(String, String)>> {
+static PENDING_DETAILS: OnceLock<Mutex<Option<DetailsRequest>>> = OnceLock::new();
+
+fn details_slot() -> &'static Mutex<Option<DetailsRequest>> {
     PENDING_DETAILS.get_or_init(|| Mutex::new(None))
 }
 
-/// 记下一次跳转：去 `address` 这条链路上看 `flow`。
-pub fn request_details(address: &str, flow: &str) {
+/// 记下一次跳转。
+pub fn request_details(request: DetailsRequest) {
     let mut slot = details_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    *slot = Some((address.to_string(), flow.to_string()));
+    *slot = Some(request);
 }
 
 /// 取走（且只取一次）待办的跳转。详情页每次同步调用一次；没人记过就是 `None`。
-pub fn take_details() -> Option<(String, String)> {
+pub fn take_details() -> Option<DetailsRequest> {
     let mut slot = details_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -568,6 +610,57 @@ mod tests {
         let model = session.model(StripView::Expanded);
         assert_eq!(model.run_label, "Run 96f2f2f3");
         assert!(model.logs.iter().any(|line| line.contains("failed line")));
+    }
+
+    /// 跳转到详情页必须**带上那一屏的内容**，不能只带一个地址。
+    ///
+    /// 发布者退出、用户断开之后，这个地址上已经没有会话，照着地址再订阅只会
+    /// 得到「连不上」；而用户要点进去看的那屏故障，此刻就在内存里。
+    #[test]
+    fn jumping_to_details_carries_the_runs_snapshot_not_just_its_address() {
+        let mut session = StripSession::new();
+        session.last = Some(Snapshot {
+            address: "tdpi:7401".to_string(),
+            flows: vec![FlowSummary {
+                id: FAILED.to_string(),
+                nodes: 1,
+                failed: 1,
+                first_at: None,
+                last_at: None,
+                events: 58,
+            }],
+            state: LiveState::Disconnected {
+                reason: "板端已结束 · stdin EOF".to_string(),
+            },
+        });
+        session.runs = vec![(
+            FAILED.to_string(),
+            run_for(FAILED, "f071_sink", "RuntimeError: mismatch on ['correlation_id']"),
+        )];
+        assert!(session.select(FAILED));
+
+        let request = session
+            .details_request()
+            .expect("选中了运行就该能跳详情");
+        assert_eq!(request.address, "tdpi:7401");
+        assert_eq!(request.flow, FAILED);
+        let view = request.view.expect("必须把这一屏的内容带过去");
+        assert_eq!(view.dataflow_id(), Some(FAILED));
+        assert!(
+            view.logs().iter().any(|line| line.raw.contains("mismatch on")),
+            "带过去的必须是真内容，不是一个空壳"
+        );
+        assert!(
+            matches!(request.state, LiveState::Disconnected { .. }),
+            "链路已结束这件事也要带过去，详情页不能假装还在收"
+        );
+    }
+
+    /// 什么都没选就点详情：没有可带的东西，如实说 `None`，别造一个请求出来。
+    #[test]
+    fn without_a_selected_run_there_is_nothing_to_carry_to_details() {
+        let session = StripSession::new();
+        assert!(session.details_request().is_none());
     }
 
     #[test]

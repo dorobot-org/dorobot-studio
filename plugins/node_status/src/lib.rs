@@ -2,10 +2,10 @@
 //!
 //! 1. **离线导入**：读用户选定的 `dorobot status --export` 目录。来源行写出
 //!    目录与采集时间，徽标写 `OFFLINE`，绝不会被当成实时状态。
-//! 2. **实时订阅**：用户在面板里输入板端中继地址并点 Connect，由 [`live`]
-//!    解析 `dora run --log-format json` 的行流。连接与订阅状态直接放在本面板
-//!    的字段里（它是长期存在的对象），由 `sync` 先 `drive_live` 读 socket、再
-//!    `render_live` 写字。
+//! 2. **实时订阅**：用户在面板里输入板端地址（`[robot@]host[:port]`，默认 7447）
+//!    并点 Connect，由 [`live_status`] 走 Zenoh 订阅读 `dviz/<robot>/f072/…`。
+//!    连接与订阅状态直接放在本面板的字段里（它是长期存在的对象），由 `sync`
+//!    先 `drive_live` 取回已到达的消息、再 `render_live` 写字。
 //!
 //!    这样安排是被真实故障逼出来的：宿主的播放定时器只对少数面板调用
 //!    `sync`，本面板不在其中；而 widget 自己的事件回调正处在控件遍历中间，
@@ -151,7 +151,7 @@ script_mod! {
         }
         // 实时订阅：地址必须由用户填，没有自动发现，也没有默认板。
         live_row := View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}
-            live_addr := TextInput{width:Fill height:32 empty_text:"Board relay host:port (e.g. tdpi:7401)"}
+            live_addr := TextInput{width:Fill height:32 empty_text:"Board address · [robot@]host[:port] (e.g. tdpi@192.168.1.100)"}
             live_connect := mod.widgets.ux.ToolButton{text:"Connect"}
             live_stop := mod.widgets.ux.ToolButton{text:"Disconnect"}
         }
@@ -204,7 +204,7 @@ struct NodeStatusPanel {
     // 的失败方式是静默的——路径查不到就什么都不画，而且不报错。
     /// 实时流的事实与判定。
     live_run: LiveRun,
-    /// 到板端中继的共享订阅。同一地址若宿主底部状态条也连着，这里拿到的是
+    /// 到板端的共享订阅。同一地址若宿主底部状态条也连着，这里拿到的是
     /// **同一条 TCP** 的另一个观察者，不会多开连接。
     live_sub: Option<Subscription>,
     /// 实时视图的日志筛选（与离线导入的 `filter` 分开，切换来源不串）。
@@ -353,12 +353,15 @@ impl NodeStatusPanel {
         self.live_polled = None;
     }
 
-    /// 显式连接板端中继。地址必须由用户给出——没有自动发现，也没有默认真板。
+    /// 显式连接板端。地址必须由用户给出——没有自动发现，也没有默认真板。
     fn connect_live(&mut self, address: &str) {
         let address = address.trim().to_owned();
         if address.is_empty() {
             self.live_error =
-                Some("Live connect · type the board address first, e.g. tdpi:7401".into());
+                Some(
+                    "Live connect · type the board address first, e.g. tdpi@192.168.1.100"
+                        .into(),
+                );
             return;
         }
         // 换流前清空：上一次的故障不能冒充这一条流的内容。
@@ -436,36 +439,83 @@ impl NodeStatusPanel {
         self.log_live_progress();
     }
 
-    /// 认下宿主点名的运行。
+    /// 认下宿主点名的运行：**先看内存里已经有的那一份，再决定要不要接流**。
     ///
-    /// 只读一次；地址对不上当前订阅就按它重连（同一地址复用在册会话，不另开
-    /// TCP）。点名的 flow 还没出现在链路上时不该被抹掉——用户要看的正是它，
-    /// 抹掉就退回「第一条」那条错路，所以先记下选择再等它出现。
+    /// 这条路径以前只带 `(address, flow)`，然后无条件 `subscribe`。发布者退出、
+    /// 用户断开、或面板被重建之后，那个地址上已经没有在册会话，订阅只会立刻
+    /// 失败——用户看到的是一句「连不上」，而他要看的那屏故障此时还在状态条的
+    /// 内存里。所以顺序改成：
+    ///
+    /// 1. 地址上**确实还有活着的会话**（状态条自己连着的，或详情页原本就连着）：
+    ///    接上去继续收。这只是同一条会话多一个观察者，不开新连接。
+    /// 2. 没有活着的会话：把跳转时带过来的内存快照直接放到屏上，**不订阅**，
+    ///    并写明「这份读数不是实时」。
+    /// 3. 连快照都没有（跳转前一行数据都没到过）：才按地址建订阅，等它出现。
     fn take_pending_details(&mut self) {
-        let Some((address, flow)) = live_status::take_details() else {
+        let Some(mut request) = live_status::take_details() else {
             return;
         };
         // 从这一刻起这条选择是点名的：即使链路上还没出现它，也不能退回第一条。
         self.live_pinned = true;
-        let same_link = self
-            .live_sub
-            .as_ref()
-            .is_some_and(|sub| sub.address() == address);
-        if !same_link {
-            match live_status::subscribe(&address) {
-                Ok(sub) => {
-                    self.live_sub = Some(sub);
-                    self.live_polled = None;
-                    self.live_error = None;
-                }
-                Err(error) => {
-                    // 连不上就说清楚，并且**不要**留下半条链路去显示别的数据。
-                    self.live_error = Some(error);
-                    return;
+        self.live_flow = Some(request.flow.clone());
+
+        if self.link_is_open(&request.address) {
+            let same_link = self
+                .live_sub
+                .as_ref()
+                .is_some_and(|sub| same_address(sub.address(), &request.address));
+            if !same_link {
+                match live_status::subscribe(&request.address) {
+                    Ok(sub) => {
+                        self.live_sub = Some(sub);
+                        self.live_polled = None;
+                        self.live_error = None;
+                    }
+                    Err(error) => {
+                        // 连不上就说清楚，并且**不要**留下半条链路去显示别的数据。
+                        self.live_error = Some(error);
+                        return;
+                    }
                 }
             }
+            // 停在这一帧上等新数据：订阅刚建好时它比空屏有用，随后会被真实
+            // 数据盖掉。已有同一条 flow 的内容时不覆盖——那份更新。
+            if let Some(view) = request.view.take() {
+                if self.live_run.dataflow_id() != Some(request.flow.as_str()) {
+                    self.live_run = view;
+                }
+            }
+            return;
         }
-        self.live_flow = Some(flow);
+
+        // 到这儿说明这个地址上没有任何活着的会话了。不再去订阅：冷启动的订阅
+        // 只会拿到「连不上」，而用户要看的东西本来就在内存里。
+        self.live_sub = None;
+        self.live_polled = None;
+        self.live_error = None;
+        self.live_run = memory_only_view(request);
+        ::log::info!(
+            "node_status live · details from memory · {} · {}",
+            request.address,
+            request.flow
+        );
+    }
+
+    /// 这个地址上现在是否还有活着的会话（状态条连着的、别处连着的都算）。
+    ///
+    /// 只看在册会话，不去探测板子：探测一次就等于重连，而这条路径的前提正是
+    /// 「设备已经不在线，但内容还在手上」。
+    fn link_is_open(&self, address: &str) -> bool {
+        if self
+            .live_sub
+            .as_ref()
+            .is_some_and(|sub| same_address(sub.address(), address))
+        {
+            return true;
+        }
+        live_status::open_addresses()
+            .iter()
+            .any(|open| same_address(open, address))
     }
 
     /// 少量可核对的诊断日志：设备与 flow、daemon 判定出的失败、状态变化。
@@ -689,6 +739,52 @@ pub(crate) fn render_record(
     .set_visible(cx, filter.is_some());
 }
 
+/// 只凭内存里的快照摆出这一屏：**不订阅、不探测、不重连**。
+///
+/// 跳转到详情页时地址上可能已经没有任何会话（发布者退出、用户断开、面板被
+/// 重建），此时唯一还真实存在的就是跳转那一刻抄下来的那条运行。把它的状态
+/// 明确改成「不实时」并写清原因，屏幕就不会在「连不上」与「假装 LIVE」之间
+/// 二选一。
+fn memory_only_view(request: live_status::DetailsRequest) -> live_status::LiveRun {
+    let mut view = match request.view {
+        Some(view) => view,
+        // 连快照都没有：给一条空记录，好让状态行能写明「这一屏没有数据」，
+        // 而不是退回去显示离线导入的徽标、让人以为加载了别的东西。
+        None => {
+            let mut fresh = live_status::LiveRun::new();
+            fresh.begin(&request.address, Instant::now());
+            fresh
+        }
+    };
+    // 没有订阅就不是实时。板端自己宣告过的收尾原因优先照抄，其余情况写清
+    // 「这是本次会话的内存快照」——不假装还在收。
+    let reason = match &request.state {
+        live_status::LiveState::Disconnected { reason } if !reason.trim().is_empty() => {
+            reason.clone()
+        }
+        _ if request_view_empty(&view) => "本次会话没有收到这条运行的数据".to_string(),
+        _ => "板端已结束 · 这一屏是本次会话收到的最后一份内容".to_string(),
+    };
+    view.disconnect(reason);
+    view
+}
+
+/// 两个地址是否指同一块板。规范化之后再比：`tdpi@host` 与 `tdpi@host:7447`
+/// 是同一条会话，直接比字符串会把它们当成两条。
+fn same_address(left: &str, right: &str) -> bool {
+    let canon = |address: &str| {
+        live_status::Address::parse(address)
+            .map(|parsed| parsed.canonical())
+            .unwrap_or_else(|| address.trim().to_string())
+    };
+    canon(left) == canon(right)
+}
+
+/// 这份快照里有没有真东西。用来区分「有内容只是不实时」与「根本没有数据」。
+fn request_view_empty(run: &live_status::LiveRun) -> bool {
+    run.dataflow_id().is_none() && !run.has_data()
+}
+
 fn describe(error: &LoadError) -> String {
     format!("Import failed · {error}")
 }
@@ -884,8 +980,12 @@ impl PluginPanel for NodeStatusPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::filter_after_reload;
+    use super::{filter_after_reload, memory_only_view};
     use crate::record::{ExportRecord, NodeRow};
+    use dorobot_studio_core::live_status;
+    use std::time::Instant;
+
+    const FAILED_FLOW: &str = "01a23afa-d8b9-7c44-84be-5ada96f2f2f3";
 
     fn row(node: &str, status: &str) -> NodeRow {
         NodeRow {
@@ -939,6 +1039,66 @@ mod tests {
     fn selected_node_falls_back_when_it_disappears() {
         let record = record();
         assert_eq!(filter_after_reload(true, Some("gone".into()), Some(&record)), None);
+    }
+
+    /// 发布者已经退出、地址上没有任何会话时，详情页仍要摆出那一屏。
+    ///
+    /// 这一屏的全部来源就是跳转那一刻抄下来的内存快照：节点、日志、故障都在，
+    /// 状态必须明确写成「不实时」，而不是退回离线导入，也不是假装还在收。
+    #[test]
+    fn a_details_jump_after_the_publisher_left_still_shows_the_memory_snapshot() {
+        let mut run = live_status::LiveRun::new();
+        run.begin("tdpi@192.168.1.100", Instant::now());
+        run.set_hostname("tdpi");
+        assert!(run.accept_line(
+            &format!(
+                r#"{{"dataflow_id":"{FAILED_FLOW}","node_id":"f071_sink","level":"ERROR","target":"daemon","message":"exited with code 1 with stderr output:\nRuntimeError: mismatch on ['correlation_id']","timestamp":"2026-12-03T08:17:31.000Z"}}"#
+            ),
+            Instant::now(),
+        ));
+        let view = memory_only_view(live_status::DetailsRequest {
+            address: "tdpi@192.168.1.100".into(),
+            flow: FAILED_FLOW.into(),
+            view: Some(run),
+            state: live_status::LiveState::Disconnected {
+                reason: "板端已结束 · stdin EOF".into(),
+            },
+        });
+        assert_eq!(view.dataflow_id(), Some(FAILED_FLOW), "带过去的必须还是那一次运行");
+        assert!(view.has_data(), "节点与日志都得在，不能只剩一个空壳");
+        // 失败判定与底部状态条同源：daemon 的退出记录，不靠猜。
+        assert!(view.nodes().iter().any(|node| node.health() == live_status::LiveHealth::Failed));
+        match view.state() {
+            live_status::LiveState::Disconnected { reason } => {
+                assert!(reason.contains("stdin EOF"), "板端自己说过的收尾原因要照抄：{reason}");
+            }
+            other => panic!("没有订阅就必须写明不实时，实际是 {other:?}"),
+        }
+        // 徽标同理：这一屏绝不能写回 LIVE。
+        assert!(
+            !crate::report::live_badge(&view).contains("LIVE"),
+            "内存快照不是实时"
+        );
+    }
+
+    /// 连快照都没有（跳转前一行数据都没到过）：也要明确说「没有数据」，
+    /// 而不是退回离线导入的徽标让人以为加载了别的东西。
+    #[test]
+    fn a_details_jump_with_nothing_received_says_so_instead_of_pretending() {
+        let view = memory_only_view(live_status::DetailsRequest {
+            address: "tdpi@192.168.1.100".into(),
+            flow: FAILED_FLOW.into(),
+            view: None,
+            state: live_status::LiveState::Connecting,
+        });
+        assert!(view.is_active(), "这一屏仍属于实时视图，不能交还给离线导入");
+        assert!(!view.has_data());
+        match view.state() {
+            live_status::LiveState::Disconnected { reason } => {
+                assert!(reason.contains("没有收到"), "得说清楚是没收到数据：{reason}");
+            }
+            other => panic!("必须写明不实时，实际是 {other:?}"),
+        }
     }
 
     /// 这次加载失败（没有记录）：不做任何覆盖，错误信息照常显示。
