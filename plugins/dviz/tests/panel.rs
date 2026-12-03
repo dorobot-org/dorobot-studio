@@ -132,6 +132,7 @@ fn sync(cx: &mut Cx, panel: &mut dyn PluginPanel) {
     panel.sync(
         cx,
         &PanelContext {
+            language: dorobot_studio_core::i18n::Language::English,
             backend: &backend,
             rig_editing: false,
             show_help: false,
