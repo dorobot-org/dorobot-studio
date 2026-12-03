@@ -123,7 +123,9 @@ key）；PC 侧校验回复 key 必须等于它问的那个，同机另一台板
 ### 入口（D-091）
 
 节点状态只有一个日常入口：**宿主底部状态条**。侧栏的「Node status」条目已撤掉
-（`PluginDescriptor.toolbox = false`），其余七个插件仍在侧栏。
+（`StudioPlugin::show_in_toolbox()` 覆写为 `false`，默认 `true`），其余七个插件仍在
+侧栏。没有给 `PluginDescriptor` 加字段：那是公开契约，加必填字段会让既有第三方插件
+的初始化代码编译不过。
 
 | 场景 | 从哪里进 | 结果 |
 | --- | --- | --- |
@@ -136,6 +138,16 @@ key）；PC 侧校验回复 key 必须等于它问的那个，同机另一台板
 侧栏，也不必先打开详情页。
 
 板端联调由持锁外环在 tdpi 上执行，本仓库侧只记录证据，不是内环自证。
+
+**已验（`2c081e2`，证据 `realtime/pilot-1/tests/F-07.2/evidence/2026-12-03-zenoh/studio-2c081e2/`）**：
+新进程冷启动侧栏 7 项、未选运行由底部进详情并导入真实离线记录、16 个面板逐页可达、
+重连后第二条流单独成条、停掉发布器后详情进的是对的那条健康流缓存快照。**同一次里
+浅色主题复现失败**：切回浅色后底栏像素仍是 `(26,26,30)` 而顶栏已是
+`(242,242,247)`。原因是换主题那一帧 `sync_appearance` 重装样式表，把 `light` 实例
+打回 DSL 默认的 `instance(0.0)`；顶栏每帧都写所以自愈，底栏只在判到主题变化时写一
+次，缓存已等于目标值便再也不写。`1fefba9` 改为读控件实际实例值
+（`frame::read_light` / `frame::light_needs_apply`），并留一行
+`strip theme: light=… applied_before=… toggled=… drifted=… -> rewrite` 供核对。
 
 **已验（`e9bcdaf`，证据 `realtime/multi/evidence/e9bcdaf269b83916f3c3a650ea4422a6d0a72850/`）**：
 
