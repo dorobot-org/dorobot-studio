@@ -20,6 +20,7 @@ pub mod files;
 pub mod live;
 pub mod mock;
 pub mod nexus;
+pub mod robotics;
 pub mod aisle;
 pub mod scene;
 pub mod supported;
@@ -475,6 +476,7 @@ impl Screen {
 /// makes the whole app scriptable (and testable) without synthetic input.
 #[derive(Clone, Debug)]
 pub enum Intent {
+    Robotics(robotics::RoboticsIntent),
     Nexus(nexus::NexusIntent),
     Aisle(aisle::Action),
     Navigate(Screen),
@@ -542,6 +544,7 @@ pub enum Intent {
 /// What every screen reads and writes. Implemented by [`mock::MockBackend`]
 /// today; real backends drop in per screen without UI changes.
 pub trait Backend {
+    fn robotics(&self) -> Option<&robotics::RoboticsSnapshot> { None }
     fn aisle(&self) -> Option<&aisle::Workbench> { None }
     fn nexus(&self) -> Option<&nexus::NexusState> { None }
     fn telemetry(&self) -> Option<&telemetry::TelemetryState> {
@@ -572,4 +575,6 @@ pub trait Backend {
 
     /// Called once per frame so backends can drain worker channels.
     fn poll(&mut self) {}
+    /// Explicit application shutdown, separate from hiding or disabling a panel.
+    fn shutdown(&mut self) {}
 }
