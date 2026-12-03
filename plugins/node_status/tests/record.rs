@@ -426,21 +426,26 @@ fn failed_node_past_the_table_cap_still_surfaces_with_its_logs() {
     assert!(report::log_text(&record, Some(&late)).contains("boom at the end"));
 }
 
+#[cfg(unix)]
 #[test]
 fn unreadable_record_folder_reports_permissions_not_a_missing_record() {
     use std::os::unix::fs::PermissionsExt;
 
-    // root 无视权限位：这个用例只在普通用户下有判别力。
-    if is_root() {
-        eprintln!("skipping: running as root, permission bits are not enforced");
-        return;
-    }
     let fixture = Fixture::empty();
     fixture
         .write("meta.json", r#"{"schema":"dorobot-run-record/1"}"#)
         .write("nodes.txt", "{\"node\":\"n\",\"status\":\"Running\"}\n")
         .write("logs.txt", "16:29:27 stdout n: hi\n");
-    fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o000)).unwrap();
+    let sample = fixture.path().join("meta.json");
+    // 权限位不生效的身份（root、容器、部分文件系统）下这个用例没有判别力：
+    // 以「实际读失败了吗」为准，不靠猜 UID，免在 macOS root 或容器里误报。
+    if fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o000)).is_err()
+        || fs::File::open(&sample).is_ok()
+    {
+        fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755)).ok();
+        eprintln!("skipping: this user can still read a 000 folder, permission bits are not enforced");
+        return;
+    }
     let result = record::load(fixture.path());
     // 先恢复权限，Drop 才能删掉目录。
     fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -453,17 +458,4 @@ fn unreadable_record_folder_reports_permissions_not_a_missing_record() {
     // 关键：不能再说成「找不到 / 没有记录」，那会把用户引向错误方向。
     assert!(!text.contains("No run record"), "{text}");
     assert!(!text.contains("Export folder not found"), "{text}");
-}
-
-fn is_root() -> bool {
-    fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("Uid:"))
-                .and_then(|rest| rest.split_whitespace().next().map(str::to_owned))
-        })
-        .map(|uid| uid == "0")
-        .unwrap_or(false)
 }

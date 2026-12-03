@@ -195,12 +195,14 @@ impl NodeStatusPanel {
             );
             return;
         };
+        // 「没有记录」与「有记录但用户选了 All nodes」都要区分：前者是首次
+        // 加载或上次失败，按默认聚焦失败节点；后者是用户的显式选择，刷新后
+        // 不能跳回某个节点。
+        let had_record = self.record.is_some();
         let keep = self.filter.clone();
         self.load(&dir);
-        if let (Some(record), Some(node)) = (self.record.as_ref(), keep) {
-            if record.nodes.iter().any(|row| row.node == node) {
-                self.filter = Some(node);
-            }
+        if let Some(next) = filter_after_reload(had_record, keep, self.record.as_ref()) {
+            self.filter = next;
         }
     }
 
@@ -364,6 +366,32 @@ fn describe(error: &LoadError) -> String {
     format!("Import failed · {error}")
 }
 
+/// 刷新之后应当落到哪个筛选。
+///
+/// 返回值是「要不要覆盖 `load` 刚设好的默认筛选」，以及覆盖成什么。
+/// 关键区分：`had_record == false` 是首次加载或上次失败，没有用户选择可
+/// 谈，保持默认（聚焦第一个失败节点）；`had_record == true` 且 `previous`
+/// 为 `None` 说明用户显式点了 **All nodes**，刷新后必须还是全部节点。
+fn filter_after_reload(
+    had_record: bool,
+    previous: Option<String>,
+    loaded: Option<&ExportRecord>,
+) -> Option<Option<String>> {
+    let record = loaded?;
+    if !had_record {
+        // 之前没有可看的记录：这次是首次成功加载，用默认聚焦。
+        return None;
+    }
+    match previous {
+        // 用户选的节点还在新记录里：保持。
+        Some(node) if record.nodes.iter().any(|row| row.node == node) => Some(Some(node)),
+        // 选中的节点没了（换了目录或重导出改了节点名）：退回默认聚焦。
+        Some(_) => None,
+        // All nodes：显式选择，恢复成不筛选。
+        None => Some(None),
+    }
+}
+
 impl PluginPanel for NodeStatusPanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
@@ -457,5 +485,72 @@ impl PluginPanel for NodeStatusPanel {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_after_reload;
+    use crate::record::{ExportRecord, NodeRow};
+
+    fn row(node: &str, status: &str) -> NodeRow {
+        NodeRow {
+            node: node.into(),
+            status: status.into(),
+            pid: "1".into(),
+            cpu: "0.0%".into(),
+            memory: "1 MB".into(),
+            restarts: "0".into(),
+        }
+    }
+
+    fn record() -> ExportRecord {
+        let mut record = ExportRecord::default();
+        record.nodes = vec![row("a", "Running"), row("b", "Failed")];
+        record
+    }
+
+    /// 点过 All nodes 之后刷新，不能跳回某个节点：`None` 是用户的选择，不是「没选」。
+    #[test]
+    fn all_nodes_survives_a_reload() {
+        let record = record();
+        assert_eq!(
+            filter_after_reload(true, None, Some(&record)),
+            Some(None),
+            "已有记录且用户选了 All nodes，刷新后仍是全部节点"
+        );
+    }
+
+    /// 首次成功加载没有用户选择可保留：沿用默认聚焦（第一个失败节点）。
+    #[test]
+    fn first_successful_load_keeps_the_default_focus() {
+        let record = record();
+        assert_eq!(filter_after_reload(false, None, Some(&record)), None);
+        // 上次加载失败后重试：同样没有选择可保留。
+        assert_eq!(filter_after_reload(false, Some("a".into()), Some(&record)), None);
+    }
+
+    /// 选中的节点仍在：保持，方便重导出前后对比同一节点。
+    #[test]
+    fn selected_node_survives_when_it_is_still_present() {
+        let record = record();
+        assert_eq!(
+            filter_after_reload(true, Some("a".into()), Some(&record)),
+            Some(Some("a".into()))
+        );
+    }
+
+    /// 选中的节点不见了：退回默认聚焦，而不是停在空白筛选上。
+    #[test]
+    fn selected_node_falls_back_when_it_disappears() {
+        let record = record();
+        assert_eq!(filter_after_reload(true, Some("gone".into()), Some(&record)), None);
+    }
+
+    /// 这次加载失败（没有记录）：不做任何覆盖，错误信息照常显示。
+    #[test]
+    fn failed_reload_leaves_the_filter_alone() {
+        assert_eq!(filter_after_reload(true, Some("a".into()), None), None);
+        assert_eq!(filter_after_reload(true, None, None), None);
     }
 }
