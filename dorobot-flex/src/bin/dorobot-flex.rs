@@ -788,6 +788,18 @@ impl App {
             }
         }
     }
+    /// 底栏现在真正带的 `light` 值——读 draw 实例，不是 `strip_theme` 缓存。
+    ///
+    /// `None` 表示这一条还没挂载，或它的 `draw_bg` 没声明 `light`：那时没有可
+    /// 校正的东西，不该去写（写一个不存在的实例只会在脚本 VM 里报错）。
+    fn strip_light_applied(&mut self, cx: &mut Cx) -> Option<f64> {
+        let strip = self.ui.widget(cx, ids!(node_strip));
+        if strip.is_empty() {
+            return None;
+        }
+        let view = strip.borrow::<View>()?;
+        frame::read_light(cx, &view.draw_bg)
+    }
     /// 底部状态条：折叠一行说清现状，展开看运行、节点与最近日志。
     ///
     /// 返回「这次真的改了屏上的字」。调用方据此决定要不要 `redraw`：数据在
@@ -810,12 +822,29 @@ impl App {
 
         let light = frame::light_mode();
         // 主题变化本身也算「这一条要重画」：`apply_light` 只改绘制参数，不改任何
-        // 文字，下面的 model 比较看不出来。不单独记一笔，切明暗时文字没变就提前
-        // return false，调用方不重绘，这一条会停在旧底色上，直到下一次数据变化才
-        // 跟上——实测就是浅色主题下底部仍是深色。
-        let theme_changed = self.strip_theme != Some(light);
+        // 文字，下面的 model 比较看不出来。
+        //
+        // 但只比「上次写了哪个值」不够。`sync_appearance` 在换主题那一帧重装样式表，
+        // 重装会把 `light` 实例打回 DSL 的默认值（`instance(0.0)`，也就是深色）。
+        // `sync` 里给顶栏和侧栏的 `apply_light` 每帧都跑，所以它们下一帧自己就修好
+        // 了，眼睛看不到；这一条只在换主题那一帧写一次，被抹掉之后 `strip_theme`
+        // 已经等于目标值，再也不会重写——底栏就永久停在深色，直到下次换主题再被抹
+        // 一次。实测正是：初始浅色正常、深色正常、切回浅色后一直是 (26,26,30)。
+        //
+        // 所以比的是控件现在**真正画出来的**值。
+        let applied = self.strip_light_applied(cx);
+        let drifted = frame::light_needs_apply(applied, light);
+        let toggled = self.strip_theme != Some(light);
+        let theme_changed = toggled || drifted;
         if theme_changed {
             self.strip_theme = Some(light);
+            // 给宿主留一行可核对的日志：主题目标值、写之前控件实际的实例值、
+            // 以及这次是「换主题」还是「被重装抹掉了」。正常换一次主题只应出现
+            // 一到两行；如果每帧都在刷，说明有别的路径在持续重装样式表。
+            ::log::info!(
+                "strip theme: light={light} applied_before={applied:?} \
+                 toggled={toggled} drifted={drifted} -> rewrite"
+            );
             frame::apply_light(
                 cx,
                 &self.ui,
