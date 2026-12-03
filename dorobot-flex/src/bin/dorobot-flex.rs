@@ -494,6 +494,10 @@ pub struct App {
     /// 跟他抢键盘。
     #[rust]
     strip_addr_seeded: bool,
+    /// 上次写字时用的语言。切语言时模型没变，但字得重写一遍——否则底部这一条
+    /// 会停在旧语言上，直到下一次数据变化才跟上。
+    #[rust]
+    strip_lang: Option<Language>,
 }
 
 impl App {
@@ -857,13 +861,22 @@ impl App {
         }
 
         let model = self.strip.model_with(self.strip_view, self.strip.error());
-        if self.strip_drawn.as_ref() == Some(&model) {
+        // 模型没变、语言也没变，才跳过：`set_text` 会触发布局，每帧重写等于每帧
+        // 重排一次；但切语言时必须重写，否则这一条会停在旧语言上。
+        if self.strip_drawn.as_ref() == Some(&model) && self.strip_lang == Some(self.language) {
             return false;
         }
         self.strip_drawn = Some(model.clone());
+        self.strip_lang = Some(self.language);
 
+        // 观测数据（节点行、日志行、设备名、运行名、地址）一律原样写；只有界面
+        // 措辞过词典。词典认不出的句子原样返回，所以这里给整段也行——代价只是
+        // 那句保持英文，不会变成半句中文。
+        let language = self.language;
         let write = |cx: &mut Cx, path: &[LiveId], text: &str| {
-            self.ui.label(cx, path).set_text(cx, text);
+            self.ui
+                .label(cx, path)
+                .set_text(cx, &i18n::text(language, text));
         };
         write(cx, ids!(node_strip.strip_head.strip_badge), &model.badge);
         write(cx, ids!(node_strip.strip_head.strip_device), &model.device);
@@ -883,7 +896,10 @@ impl App {
         // 故障就地一行，不抢焦点、不遮挡主画面；链路自己的说明另起一行。
         let failure = self.ui.label(cx, ids!(node_strip.strip_failure));
         failure.set_visible(cx, model.failure.is_some());
-        failure.set_text(cx, model.failure.as_deref().unwrap_or(""));
+        failure.set_text(
+            cx,
+            &i18n::text(language, model.failure.as_deref().unwrap_or("")),
+        );
         write(
             cx,
             ids!(node_strip.strip_note),
@@ -931,15 +947,22 @@ impl App {
         }
 
         let nodes = match (&model.nodes_empty, model.nodes.is_empty()) {
-            (Some(empty), true) => empty.clone(),
+            (Some(empty), true) => i18n::text(language, empty),
+            // 节点行是观测数据：`● f071_sink · Failed · exit 1` 里的节点名、
+            // 退出码不能翻，整行原样写。
             _ => model.nodes.join("\n"),
         };
-        write(cx, ids!(node_strip.strip_body.strip_nodes), &nodes);
+        // 直接写，不过词典：整块是观测数据，一个字都不该翻。
+        self.ui
+            .label(cx, ids!(node_strip.strip_body.strip_nodes))
+            .set_text(cx, &nodes);
         let logs = match (&model.logs_empty, model.logs.is_empty()) {
-            (Some(empty), true) => empty.clone(),
+            (Some(empty), true) => i18n::text(language, empty),
             _ => model.logs.join("\n"),
         };
-        write(cx, ids!(node_strip.strip_body.strip_logs), &logs);
+        self.ui
+            .label(cx, ids!(node_strip.strip_body.strip_logs))
+            .set_text(cx, &logs);
         true
     }
 
@@ -1122,7 +1145,7 @@ mod navigation_tests {
             // 产品路径靠 `#[rust(..)]` 的默认值构造，测试这里是字面量，必须逐个写明；
             // 否则 `--tests` 构建缺字段，而 `--bin` 构建照样通过。
             strip: StripSession::new(), strip_view: StripView::Collapsed,
-            strip_drawn: None, strip_theme: None, strip_addr_seeded: false,
+            strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
         }
     }
 

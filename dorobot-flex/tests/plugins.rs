@@ -1900,15 +1900,37 @@ fn node_status_panel_follows_a_live_board_and_shows_the_failed_node() {
     let nodes = panel.root().label(&mut cx, ids!(nodes)).text();
     assert!(nodes.contains("f071_sink"), "{nodes}");
     assert!(nodes.contains("Failed"), "{nodes}");
-    let failure = panel.root().label(&mut cx, ids!(failure)).text();
-    assert!(failure.contains("correlation_id"), "{failure}");
-    // traceback 里的源码模板不得冒充 mismatch 行。
+    // 摘要行（`detail`）里的 mismatch 必须是**实值那一行**：traceback 先出现的
+    // 是源码模板 `raise RuntimeError(f"... mismatch on {mismatch}")`，把模板当
+    // 结论等于给用户看一句没填参数的代码。
+    let detail = panel.root().label(&mut cx, ids!(detail)).text();
+    assert!(detail.contains("mismatch"), "{detail}");
     assert!(
-        !failure.contains("raise RuntimeError"),
-        "取的是实值行，不是模板：{failure}"
+        detail.contains("['correlation_id']"),
+        "摘要要给实值，不是模板：{detail}"
+    );
+    assert!(
+        !detail.contains("{mismatch}"),
+        "摘要不许带未填参数的模板：{detail}"
+    );
+    // 但原始日志**一个字都不删**：失败卡片里的日志尾巴与日志区都是原文，traceback
+    // 的源码行、`raise` 那一行都照旧保留——用户要能对着原始输出自己判断。
+    let failure = panel.root().label(&mut cx, ids!(failure)).text();
+    assert!(failure.contains("f071_sink"), "{failure}");
+    assert!(
+        failure.contains("raise RuntimeError"),
+        "失败卡片里的原始 traceback 不该被删：{failure}"
+    );
+    assert!(
+        failure.contains("RuntimeError: sink verification failed"),
+        "{failure}"
     );
     let logs = panel.root().label(&mut cx, ids!(logs)).text();
     assert!(logs.contains("[sink] FAIL seq=0"), "{logs}");
+    assert!(
+        logs.contains("raise RuntimeError"),
+        "日志区保留原始输出：{logs}"
+    );
     cx.with_vm(|vm| {
         let errors = vm.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
