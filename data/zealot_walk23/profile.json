@@ -1,0 +1,70 @@
+{
+  "schema": "dorobot.zealot-g1-walk23.v2",
+  "profile": {
+    "KHAL_BACKEND": "webgpu",
+    "DOROBOT_GPU_DIAGNOSTICS": "1",
+    "NEXUS_SMALL_SORT": "1",
+    "NEXUS_SUBSTEP_REFRESH": "0",
+    "BIPED_ROBOT": "g1_29dof_agile",
+    "BIPED_OBS_HISTORY": "1",
+    "BIPED_DECIMATION": "4",
+    "BIPED_SOLVER_ITERS": "8",
+    "BIPED_GPU_OBS": "0",
+    "BIPED_TERRAIN": "0",
+    "BIPED_PUSH_VEL": "0",
+    "BIPED_PUSH_ANGVEL": "0",
+    "BIPED_OBS_NOISE": "0",
+    "BIPED_MOTOR_DELAY": "0,0",
+    "BIPED_EVAL_CMD": "0.3,0.0,0.0",
+    "BIPED_CONTACT_SENSE": "1",
+    "DOROBOT_23_TORQUE_TASK": "walk",
+    "BIPED_MIRROR_AUG": "0",
+    "BIPED_MIRROR_LOSS": "0",
+    "BIPED_NORM_FREEZE": "1",
+    "BIPED_GPU_REWARD": "0",
+    "BIPED_KL_PROBE": "1",
+    "BIPED_MINIBATCHES": "4",
+    "BIPED_FAULT_GRACE_STEPS": "4",
+    "BIPED_FAULT_PERSIST": "2",
+    "BIPED_FAULT_FORGIVE": "3",
+    "BIPED_POWER_TERM": "3000",
+    "BIPED_JOINT_POWER_TERM": "1500",
+    "BIPED_ENVELOPE_TERM": "0",
+    "DOROBOT_TRAIN_SEED": "231129",
+    "DOROBOT_23_EFFORT_TRACE": "0",
+    "DOROBOT_TRAIN_PROGRESS": "1",
+    "BIPED_FAULT_MODE": "terminate"
+  },
+  "inputs": {
+    "g1-23-import.json": "5025e5507d1208a3c9562730b0e0dc8fa379fa00eaf8f874c32472bb24a9f46c",
+    "g1-23-zealot.xml": "e5cd03d8a82c64b036ac003043621ac5e67388633f8dcfbefef56f8d9de9e8db",
+    "source-foot-spheres.json": "9d4c56620b8de727d6d8b6a2954993a4bc32ce241976e48559e1a8e5b62cb2bf",
+    "torque-contract.json": "78a45cbe7bbe1fa232e3e8965d7549b548ed93e6103546bbbdaeaf528200505d",
+    "walk23-reference.json": "2576942a3c28ca77001a673befa2fa6421fa6cdc273f7f97f1e1d735bab8a7ce"
+  },
+  "mechanical_faults": {
+    "source": "native-capped-hinge-effort-pre-integration-qdot-200hz-v2",
+    "axes": "same 12 policy leg joints as previous mechanical guard, mapped by name. All 23 effort limits checked each sample.",
+    "instantaneous": "sum absolute signed mechanical powers, peak individual absolute power, positive-motoring torque envelope only. Same motor tick qdot. For each 20ms control step compare max of four instantaneous total/individual samples and OR of envelope hits; no temporal averaging or per-joint nonsimultaneous summing.",
+    "debounce": "one raw vote per control step, original 4-step grace/2-step persistence/3 forgiven events",
+    "thresholds_w": [
+      3000,
+      1500
+    ],
+    "envelope_multiplier": 0
+  },
+  "promotion": {
+    "seconds": 10,
+    "planar_rmse": 0.15,
+    "yaw_rmse": 0.15,
+    "max_tilt_deg": 30,
+    "min_alternating_touchdowns": 4,
+    "commands": [
+      0.3,
+      0,
+      0
+    ],
+    "also_require": "existing motion_tracking_pass including forward progress and no falls or resets, no bypass"
+  },
+  "checkpoint_tag": "3ee77c6fda109be122a921ce4087e090047b5331e485de4c939f51ee98188bb0"
+}

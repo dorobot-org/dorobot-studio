@@ -1,0 +1,1694 @@
+use crate::{preview::PreviewLoader, style};
+use dorobot_studio_core::api::robotics::robot_assets::robot_view::{
+    RobotView, RobotViewWidgetRefExt,
+};
+use dorobot_studio_core::{
+    api::{robotics::*, Backend, Intent},
+    i18n::Language,
+};
+use dorobot_studio_plugin::*;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Browse,
+    Import,
+    Configure,
+}
+#[derive(Clone, Copy)]
+enum DynamicWidget {
+    Body,
+    Input,
+    Action,
+    Pick,
+    Primary,
+    ResourceRow,
+}
+/// Each script is independently evaluable, including event-time App scopes.
+fn dynamic_script(kind: DynamicWidget) -> ScriptMod {
+    match kind {
+        DynamicWidget::Body => {
+            script! {use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotmanager.Body{max_lines:16}}
+        }
+        DynamicWidget::Input => {
+            script! {use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotmanager.Input{}}
+        }
+        DynamicWidget::Action => {
+            script! {use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotmanager.Action{width:Fill}}
+        }
+        DynamicWidget::Primary => {
+            script! {use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotmanager.Primary{width:Fill text:""}}
+        }
+        DynamicWidget::ResourceRow => {
+            script! {use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotmanager.ResourceRow{width:Fill text:""}}
+        }
+        DynamicWidget::Pick => {
+            script! {use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotmanager.Pick{}}
+        }
+    }
+}
+pub struct RobotManagerPanel {
+    root: WidgetRef,
+    mode: Mode,
+    language: Language,
+    selected: Option<ResourceRef>,
+    selected_device: Option<ResourceRef>,
+    rows: Vec<(WidgetRef, ResourceRef)>,
+    device_refs: Vec<ResourceRef>,
+    scene_refs: Vec<ResourceRef>,
+    list_signature: String,
+    fields: BTreeMap<&'static str, WidgetRef>,
+    drafts: BTreeMap<&'static str, String>,
+    import_id: String,
+    revision_import: bool,
+    category: usize,
+    base: usize,
+    show_archived: bool,
+    loader: PreviewLoader,
+    preview_key: String,
+    preview_loaded: bool,
+    last_revision: u64,
+    last_import: String,
+    pending: Option<RoboticsIntent>,
+    pending_configuration: Option<ResourceRef>,
+    navigation: Option<String>,
+    dialog: Option<Receiver<(&'static str, Option<PathBuf>)>>,
+    theme: Option<(bool, u64)>,
+    toast: Option<Instant>,
+    serial: u64,
+    details_expanded: bool,
+    metadata_expanded: bool,
+    import_options_expanded: bool,
+}
+fn unique(prefix: &str) -> String {
+    format!(
+        "{prefix}.{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )
+}
+impl RobotManagerPanel {
+    pub fn create(vm: &mut ScriptVm) -> Self {
+        let value = script_eval!(vm,{
+            use mod.prelude.widgets.* use mod.widgets.*
+            mod.widgets.robotmanager.Page{padding:4 spacing:4
+                View{width:Fill height:32 flow:Right spacing:8
+                    rm_title:=mod.widgets.robotmanager.Title{text:"Robots"}
+                    rm_new:=mod.widgets.robotmanager.Action{text:"Import robot"}
+                    rm_fit:=mod.widgets.robotmanager.Action{text:"Fit" enabled:false}
+                    rm_refresh:=mod.widgets.robotmanager.Action{text:"Refresh"}
+                }
+                View{width:Fill height:Fill flow:Right spacing:4
+                    mod.widgets.robotics.Page{width:224 padding:8 spacing:8
+                        rm_library:=mod.widgets.robotmanager.Title{text:"Description library"}
+                        rm_search:=mod.widgets.robotmanager.Input{empty_text:"Search"}
+                        rm_filter:=mod.widgets.robotmanager.Pick{labels:["All types"]}
+                        rm_show_archived:=mod.widgets.robotmanager.Action{width:Fill text:"Show archived"}
+                        ScrollYView{width:Fill height:Fill flow:Down rm_assets:=View{width:Fill height:Fit flow:Down spacing:4}}
+                        rm_configurations:=mod.widgets.robotmanager.Body{text:"Configurations"}
+                        rm_devices:=mod.widgets.robotmanager.Pick{labels:["Select"]}
+                    }
+                    mod.widgets.robotics.Page{width:Fill height:Fill padding:4 spacing:4
+                        rm_preview_state:=mod.widgets.robotmanager.Caption{max_lines:4 text:"Select a description to preview"}
+                        View{width:Fill height:Fill flow:Overlay
+                            rm_viewport:=mod.widgets.RobotView{width:Fill height:Fill visible:false
+                                sky_horizon:#xE1E3E6 sky_zenith:#xE7E9EC ground_color:#xD0D3D8 ground2_color:#xC4C8CE grid_color:#x8A919B
+                            }
+                            rm_empty:=mod.widgets.robotics.Page{width:Fill height:Fill align:Align{x:0.5 y:0.5} padding:24
+                                rm_empty_message:=mod.widgets.robotmanager.Body{text:"Select a description to preview" max_lines:5}
+                            }
+                        }
+                        rm_capabilities:=mod.widgets.robotmanager.Caption{text:"" max_lines:4}
+                    }
+                    rm_inspector:=mod.widgets.robotics.Page{width:360 height:Fill padding:8 spacing:8
+                        View{width:Fill height:30 flow:Right spacing:4
+                            rm_browse:=mod.widgets.robotmanager.Action{width:Fill text:"Details"}
+                            rm_configure_mode:=mod.widgets.robotmanager.Action{width:Fill text:"Configure" visible:false}
+                        }
+                        ScrollYView{width:Fill height:Fill flow:Down rm_context:=View{width:Fill height:Fit flow:Down spacing:8}}
+                        rm_scene_title:=mod.widgets.robotmanager.Body{text:"One robot per task"}
+                        rm_scenes:=mod.widgets.robotmanager.Pick{labels:["Choose scene"]}
+                        View{width:Fill height:30 flow:Right spacing:4
+                            rm_training:=mod.widgets.robotmanager.Action{width:Fill text:"Training task"}
+                            rm_assembly:=mod.widgets.robotmanager.Action{width:Fill text:"Assembly task"}
+                        }
+                        rm_status:=mod.widgets.robotmanager.Caption{text:"" max_lines:3}
+                    }
+                }
+                View{width:0 height:0 flow:Overlay
+                    rm_toast:=Tooltip{content+:{padding:12 tooltip_label+:{width:320 max_lines:5 draw_text+:{text_style:mod.widgets.robotmanager.Text{font_size:12.}}}}}
+                    rm_confirm:=Modal{fade_ms:100 content+:{width:440 height:Fit flow:Down padding:20 spacing:14 show_bg:true draw_bg+:{color:#xE1E3E6}
+                        rm_confirm_title:=mod.widgets.robotmanager.Title{text:"Confirm"}
+                        rm_confirmation:=mod.widgets.robotmanager.Body{max_lines:14}
+                        View{width:Fill height:30 flow:Right spacing:8
+                            rm_cancel:=mod.widgets.robotmanager.Action{width:Fill text:"Cancel"}
+                            rm_accept:=mod.widgets.robotmanager.Primary{width:Fill text:"Confirm"}
+                        }
+                    }}
+                }
+            }
+        });
+        Self {
+            root: WidgetRef::script_from_value(vm, value),
+            mode: Mode::Browse,
+            language: Language::English,
+            selected: None,
+            selected_device: None,
+            rows: vec![],
+            device_refs: vec![],
+            scene_refs: vec![],
+            list_signature: String::new(),
+            fields: BTreeMap::new(),
+            drafts: BTreeMap::new(),
+            import_id: unique("robot"),
+            revision_import: false,
+            category: 7,
+            base: 0,
+            show_archived: false,
+            loader: PreviewLoader::default(),
+            preview_key: String::new(),
+            preview_loaded: false,
+            last_revision: u64::MAX,
+            last_import: String::new(),
+            pending: None,
+            pending_configuration: None,
+            navigation: None,
+            dialog: None,
+            theme: None,
+            toast: None,
+            serial: 0,
+            details_expanded: false,
+            metadata_expanded: false,
+            import_options_expanded: false,
+        }
+    }
+    fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.language == Language::Chinese {
+            zh
+        } else {
+            en
+        }
+    }
+    fn clicked(&self, cx: &mut Cx, path: &[LiveId], a: &Actions) -> bool {
+        self.root.button(cx, path).clicked(a)
+    }
+    fn notice(&mut self, cx: &mut Cx, text: &str) {
+        self.root.label(cx, ids!(rm_status)).set_text(cx, text);
+        self.root.tooltip(cx, ids!(rm_toast)).set_text(cx, text);
+        self.toast = Some(Instant::now() + Duration::from_secs(5));
+    }
+    fn remember(&mut self) {
+        for (key, w) in &self.fields {
+            if w.borrow::<TextInput>().is_some() {
+                self.drafts.insert(key, w.as_text_input().text());
+            } else if *key == "category" {
+                self.category = w.as_drop_down().selected_item();
+            } else if *key == "base" {
+                self.base = w.as_drop_down().selected_item();
+            }
+        }
+    }
+    fn input(&self, key: &str) -> String {
+        self.fields
+            .get(key)
+            .map(|w| w.as_text_input().text())
+            .or_else(|| self.drafts.get(key).cloned())
+            .unwrap_or_default()
+            .trim()
+            .into()
+    }
+    fn append(&mut self, cx: &mut Cx, parent: &WidgetRef, w: WidgetRef) {
+        self.serial += 1;
+        if let Some(mut v) = parent.borrow_mut::<View>() {
+            v.children
+                .push((LiveId::from_str(&format!("rm_item_{}", self.serial)), w));
+        }
+        cx.widget_tree_mark_dirty(parent.widget_uid());
+    }
+    fn body(&mut self, cx: &mut Cx, parent: &WidgetRef, text: &str) {
+        let w = cx.with_vm(|vm| {
+            let v = vm.eval(dynamic_script(DynamicWidget::Body));
+            WidgetRef::script_from_value(vm, v)
+        });
+        if text.len() > 1000 {
+            let mut label = w.clone();
+            script_apply_eval!(cx,label,{max_lines:4096});
+        }
+        w.set_text(cx, text);
+        self.append(cx, parent, w);
+    }
+    fn heading(&mut self, cx: &mut Cx, parent: &WidgetRef, text: &str) {
+        let w=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotmanager.Title{text:""}});WidgetRef::script_from_value(vm,value)});
+        w.set_text(cx, text);
+        self.append(cx, parent, w);
+    }
+    fn field(&mut self, cx: &mut Cx, parent: &WidgetRef, key: &'static str, zh: &str, en: &str) {
+        let label = self.tr(zh, en).to_string();
+        self.body(cx, parent, &label);
+        let w = cx.with_vm(|vm| {
+            let v = vm.eval(dynamic_script(DynamicWidget::Input));
+            WidgetRef::script_from_value(vm, v)
+        });
+        w.as_text_input()
+            .set_text(cx, self.drafts.get(key).map(String::as_str).unwrap_or(""));
+        if let Some(id) = match key {
+            "package" => Some("rm_browse_package"),
+            "urdf" => Some("rm_browse_urdf"),
+            "srdf" => Some("rm_browse_srdf"),
+            _ => None,
+        } {
+            let row=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* View{width:Fill height:30 flow:Right spacing:4}});WidgetRef::script_from_value(vm,value)});
+            self.append(cx, &row, w.clone());
+            self.action(cx, &row, id, "选择", "Choose");
+            let mut button = row.widget(cx, &[LiveId::from_str(id)]);
+            script_apply_eval!(cx,button,{width:72});
+            self.append(cx, parent, row);
+            self.fields.insert(key, w);
+            return;
+        }
+        self.append(cx, parent, w.clone());
+        self.fields.insert(key, w);
+    }
+    fn action(&mut self, cx: &mut Cx, parent: &WidgetRef, id: &str, zh: &str, en: &str) {
+        let w = cx.with_vm(|vm| {
+            let kind = if matches!(id, "rm_import" | "rm_configure") {
+                DynamicWidget::Primary
+            } else {
+                DynamicWidget::Action
+            };
+            let v = vm.eval(dynamic_script(kind));
+            WidgetRef::script_from_value(vm, v)
+        });
+        w.set_text(cx, self.tr(zh, en));
+        if let Some(mut v) = parent.borrow_mut::<View>() {
+            v.children.push((LiveId::from_str(id), w));
+        }
+        cx.widget_tree_mark_dirty(parent.widget_uid());
+    }
+    fn picker(
+        &mut self,
+        cx: &mut Cx,
+        parent: &WidgetRef,
+        key: &'static str,
+        labels: Vec<String>,
+        index: usize,
+    ) {
+        let w = cx.with_vm(|vm| {
+            let v = vm.eval(dynamic_script(DynamicWidget::Pick));
+            WidgetRef::script_from_value(vm, v)
+        });
+        w.as_drop_down().set_labels(cx, labels);
+        w.as_drop_down().set_selected_item(cx, index);
+        self.append(cx, parent, w.clone());
+        self.fields.insert(key, w);
+    }
+    fn category_name(&self, index: usize) -> &str {
+        const ZH: [&str; 8] = [
+            "人形",
+            "四足",
+            "轮式",
+            "固定机械臂",
+            "双臂整体",
+            "移动操作",
+            "夹爪附件",
+            "其它",
+        ];
+        const EN: [&str; 8] = [
+            "Humanoid",
+            "Quadruped",
+            "Wheeled",
+            "Fixed arm",
+            "Dual-arm body",
+            "Mobile manipulator",
+            "Gripper attachment",
+            "Other",
+        ];
+        if self.language == Language::Chinese {
+            ZH[index]
+        } else {
+            EN[index]
+        }
+    }
+    fn switch(&mut self, cx: &mut Cx, s: &RoboticsSnapshot, mode: Mode) {
+        self.remember();
+        self.mode = mode;
+        self.build(cx, s);
+        self.preview_key.clear();
+        self.refresh_preview(cx, s);
+    }
+    fn build(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+        self.fields.clear();
+        let parent = self.root.widget(cx, ids!(rm_context));
+        if let Some(mut v) = parent.borrow_mut::<View>() {
+            v.children.clear();
+        }
+        cx.widget_tree_mark_dirty(parent.widget_uid());
+        let asset = self
+            .selected
+            .as_ref()
+            .and_then(|r| s.resources.robot_assets.get(&r.key()));
+        match self.mode {
+            Mode::Import => {
+                let title = self
+                    .tr(
+                        if self.revision_import {
+                            "导入新版本"
+                        } else {
+                            "导入新的机器人"
+                        },
+                        if self.revision_import {
+                            "Import new version"
+                        } else {
+                            "Import a new robot"
+                        },
+                    )
+                    .to_string();
+                self.heading(cx, &parent, &title);
+                self.field(cx, &parent, "name", "显示名称", "Display name");
+                self.field(
+                    cx,
+                    &parent,
+                    "package",
+                    "资产包根目录",
+                    "Package root directory",
+                );
+                self.field(
+                    cx,
+                    &parent,
+                    "urdf",
+                    "已导出的URDF文件",
+                    "Exported URDF file",
+                );
+                self.action(
+                    cx,
+                    &parent,
+                    "rm_import_options",
+                    "可选描述与类型…",
+                    "Optional description and type…",
+                );
+                if self.import_options_expanded {
+                    self.field(cx, &parent, "srdf", "可选SRDF文件", "Optional SRDF file");
+                }
+                self.picker(
+                    cx,
+                    &parent,
+                    "category",
+                    (0..8).map(|i| self.category_name(i).into()).collect(),
+                    self.category,
+                );
+                if self.import_options_expanded {
+                    self.field(
+                        cx,
+                        &parent,
+                        "custom_category",
+                        "其它类型名称（可选）",
+                        "Other type name (optional)",
+                    );
+                }
+                self.field(
+                    cx,
+                    &parent,
+                    "source",
+                    "来源（仓库、制造商或本地来源）",
+                    "Source (repository, supplier or local origin)",
+                );
+                self.field(
+                    cx,
+                    &parent,
+                    "license",
+                    "许可证（未知时填写unknown）",
+                    "License (enter unknown if unavailable)",
+                );
+                self.action(
+                    cx,
+                    &parent,
+                    "rm_import",
+                    "校验并导入",
+                    "Validate and import",
+                );
+                let note=self.tr("仅目录包，最多4096文件/512MiB。不解压ZIP、不执行xacro、不下载资源、不运行硬件插件。","Directory packages, at most4096 files/512MiB. No ZIP extraction, xacro execution, downloads or hardware plugins.").to_string();
+                self.body(cx, &parent, &note);
+            }
+            Mode::Configure => {
+                if let Some(asset) = asset {
+                    self.heading(cx, &parent, &asset.meta.name);
+                    self.field(
+                        cx,
+                        &parent,
+                        "configuration_name",
+                        "配置名称",
+                        "Configuration name",
+                    );
+                    self.picker(
+                        cx,
+                        &parent,
+                        "base",
+                        vec![
+                            self.tr("固定基座", "Fixed base").into(),
+                            self.tr("自由基座", "Floating base").into(),
+                        ],
+                        self.base,
+                    );
+                    let note=self.tr("一个配置引用一个完整本体，双臂整体可作为一个本体。保存配置不会自动完成仿真、采集或训练适配。","One configuration references one complete body; a dual-arm assembly is one body. Saving does not qualify simulation, capture or training adapters.").to_string();
+                    self.body(cx, &parent, &note);
+                    self.action(
+                        cx,
+                        &parent,
+                        "rm_configure",
+                        "保存配置与场景",
+                        "Save configuration + scene",
+                    );
+                } else {
+                    let note=self.tr("请先选择描述资产。既有G1配置保留原场景和契约。","Select a description first. Existing G1 configurations retain their scenes and contracts.").to_string();
+                    self.body(cx, &parent, &note);
+                }
+            }
+            Mode::Browse => {
+                if let Some(asset) = asset {
+                    self.heading(cx, &parent, &asset.meta.name);
+                    self.body(
+                        cx,
+                        &parent,
+                        &format!("{} · v{}", asset.robot_name, asset.meta.reference.version),
+                    );
+                    let category = robot_assets::CATEGORIES
+                        .iter()
+                        .position(|v| *v == asset.category)
+                        .map(|i| self.category_name(i))
+                        .unwrap_or(&asset.category);
+                    self.body(
+                        cx,
+                        &parent,
+                        &format!(
+                            "{}: {}\n{}: {}\n{}: {}",
+                            self.tr("类型", "Type"),
+                            category,
+                            self.tr("来源", "Source"),
+                            asset.source,
+                            self.tr("许可证", "License"),
+                            asset.license
+                        ),
+                    );
+                    self.action(
+                        cx,
+                        &parent,
+                        "rm_new_version",
+                        "导入新版本",
+                        "Import new version",
+                    );
+                    let archived = s
+                        .resources
+                        .archived_robot_assets
+                        .contains(&asset.meta.reference.key());
+                    self.action(
+                        cx,
+                        &parent,
+                        "rm_archive",
+                        if archived {
+                            "恢复此版本"
+                        } else {
+                            "归档此版本"
+                        },
+                        if archived {
+                            "Restore version"
+                        } else {
+                            "Archive version"
+                        },
+                    );
+                    self.body(
+                        cx,
+                        &parent,
+                        &format!(
+                            "{}: {}\n{}: {}\n{}: {}",
+                            self.tr("根连杆", "Root link"),
+                            asset.root_link,
+                            self.tr("连杆数", "Links"),
+                            asset.links.len(),
+                            self.tr("关节数", "Joints"),
+                            asset.joints.len()
+                        ),
+                    );
+                    self.action(
+                        cx,
+                        &parent,
+                        "rm_details",
+                        "结构与接口",
+                        "Structure and interfaces",
+                    );
+                    self.root.button(cx, ids!(rm_details)).set_text(
+                        cx,
+                        if self.details_expanded {
+                            self.tr("收起结构与接口", "Hide structure and interfaces")
+                        } else {
+                            self.tr(
+                                "展开关节、传感器与接口",
+                                "Show joints, sensors and interfaces",
+                            )
+                        },
+                    );
+                    if self.details_expanded {
+                        let label = self.tr("关节与限位", "Joints and limits").to_string();
+                        self.body(cx, &parent, &label);
+                        for j in &asset.joints {
+                            self.body(cx, &parent, &joint_summary(j, self.language));
+                        }
+                        let label = self.tr("传感器", "Sensors").to_string();
+                        self.body(cx, &parent, &label);
+                        for sensor in &asset.sensors {
+                            self.body(
+                                cx,
+                                &parent,
+                                &format!("{} · {}", attr(sensor, "name"), attr(sensor, "type")),
+                            );
+                        }
+                        if asset.sensors.is_empty() {
+                            let note = self
+                                .tr(
+                                    "描述未声明传感器。",
+                                    "No sensors declared in the description.",
+                                )
+                                .to_string();
+                            self.body(cx, &parent, &note);
+                        }
+                        let label = self
+                            .tr("控制与状态接口", "Command and state interfaces")
+                            .to_string();
+                        self.body(cx, &parent, &label);
+                        for c in &asset.control_interfaces {
+                            self.body(cx, &parent, &control_summary(c));
+                        }
+                        if asset.control_interfaces.is_empty() {
+                            let note=self.tr("未声明ros2_control/transmission；不会推断控制接口。","No ros2_control/transmission declared; interfaces are not inferred.").to_string();
+                            self.body(cx, &parent, &note);
+                        }
+                        let label = self
+                            .tr(
+                                "语义组与末端执行器（SRDF）",
+                                "Groups and end effectors (SRDF)",
+                            )
+                            .to_string();
+                        self.body(cx, &parent, &label);
+                        for group in asset.semantic_groups.iter().filter(|g| {
+                            matches!(
+                                g["tag"].as_str(),
+                                Some("group" | "end_effector" | "virtual_joint" | "passive_joint")
+                            )
+                        }) {
+                            self.body(
+                                cx,
+                                &parent,
+                                &format!(
+                                    "{} · {}",
+                                    attr(group, "name"),
+                                    group["tag"].as_str().unwrap_or("")
+                                ),
+                            );
+                        }
+                    }
+                    self.action(
+                        cx,
+                        &parent,
+                        "rm_advanced",
+                        "显示资产标识与原始元数据",
+                        "Show identity and raw metadata",
+                    );
+                    if self.metadata_expanded {
+                        self.body(cx,&parent,&format!("{}\nSHA256: {}\n{}",asset.meta.reference.key(),asset.content_sha256,serde_json::to_string_pretty(&serde_json::json!({"joints":asset.joints,"sensors":asset.sensors,"controls":asset.control_interfaces,"srdf":asset.semantic_groups})).unwrap_or_default()));
+                    }
+                } else if let Some(d) = self
+                    .selected_device
+                    .as_ref()
+                    .and_then(|r| s.resources.devices.get(&r.key()))
+                {
+                    self.body(cx, &parent, &d.meta.name);
+                    self.body(cx, &parent, &d.contract.robot_profile);
+                    let note=self.tr("此配置保留原场景、策略与验证记录。新描述库不改写既有设备或G1固定/自由基座配置。","This configuration retains its scenes, policies and validation evidence. The library does not rewrite existing devices or G1 base configurations.").to_string();
+                    self.body(cx, &parent, &note);
+                } else {
+                    let note=self.tr("从左侧选择资产或配置，或导入本地机器人目录包。","Select a description or configuration, or import a local robot package.").to_string();
+                    self.body(cx, &parent, &note);
+                }
+            }
+        }
+        self.root
+            .widget(cx, ids!(rm_training))
+            .as_button()
+            .set_enabled(cx, self.mode != Mode::Import);
+        self.root
+            .widget(cx, ids!(rm_assembly))
+            .as_button()
+            .set_enabled(cx, self.mode != Mode::Import);
+        self.theme = None;
+        cx.widget_tree_mark_dirty(parent.widget_uid());
+        parent.redraw(cx);
+    }
+    fn localize(&mut self, cx: &mut Cx) {
+        for (path, zh, en) in [
+            (ids!(rm_title) as &[LiveId], "机器人管理", "Robots"),
+            (ids!(rm_new), "导入机器人", "Import robot"),
+            (ids!(rm_fit), "聚焦", "Fit"),
+            (ids!(rm_refresh), "刷新", "Refresh"),
+            (ids!(rm_library), "描述资产库", "Description library"),
+            (ids!(rm_configurations), "本体配置", "Configurations"),
+            (ids!(rm_browse), "详情", "Details"),
+            (ids!(rm_configure_mode), "创建配置", "Configure"),
+            (
+                ids!(rm_scene_title),
+                "每个任务仅一个机器人",
+                "One robot per task",
+            ),
+            (ids!(rm_training), "训练任务", "Training task"),
+            (ids!(rm_assembly), "装配任务", "Assembly task"),
+            (ids!(rm_confirm_title), "确认", "Confirm"),
+            (ids!(rm_cancel), "取消", "Cancel"),
+            (ids!(rm_accept), "确认", "Confirm"),
+        ] {
+            self.root.widget(cx, path).set_text(cx, self.tr(zh, en));
+        }
+        let mut search = self.root.widget(cx, ids!(rm_search));
+        let search_text = search.as_text_input().text();
+        let value = self.tr("搜索名称或本体", "Search name or body");
+        script_apply_eval!(cx,search,{empty_text:#(value)});
+        search.as_text_input().set_text(cx, &search_text);
+        self.root.button(cx, ids!(rm_show_archived)).set_text(
+            cx,
+            if self.show_archived {
+                self.tr("隐藏已归档版本", "Hide archived")
+            } else {
+                self.tr("显示已归档版本", "Show archived")
+            },
+        );
+        let pick = self.root.drop_down(cx, ids!(rm_filter));
+        let index = pick.selected_item();
+        pick.set_labels(
+            cx,
+            std::iter::once(self.tr("所有类型", "All types").to_string())
+                .chain((0..8).map(|i| self.category_name(i).to_string()))
+                .collect(),
+        );
+        pick.set_selected_item(cx, index);
+        self.theme = None;
+    }
+    fn import_request(&mut self, s: &RoboticsSnapshot) -> Result<RoboticsIntent, String> {
+        self.remember();
+        let name = self.input("name");
+        if name.is_empty() {
+            return Err(self.tr("请填写机器人名称。", "Enter a robot name.").into());
+        }
+        let version = s
+            .resources
+            .robot_assets
+            .values()
+            .filter(|a| a.meta.reference.id == self.import_id)
+            .map(|a| a.meta.reference.version)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let srdf = self.input("srdf");
+        let category = if self.category == 7 && !self.input("custom_category").is_empty() {
+            self.input("custom_category")
+        } else {
+            robot_assets::CATEGORIES[self.category.min(7)].into()
+        };
+        Ok(RoboticsIntent::ImportRobot(RobotImportRequest {
+            meta: ResourceMeta {
+                reference: ResourceRef {
+                    id: self.import_id.clone(),
+                    version,
+                },
+                name,
+                description: String::new(),
+            },
+            package_root: self.input("package").into(),
+            urdf: self.input("urdf").into(),
+            srdf: (!srdf.is_empty()).then(|| srdf.into()),
+            category,
+            source: self.input("source"),
+            license: self.input("license"),
+        }))
+    }
+    fn config_request(&mut self) -> Result<RoboticsIntent, String> {
+        self.remember();
+        let asset = self.selected.clone().ok_or_else(|| {
+            self.tr("请选择描述资产。", "Select a description.")
+                .to_string()
+        })?;
+        let name = self.input("configuration_name");
+        if name.is_empty() {
+            return Err(self
+                .tr("请填写配置名称。", "Enter a configuration name.")
+                .into());
+        }
+        let id = unique("robot.configuration");
+        let scene = ResourceMeta {
+            reference: ResourceRef {
+                id: format!("{id}.scene"),
+                version: 1,
+            },
+            name: format!("{name} · Scene"),
+            description: String::new(),
+        };
+        Ok(RoboticsIntent::ConfigureRobot(RobotConfigurationRequest {
+            meta: ResourceMeta {
+                reference: ResourceRef { id, version: 1 },
+                name,
+                description: String::new(),
+            },
+            asset,
+            base_mode: if self.base == 0 {
+                BaseMode::Fixed
+            } else {
+                BaseMode::Floating
+            },
+            scene: Some(scene),
+        }))
+    }
+    fn confirm(&mut self, cx: &mut Cx, intent: RoboticsIntent) {
+        let text=match &intent{RoboticsIntent::ImportRobot(r)=>format!("{} · v{}\n{}",r.meta.name,r.meta.reference.version,self.tr("将原始URDF、可选SRDF及资产复制到项目内按哈希归档，不覆盖旧版本。导入与预览不代表仿真或训练已就绪。","Copy original URDF, optional SRDF and assets into immutable project storage. Existing versions are retained. Import and preview do not qualify simulation or training.")),RoboticsIntent::SetRobotArchived{archived,..}=>if *archived{self.tr("从默认列表归档此版本，文件、配置、数据及历史任务引用全部保留，可以恢复。","Hide this version from the default library. Files, configurations, data and historical task references are retained; it can be restored.")}else{self.tr("恢复此版本到资产列表。","Restore this version to the library.")}.into(),_=>self.tr("保存新本体配置与仅含一个主机器人的场景。未知本体仍需仿真、采集和训练适配，不能直接运行G1策略。","Save a configuration and scene with one principal robot. Unknown robots require simulation, capture and training adapters; G1 policies are incompatible.").into()};
+        self.root
+            .label(cx, ids!(rm_confirmation))
+            .set_text(cx, &text);
+        self.pending = Some(intent);
+        self.root.modal(cx, ids!(rm_confirm)).open(cx);
+    }
+    fn select_asset(&mut self, cx: &mut Cx, s: &RoboticsSnapshot, r: ResourceRef) {
+        self.remember();
+        self.selected = Some(r);
+        self.selected_device = None;
+        self.mode = Mode::Browse;
+        self.preview_key.clear();
+        self.refresh_preview(cx, s);
+        self.build(cx, s);
+    }
+    fn refresh_preview(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+        if self.mode == Mode::Import {
+            let key = format!("draft:{}:{}", self.import_id, self.language.code());
+            if self.preview_key != key {
+                self.loader.clear();
+                self.preview_key = key;
+                let message = self
+                    .tr(
+                        "导入草稿：校验并导入后显示新资产预览。",
+                        "Import draft: validate and import to preview the new asset.",
+                    )
+                    .to_string();
+                self.hide_preview(cx, message.clone());
+                self.root
+                    .label(cx, ids!(rm_preview_state))
+                    .set_text(cx, &message);
+                self.root.label(cx,ids!(rm_capabilities)).set_text(cx,self.tr("尚未导入此草稿；已保存的资产与配置保持原版本。", "This draft has not been imported. Saved assets and configurations retain their versions."));
+            }
+            return;
+        }
+        let Some(asset) = self
+            .selected
+            .as_ref()
+            .and_then(|r| s.resources.robot_assets.get(&r.key()))
+        else {
+            return;
+        };
+        let key = asset.meta.reference.key() + &asset.content_sha256 + self.language.code();
+        if key == self.preview_key {
+            return;
+        }
+        self.preview_key = key;
+        self.hide_preview(
+            cx,
+            self.tr("后台加载或检查模型…", "Loading or checking geometry…")
+                .to_string(),
+        );
+        self.loader.clear();
+        let status = |c: &robot_assets::Compatibility| {
+            if c.available {
+                self.tr("已检查", "Checked").to_string()
+            } else {
+                format!(
+                    "{}: {}",
+                    self.tr("未就绪", "Not ready"),
+                    c.missing
+                        .iter()
+                        .map(|m| diagnostic(m, self.language))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            }
+        };
+        self.root.label(cx, ids!(rm_capabilities)).set_text(
+            cx,
+            &format!(
+                "{}: {}\n{}: {}\n{}: {}\n{}: {}",
+                self.tr("导入", "Import"),
+                status(&asset.import),
+                self.tr("完整预览", "Complete preview"),
+                status(&asset.preview),
+                self.tr("仿真", "Simulation"),
+                status(&asset.simulation),
+                self.tr("训练", "Training"),
+                status(&asset.training)
+            ),
+        );
+        let text = if asset.preview.available {
+            self.loader.request(s.data_root.clone(), asset.clone());
+            self.tr("后台加载真实模型…", "Loading geometry in background…")
+                .to_string()
+        } else {
+            asset
+                .preview
+                .missing
+                .iter()
+                .map(|m| diagnostic(m, self.language))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        self.root
+            .label(cx, ids!(rm_preview_state))
+            .set_text(cx, &text);
+        self.root
+            .label(cx, ids!(rm_empty_message))
+            .set_text(cx, &text);
+    }
+    fn hide_preview(&mut self, cx: &mut Cx, message: String) {
+        self.preview_loaded = false;
+        self.root.robot_view(cx, ids!(rm_viewport)).clear_robot(cx);
+        self.root
+            .widget(cx, ids!(rm_viewport))
+            .set_visible(cx, false);
+        self.root.widget(cx, ids!(rm_empty)).set_visible(cx, true);
+        self.root.button(cx, ids!(rm_fit)).set_enabled(cx, false);
+        self.root
+            .label(cx, ids!(rm_empty_message))
+            .set_text(cx, &message);
+    }
+    fn adopt_preview(&mut self, cx: &mut Cx, robot: robot_assets::robot::Robot) -> bool {
+        let viewport = self.root.widget(cx, ids!(rm_viewport));
+        let Some(mut view) = viewport.borrow_mut::<RobotView>() else {
+            return false;
+        };
+        view.set_robot(cx, robot);
+        drop(view);
+        self.root.robot_view(cx, ids!(rm_viewport)).reset_view(cx);
+        self.preview_loaded = true;
+        viewport.set_visible(cx, true);
+        self.root.widget(cx, ids!(rm_empty)).set_visible(cx, false);
+        self.root.button(cx, ids!(rm_fit)).set_enabled(cx, true);
+        true
+    }
+    fn lists(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+        let query = self
+            .root
+            .text_input(cx, ids!(rm_search))
+            .text()
+            .to_lowercase();
+        let filter = self
+            .root
+            .drop_down(cx, ids!(rm_filter))
+            .selected_item()
+            .min(8);
+        let signature = format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}",
+            s.resources.robot_assets.keys().collect::<Vec<_>>(),
+            s.resources.archived_robot_assets,
+            s.resources.devices.keys().collect::<Vec<_>>(),
+            s.resources.scenes.keys().collect::<Vec<_>>(),
+            self.selected_device,
+            query,
+            filter,
+            self.show_archived,
+            self.language.code()
+        ) + &format!("|{:?}", self.selected);
+        if signature == self.list_signature {
+            return;
+        }
+        self.list_signature = signature;
+        let parent = self.root.widget(cx, ids!(rm_assets));
+        if let Some(mut v) = parent.borrow_mut::<View>() {
+            v.children.clear();
+        }
+        self.rows.clear();
+        for (index, asset) in s
+            .resources
+            .robot_assets
+            .values()
+            .filter(|a| {
+                self.show_archived
+                    || !s
+                        .resources
+                        .archived_robot_assets
+                        .contains(&a.meta.reference.key())
+            })
+            .filter(|a| {
+                a.meta.name.to_lowercase().contains(&query)
+                    || a.robot_name.to_lowercase().contains(&query)
+            })
+            .filter(|a| {
+                filter == 0
+                    || if filter == 8 {
+                        !robot_assets::CATEGORIES[..7].contains(&a.category.as_str())
+                    } else {
+                        a.category == robot_assets::CATEGORIES[filter - 1]
+                    }
+            })
+            .enumerate()
+        {
+            let row = cx.with_vm(|vm| {
+                let v = vm.eval(dynamic_script(DynamicWidget::ResourceRow));
+                WidgetRef::script_from_value(vm, v)
+            });
+            row.set_text(
+                cx,
+                &format!(
+                    "{} · v{}{}",
+                    asset.meta.name,
+                    asset.meta.reference.version,
+                    if s.resources
+                        .archived_robot_assets
+                        .contains(&asset.meta.reference.key())
+                    {
+                        self.tr("（已归档）", " (archived)")
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            let selected = if self.selected.as_ref() == Some(&asset.meta.reference) {
+                1.
+            } else {
+                0.
+            };
+            let mut painted = row.clone();
+            script_apply_eval!(cx,painted,{draw_bg+:{on:#(selected)} draw_text+:{on:#(selected)}});
+            if let Some(mut v) = parent.borrow_mut::<View>() {
+                v.children
+                    .push((LiveId::from_str(&format!("rm_asset_{index}")), row.clone()));
+            }
+            self.rows.push((row, asset.meta.reference.clone()));
+        }
+        cx.widget_tree_mark_dirty(parent.widget_uid());
+        parent.redraw(cx);
+        self.theme = None;
+        self.device_refs = s
+            .resources
+            .devices
+            .values()
+            .map(|d| d.meta.reference.clone())
+            .collect();
+        self.root.drop_down(cx, ids!(rm_devices)).set_labels(
+            cx,
+            std::iter::once(self.tr("选择配置", "Select configuration").to_string())
+                .chain(
+                    s.resources
+                        .devices
+                        .values()
+                        .map(|d| format!("{} · v{}", d.meta.name, d.meta.reference.version)),
+                )
+                .collect(),
+        );
+        let index = self
+            .selected_device
+            .as_ref()
+            .and_then(|r| self.device_refs.iter().position(|d| d == r))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.root
+            .drop_down(cx, ids!(rm_devices))
+            .set_selected_item(cx, index);
+        let previous = self
+            .root
+            .drop_down(cx, ids!(rm_scenes))
+            .selected_item()
+            .checked_sub(1)
+            .and_then(|i| self.scene_refs.get(i))
+            .cloned();
+        self.scene_refs = s
+            .resources
+            .scenes
+            .values()
+            .filter(|v| {
+                self.selected_device
+                    .as_ref()
+                    .is_none_or(|r| r == &v.principal_device)
+            })
+            .map(|v| v.meta.reference.clone())
+            .collect();
+        self.root.drop_down(cx, ids!(rm_scenes)).set_labels(
+            cx,
+            std::iter::once(
+                self.tr("选择单机器人场景", "Choose single-robot scene")
+                    .to_string(),
+            )
+            .chain(
+                self.scene_refs
+                    .iter()
+                    .filter_map(|r| s.resources.scenes.get(&r.key()))
+                    .map(|v| {
+                        format!(
+                            "{} · {}",
+                            v.meta.name,
+                            s.resources
+                                .devices
+                                .get(&v.principal_device.key())
+                                .map(|d| d.meta.name.as_str())
+                                .unwrap_or("?")
+                        )
+                    }),
+            )
+            .collect(),
+        );
+        let index = previous
+            .and_then(|r| self.scene_refs.iter().position(|s| s == &r))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.root
+            .drop_down(cx, ids!(rm_scenes))
+            .set_selected_item(cx, index);
+    }
+    fn browse(&mut self, cx: &mut Cx, target: &'static str, folder: bool, extension: &'static str) {
+        if self.dialog.is_some() {
+            let text = self
+                .tr("已有文件选择窗口。", "A file dialog is already open.")
+                .to_string();
+            self.notice(cx, &text);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.dialog = Some(rx);
+        std::thread::spawn(move || {
+            let d = rfd::FileDialog::new();
+            let file = if folder {
+                d.pick_folder()
+            } else {
+                d.add_filter(extension, &[extension]).pick_file()
+            };
+            let _ = tx.send((target, file));
+            SignalToUI::set_ui_signal();
+        });
+    }
+}
+fn attr<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
+    v["attributes"][key].as_str().unwrap_or("")
+}
+fn children(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    v["children"].as_array().into_iter().flatten()
+}
+fn joint_summary(j: &serde_json::Value, language: Language) -> String {
+    let kind = attr(j, "type");
+    let parent = children(j)
+        .find(|n| n["tag"] == "parent")
+        .map(|n| attr(n, "link"))
+        .unwrap_or("");
+    let child = children(j)
+        .find(|n| n["tag"] == "child")
+        .map(|n| attr(n, "link"))
+        .unwrap_or("");
+    let range = if kind == "continuous" {
+        if language == Language::Chinese {
+            "连续旋转".into()
+        } else {
+            "continuous rotation".into()
+        }
+    } else if let Some(limit) = children(j).find(|n| n["tag"] == "limit") {
+        format!(
+            "{} .. {} {}",
+            attr(limit, "lower"),
+            attr(limit, "upper"),
+            if kind == "prismatic" { "m" } else { "rad" }
+        )
+    } else {
+        String::new()
+    };
+    format!("{} · {kind}\n{parent} → {child}\n{range}", attr(j, "name"))
+}
+fn control_summary(c: &serde_json::Value) -> String {
+    let mut rows = vec![format!("{} · {}", attr(c, "name"), attr(c, "type"))];
+    for part in children(c) {
+        let interfaces = children(part)
+            .filter(|n| {
+                matches!(
+                    n["tag"].as_str(),
+                    Some("command_interface" | "state_interface")
+                )
+            })
+            .map(|n| format!("{}:{}", n["tag"].as_str().unwrap_or(""), attr(n, "name")))
+            .collect::<Vec<_>>();
+        if !interfaces.is_empty() {
+            rows.push(format!("{}: {}", attr(part, "name"), interfaces.join(", ")));
+        }
+    }
+    rows.join("\n")
+}
+fn diagnostic(message: &str, language: Language) -> String {
+    if let Some((en, zh)) = message.split_once(" / ") {
+        if language == Language::Chinese {
+            zh.into()
+        } else {
+            en.into()
+        }
+    } else {
+        message.into()
+    }
+}
+impl PluginPanel for RobotManagerPanel {
+    fn root(&self) -> WidgetRef {
+        self.root.clone()
+    }
+    fn wants_periodic_sync(&self) -> bool {
+        true
+    }
+    fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
+        let width = if self.root.area().clipped_rect(cx).size.x >= 1152. {
+            360.
+        } else {
+            320.
+        };
+        let mut inspector = self.root.widget(cx, ids!(rm_inspector));
+        if inspector
+            .borrow::<View>()
+            .is_some_and(|v| v.walk.width != Size::Fixed(width))
+        {
+            script_apply_eval!(cx,inspector,{width:#(width)});
+        }
+        let Some(s) = context.backend.robotics() else {
+            return;
+        };
+        if self.language != context.language || self.last_revision == u64::MAX {
+            self.remember();
+            self.language = context.language;
+            self.localize(cx);
+            self.build(cx, s);
+            self.preview_key.clear();
+        }
+        self.root.widget(cx, ids!(rm_configure_mode)).set_visible(
+            cx,
+            self.mode != Mode::Import
+                && self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|r| !s.resources.archived_robot_assets.contains(&r.key())),
+        );
+        if self.last_revision != s.revision {
+            self.last_revision = s.revision;
+            if let Some(r) = self
+                .pending_configuration
+                .as_ref()
+                .filter(|r| s.resources.devices.contains_key(&r.key()))
+                .cloned()
+            {
+                self.selected_device = Some(r);
+                self.pending_configuration = None;
+                self.mode = Mode::Browse;
+                self.build(cx, s);
+            }
+            if let Some(import) = &s.robot_import {
+                let key = format!(
+                    "{}:{}:{}",
+                    import.generation,
+                    import.reference.key(),
+                    import.phase
+                );
+                if key != self.last_import
+                    && (self.mode != Mode::Import || import.reference.id == self.import_id)
+                {
+                    self.last_import = key;
+                    let phase = match import.phase.as_str() {
+                        "validating" => self.tr("正在校验", "Validating"),
+                        "completed" => self.tr("导入完成", "Import complete"),
+                        _ => self.tr("导入失败", "Import failed"),
+                    };
+                    let text = format!("{phase}: {}", diagnostic(&import.message, self.language));
+                    self.notice(cx, &text);
+                    if import.phase == "completed" {
+                        self.select_asset(cx, s, import.reference.clone());
+                    }
+                }
+            }
+            self.refresh_preview(cx, s);
+        }
+        let previous = self.list_signature.clone();
+        self.lists(cx, s);
+        if previous != self.list_signature && self.mode == Mode::Browse {
+            self.build(cx, s);
+        }
+        if let Some(result) = self
+            .loader
+            .take_ready()
+            .filter(|_| self.mode != Mode::Import)
+        {
+            let text = match result {
+                Ok(robot) => {
+                    if self.adopt_preview(cx, robot) {
+                        self.tr(
+                            "真实模型已加载；拖动旋转、滚轮缩放。",
+                            "Geometry loaded; drag to orbit, scroll to zoom.",
+                        )
+                        .to_string()
+                    } else {
+                        self.tr("预览控件不可用。", "Preview widget unavailable.")
+                            .into()
+                    }
+                }
+                Err(e) => format!(
+                    "{}: {}",
+                    self.tr("预览失败", "Preview failed"),
+                    diagnostic(&e, self.language)
+                ),
+            };
+            self.root
+                .label(cx, ids!(rm_preview_state))
+                .set_text(cx, &text);
+            if !self.preview_loaded {
+                self.hide_preview(cx, text);
+            }
+        }
+        if let Some(dialog) = &self.dialog {
+            if let Ok((target, path)) = dialog.try_recv() {
+                if let Some(path) = path {
+                    let text = path.to_string_lossy().to_string();
+                    self.drafts.insert(target, text.clone());
+                    if let Some(w) = self.fields.get(target) {
+                        w.as_text_input().set_text(cx, &text);
+                    }
+                }
+                self.dialog = None;
+            }
+        }
+        let previous_theme = self.theme;
+        style::theme(cx, &self.root, &mut self.theme);
+        if self.theme != previous_theme {
+            let mut viewport = self.root.widget(cx, ids!(rm_viewport));
+            if dorobot_studio_core::ui::frame::light_mode() > 0.5 {
+                script_apply_eval!(cx,viewport,{sky_horizon:#xE1E3E6 sky_zenith:#xE7E9EC ground_color:#xD0D3D8 ground2_color:#xC4C8CE grid_color:#x8A919B});
+            } else {
+                script_apply_eval!(cx,viewport,{sky_horizon:#x252A32 sky_zenith:#x1D2229 ground_color:#x343B45 ground2_color:#x2D333D grid_color:#x596574});
+            }
+        }
+        self.root
+            .widget(cx, ids!(rm_viewport))
+            .set_visible(cx, self.preview_loaded);
+        self.root
+            .widget(cx, ids!(rm_empty))
+            .set_visible(cx, !self.preview_loaded);
+        self.root
+            .button(cx, ids!(rm_fit))
+            .set_enabled(cx, self.preview_loaded);
+        if self.toast.is_some_and(|t| t > Instant::now()) {
+            let rect = self
+                .root
+                .widget(cx, ids!(rm_viewport))
+                .area()
+                .clipped_rect(cx);
+            if rect.size.x > 0. && rect.size.y > 0. {
+                self.root.tooltip(cx, ids!(rm_toast)).show_anchored(
+                    cx,
+                    tooltip::TooltipAnchor {
+                        rect: Rect {
+                            pos: rect.pos + dvec2(8., rect.size.y - 8.),
+                            size: dvec2(1., 1.),
+                        },
+                        side: tooltip::TooltipPosition::Top,
+                        gap: 8.,
+                        natural_width: Some(320.),
+                    },
+                );
+            }
+        } else {
+            self.root.tooltip(cx, ids!(rm_toast)).hide(cx);
+            self.toast = None;
+        }
+    }
+    fn handle_actions(&mut self, cx: &mut Cx, a: &Actions, backend: &mut dyn Backend) -> bool {
+        if self.root.modal(cx, ids!(rm_confirm)).is_open() {
+            if self.clicked(cx, ids!(rm_cancel), a) {
+                self.pending = None;
+                self.root.modal(cx, ids!(rm_confirm)).close(cx);
+                self.root.button(cx, ids!(rm_browse)).set_key_focus(cx);
+            }
+            if self.clicked(cx, ids!(rm_accept), a) {
+                self.root.modal(cx, ids!(rm_confirm)).close(cx);
+                if let Some(intent) = self.pending.take() {
+                    if let RoboticsIntent::ConfigureRobot(r) = &intent {
+                        self.pending_configuration = Some(r.meta.reference.clone());
+                    }
+                    backend.dispatch(Intent::Robotics(intent));
+                    let text = self
+                        .tr("已提交后台服务。", "Submitted to background service.")
+                        .to_string();
+                    self.notice(cx, &text);
+                }
+            }
+            return true;
+        }
+        let Some(s) = backend.robotics().cloned() else {
+            return false;
+        };
+        if self.clicked(cx, ids!(rm_import_options), a) {
+            self.remember();
+            self.import_options_expanded = !self.import_options_expanded;
+            self.build(cx, &s);
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_new), a) {
+            self.import_id = unique("robot");
+            self.revision_import = false;
+            self.switch(cx, &s, Mode::Import);
+            self.notice(
+                cx,
+                self.tr(
+                    "新导入草稿，尚未校验或保存。",
+                    "New import draft; not validated or saved.",
+                ),
+            );
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_browse), a) {
+            self.switch(cx, &s, Mode::Browse);
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_configure_mode), a) {
+            self.switch(cx, &s, Mode::Configure);
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_new_version), a) {
+            if let Some(asset) = self
+                .selected
+                .as_ref()
+                .and_then(|r| s.resources.robot_assets.get(&r.key()))
+            {
+                self.remember();
+                self.import_id = asset.meta.reference.id.clone();
+                self.revision_import = true;
+                self.drafts.insert("name", asset.meta.name.clone());
+                self.drafts.insert("source", asset.source.clone());
+                self.drafts.insert("license", asset.license.clone());
+                self.category = robot_assets::CATEGORIES
+                    .iter()
+                    .position(|c| *c == asset.category)
+                    .unwrap_or(7);
+                self.mode = Mode::Import;
+                self.build(cx, &s);
+                self.preview_key.clear();
+                self.refresh_preview(cx, &s);
+            }
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_archive), a) {
+            if let Some(asset) = &self.selected {
+                self.confirm(
+                    cx,
+                    RoboticsIntent::SetRobotArchived {
+                        asset: asset.clone(),
+                        archived: !s.resources.archived_robot_assets.contains(&asset.key()),
+                    },
+                );
+            }
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_show_archived), a) {
+            self.show_archived = !self.show_archived;
+            self.localize(cx);
+            self.lists(cx, &s);
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_import), a) {
+            match self.import_request(&s) {
+                Ok(i) => self.confirm(cx, i),
+                Err(e) => self.notice(cx, &e),
+            }
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_configure), a) {
+            match self.config_request() {
+                Ok(i) => self.confirm(cx, i),
+                Err(e) => self.notice(cx, &e),
+            }
+            return true;
+        }
+        for (button, target, folder, extension) in [
+            (ids!(rm_browse_package) as &[LiveId], "package", true, ""),
+            (ids!(rm_browse_urdf), "urdf", false, "urdf"),
+            (ids!(rm_browse_srdf), "srdf", false, "srdf"),
+        ] {
+            if self.clicked(cx, button, a) {
+                self.browse(cx, target, folder, extension);
+                return true;
+            }
+        }
+        for (row, r) in &self.rows {
+            if row.as_button().clicked(a) {
+                let r = r.clone();
+                self.select_asset(cx, &s, r);
+                return true;
+            }
+        }
+        if let Some(index) = self.root.drop_down(cx, ids!(rm_devices)).selected(a) {
+            self.remember();
+            self.selected_device = index
+                .checked_sub(1)
+                .and_then(|i| self.device_refs.get(i))
+                .cloned();
+            self.selected = None;
+            self.mode = Mode::Browse;
+            self.loader.clear();
+            self.preview_key.clear();
+            self.hide_preview(
+                cx,
+                self.tr("选择描述资产以预览。", "Select a description to preview.")
+                    .into(),
+            );
+            self.root.label(cx, ids!(rm_capabilities)).set_text(cx, "");
+            if let Some(r) = self
+                .selected_device
+                .as_ref()
+                .and_then(|r| s.resources.devices.get(&r.key()))
+                .and_then(|d| d.configuration.get("robot_asset"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+            {
+                self.selected = Some(r);
+                self.refresh_preview(cx, &s);
+            } else {
+                self.root.label(cx,ids!(rm_preview_state)).set_text(cx,self.tr("既有配置保留原runtime与验证，此处尚未绑定导入预览资产。","Existing configuration retains its runtime and validation; no imported preview asset is bound here."));
+            }
+            self.list_signature.clear();
+            self.lists(cx, &s);
+            self.build(cx, &s);
+            return true;
+        }
+        for (button, lab, target) in [
+            (
+                ids!(rm_training) as &[LiveId],
+                dorobot_robotics_ui::Lab::Training,
+                "robotics_training_lab",
+            ),
+            (
+                ids!(rm_assembly),
+                dorobot_robotics_ui::Lab::Assembly,
+                "robotics_assembly_lab",
+            ),
+        ] {
+            if self.clicked(cx, button, a) {
+                let index = self.root.drop_down(cx, ids!(rm_scenes)).selected_item();
+                if let Some(scene) = index
+                    .checked_sub(1)
+                    .and_then(|i| self.scene_refs.get(i))
+                    .and_then(|r| s.resources.scenes.get(&r.key()))
+                {
+                    dorobot_robotics_ui::select_robot_scene(
+                        lab,
+                        scene.meta.reference.clone(),
+                        scene.principal_device.clone(),
+                    );
+                    self.navigation = Some(target.into());
+                } else {
+                    let text = self
+                        .tr(
+                            "请选择已保存的单机器人场景。",
+                            "Choose a saved single-robot scene.",
+                        )
+                        .to_string();
+                    self.notice(cx, &text);
+                }
+                return true;
+            }
+        }
+        if self.clicked(cx, ids!(rm_details), a) || self.clicked(cx, ids!(rm_advanced), a) {
+            self.remember();
+            if self.clicked(cx, ids!(rm_details), a) {
+                self.details_expanded = !self.details_expanded;
+            } else {
+                self.metadata_expanded = !self.metadata_expanded;
+            }
+            self.build(cx, &s);
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_fit), a) {
+            self.root.robot_view(cx, ids!(rm_viewport)).reset_view(cx);
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_refresh), a) {
+            backend.dispatch(Intent::Robotics(RoboticsIntent::Refresh));
+            self.preview_key.clear();
+            self.refresh_preview(cx, &s);
+            return true;
+        }
+        false
+    }
+    fn take_navigation(&mut self) -> Option<String> {
+        self.navigation.take()
+    }
+    fn on_navigation_error(&mut self, cx: &mut Cx, message: &str) {
+        self.notice(cx, message);
+    }
+    fn on_disable(&mut self, cx: &mut Cx) {
+        self.pending = None;
+        self.root.modal(cx, ids!(rm_confirm)).close(cx);
+        self.root.tooltip(cx, ids!(rm_toast)).hide(cx);
+    }
+}
+#[cfg(test)]
+mod tests {
+    include!("panel/tests.rs");
+
+    #[test]
+    fn common_components_register_without_other_plugins_and_keep_empty_actual_text() {
+        let (mut cx, mut panel, backend) = setup();
+        cx.with_vm(|vm| {
+            crate::RobotManagerPlugin.register(vm);
+            for kind in [
+                DynamicWidget::Input,
+                DynamicWidget::Body,
+                DynamicWidget::Primary,
+                DynamicWidget::ResourceRow,
+            ] {
+                let isolated = vm.new_object();
+                let value = vm.eval_in_scope(dynamic_script(kind), isolated);
+                let widget = WidgetRef::script_from_value(vm, value);
+                assert!(
+                    widget.text().is_empty(),
+                    "Unowned default text entered the UI"
+                );
+            }
+            assert!(vm.take_errors().is_empty());
+        });
+        panel.switch(&mut cx, &backend.state, Mode::Import);
+        assert!(panel.input("name").is_empty());
+        assert!(!panel.root.button(&cx, ids!(rm_import)).is_empty());
+        assert!(panel.root.button(&cx, ids!(rm_browse_srdf)).is_empty());
+        panel
+            .root
+            .text_input(&mut cx, ids!(rm_search))
+            .set_text(&mut cx, "Keep query / 保留搜索");
+        panel.language = Language::Chinese;
+        panel.localize(&mut cx);
+        assert_eq!(
+            panel.root.text_input(&mut cx, ids!(rm_search)).text(),
+            "Keep query / 保留搜索"
+        );
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    #[test]
+    fn optional_sections_preserve_hidden_values_and_never_dispatch_on_navigation() {
+        let (mut cx, mut panel, mut backend) = setup();
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_new));
+        panel.fields["name"].set_text(&mut cx, "My robot / 用户本体");
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_import_options));
+        panel.fields["srdf"].set_text(&mut cx, "C:/fixture/robot.srdf");
+        panel.fields["custom_category"].set_text(&mut cx, "Custom body");
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_import_options));
+        assert!(!panel.fields.contains_key("srdf"));
+        assert_eq!(panel.input("srdf"), "C:/fixture/robot.srdf");
+        assert_eq!(panel.input("name"), "My robot / 用户本体");
+        let RoboticsIntent::ImportRobot(request) = panel.import_request(&backend.state).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(request.srdf, Some(PathBuf::from("C:/fixture/robot.srdf")));
+        assert_eq!(request.category, "Custom body");
+        assert!(backend.intents.is_empty());
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    #[test]
+    fn new_import_draft_hides_previous_mesh_and_ignores_its_completed_import_receipt() {
+        let (mut cx, mut panel, mut backend) = setup();
+        let asset = description("old.asset", "humanoid");
+        backend
+            .state
+            .resources
+            .robot_assets
+            .insert(asset.meta.reference.key(), asset.clone());
+        panel.selected = Some(asset.meta.reference.clone());
+        let robot = robot_assets::robot::load_robot_from_string(
+            "<robot name='old'><link name='base'/></robot>",
+            "",
+        )
+        .unwrap();
+        panel.adopt_preview(&mut cx, robot);
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_new));
+        assert!(!panel.preview_loaded);
+        assert!(!panel.root.widget(&cx, ids!(rm_viewport)).visible());
+        assert!(panel
+            .root
+            .label(&mut cx, ids!(rm_preview_state))
+            .text()
+            .contains("draft"));
+        backend.state.robot_import = Some(RobotImportState {
+            generation: 1,
+            reference: asset.meta.reference.clone(),
+            phase: "completed".into(),
+            message: "Old import completed".into(),
+        });
+        backend.state.revision = 2;
+        panel.sync(
+            &mut cx,
+            &PanelContext {
+                backend: &backend,
+                language: Language::English,
+                rig_editing: false,
+                show_help: false,
+                show_details: false,
+                live_controls: false,
+            },
+        );
+        assert!(panel.mode == Mode::Import);
+        assert!(!panel.preview_loaded);
+        assert!(!panel.root.widget(&cx, ids!(rm_configure_mode)).visible());
+        assert!(!panel
+            .root
+            .label(&mut cx, ids!(rm_status))
+            .text()
+            .contains("Old import completed"));
+        assert!(backend.intents.is_empty());
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    #[test]
+    fn detail_expansion_is_reversible_and_keeps_exact_saved_asset_selection() {
+        let (mut cx, mut panel, mut backend) = setup();
+        let asset = description("fixture.asset", "humanoid");
+        backend
+            .state
+            .resources
+            .robot_assets
+            .insert(asset.meta.reference.key(), asset.clone());
+        panel.select_asset(&mut cx, &backend.state, asset.meta.reference.clone());
+        let parent = panel.root.widget(&cx, ids!(rm_context));
+        let initial = parent.borrow::<View>().unwrap().children.len();
+        for _ in 0..2 {
+            click(&mut cx, &mut panel, &mut backend, ids!(rm_details));
+        }
+        assert_eq!(parent.borrow::<View>().unwrap().children.len(), initial);
+        for _ in 0..2 {
+            click(&mut cx, &mut panel, &mut backend, ids!(rm_advanced));
+        }
+        assert_eq!(parent.borrow::<View>().unwrap().children.len(), initial);
+        assert_eq!(panel.selected, Some(asset.meta.reference.clone()));
+        assert!(backend.intents.is_empty());
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+}

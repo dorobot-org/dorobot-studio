@@ -444,6 +444,8 @@ impl App {
             if self.backend.playback().live.is_none() { protect(&format!("{page}.upper.side.side_body.task_t")); }
             for i in 0..3 { protect(&format!("{page}.upper.tree.tree_body.grp_{i}")); }
         }
+        // This SDK panel consumes PanelContext.language itself, including dynamic user names.
+        protect("robot_manager");
         self.localizer.apply(cx, &self.ui, self.language, &protected);
     }
 
@@ -1718,6 +1720,7 @@ impl AppMain for App {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
         if matches!(event, Event::Shutdown) {
             self.plugins.shutdown();
+            self.backend.shutdown();
         }
         if matches!(event, Event::Shutdown | Event::WindowClosed(_)) {
             self.save_session();

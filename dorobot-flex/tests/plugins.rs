@@ -222,7 +222,7 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 7, "侧栏应按插件分组，不逐个展开面板");
+    assert_eq!(children.len(), 10, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
@@ -230,6 +230,9 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     assert_eq!(children[4].1.text(), "Dviz");
     assert_eq!(children[5].1.text(), "SLAM Nav");
     assert_eq!(children[6].1.text(), "Run diagnostics");
+    assert_eq!(children[7].1.text(), "Training");
+    assert_eq!(children[8].1.text(), "Assembly");
+    assert_eq!(children[9].1.text(), "Robots");
 }
 
 #[test]
@@ -1477,4 +1480,27 @@ fn diagnostics_blocks_replay_while_a_session_is_active() {
     assert!(panel.handle_actions(&mut cx, &actions, &mut idle));
     let notice = panel.root().label(&mut cx, ids!(notice)).text();
     assert!(notice.contains("Opening"), "notice was {notice:?}");
+}
+
+
+#[test]
+fn robot_manager_is_an_independent_sdk_page_with_its_own_preview_and_context() {
+    let (mut cx,registry)=setup();
+    assert_eq!(registry.panel_owner("robot_manager"),Some("dorobot.robot_manager"));
+    let first=cx.with_vm(|vm|registry.create_instance("robot_manager",vm)).unwrap();
+    let second=cx.with_vm(|vm|registry.create_instance("robot_manager",vm)).unwrap();
+    assert_ne!(first.root().widget_uid(),second.root().widget_uid());
+    for path in [ids!(rm_viewport) as &[LiveId],ids!(rm_context),ids!(rm_assets)] {assert!(!first.root().widget(&cx,path).is_empty());}
+    assert!(!first.root().button(&mut cx,ids!(rm_new)).is_empty());
+    assert!(first.root().text_input(&mut cx,ids!(robotics_json_editor)).is_empty());
+    cx.with_vm(|vm|assert!(vm.take_errors().is_empty()));
+}
+#[test]
+fn builtin_periodic_sync_is_panel_capability_and_not_a_new_host_id_whitelist() {
+    let (mut cx,registry)=setup();
+    for name in ["robot_manager","robotics_training_lab","robotics_assembly_lab"] {
+        let panel=cx.with_vm(|vm|registry.create_instance(name,vm)).unwrap();assert!(panel.wants_periodic_sync(),"{name}");
+    }
+    let original=cx.with_vm(|vm|registry.create_instance("page_hardware",vm)).unwrap();assert!(!original.wants_periodic_sync());
+    assert!(!registry.wants_periodic_sync(),"Creating detached instances must not activate timer sync");
 }
