@@ -26,7 +26,11 @@ D-090 之后这条链路不再走自定义 TCP 行协议，而是 nav 的 Zenoh�
       target       dora 的 target（`daemon` 才可能是节点退出的权威记录）
       timestamp    板端 RFC3339 原文，不改成「收到的时间」
       stream       stdout/stderr（节点自己写的行）
-- `dviz/<robot>/f072/snapshot`：queryable，返回下文 `snapshot()` 的 JSON。
+- `dviz/<robot>/f072/state`：运行状态，`{"schema","state","ended_by"}`。启动即发
+  `streaming`，stdin EOF 发 `ended`（带原因），退出前发 `closed`。PC 靠这条把
+  「安静」与「结束了」分清，不必等到超过静默阈值去猜。
+- `dviz/<robot>/f072/snapshot`：queryable，返回下文 `snapshot()` 的 JSON。回包
+  用**自己声明的那个具体 key**，不读 `query.key_expr`，也不回通配 key。
 
 # 不猜测失败
 
@@ -321,6 +325,7 @@ class Publisher:
         self._router = f"dviz/{robot}/f072"
         self._session = _open_session(zenoh_mod, listen)
         self._logs = self._session.declare_publisher(f"{self._router}/logs")
+        self._state = self._session.declare_publisher(f"{self._router}/state")
         self._token = self._session.liveliness().declare_token(f"{self._router}/alive")
         self._queryable = None
 
@@ -339,8 +344,22 @@ class Publisher:
     def put(self, payload: bytes) -> None:
         self._logs.put(payload)
 
+    def announce(self, state: str, ended_by: str | None = None) -> None:
+        """在 `.../state` 上说一句：我还在跑 / 我结束了 / 我关掉了。
+
+        与快照里的 `state` 是同一件事的两个出口——订阅者不必先查快照才知道
+        板端收工了，晚连上的 PC 也仍能从前一份快照读到同样的结论。
+        """
+        body: dict[str, Any] = {"schema": SCHEMA, "state": state}
+        if ended_by:
+            body["ended_by"] = ended_by
+        try:
+            self._state.put(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+        except Exception:  # noqa: BLE001 - 通知失败不该让发布器停下
+            pass
+
     def close(self) -> None:
-        for item in (self._queryable, self._logs, self._token):
+        for item in (self._queryable, self._logs, self._state, self._token):
             try:
                 if item is not None:
                     item.undeclare()
@@ -391,6 +410,9 @@ def serve(args, zenoh_mod, stream=None) -> int:
     runs.set_host(_hostname())
     publisher = Publisher(zenoh_mod, args.listen, args.robot)
     publisher.serve_snapshot(runs)
+    # 一上来就说清楚「我在跑」。先发状态再读 stdin：晚连上的 PC 若只在
+    # `.../state` 上听，也能立刻知道这块板是活的。
+    publisher.announce("streaming")
 
     stop = threading.Event()
 
@@ -445,6 +467,9 @@ def serve(args, zenoh_mod, stream=None) -> int:
             ended_by = "publisher stopped by signal"
             runs.note(ended_by)
         runs.set_state("ended")
+        # 主动宣告，而不是让 PC 靠「多久没消息」去猜：stdin EOF 之后我们还会
+        # 留着快照一段时间，那段安静是**正常收尾**，不是停滞。
+        publisher.announce("ended", ended_by)
 
         # 保留快照一段时间，让晚连上的 PC 还能看到故障现场。这一段同样只在
         # 主线程等，信号随时能把它缩短。
@@ -458,6 +483,7 @@ def serve(args, zenoh_mod, stream=None) -> int:
             except (ValueError, OSError):
                 pass
         runs.set_state("closed")
+        publisher.announce("closed")
         publisher.close()
     return 0
 

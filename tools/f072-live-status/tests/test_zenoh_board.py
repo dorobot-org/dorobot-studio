@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -301,10 +302,12 @@ class Lifecycle(unittest.TestCase):
             setattr(args, key, value)
         return args
 
-    def test_start_declares_the_three_public_keys(self) -> None:
+    def test_start_declares_the_public_keys(self) -> None:
         fake = FakeZenoh()
         board.serve(self._args(), fake, io.StringIO(""))
-        self.assertEqual(fake.published, ["dviz/tdpi/f072/logs"])
+        self.assertEqual(
+            fake.published, ["dviz/tdpi/f072/logs", "dviz/tdpi/f072/state"]
+        )
         self.assertEqual(fake.tokens, ["dviz/tdpi/f072/alive"])
         self.assertEqual(fake.queryables, ["dviz/tdpi/f072/snapshot"])
         # 监听端点原样进去，没有偷偷改成别的端口。
@@ -336,13 +339,73 @@ class Lifecycle(unittest.TestCase):
         )
         board.serve(self._args(), fake, io.StringIO(lines))
 
-        self.assertEqual(len(fake.puts), 2, "两条记录各发一条消息")
-        key, payload = fake.puts[1]
+        logs = [payload for key, payload in fake.puts if key.endswith("/logs")]
+        self.assertEqual(len(logs), 2, "两条记录各发一条消息")
+        payload = logs[1]
         header = json.loads(payload.decode("utf-8"))
         self.assertEqual(header["data"]["node_id"], "f071_sink")
         self.assertEqual(header["data"]["metadata"]["dataflow_id"], FAILED_FLOW)
         # EOF 之后必须把会话收干净：不留发布者、不留存活令牌。
         self.assertTrue(fake.closed, "Zenoh 会话应已关闭")
+
+    def test_the_state_key_says_streaming_then_ended_then_closed(self) -> None:
+        """`.../state` 上必须真的说出这三件事，且顺序是 streaming → ended → closed。
+
+        PC 侧靠这条把「安静」与「结束」分开：stdin EOF 之后本进程还会留着快照
+        一段时间，那段安静是正常收尾，不是停悳。少了这条，界面只能去猜。
+        """
+        fake = FakeZenoh()
+        board.serve(self._args(), fake, io.StringIO(""))
+
+        states = [
+            json.loads(payload.decode("utf-8"))
+            for key, payload in fake.puts
+            if key == "dviz/tdpi/f072/state"
+        ]
+        self.assertEqual(
+            [item["state"] for item in states], ["streaming", "ended", "closed"]
+        )
+        self.assertEqual(states[1]["ended_by"], "upstream ended · stdin EOF")
+        # 每一条都带自己的 schema，PC 侧不必靠猜版本。
+        self.assertTrue(all(item["schema"] == board.SCHEMA for item in states))
+        # `closed` 之后没有别的话要说。
+        self.assertNotIn("ended_by", states[2])
+
+    def test_a_stop_signal_is_not_reported_as_a_board_failure(self) -> None:
+        """被 Ctrl-C 停下的发布器，`ended_by` 要写明「是我们停的」。
+
+        否则 PC 会把「操作员按了 Ctrl-C」当成板上运行已经结束，甚至当成故障。
+        这条走真的信号路径：给一个永不结束的上游，再用 SIGINT 打它。
+        """
+
+        class Blocking(io.StringIO):
+            """永不 EOF 的上游：模拟「板上还在跑，但操作员要停下发布器」。"""
+
+            def __init__(self) -> None:
+                super().__init__("")
+
+            def __iter__(self):
+                stop = threading.Event()
+                stop.wait(5.0)  # 被 SIGINT 打断的 serve 不会等这么久
+                return iter(())
+
+        fake = FakeZenoh()
+        timer = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT))
+        timer.start()
+        try:
+            board.serve(self._args(), fake, Blocking())
+        finally:
+            timer.cancel()
+            timer.join()
+
+        states = [
+            json.loads(payload.decode("utf-8"))
+            for key, payload in fake.puts
+            if key == "dviz/tdpi/f072/state"
+        ]
+        self.assertEqual(states[1]["state"], "ended")
+        self.assertEqual(states[1]["ended_by"], "publisher stopped by signal")
+        self.assertEqual(states[-1]["state"], "closed")
 
     def test_a_silent_upstream_does_not_wedge_the_process(self) -> None:
         """stdin 空闲 + SIGTERM：真实子进程，真信号。
@@ -473,4 +536,3 @@ class Projection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
