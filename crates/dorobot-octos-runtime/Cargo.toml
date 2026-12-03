@@ -1,0 +1,27 @@
+[package]
+name = "dorobot-octos-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep the upstream runtime's dependency graph independent of the Studio JIT patches.
+[workspace]
+resolver = "2"
+
+[dependencies]
+octos-agent = { git = "https://github.com/octos-org/octos.git", rev = "e47c2dc38c247d937a2ad8a5651e92976e61ff13", default-features = false }
+octos-core = { git = "https://github.com/octos-org/octos.git", rev = "e47c2dc38c247d937a2ad8a5651e92976e61ff13" }
+octos-llm = { git = "https://github.com/octos-org/octos.git", rev = "e47c2dc38c247d937a2ad8a5651e92976e61ff13" }
+octos-memory = { git = "https://github.com/octos-org/octos.git", rev = "e47c2dc38c247d937a2ad8a5651e92976e61ff13" }
+eyre = "0.6"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
