@@ -1,5 +1,7 @@
 [workspace]
 resolver = "2"
+# cargo-gpu generates an independent compiler crate inside the project cache.
+exclude = [".cache/rust-gpu/codegen/0_10_0"]
 members = [
     "crates/dorobot-ux",
     "crates/dorobot-types",

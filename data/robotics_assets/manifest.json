@@ -1,0 +1,598 @@
+{
+  "schema": "dorobot.studio-robotics-assets.v1",
+  "distribution": {
+    "provider": "huggingface",
+    "repo_id": "Ace2022/dorobot-studio-robotics-examples",
+    "revision": "21a308aba4ee18341ae377ee15d7cf8ccfb419bc"
+  },
+  "licenses": [
+    {
+      "id": "BSD-3-Clause",
+      "file": "data/g1_workbench/sources/UNITREE-LICENSE",
+      "source": "https://github.com/unitreerobotics/unitree_ros/blob/157ff950351e5f535e03c5d85a16b7d594b3dbcc/LICENSE"
+    },
+    {
+      "id": "CC0-1.0",
+      "sources": [
+        "https://polyhaven.com/license",
+        "https://docs.ambientcg.com/license/"
+      ],
+      "metadata": "data/g1_workbench/materials/materials.json"
+    },
+    {
+      "id": "MIT",
+      "source": "Cargo.toml workspace.package.license",
+      "asset": "data/g1_workbench/scenes/workshop-four-stations-realistic.json"
+    }
+  ],
+  "files": [
+    {
+      "path": "data/g1_workbench/materials/Concrete016_1K-JPG_Color.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Concrete016_1K-JPG_Color.jpg",
+      "bytes": 578904,
+      "sha256": "8c874515553c3cd1078911db8a73a8d3faefc862729ab6d2fd79d65aefc4d9c2",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Concrete016_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Concrete016_1K-JPG_NormalGL.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Concrete016_1K-JPG_NormalGL.jpg",
+      "bytes": 2032757,
+      "sha256": "9c4f4097806a0f7117404a00f4e6ddfb4ee94589d7949e6cbe54d5e421356a9c",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Concrete016_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Concrete016_1K-JPG_Roughness.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Concrete016_1K-JPG_Roughness.jpg",
+      "bytes": 608151,
+      "sha256": "e9a22435de41aff7b122f1b086bab39ea8442eb583e0b22537c8eff7433fb6ea",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Concrete016_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Concrete048_1K-JPG_Color.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Concrete048_1K-JPG_Color.jpg",
+      "bytes": 1126366,
+      "sha256": "1bf2156b86866732660e6d3ccd1942598ac2b9e73a9bb97a23763574ac4d7722",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Concrete048_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Concrete048_1K-JPG_NormalGL.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Concrete048_1K-JPG_NormalGL.jpg",
+      "bytes": 1548946,
+      "sha256": "16d110670d8a1ca4dd85d498bb46afaa6953456878dae7ab6717053600dddcfc",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Concrete048_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Concrete048_1K-JPG_Roughness.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Concrete048_1K-JPG_Roughness.jpg",
+      "bytes": 702183,
+      "sha256": "cf9b741e1ffc25b89a7d7a8971656463009c25b30c3fd300b3296c60daef729f",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Concrete048_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Metal011_1K-JPG_Color.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Metal011_1K-JPG_Color.jpg",
+      "bytes": 622004,
+      "sha256": "8e7823f54208e8765e4ceaf9221ccc475710cb80e6dfe39c89bca3ea9023aa6f",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Metal011_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Metal011_1K-JPG_NormalGL.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Metal011_1K-JPG_NormalGL.jpg",
+      "bytes": 664103,
+      "sha256": "e9f4e6eae2c860538f1fdd0ed88d06b606deb13e0a342a392c914130bc138249",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Metal011_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Metal011_1K-JPG_Roughness.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Metal011_1K-JPG_Roughness.jpg",
+      "bytes": 423697,
+      "sha256": "14e89c4d658bb67e1eca246bc404c37ea06a227aa7a877730d4d28827cb7fa7b",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Metal011_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Plaster001_1K-JPG_Color.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Plaster001_1K-JPG_Color.jpg",
+      "bytes": 828790,
+      "sha256": "d3fe43282859ab7293ad41f2fa3c29f02df077e5bc326cf90a65cc588a4ac5a4",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Plaster001_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Plaster001_1K-JPG_NormalGL.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Plaster001_1K-JPG_NormalGL.jpg",
+      "bytes": 2091491,
+      "sha256": "ea293c335a0b9243f0a825573b81304b8f99e60b2c067e493d0792adf96dfc72",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Plaster001_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/Plaster001_1K-JPG_Roughness.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/Plaster001_1K-JPG_Roughness.jpg",
+      "bytes": 367391,
+      "sha256": "6028dbe3cb2ea250eacf3fb87d2c4e5ae8c2a7ff10ecad7883c27d721f2f8e88",
+      "license": "CC0-1.0",
+      "source": "https://ambientcg.com/get?file=Plaster001_1K-JPG.zip"
+    },
+    {
+      "path": "data/g1_workbench/materials/oak_veneer_03_diff_1k.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/oak_veneer_03_diff_1k.jpg",
+      "bytes": 577314,
+      "sha256": "5107c0400b3ceb551b2d9d3200460efc0509b543dca04be891a49869795d6ed7",
+      "license": "CC0-1.0",
+      "source": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/oak_veneer_03/oak_veneer_03_diff_1k.jpg"
+    },
+    {
+      "path": "data/g1_workbench/materials/oak_veneer_03_nor_gl_1k.png",
+      "remote_path": "assets/data/g1_workbench/materials/oak_veneer_03_nor_gl_1k.png",
+      "bytes": 4368331,
+      "sha256": "708769292e2c6cc5761bbc1385fb60becef78a8201910cbf662df2e8f58a04c3",
+      "license": "CC0-1.0",
+      "source": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/oak_veneer_03/oak_veneer_03_nor_gl_1k.png"
+    },
+    {
+      "path": "data/g1_workbench/materials/oak_veneer_03_rough_1k.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/oak_veneer_03_rough_1k.jpg",
+      "bytes": 789620,
+      "sha256": "a681ab188a9066528dce5003dd5ddd00070f762101719aefa2172ee7f8a124d0",
+      "license": "CC0-1.0",
+      "source": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/oak_veneer_03/oak_veneer_03_rough_1k.jpg"
+    },
+    {
+      "path": "data/g1_workbench/materials/rough_linen_diff_1k.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/rough_linen_diff_1k.jpg",
+      "bytes": 835801,
+      "sha256": "04897d7611d7390ddf5b2c6f7273f448dfc48341fdbd1f4f207fa30b331d7f57",
+      "license": "CC0-1.0",
+      "source": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rough_linen/rough_linen_diff_1k.jpg"
+    },
+    {
+      "path": "data/g1_workbench/materials/rough_linen_nor_gl_1k.png",
+      "remote_path": "assets/data/g1_workbench/materials/rough_linen_nor_gl_1k.png",
+      "bytes": 5653944,
+      "sha256": "ebafddfe30e304f9479e1005c800c4b0b2280fd8de9eeb1a96f92f57b999ea72",
+      "license": "CC0-1.0",
+      "source": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/rough_linen/rough_linen_nor_gl_1k.png"
+    },
+    {
+      "path": "data/g1_workbench/materials/rough_linen_rough_1k.jpg",
+      "remote_path": "assets/data/g1_workbench/materials/rough_linen_rough_1k.jpg",
+      "bytes": 1083725,
+      "sha256": "734ad6718841a6e296aacaa6e9ee2e1686eed5f62bb8d71c915c5605e162bcb4",
+      "license": "CC0-1.0",
+      "source": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rough_linen/rough_linen_rough_1k.jpg"
+    },
+    {
+      "path": "data/g1_workbench/materials/studio_small_09_1k.hdr",
+      "remote_path": "assets/data/g1_workbench/materials/studio_small_09_1k.hdr",
+      "bytes": 1615248,
+      "sha256": "e7cfda5f4e98e623db12b8bfd0184e048488e4855d9c83e2751fb44a32e80c45",
+      "license": "CC0-1.0",
+      "source": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/studio_small_09_1k.hdr"
+    },
+    {
+      "path": "data/g1_workbench/meshes/Dex1_base_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/Dex1_base_link.STL",
+      "bytes": 2824984,
+      "sha256": "03f1cb02f94d6b280953f6c5a10da2eab6220ea5c301408d3c4decca66c8cdad",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/Dex1_base_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/Dex1_finger_link_1.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/Dex1_finger_link_1.STL",
+      "bytes": 313884,
+      "sha256": "7cd2ff199556e3955547a34c75ed9ea777fb7d704fc98e7318d0f67e4aaedf5a",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/Dex1_finger_link_1.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/Dex1_finger_link_2.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/Dex1_finger_link_2.STL",
+      "bytes": 313884,
+      "sha256": "e8297ce8184c64d34d70cd9d6c7b583fba6a3adae2075523e97fb956ada65eb3",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/Dex1_finger_link_2.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/dex1_col_1.stl",
+      "remote_path": "assets/data/g1_workbench/meshes/dex1_col_1.stl",
+      "bytes": 75884,
+      "sha256": "5edf010f581635fcb4a79fe20cda65a96c95138112ab91d7e79629980f535c92",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/dex1_col_1.stl"
+    },
+    {
+      "path": "data/g1_workbench/meshes/dex1_col_2.stl",
+      "remote_path": "assets/data/g1_workbench/meshes/dex1_col_2.stl",
+      "bytes": 72884,
+      "sha256": "0d791ffb8b438bc4a5fd937eab383db4daa62685a73982e852cc559623036ba9",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/dex1_col_2.stl"
+    },
+    {
+      "path": "data/g1_workbench/meshes/head_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/head_link.STL",
+      "bytes": 932784,
+      "sha256": "005fb67fbd3eff94aa8bf4a6e83238174e9f91b6721f7111594322f223724411",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/head_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_ankle_pitch_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_ankle_pitch_link.STL",
+      "bytes": 71184,
+      "sha256": "d49e3abc6f5b12e532062cd575b87b5ef40cd2a3fc18f54a1ca5bba4f773d51d",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_ankle_pitch_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_ankle_roll_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_ankle_roll_link.STL",
+      "bytes": 653384,
+      "sha256": "c4092af943141d4d9f74232f3cfa345afc6565f46a077793b8ae0e68b39dc33f",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_ankle_roll_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_elbow_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_elbow_link.STL",
+      "bytes": 88784,
+      "sha256": "fa752198accd104d5c4c3a01382e45165b944fbbc5acce085059223324e5bed3",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_elbow_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_hip_pitch_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_hip_pitch_link.STL",
+      "bytes": 181684,
+      "sha256": "4725168105ee768ee31638ef22b53f6be2d7641bfd7cfefe803488d884776fa4",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_hip_pitch_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_hip_roll_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_hip_roll_link.STL",
+      "bytes": 192184,
+      "sha256": "91f25922ee8a7c3152790051bebad17b4d9cd243569c38fe340285ff93a97acf",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_hip_roll_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_hip_yaw_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_hip_yaw_link.STL",
+      "bytes": 296284,
+      "sha256": "a16d88aa6ddac8083aa7ad55ed317bea44b1fa003d314fba88965b7ed0f3b55b",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_hip_yaw_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_knee_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_knee_link.STL",
+      "bytes": 854884,
+      "sha256": "8d92b9e3d3a636761150bb8025e32514c4602b91c7028d523ee42b3e632de477",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_knee_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_rubber_hand.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_rubber_hand.STL",
+      "bytes": 2287484,
+      "sha256": "cff2221a690fa69303f61fce68f2d155c1517b52efb6ca9262dd56e0bc6e70fe",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_rubber_hand.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_shoulder_pitch_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_shoulder_pitch_link.STL",
+      "bytes": 176784,
+      "sha256": "f0d1cfd02fcf0d42f95e678eeca33da3afbcc366ffba5c052847773ec4f31d52",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_shoulder_pitch_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_shoulder_roll_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_shoulder_roll_link.STL",
+      "bytes": 400284,
+      "sha256": "fb9df21687773522598dc384f1a2945c7519f11cbc8bd372a49170316d6eee88",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_shoulder_roll_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_shoulder_yaw_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_shoulder_yaw_link.STL",
+      "bytes": 249184,
+      "sha256": "1aa97e9748e924336567992181f78c7cd0652fd52a4afcca3df6b2ef6f9e712e",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_shoulder_yaw_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_wrist_pitch_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_wrist_pitch_link.STL",
+      "bytes": 85984,
+      "sha256": "b251d8e05047f695d0f536cd78c11973cfa4e78d08cfe82759336cc3471de3a9",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_wrist_pitch_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_wrist_pitch_link_5010.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_wrist_pitch_link_5010.STL",
+      "bytes": 91784,
+      "sha256": "65c91c4681228f28ccb73d9fc7e853bc1c857da199352321e834e15f2cd7a7d4",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_wrist_pitch_link_5010.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_wrist_roll_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_wrist_roll_link.STL",
+      "bytes": 356184,
+      "sha256": "edc387c9a0ba8c2237e9b296d32531426fabeb6f53e58df45c76106bca74148c",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_wrist_roll_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_wrist_roll_link_5010.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_wrist_roll_link_5010.STL",
+      "bytes": 899184,
+      "sha256": "b5be0d8d17b6db9f74323049ce6a0b8a7d95b2434a34805650cc22050f4992dd",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_wrist_roll_link_5010.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_wrist_yaw_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_wrist_yaw_link.STL",
+      "bytes": 318684,
+      "sha256": "83f8fb3a726bf9613d65dd14f0f447cb918c3c95b3938042a0c9c09749267d3b",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_wrist_yaw_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_wrist_yaw_link_5010.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_wrist_yaw_link_5010.STL",
+      "bytes": 682184,
+      "sha256": "d020b9ef67b0899c98b77029d8de80a820c16dba0b7611d0cd7f85033d9241f1",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_wrist_yaw_link_5010.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/logo_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/logo_link.STL",
+      "bytes": 243384,
+      "sha256": "8571a0a19bc4916fa55f91449f51d5fdefd751000054865a842449429d5f155b",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/logo_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/pelvis.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/pelvis.STL",
+      "bytes": 1060884,
+      "sha256": "5ba6bbc888e630550140d3c26763f10206da8c8bd30ed886b8ede41c61f57a31",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/pelvis.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/pelvis_contour_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/pelvis_contour_link.STL",
+      "bytes": 1805184,
+      "sha256": "5cc5c2c7a312329e3feeb2b03d3fc09fc29705bd01864f6767e51be959662420",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/pelvis_contour_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/pelvis_ver0529.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/pelvis_ver0529.STL",
+      "bytes": 1751184,
+      "sha256": "9a249feb95d632aa648cd07757b2ccce6da36723875e7630fa75d66a4ae8f036",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/pelvis_ver0529.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_ankle_pitch_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_ankle_pitch_link.STL",
+      "bytes": 71184,
+      "sha256": "15be426539ec1be70246d4d82a168806db64a41301af8b35c197a33348c787a9",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_ankle_pitch_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_ankle_roll_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_ankle_roll_link.STL",
+      "bytes": 653784,
+      "sha256": "4b66222ea56653e627711b56d0a8949b4920da5df091da0ceb343f54e884e3a5",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_ankle_roll_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_elbow_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_elbow_link.STL",
+      "bytes": 88784,
+      "sha256": "1be925d7aa268bb8fddf5362b9173066890c7d32092c05638608126e59d1e2ab",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_elbow_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_hip_pitch_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_hip_pitch_link.STL",
+      "bytes": 181284,
+      "sha256": "e4f3c99d7f4a7d34eadbef9461fc66e3486cb5442db1ec50c86317d459f1a9c6",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_hip_pitch_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_hip_roll_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_hip_roll_link.STL",
+      "bytes": 192684,
+      "sha256": "4c254ef66a356f492947f360dd931965477b631e3fcc841f91ccc46d945d54f6",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_hip_roll_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_hip_yaw_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_hip_yaw_link.STL",
+      "bytes": 296284,
+      "sha256": "e479c2936ca2057e9eb2f7dff6c189b7419d7b8484dea0b298cbb36a2a6aa668",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_hip_yaw_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_knee_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_knee_link.STL",
+      "bytes": 852284,
+      "sha256": "63c4008449c9bbe701a6e2b557b7a252e90cf3a5abcf54cee46862b9a69f8ec8",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_knee_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_rubber_hand.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_rubber_hand.STL",
+      "bytes": 2192684,
+      "sha256": "99533b778bca6246144fa511bb9d4e555e075c641f2a0251e04372869cd99d67",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_rubber_hand.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_shoulder_pitch_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_shoulder_pitch_link.STL",
+      "bytes": 176784,
+      "sha256": "24cdb387e0128dfe602770a81c56cdce3a0181d34d039a11d1aaf8819b7b8c02",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_shoulder_pitch_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_shoulder_roll_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_shoulder_roll_link.STL",
+      "bytes": 401884,
+      "sha256": "962b97c48f9ce9e8399f45dd9522e0865d19aa9fd299406b2d475a8fc4a53e81",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_shoulder_roll_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_shoulder_yaw_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_shoulder_yaw_link.STL",
+      "bytes": 249984,
+      "sha256": "a0b76489271da0c72461a344c9ffb0f0c6e64f019ea5014c1624886c442a2fe5",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_shoulder_yaw_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_wrist_pitch_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_wrist_pitch_link.STL",
+      "bytes": 79584,
+      "sha256": "d22f8f3b3127f15a63e5be1ee273cd5075786c3142f1c3d9f76cbf43d2a26477",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_wrist_pitch_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_wrist_pitch_link_5010.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_wrist_pitch_link_5010.STL",
+      "bytes": 91784,
+      "sha256": "ac1110adfd93a10396bd32bba7b71ded5ccd757405b9e6d3d0b4ff53dea09582",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_wrist_pitch_link_5010.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_wrist_roll_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_wrist_roll_link.STL",
+      "bytes": 356084,
+      "sha256": "a7ee9212ff5b94d6cb7f52bb1bbf3f352194d5b598acff74f4c77d340c5b344f",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_wrist_roll_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_wrist_roll_link_5010.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_wrist_roll_link_5010.STL",
+      "bytes": 899184,
+      "sha256": "458d62c3fcb63f526cd258397c7ac88350d50fd444f35646054cb0e2015a2042",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_wrist_roll_link_5010.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_wrist_yaw_link.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_wrist_yaw_link.STL",
+      "bytes": 341484,
+      "sha256": "bc9dece2d12509707e0057ba2e48df8f3d56db0c79410212963a25e8a50f61a6",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_wrist_yaw_link.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_wrist_yaw_link_5010.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_wrist_yaw_link_5010.STL",
+      "bytes": 682184,
+      "sha256": "fe36d6fe3f09fb0bb27bf3027b4c388110505d3f46678b80afe2e198a5ea7922",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_wrist_yaw_link_5010.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/torso_link_rev_1_0.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/torso_link_rev_1_0.STL",
+      "bytes": 2570584,
+      "sha256": "11ddb46f2098efbbd8816b1d65893632d8e78be936376c7cdcd6771899ccc723",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/torso_link_rev_1_0.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/waist_roll_link_rev_1_0.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/waist_roll_link_rev_1_0.STL",
+      "bytes": 85884,
+      "sha256": "b67c347a05abc3e8ddae600d98a082bee273bb39f8e651647708b0a7140a8a97",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/waist_roll_link_rev_1_0.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/waist_yaw_link_rev_1_0.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/waist_yaw_link_rev_1_0.STL",
+      "bytes": 619984,
+      "sha256": "ec6db442b11f25eed898b5add07940c85d804f300de24dcbd264ccd8be7d554c",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/waist_yaw_link_rev_1_0.STL"
+    },
+    {
+      "path": "data/g1_workbench/scenes/workshop-four-stations-realistic.json",
+      "remote_path": "assets/data/g1_workbench/scenes/workshop-four-stations-realistic.json",
+      "bytes": 3087692,
+      "sha256": "7fc1f921146df46713dee2e3ad59df401feb3c4a2633bc62bc4a9ef50d3b8429",
+      "license": "MIT",
+      "source": null
+    },
+    {
+      "path": "data/g1_workbench/meshes/left_wrist_roll_rubber_hand.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/left_wrist_roll_rubber_hand.STL",
+      "bytes": 3484884,
+      "sha256": "e81030abd023bd9e4a308ef376d814a2c12d684d8a7670c335bbd5cd7809c909",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/left_wrist_roll_rubber_hand.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/right_wrist_roll_rubber_hand.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/right_wrist_roll_rubber_hand.STL",
+      "bytes": 3481584,
+      "sha256": "0729aff1ac4356f9314de13a46906267642e58bc47f0d8a7f17f6590a6242ccf",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/right_wrist_roll_rubber_hand.STL"
+    },
+    {
+      "path": "data/g1_workbench/meshes/torso_link_23dof_rev_1_0.STL",
+      "remote_path": "assets/data/g1_workbench/meshes/torso_link_23dof_rev_1_0.STL",
+      "bytes": 7825434,
+      "sha256": "3cd0d56fde14b73c1623304684805029971c4f84b596f9914e823ca70a107fd2",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/robots/g1_description/meshes/torso_link_23dof_rev_1_0.STL"
+    },
+    {
+      "path": ".cache/robot-profiles/g1-23dof/UNITREE-LICENSE",
+      "remote_path": "assets/attribution/UNITREE-BSD-3-Clause.txt",
+      "bytes": 1558,
+      "sha256": "84aac59fd3246e3ddc49d1387644e8fcf43b0def4f0b9fe687f372e90446df2d",
+      "license": "BSD-3-Clause",
+      "source": "https://raw.githubusercontent.com/unitreerobotics/unitree_ros/157ff950351e5f535e03c5d85a16b7d594b3dbcc/LICENSE"
+    }
+  ]
+}
