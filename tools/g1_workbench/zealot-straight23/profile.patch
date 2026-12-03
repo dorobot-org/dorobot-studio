@@ -1,0 +1,425 @@
+--- a/src/biped/biped_env_nexus.rs
++++ b/src/biped/biped_env_nexus.rs
+@@ -1673,6 +1673,8 @@
+     walk_batch_audit:bool,
+     walk_reset_poses: Vec<Vec<NexusPose>>,
+     walk_spawn_heading: Vec<Rotation>,
++    straight_origins: Vec<PathOrigin>,
++    lateral_rates: Vec<LateralRate>,
+     walk_motor_window: Vec<WalkMotorWindow>,
+ 
+     // Pre-built spawn templates for reset_env_from (different DR samples).
+@@ -2813,6 +2815,8 @@
+             graph_warmup_steps: 0,
+             walk_reset_poses,
+             walk_spawn_heading: vec![Rotation::IDENTITY; num_envs],
++            straight_origins: vec![PathOrigin::default(); num_envs],
++            lateral_rates: vec![LateralRate::default();num_envs],
+             walk_motor_window: vec![WalkMotorWindow::default(); num_envs],
+             walk_batch_audit:env_var("DOROBOT_23_BATCH_AUDIT").as_deref()==Ok("1"),
+             torque_trace:env_var("DOROBOT_23_EFFORT_TRACE").as_deref()==Ok("1"),
+@@ -2954,11 +2958,11 @@
+     }
+ 
+     pub fn obs_dim(&self) -> usize {
+-        OBS_DIM * self.obs_hist.as_ref().map_or(1, |h| h.h())
++        { assert!(self.obs_hist.is_none()); OBS_DIM + 3 }
+     }
+ 
+     pub fn critic_obs_dim(&self) -> usize {
+-        CRITIC_OBS_DIM
++        CRITIC_OBS_DIM + 2
+     }
+ 
+     pub fn action_dim(&self) -> usize {
+@@ -6164,12 +6168,18 @@
+         let mut outs = Vec::with_capacity(self.n);
+         for (e, mut c) in computed.into_iter().enumerate() {
+             let (mut tracking,reference_failed)=self.walk_score(e,&poses,&actions[e],&c.critic_obs);
++            let (pelvis,rotation)=self.base_pose_for(e,&poses);
++            let path=self.straight_origins[e].errors(pelvis,rotation);
++            tracking[9..11].copy_from_slice(&straight_terms(path));
+             c.fell |= reference_failed;
+             if c.fell{tracking[8]=-2.0;}
+             c.comps=tracking;
+             c.reward=c.comps.iter().sum();
+             self.walk_observe(self.step_count[e] as u32,&mut c.obs,&mut c.critic_obs);
+             record_walk_action(&actions[e], &mut c.obs, &mut c.critic_obs);
++            append_path(&mut c.obs,&mut c.critic_obs,path);
++            let stamp=self.walk_physical_time_s(e);
++            c.obs.push(self.lateral_rates[e].observe(stamp,path[1]));
+             if obs_noise > 0.0 && !c.obs.is_empty() {
+                 let rng = &mut self.rng[e];
+                 // joint_pos_rel [16..28]: ±0.01 rad
+@@ -6547,6 +6557,14 @@
+                 self.walk_spawn_heading[e] = Rotation::from_rotation_z(self.template_dr[tpl].spawn_yaw);
+                 self.walk_motor_window[e] = WalkMotorWindow::default();
+                 self.walk_reset_observe(e,tpl,&mut o,&mut c);
++                let (p,r)=self.base_pose_for(0,&self.walk_reset_poses[tpl]);
++                let origin=PathOrigin::new(p,r);
++                self.straight_origins[e]=origin;
++                let path=origin.errors(p,r);
++                append_path(&mut o,&mut c,path);
++                let stamp=self.walk_physical_time_s(e);
++                assert_eq!(stamp,0.0);
++                o.push(self.lateral_rates[e].reset(stamp,path[1]));
+                 out.push((o,c));
+             }
+             if prof {
+@@ -7664,6 +7682,8 @@
+ }
+ 
+ include!("walk_members.rs");
++include!("straight.rs");
++include!("lateral_rate.rs");
+ 
+ fn walk23_sole_spheres(name:&str)->&'static [[f32;4]] {
+         match name {
+--- a/src/biped/walk_members.rs
++++ b/src/biped/walk_members.rs
+@@ -96,7 +96,9 @@
+         v
+     }
+     pub async fn walk_reset_all(&mut self)->(Vec<Vec<f32>>,Vec<Vec<f32>>){
+-        let _=self.initial_obs().await;
++        // Cache the pristine template only at construction, never from the
++        // moving pose of an explicit live-worker reset.
++        if self.template_spawn_obs.is_empty(){let _=self.initial_obs().await;}
+         let ids:Vec<_>=(0..self.n).collect();
+         self.reset_envs(&ids).await.into_iter().unzip()
+     }
+--- a/src/biped/rollout_witness.rs
++++ b/src/biped/rollout_witness.rs
+@@ -26,8 +26,8 @@
+     super::checkpoint_contract::save_walk_checkpoint(ac,dir.join("policy.safetensors").to_str().unwrap()).unwrap();
+     ts.save(dir.join("optimizer.safetensors").to_str().unwrap()).unwrap();
+     write_new(&dir.join("continuation.json"), &serde_json::to_vec(extra).unwrap());
+-    let observations=floats(dir,"reset_obs",gc.iter().flatten().copied(),&[gc.len(),79]);
+-    let privileged=floats(dir,"reset_critic",gcc.iter().flatten().copied(),&[gcc.len(),90]);
++    let observations=floats(dir,"reset_obs",gc.iter().flatten().copied(),&[gc.len(),ac.actor.dims[0]]);
++    let privileged=floats(dir,"reset_critic",gcc.iter().flatten().copied(),&[gcc.len(),ac.critic.dims[0]]);
+     write_new(&dir.join("input.json"),&serde_json::to_vec_pretty(&json!({
+         "recipe_sha256":env!("WALK23_TRAIN_RECIPE_SHA256"),"task_identity":env!("WALK23_TASK_IDENTITY"),
+         "source_sha256":request.source_sha256,"seed":request.seed,"mode":request.mode,"schedule_horizon":request.horizon,
+@@ -65,8 +65,8 @@
+     macro_rules! scalar {($key:literal,$field:ident) => {
+         files.insert($key.into(),floats(&dir,$key,batch.iter().map(|s|s.$field),&[n,t]));
+     }}
+-    vector!("actor_obs",obs,79);
+-    vector!("critic_obs",critic_obs,90);
++    vector!("actor_obs",obs,82);
++    vector!("critic_obs",critic_obs,92);
+     vector!("actions",action,12);
+     vector!("old_mean",mean_old,12);
+     scalar!("old_logp",logp_old);
+--- a/src/biped/continuation.rs
++++ b/src/biped/continuation.rs
+@@ -4,7 +4,7 @@
+ use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
+ use zealot_rl::{ActorCritic, trainstate::TrainState};
+ 
+-pub const RECIPE: &str = "dorobot.zealot-walk23-ppo.v3";
++pub const RECIPE: &str = "dorobot.zealot-straight23-ppo.v1";
+ pub const MODES: [&str; 3] = ["fresh", "warm_start", "optimizer_resume_new_episodes"];
+ const FILES: [&str; 3] = ["policy.safetensors", "optimizer.safetensors", "continuation.json"];
+ const MAX_FILE: u64 = 16*1024*1024;
+@@ -73,7 +73,7 @@
+ fn contracts() -> BTreeMap<String,String> { serde_json::from_str(env!("WALK23_CONTRACTS_JSON")).unwrap() }
+ impl Manifest {
+     fn verify(&self, backend:&str) -> io::Result<()> {
+-        let prior=self.recipe_sha256==env!("WALK23_PRIOR_RECIPE_SHA256");
++        let prior=false;
+         let valid_lr=if !prior && self.run_mode=="warm_start" {self.warm_start_lr.is_some_and(|r|(1e-5..=1e-2).contains(&r))} else {self.warm_start_lr.is_none()};
+         valid(valid_lr && self.schema=="dorobot.zealot-walk23-archive.v1" && self.recipe==RECIPE &&
+               (prior || self.recipe_sha256==env!("WALK23_TRAIN_RECIPE_SHA256")) &&
+@@ -88,13 +88,13 @@
+     }
+ }
+ pub fn check_network(ac:&ActorCritic)->io::Result<()> {
+-    valid(ac.actor.dims==[79,256,256,128,12] && ac.critic.dims==[90,512,256,128,1] &&
++    valid(ac.actor.dims==[82,256,256,128,12] && ac.critic.dims==[92,512,256,128,1] &&
+           ac.log_std.len()==12 && ac.log_std.iter().all(|v|v.is_finite()) &&
+           ac.lr.is_finite() && ac.lr>0.0,"invalid walk23 policy")?;
+     for net in [&ac.actor,&ac.critic] {
+         valid(net.w.iter().chain(&net.b).flatten().all(|x|x.is_finite()),"nonfinite weights")?;
+     }
+-    for (norm,width) in [(&ac.obs_norm,79),(&ac.critic_norm,90)] {
++    for (norm,width) in [(&ac.obs_norm,82),(&ac.critic_norm,92)] {
+         let (mean,m2,count)=norm.state();
+         valid(mean.len()==width && m2.len()==width && count.is_finite() && count>0.0 &&
+               mean.iter().all(|x|x.is_finite()) && m2.iter().all(|x|x.is_finite() && *x>=0.0),
+--- a/src/biped/checkpoint_contract.rs
++++ b/src/biped/checkpoint_contract.rs
+@@ -29,10 +29,17 @@
+ 
+ pub fn load_walk_bytes(bytes:&[u8]) -> std::io::Result<zealot_rl::ActorCritic> {
+     let (_,header)=checkpoint_header(bytes)?;
+-    if header["__metadata__"]["dorobot_walk_contract"].as_str()!=Some(PACKAGE_ID) {
++    let tag=header["__metadata__"]["dorobot_walk_contract"].as_str();
++    let migrated=tag==Some(env!("STRAIGHT23_SOURCE_TAG")) && {
++        use sha2::{Digest,Sha256};
++        format!("{:x}",Sha256::digest(bytes))==env!("STRAIGHT23_SOURCE_WEIGHTS")
++    };
++    if tag!=Some(PACKAGE_ID) && !migrated {
+         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"wrong or missing walk23 feedback package"));
+     }
+-    zealot_rl::ActorCritic::load_from_bytes(&bytes)
++    let policy=zealot_rl::ActorCritic::load_from_bytes(bytes)?;
++    crate::continuation::check_network(&policy)?;
++    Ok(policy)
+ }
+ 
+ pub fn save_walk_checkpoint(ac:&zealot_rl::ActorCritic,path:&str) -> std::io::Result<()> {
+--- a/src/bin/biped_train_gpu.rs
++++ b/src/bin/biped_train_gpu.rs
+@@ -237,7 +237,10 @@
+ // With BIPED_OBS_HISTORY the actor obs is H stacked 45-frames — the mirror is
+ // block-diagonal (each frame mirrors independently). H=1 = the plain frame.
+ fn mirror_obs(o: &[f32]) -> Vec<f32> {
+-    o.chunks(OBS_FRAME).flat_map(|f| mirror_frame(f)).collect()
++    assert_eq!(o.len(),82);
++    let mut result=mirror_frame(&o[..79]);
++    result.extend([-o[79],-o[80],-o[81]]);
++    result
+ }
+ // critic = obs frame(OBS_FRAME) + base_lin_vel(3)[fwd,lat,up] +
+ // base_ang_vel(3)[roll,pitch,yaw] — single-frame (no history).
+@@ -249,6 +252,8 @@
+     m[OBS_FRAME + 3] = -c[OBS_FRAME + 3];
+     m[OBS_FRAME + 5] = -c[OBS_FRAME + 5];
+     // Clean step cue (+5 tail): edge_sin negates, like the actor copy's.
++    assert_eq!(c.len(),92);
++    m[90]=-c[90];m[91]=-c[91];
+     if c.len() > OBS_FRAME + 8 {
+         m[OBS_FRAME + 8] = -c[OBS_FRAME + 8];
+     }
+@@ -728,6 +733,21 @@
+ }
+ 
+ fn main() {
++    if std::env::args().nth(1).as_deref()==Some("cpu-path-layout") {
++        let (a,sa)=mirror_table(82,mirror_obs);
++        let (c,sc)=mirror_table(92,mirror_critic);
++        assert_eq!((&a[79..],&c[90..]),(&[79,80,81][..],&[90,91][..]));
++        assert_eq!((&sa[79..],&sc[90..]),(&[-1.,-1.,-1.][..],&[-1.,-1.][..]));
++        for (perm,sign) in [(&a,&sa),(&c,&sc)] {
++            for (i,&j) in perm.iter().enumerate() {
++                assert!((j as usize)<perm.len());
++                assert_eq!(perm[j as usize],i as u32);
++                assert_eq!(sign[i]*sign[j as usize],1.0);
++            }
++        }
++        println!("{}",serde_json::json!({"actor_width":a.len(),"critic_width":c.len(),"signed_permutations_checked":true}));
++        return;
++    }
+     let iters: usize = std::env::args()
+         .nth(1)
+         .and_then(|s| s.parse().ok())
+@@ -788,7 +808,7 @@
+     pollster::block_on(async {
+         println!("building {n} GPU nexus envs...");
+         let mut env = BipedNexusBatchEnv::new(&xml, n, 32, seed).await;
+-        assert_eq!(env.obs_dim(),79,"reference task requires BIPED_OBS_HISTORY=1");
++        assert_eq!(env.obs_dim(),82,"reference task requires BIPED_OBS_HISTORY=1");
+         let (od, cd) = (env.obs_dim(), env.critic_obs_dim());
+         let mut rng=Lcg::new(seed);
+         assert!(!std::path::Path::new(&ckpt).exists(),"new output path required");
+@@ -851,10 +871,7 @@
+         // trainer/env disagreement (the v29 single-frame bug hid because
+         // nothing echoed the dims).
+         println!(
+-            "actor obs: {} = {} frames x {} dims (BIPED_OBS_HISTORY)",
+-            OBS_FRAME * *OBS_H,
+-            *OBS_H,
+-            OBS_FRAME
++            "actor obs: {od} single current frame including lateral rate; critic obs: {cd}"
+         );
+         // Symmetry method 2 — LOSS (BIPED_MIRROR_LOSS=<weight>, 0=off): add an
+         // auxiliary symmetry penalty ½·w·‖μ(s) − mirror(μ(mirror(s)))‖² to the
+--- a/src/biped/archive_checks.rs
++++ b/src/biped/archive_checks.rs
+@@ -5,8 +5,8 @@
+ fn batch(obs:&ActorCritic,n:usize,seed:u64)->Vec<Sample> {
+     let mut rng=Lcg::new(seed);
+     (0..n).map(|_| {
+-        let x:Vec<_>=(0..79).map(|_|rng.unit()*2.-1.).collect();
+-        let y:Vec<_>=(0..90).map(|_|rng.unit()*2.-1.).collect();
++        let x:Vec<_>=(0..82).map(|_|rng.unit()*2.-1.).collect();
++        let y:Vec<_>=(0..92).map(|_|rng.unit()*2.-1.).collect();
+         let mean=obs.mean(&x);
+         let action:Vec<_>=mean.iter().map(|m|m+0.25*rng.gauss()).collect();
+         let logp=obs.logp(&mean,&action);
+@@ -31,7 +31,7 @@
+     let root=std::path::PathBuf::from(std::env::var_os("WALK_CPU_FIXTURE_DIR").expect("CPU fixture directory"));
+     let req=Request{warm_start_lr:None,mode:"fresh".into(),seed:231129,horizon:3,updates:3,source:None,source_sha256:None};
+     let mut rng=Lcg::new(231129);
+-    let mut ac=ActorCritic::new(&[79,256,256,128,12],&[90,512,256,128,1],0.25,0.001,&mut rng);
++    let mut ac=ActorCritic::new(&[82,256,256,128,12],&[92,512,256,128,1],0.25,0.001,&mut rng);
+     let samples=(0..3).map(|i|batch(&ac,12,0x6542+i)).collect::<Vec<_>>();
+     advance(&mut ac,&samples[0],&mut rng);
+     let boundary=save_fixture(&root.join("continuous"),&ac,&rng,1,&req);
+--- a/src/biped/pilot_optimizer.rs
++++ b/src/biped/pilot_optimizer.rs
+@@ -10,12 +10,12 @@
+ 
+ fn check_pilot_optimizer() -> serde_json::Value {
+     let mut rng=Lcg::new(231129);
+-    let net=ActorCritic::new(&[79,256,256,128,12],&[90,512,256,128,1],
++    let net=ActorCritic::new(&[82,256,256,128,12],&[92,512,256,128,1],
+         WALK_INIT_STD,LR,&mut rng);
+     assert!(net.log_std.iter().all(|s|(s.exp()-WALK_INIT_STD).abs()<1e-7));
+     let mut max_mean=0.0f32;
+     for offset in 0..40 {
+-        let f:Vec<_>=(0..79).map(|i|((i+offset) as f32*0.17).sin()).collect();
++        let f:Vec<_>=(0..82).map(|i|((i+offset) as f32*0.17).sin()).collect();
+         let m=net.mean(&f);
+         for &v in &m {max_mean=max_mean.max(v.abs());}
+         assert!(net.logp(&m,&m).is_finite());
+--- a/src/bin/dorobot_walk23_worker.rs
++++ b/src/bin/dorobot_walk23_worker.rs
+@@ -4,6 +4,8 @@
+ mod biped_env_nexus;
+ #[path = "../biped/checkpoint_contract.rs"]
+ mod checkpoint_contract;
++#[path = "../biped/continuation.rs"]
++mod continuation;
+ 
+ use biped_env_nexus::{BipedNexusBatchEnv, default_mjcf_path};
+ use serde_json::{Value, json};
+@@ -24,7 +26,7 @@
+     biped_env_nexus::assert_walk_profile();
+     assert_eq!(std::env::var("DOROBOT_23_HELDOUT").as_deref(), Ok("1"));
+     let actor = checkpoint_contract::load_walk_checkpoint(&checkpoint).expect("load walk23 actor");
+-    assert_eq!(actor.actor.dims[0], 79, "unsupported actor observations");
++    assert_eq!(actor.actor.dims[0], 82, "unsupported actor observations");
+     assert_eq!(*actor.actor.dims.last().unwrap(), NUM_JOINTS, "unsupported actor actions");
+     assert_eq!(std::env::var("BIPED_GPU_OBS").as_deref(), Ok("0"), "host observations required");
+     let command: Vec<f32> = std::env::var("BIPED_EVAL_CMD").expect("explicit command required")
+@@ -34,7 +36,7 @@
+     pollster::block_on(async {
+         let seed = std::env::var("BIPED_DRIVE_SEED").unwrap().parse().expect("seed");
+         let mut env = BipedNexusBatchEnv::new(&xml, 1, 1, seed).await;
+-        assert_eq!(env.obs_dim(), 79, "environment differs from model");
++        assert_eq!(env.obs_dim(), 82, "environment differs from model");
+         let (mut obs_all, mut critic_all) = env.walk_reset_all().await;
+         let (mut observation, mut critic) = (obs_all.remove(0), critic_all.remove(0));
+         env.verified_sphere_geometry().await;
+@@ -46,8 +48,8 @@
+         let mut fell = false;
+         let mut reward = 0f32;
+         let mut action = [0f32; NUM_JOINTS];
+-        emit(json!({"protocol":"dorobot.zealot-walk23-worker.v2","kind":"ready","pid":std::process::id(),
+-            "checkpoint_tag":checkpoint_contract::PACKAGE_ID,"body_count":24,"physical_joints":23,"critic_observation_dim":90,"observation_dim":79,"action_dim":NUM_JOINTS,"dt":0.02}));
++        emit(json!({"protocol":"dorobot.zealot-walk23-straight-worker.v1","kind":"ready","pid":std::process::id(),
++            "checkpoint_tag":checkpoint_contract::PACKAGE_ID,"body_count":24,"physical_joints":23,"critic_observation_dim":92,"observation_dim":82,"action_dim":NUM_JOINTS,"dt":0.02}));
+         let stdin = io::stdin();
+         let mut reader = stdin.lock();
+         loop {
+@@ -103,7 +105,7 @@
+                 emit(json!({"kind":"error","id":id,"error":"nonfinite physical state"})); break;
+             }
+             emit(json!({"kind":"state","id":id,"epoch":epoch,"sequence":sequence,
+-                "sim_time":sequence as f64 * 0.02,"terminal":terminal,"fell":fell,"reward":reward,
++                "sim_time":env.walk_physical_time_s(0),"path_rate_estimate_valid":env.walk_lateral_rate_valid(0),"terminal":terminal,"fell":fell,"reward":reward,
+                 "base_position":position,"base_rotation_xyzw":rotation,
+                 "joint_names":joint_names,"joint_positions":joints.to_vec(),
+                 "body_names":names,"body_positions":positions,"body_rotations_xyzw":rotations,
+--- a/src/bin/dorobot_walk23_eval.rs
++++ b/src/bin/dorobot_walk23_eval.rs
+@@ -7,28 +7,21 @@
+ use biped_env_nexus::{BipedNexusBatchEnv,default_mjcf_path};
+ use serde_json::json;
+ 
++#[path = "../biped/continuation.rs"]
++mod continuation;
++#[path = "../biped/replay.rs"]
++mod replay;
+ fn main(){
+     let args:Vec<_>=std::env::args().collect();
++    if args.get(1).map(String::as_str)==Some("verify-recording") {
++        assert_eq!(args.len(),4);
++        println!("{}",replay::verify_recording(&args[2],&args[3]));return;
++    }
+     assert_eq!(args.len(),3);
+     let seed:u64=args[2].parse().unwrap();
+-    if args[1]=="cpu-scene" {
+-        let xml=std::fs::read_to_string(default_mjcf_path()).unwrap();
+-        println!("{}",serde_json::json!({"scene":biped_env_nexus::verify_cpu_sphere_scene(&xml,seed),
+-            "actuators":biped_env_nexus::verify_torque_contract(),
+-            "feedback":biped_env_nexus::check_walk_feedback(&xml,seed)}));return;
+-    }
+     biped_env_nexus::assert_walk_profile();
+-    if args[1]=="gpu-feedback" {
+-        assert!(std::env::var("DOROBOT_23_BATCH_AUDIT").as_deref()==Ok("1"));
+-        let xml=std::fs::read_to_string(default_mjcf_path()).unwrap();
+-        let result=pollster::block_on(async {
+-            let mut env=BipedNexusBatchEnv::new(&xml,3,3,seed).await;
+-            env.check_gpu_feedback().await
+-        });
+-        println!("GPU_FEEDBACK {result}");
+-        return;
+-    }
+-    let actor=if args[1]=="zero-residual"{None}else{Some(checkpoint_contract::load_walk_checkpoint(&args[1]).unwrap())};
++    assert_eq!(std::env::var("DOROBOT_23_TORQUE_TASK").as_deref(),Ok("walk"));
++    let actor=checkpoint_contract::load_walk_checkpoint(&args[1]).expect("straight23 checkpoint");
+     let xml=std::fs::read_to_string(default_mjcf_path()).unwrap();
+     pollster::block_on(async{
+         let mut env=BipedNexusBatchEnv::new(&xml,1,1,seed).await;
+@@ -37,18 +30,15 @@
+         let mut obs=all.remove(0);
+         let geometry=env.verified_sphere_geometry().await;
+         println!("SPHERE {}",geometry);
+-        assert_eq!(obs.len(),79);
++        assert_eq!(obs.len(),82);
+         let (names,_,_)=env.skeleton();
+-        let max_steps=if std::env::var("DOROBOT_23_TORQUE_TASK").as_deref()==Ok("static"){50}else{500};
++        let max_steps=500;
+         for seq in 0..=max_steps{
+             let mut done=false;let mut fell=false;let mut reward=0.;
+             let mut action=[0.;12];let mut body_velocity=None;
+             let mut commanded=None;
+             if seq>0{
+-                if let Some(net)=&actor{
+-                    assert_eq!(net.actor.dims[0],79);
+-                    action.copy_from_slice(&net.mean(&obs));
+-                }
++                action.copy_from_slice(&actor.mean(&obs));
+                 commanded=Some(env.walk_phase_targets(&action));
+                 let result=env.step(&[action]).await.remove(0);
+                 let applied=action.map(|v| v.clamp(-3.,3.));
+@@ -65,8 +55,8 @@
+             let initial_vel=if seq==0{
+                 Some(env.dbg_mb_dof_state_and_lu().await.0[..29].to_vec())
+             }else{None};
+-            let row=json!({"sequence":seq,"seed":seed,"sim_time":seq as f32*0.02,"reset_count":0,
+-                "source":if actor.is_some(){"closed-loop-actor"}else{"inverse-dynamics-physical-zero-residual"},
++            let row=json!({"sequence":seq,"seed":seed,"sim_time":env.walk_physical_time_s(0),"path_rate_estimate_valid":env.walk_lateral_rate_valid(0),"reset_count":0,
++                "source":"closed-loop-actor",
+                 "critic_observation":critic,"observation":obs,"action":if seq>0{Some(action)}else{None},"next_phase_position_reference_only":commanded,
+                 "initial_native_root_and_joint_vel":initial_vel,"reward":reward,"terminal":done,"fell":fell,
+                 "body_velocity":body_velocity,"base_position":base,"base_rotation_xyzw":rot,
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -132,7 +132,7 @@
+ required-features = ["gpu", "biped_gpu"]
+ 
+ [[bin]]
+-name = "dorobot_walk23_train_v3"
++name = "dorobot_straight23_train"
+ path = "src/bin/biped_train_gpu.rs"
+ required-features = ["gpu", "biped_gpu"]
+ 
+@@ -198,3 +198,13 @@
+ path = "examples/biped/g1_terrain_web.rs"
+ required-features = ["g1_terrain_web"]
+ 
++
++[[bin]]
++name = "dorobot_straight23_eval"
++path = "src/bin/dorobot_walk23_eval.rs"
++required-features = ["gpu","biped_gpu"]
++
++[[bin]]
++name = "dorobot_straight23_worker"
++path = "src/bin/dorobot_walk23_worker.rs"
++required-features = ["gpu","biped_gpu"]

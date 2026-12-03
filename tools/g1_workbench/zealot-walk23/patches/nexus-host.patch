@@ -1,0 +1,118 @@
+--- a/src_rbd/dynamics/multibody/multibody_from_rapier.rs
++++ b/src_rbd/dynamics/multibody/multibody_from_rapier.rs
+@@ -429,7 +429,7 @@
+             external_gen_forces: Tensor::vector(
+                 backend,
+                 &vec![0.0f32; (dofs_cap * num_batches) as usize],
+-                storage | BufferUsages::COPY_DST,
++                storage | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+             )
+             .unwrap(),
+             // COPY_SRC so hosts can read joint/link state back (observation
+@@ -440,7 +440,7 @@
+                 storage | BufferUsages::COPY_SRC,
+             )
+             .unwrap(),
+-            dof_values: Tensor::vector(backend, &all_dof_vals, storage).unwrap(),
++            dof_values: Tensor::vector(backend, &all_dof_vals, storage | BufferUsages::COPY_SRC).unwrap(),
+             dof_state: {
+                 // Pack [velocities (N), damping (N), armature (N),
+                 // frictionloss (N)] back-to-back, N = dofs_cap * num_batches.
+@@ -510,6 +510,9 @@
+                 storage,
+             )
+             .unwrap(),
++            force_slot:0,
++            walk_force_32:Tensor::vector_uninit(backend,32*mb_cap*crate::shaders::dynamics::MAX_CONTACT_SENSORS*num_batches,
++                BufferUsages::COPY_DST | BufferUsages::COPY_SRC | BufferUsages::STORAGE).unwrap(),
+             contact_sensor_out: Tensor::vector(
+                 backend,
+                 &vec![
+@@ -517,7 +520,7 @@
+                     (mb_cap * crate::shaders::dynamics::MAX_CONTACT_SENSORS * num_batches)
+                         as usize
+                 ],
+-                storage,
++                storage | BufferUsages::COPY_SRC,
+             )
+             .unwrap(),
+             num_contact_sensors: 0,
+--- a/src_rbd/dynamics/multibody/multibody_set.rs
++++ b/src_rbd/dynamics/multibody/multibody_set.rs
+@@ -127,7 +127,9 @@
+     /// accumulated NORMAL-constraint impulse at the end of the step (see
+     /// `gpu_mb_sense_contact_impulses`). Interleaved:
+     /// `[(mb_idx · num_batches + batch) · MAX_CONTACT_SENSORS + slot]`.
+-    pub(super) contact_sensor_out: Tensor<f32>,
++    pub(crate) contact_sensor_out: Tensor<f32>,
++    pub(crate) force_slot: usize,
++    pub walk_force_32: Tensor<f32>,
+     /// Number of configured contact sensors (0 = kernel never dispatched —
+     /// the default path is untouched).
+     pub(super) num_contact_sensors: u32,
+@@ -976,6 +978,12 @@
+     /// (RL torque input; length = DOF capacity per env, free-base DOFs
+     /// first). Applied every substep by the dynamics kernels until the next
+     /// call. Interleaved scatter: one small write per DOF.
++    pub fn upload_walk_motor_efforts(&mut self, backend:&GpuBackend, values:&[f32])->Result<(),GpuBackendError>{
++        assert_eq!(self.external_gen_forces.len() as usize,values.len());
++        backend.write_buffer(self.external_gen_forces.buffer_mut(),0,values)?;
++        Ok(())
++    }
++    pub fn walk_motor_efforts(&self)->&Tensor<f32>{&self.external_gen_forces}
+     pub fn set_external_gen_forces(
+         &mut self,
+         backend: &GpuBackend,
+--- a/src_rbd/dynamics/multibody/multibody_solver.rs
++++ b/src_rbd/dynamics/multibody/multibody_solver.rs
+@@ -720,7 +720,7 @@
+         // stabilization sweep, fold each sensed link's NORMAL impulses into
+         // `contact_sensor_out` (zeroed in-kernel; no host clear pass). Not
+         // dispatched at all when no sensors are configured.
+-        if is_last_substep && mb.num_contact_sensors > 0 {
++        if mb.num_contact_sensors > 0 {
+             self.sense_contact_impulses.call(
+                 pass,
+                 [mb.multibodies_per_batch, mb.num_batches, 1],
+--- a/src_rbd/dynamics/solver.rs
++++ b/src_rbd/dynamics/solver.rs
+@@ -587,6 +587,13 @@
+                 substep_solve_no_bias,
+                 is_last_substep
+             );
++            if let Some(state)=mb_state.as_deref_mut() {
++                assert_eq!(num_substeps,8);
++                let n=state.contact_sensor_out.len() as usize;
++                encoder.copy_buffer_to_buffer(state.contact_sensor_out.buffer(),0,
++                    state.walk_force_32.buffer_mut(),state.force_slot*n,n)?;
++                state.force_slot=(state.force_slot+1)%32;
++            }
+             if !skip_rb || !joints_empty {
+                 let mut pass =
+                     encoder.begin_pass("[RBD] slv/rb-solve-nobias", timestamps.as_deref_mut());
+--- a/src_rbd/pipeline/rbd_state.rs
++++ b/src_rbd/pipeline/rbd_state.rs
+@@ -459,6 +459,23 @@
+     }
+ 
+     /// Per-collider world pose.
++    pub fn audit_collider_locals(&self)->&Tensor<Pose>{&self.collider_local_poses}
++    pub async fn audit_before_and_after_derived_sync(&self,backend:&GpuBackend)->Vec<(&'static str,Vec<u8>)>{
++        let mut out=Vec::new();
++        macro_rules! save {($name:literal,$tensor:expr)=>{{
++            let payload=backend.slow_read_vec($tensor.buffer()).await.unwrap();
++            out.push(($name,bytemuck::cast_slice(&payload).to_vec()));
++        }};}
++        save!("body_poses",self.body_poses);save!("body_velocities",self.vels);
++        save!("joint_coordinates",self.multibodies.dof_values());
++        save!("joint_qdot_damping_rotor_coulomb",self.multibodies.dof_state());
++        save!("joint_and_link_workspace",self.multibodies.links_workspace_buffer());
++        save!("applied_generalized_efforts",self.multibodies.walk_motor_efforts());
++        save!("foot_last_impulse",self.multibodies.contact_sensor_out());
++        save!("foot_32_impulse_windows",self.multibodies.walk_force_32);
++        save!("collider_owners",self.collider_parent);save!("collider_locals",self.collider_local_poses);
++        out
++    }
+     pub fn collider_world_poses(&self) -> &Tensor<Pose> {
+         &self.collider_world_poses
+     }

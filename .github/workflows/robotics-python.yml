@@ -1,0 +1,65 @@
+name: Robotics Python CPU
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: robotics-python-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    name: Robotics CPU (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      NEXUS_RUN_GPU_TESTS: "0"
+      CUDA_VISIBLE_DEVICES: ""
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      PYTHONUTF8: "1"
+      PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
+      HF_HOME: ${{ github.workspace }}/.cache/huggingface
+      TORCH_HOME: ${{ github.workspace }}/.cache/torch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install: false
+      - name: Install pinned Python
+        run: mise install python@3.12.16
+      - name: Require the linked native runtime and public resources changes
+        run: >-
+          mise exec python@3.12.16 -- python -c "from pathlib import Path; import sys;
+          required=['vendor/kiss3d/Cargo.toml','crates/nexus-sim-runtime/Cargo.toml','tools/g1_workbench/native_build_lock.py','data/robotics_assets/manifest.json','tools/g1_workbench/studio_asset_download.py'];
+          missing=[name for name in required if not Path(name).is_file()];
+          print('::error::Merge linked runtime/resources PRs before this Python integration PR. Missing: '+', '.join(missing)) if missing else None;
+          sys.exit(bool(missing))"
+      - name: Install CPU Torch (Linux and Windows)
+        if: runner.os != 'macOS'
+        run: mise exec python@3.12.16 -- python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Install Torch (macOS)
+        if: runner.os == 'macOS'
+        run: mise exec python@3.12.16 -- python -m pip install torch==2.9.1 torchvision==0.24.1
+      - name: Install CPU test dependencies
+        run: >-
+          mise exec python@3.12.16 -- python -m pip install --only-binary=:all: -r tools/g1_workbench/requirements-test-cpu.txt
+      - name: Download checksum-pinned public runtime assets
+        run: mise exec python@3.12.16 -- python -S tools/g1_workbench/studio_asset_download.py
+      - name: Prepare the official 23-axis G1 geometry from pinned local assets
+        run: mise exec python@3.12.16 -- python tools/g1_workbench/prepare_g1_23_assets.py
+      - name: Discover and run every robotics Python test
+        run: mise exec python@3.12.16 -- python -m unittest discover -s tools/g1_workbench -p "test_*.py" -v
