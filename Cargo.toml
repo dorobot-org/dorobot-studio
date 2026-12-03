@@ -18,6 +18,10 @@ members = [
     "plugins/aisle",
     "plugins/diagnostics",
     "plugins/node_status",
+    "crates/dorobot-robotics-ui",
+    "plugins/training-lab",
+    "plugins/assembly-lab",
+    "plugins/robot-manager",
 ]
 
 [workspace.package]

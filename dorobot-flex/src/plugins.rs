@@ -21,6 +21,9 @@ pub fn builtin_plugins() -> PluginRegistry {
     registry
         .register(Box::new(dorobot_plugin_diagnostics::DiagnosticsPlugin))
         .expect("run diagnostics plugin registration");
+    registry.register(Box::new(dorobot_plugin_training_lab::TrainingLabPlugin)).expect("Training plugin registration");
+    registry.register(Box::new(dorobot_plugin_assembly_lab::AssemblyLabPlugin)).expect("Assembly plugin registration");
+    registry.register(Box::new(dorobot_plugin_robot_manager::RobotManagerPlugin)).expect("Robot manager plugin registration");
     registry
         .register(Box::new(dorobot_plugin_node_status::NodeStatusPlugin))
         .expect("节点状态插件注册失败");

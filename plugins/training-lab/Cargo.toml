@@ -1,0 +1,9 @@
+[package]
+name = "dorobot-plugin-training-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dorobot-robotics-ui = { path = "../../crates/dorobot-robotics-ui" }
+dorobot-studio-plugin = { path = "../../crates/dorobot-studio-plugin" }

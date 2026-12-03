@@ -222,8 +222,7 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    // 7 条：D-091 之后节点状态不再单独占一格，它的入口是宿主底部状态条。
-    assert_eq!(children.len(), 7, "侧栏应按插件分组，不逐个展开面板");
+    assert_eq!(children.len(), 10, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
@@ -231,6 +230,9 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     assert_eq!(children[4].1.text(), "Dviz");
     assert_eq!(children[5].1.text(), "SLAM Nav");
     assert_eq!(children[6].1.text(), "Run diagnostics");
+    assert_eq!(children[7].1.text(), "Training");
+    assert_eq!(children[8].1.text(), "Assembly");
+    assert_eq!(children[9].1.text(), "Robots");
 }
 
 /// D-091：侧栏少一格，能力不能少。
@@ -1599,6 +1601,7 @@ fn node_status_panel_imports_an_export_and_shows_the_failed_node_and_its_logs() 
             &mut cx,
             &PanelContext {
                 backend: &backend,
+                language: dorobot_studio_core::i18n::Language::English,
                 rig_editing: false,
                 show_help: false,
                 show_details: false,
@@ -1635,6 +1638,7 @@ fn node_status_panel_imports_an_export_and_shows_the_failed_node_and_its_logs() 
         &mut cx,
         &PanelContext {
             backend: &backend,
+            language: dorobot_studio_core::i18n::Language::English,
             rig_editing: false,
             show_help: false,
             show_details: false,
@@ -1667,6 +1671,7 @@ fn node_status_panel_imports_an_export_and_shows_the_failed_node_and_its_logs() 
         &mut cx,
         &PanelContext {
             backend: &backend,
+            language: dorobot_studio_core::i18n::Language::English,
             rig_editing: false,
             show_help: false,
             show_details: false,
@@ -1873,6 +1878,7 @@ fn node_status_panel_follows_a_live_board_and_shows_the_failed_node() {
     fn context(backend: &MockBackend) -> PanelContext<'_> {
         PanelContext {
             backend,
+            language: dorobot_studio_core::i18n::Language::English,
             rig_editing: false,
             show_help: false,
             show_details: false,
@@ -2022,4 +2028,26 @@ fn node_status_panel_follows_a_live_board_and_shows_the_failed_node() {
     assert!(badge.contains("OFFLINE"), "{badge}");
     assert_eq!(panel.root().label(&mut cx, ids!(nodes)).text(), "");
     assert_eq!(panel.root().label(&mut cx, ids!(live_state)).text(), "");
+}
+
+#[test]
+fn robot_manager_is_an_independent_sdk_page_with_its_own_preview_and_context() {
+    let (mut cx,registry)=setup();
+    assert_eq!(registry.panel_owner("robot_manager"),Some("dorobot.robot_manager"));
+    let first=cx.with_vm(|vm|registry.create_instance("robot_manager",vm)).unwrap();
+    let second=cx.with_vm(|vm|registry.create_instance("robot_manager",vm)).unwrap();
+    assert_ne!(first.root().widget_uid(),second.root().widget_uid());
+    for path in [ids!(rm_viewport) as &[LiveId],ids!(rm_context),ids!(rm_assets)] {assert!(!first.root().widget(&cx,path).is_empty());}
+    assert!(!first.root().button(&mut cx,ids!(rm_new)).is_empty());
+    assert!(first.root().text_input(&mut cx,ids!(robotics_json_editor)).is_empty());
+    cx.with_vm(|vm|assert!(vm.take_errors().is_empty()));
+}
+#[test]
+fn builtin_periodic_sync_is_panel_capability_and_not_a_new_host_id_whitelist() {
+    let (mut cx,registry)=setup();
+    for name in ["robot_manager","robotics_training_lab","robotics_assembly_lab"] {
+        let panel=cx.with_vm(|vm|registry.create_instance(name,vm)).unwrap();assert!(panel.wants_periodic_sync(),"{name}");
+    }
+    let original=cx.with_vm(|vm|registry.create_instance("page_hardware",vm)).unwrap();assert!(!original.wants_periodic_sync());
+    assert!(!registry.wants_periodic_sync(),"Creating detached instances must not activate timer sync");
 }

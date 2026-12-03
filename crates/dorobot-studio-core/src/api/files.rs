@@ -233,6 +233,7 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 pub struct FileBackend {
+    robotics: robotics::RoboticsService,
     nexus: nexus::NexusRuntime,
     aisle: aisle::Workbench,
     simulation: super::workflow::SimulationRuntime,
@@ -307,6 +308,7 @@ impl FileBackend {
     /// one found.
     pub fn with_open(root: impl AsRef<Path>, prefer: Option<&str>) -> Self {
         let mut b = Self {
+            robotics: robotics::RoboticsService::default(),
             nexus: nexus::NexusRuntime::default(),
             aisle: aisle::Workbench::default(),
             simulation: super::workflow::SimulationRuntime::default(),
@@ -841,6 +843,11 @@ impl FileBackend {
 }
 
 impl Backend for FileBackend {
+    fn shutdown(&mut self) { self.robotics.shutdown(); }
+    fn robotics(&self) -> Option<&robotics::RoboticsSnapshot> {
+        self.robotics.request_start();
+        Some(&self.robotics.state)
+    }
     fn rig_profile(&self) -> Option<PathBuf> { self.rig.as_ref().map(|(p,_)|p.clone()) }
     fn workflow(&self) -> super::workflow::WorkflowState { self.simulation.state.clone() }
     fn dataset_id(&self) -> Option<&str> {
@@ -893,6 +900,7 @@ impl Backend for FileBackend {
         }
 
         match intent {
+            Intent::Robotics(intent) => self.robotics.dispatch(intent),
             Intent::Aisle(action) => self.aisle.dispatch(action),
             Intent::Nexus(intent) => {
                 use nexus::NexusIntent::*;
@@ -1121,6 +1129,7 @@ impl Backend for FileBackend {
     }
 
     fn poll(&mut self) {
+        self.robotics.poll();
         self.aisle.poll();
         self.nexus.poll();
         if let Some(receiver) = &mut self.telemetry_receiver {

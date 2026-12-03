@@ -24,11 +24,12 @@ env_logger = { workspace = true }
 parquet = { workspace = true }
 arrow-array = "56"
 arrow-schema = "56"
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
 urdf-rs = "0.9"
+roxmltree = "0.20"
 
 # File dialogs
 rfd = { workspace = true }
