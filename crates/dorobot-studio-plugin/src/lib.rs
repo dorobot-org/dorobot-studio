@@ -273,9 +273,7 @@ impl PluginRegistry {
             let widget = cx.with_vm(|vm| {
                 let value = script_eval!(vm, {
                     use mod.prelude.widgets.* use mod.widgets.*
-                    mod.widgets.ux.QuietButton{width: Fill height: 40 min_height: 40
-                        align: Align{x: 0.0 y: 0.5} padding: Inset{left: 12. right: 12.}
-                        draw_text +: {text_style: mod.widgets.ux.TEXT_NAV{}}}
+                    mod.widgets.ux.SidebarButton{}
                 });
                 WidgetRef::script_from_value(vm, value)
             });
