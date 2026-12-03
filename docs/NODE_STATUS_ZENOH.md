@@ -2,9 +2,10 @@
 
 接口说明给独立宿主与板端联调用。**状态：板端已验（`e9bcdaf`）。** 发布器与 PC
 侧在 tdpi 上用真实故障流跑通：连接、故障到达、跨页保持、板上 EOF 自动转
-`ENDED` 都已实测（见 §6）。旧的自定义 TCP 中继（`tools/f072-live-status/live_status.py`、
+`ENDED` 都已实测（见 §6）。旧的自定义 TCP 中继（`live_status.py`、
 `dorobot-live-status/1`）只作历史，不是并行产品入口，产品代码里已没有任何读取
-它的路径。
+它的路径；脚本本身已从仓库撤下（`git log -- tools/f072-live-status/live_status.py`
+仍可读到），放在那里只会让人以为还有第二条可跑的通道。
 
 ## 1. 语言与依赖
 

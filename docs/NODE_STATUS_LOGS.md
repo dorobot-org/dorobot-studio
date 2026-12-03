@@ -6,6 +6,11 @@
 > 本文保留有两个用途：解释旧记录/回放夹其中的 `dorobot-live-status/1` 行从哪来，
 > 以及留存那一轮真板联调的原始步骤作证。文中的徽标（`LIVE · board relay`）、
 > 端口（7401）与地址写法都属于旧通道，**不要**据此操作当前版本。
+>
+> 下文里的 `python3 tools/f072-live-status/live_status.py …` 命令**已不能照抄**：
+> 那个脚本已从仓库撤下，只为历史留存而写在本文里。需要读它的源码时用
+> `git log -- tools/f072-live-status/live_status.py`。当前版本的板端发布器是
+> 同目录的 `zenoh_board.py`，见 [`NODE_STATUS_ZENOH.md`](NODE_STATUS_ZENOH.md)。
 
 侧栏「Node status」面板有两种**互不冒充**的数据来源：
 

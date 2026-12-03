@@ -47,9 +47,10 @@ D-090 把自定义的裸 TCP 行协议**整体换成** Dviz 侧已有的 Zenoh p
 | PC 侧发布 | **无**。没有命令通道、没有凭据 |
 | 断线恢复 | 重连后先用快照把已有运行铺回来，再收实时消息 |
 
-旧的中继脚本 `tools/f072-live-status/live_status.py` 与协议名
-`dorobot-live-status/1` 已从产品链路撤下，只保留解析代码用于读历史夹具（见
-`docs/NODE_STATUS_LOGS.md` 顶部声明）。产品里没有任何读取裸 TCP 的路径。
+旧的中继脚本 `live_status.py` 与协议名 `dorobot-live-status/1` 已从产品链路撤下，
+脚本本身也已从仓库撤下（在 git 历史里），只保留解析代码用于读历史夹具（见
+`docs/NODE_STATUS_LOGS.md` 顶部声明）。产品里没有任何读取裸 TCP 的路径，仓库里
+也没有第二个「跑起来就像能用」的入口。
 
 ## 3. 共享订阅契约
 
