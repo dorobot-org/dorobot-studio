@@ -196,7 +196,9 @@ pub struct Link {
     _logs: Box<dyn Any>,
     _alive: Box<dyn Any>,
     _state: Box<dyn Any>,
-    logs: Arc<Mutex<VecDeque<String>>>,
+    /// 原样留**字节**，不在这里转文本：头/身边界由 [`record_of`] 按格式切，
+    /// 二进制尾巴不该让整条消息在收的时候就丢掉。
+    logs: Arc<Mutex<VecDeque<Vec<u8>>>>,
     alive: Arc<Mutex<VecDeque<SampleKind>>>,
     states: Arc<Mutex<VecDeque<BoardState>>>,
     /// 已经见过令牌，才能把「令牌消失」当回事：订阅那一刻 Zenoh 也会先回放已有
@@ -209,7 +211,7 @@ pub struct Link {
 impl Link {
     fn subscribe(session: zenoh::Session, robot: &str) -> Result<Self, String> {
         let router = format!("dviz/{robot}/{APP}");
-        let logs: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let logs: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
         let alive: Arc<Mutex<VecDeque<SampleKind>>> = Arc::new(Mutex::new(VecDeque::new()));
         let states: Arc<Mutex<VecDeque<BoardState>>> = Arc::new(Mutex::new(VecDeque::new()));
 
@@ -217,9 +219,9 @@ impl Link {
         let log_sub = session
             .declare_subscriber(format!("{router}/logs"))
             .callback(move |sample| {
-                let bytes = sample.payload().to_bytes();
-                let Ok(text) = std::str::from_utf8(&bytes) else { return };
-                push(&log_sink, text.to_string());
+                // 正文可能是任意字节，收的时候就别判 UTF-8：那是 `record_of` 的事，
+                // 而且它只看头部。
+                push(&log_sink, sample.payload().to_bytes().to_vec());
             })
             .wait()
             .map_err(|error| format!("订阅日志失败 · {error}"))?;
@@ -298,8 +300,8 @@ impl Link {
                 let mut guard = self.logs.lock().unwrap_or_else(|error| error.into_inner());
                 guard.pop_front()
             };
-            let Some(text) = next else { break };
-            match record_of(text.as_bytes()) {
+            let Some(bytes) = next else { break };
+            match record_of(&bytes) {
                 Some(record) => out.push(Arrival::Record(record)),
                 None => self.skipped += 1,
             }
@@ -413,9 +415,14 @@ pub fn record_of(payload: &[u8]) -> Option<String> {
         return None;
     }
     // dviz 的信封是「JSON 头 + \n + 二进制正文」；日志消息没有正文，常常连换行
-    // 都没有。先按第一行切开，再整体解析，两种写法都吃。
-    let text = std::str::from_utf8(payload).ok()?;
-    let head = text.split('\n').next().unwrap_or(text);
+    // 都没有。先在**字节**上按第一个 `\n` 切开，只把头部转成文本——正文是任意
+    // 字节，整体 `from_utf8` 会被正文里的非法序列连累，把一个完全正常的头判成
+    // 垃圾。这个 `\n` 就是格式规定的头/身边界。
+    let head_bytes = match payload.iter().position(|byte| *byte == b'\n') {
+        Some(at) => &payload[..at],
+        None => payload,
+    };
+    let head = std::str::from_utf8(head_bytes).ok()?;
     let value: Value = serde_json::from_str(head).ok()?;
     let object = value.as_object()?;
     if object.get("type").and_then(Value::as_str)? != "log" {

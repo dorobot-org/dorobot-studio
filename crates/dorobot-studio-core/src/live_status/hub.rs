@@ -69,8 +69,6 @@ struct Inner {
     link: LiveRun,
     /// 按 flow 分桶，保持首次出现的顺序（用户看到的列表顺序就是它们出现的顺序）。
     flows: Vec<(String, LiveRun)>,
-    /// 认准的设备名。新出现的 flow 建视图时直接带上，不必再回问链路。
-    robot: Option<String>,
     /// 断开原因；`None` 表示仍在读。
     closed: Option<String>,
 }
@@ -80,7 +78,6 @@ impl Inner {
         Self {
             link: LiveRun::new(),
             flows: Vec::new(),
-            robot: None,
             closed: None,
         }
     }
@@ -120,7 +117,7 @@ impl Feed {
         self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// 中继 `hello` 里声明的板端主机名。
+    /// `hello`（或快照）里声明的板端主机名。
     pub fn hostname(&self) -> Option<String> {
         let inner = self.lock();
         inner
@@ -249,7 +246,10 @@ impl Feed {
                             // 第一次见到这条 flow：它的视图从此刻开始，不继承任何
                             // 别人的事实，也不重放之前的行。
                             let host = inner.link.hostname().map(str::to_string);
-                            let robot = inner.robot.clone();
+                            // 设备名只有一个来源：连接层那条记录上的字段。它由
+                            // `dviz/<robot>/f072` 这个 key 决定（见 `set_robot`），
+                            // 这里再存一份只会两处不同步。
+                            let robot = inner.link.robot().map(str::to_string);
                             let address = self.address.clone();
                             let mut run = LiveRun::new();
                             run.begin(&address, now);
@@ -289,9 +289,10 @@ impl Feed {
     }
 
     /// 把认准的设备名转抄到每一条运行上（含之后新建的那些，见 `route`）。
+    ///
+    /// 只写在连接层那一条上：它是唯一来源，运行视图都从这里取。
     fn set_robot(&self, robot: &str) {
         let mut inner = self.lock();
-        inner.robot = Some(robot.to_string());
         inner.link.set_robot(robot);
         for (_, run) in inner.flows.iter_mut() {
             run.set_robot(robot);
@@ -325,7 +326,7 @@ impl Feed {
         for notice in &seed.notices {
             inner.link.seed_notice(notice);
         }
-        let inner_robot = inner.robot.clone();
+        let inner_robot = inner.link.robot().map(str::to_string);
         for run in &seed.runs {
             let index = match inner
                 .flows
