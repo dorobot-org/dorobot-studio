@@ -76,7 +76,11 @@ pub struct PickerSlot {
 /// 一段要写进标签的文字。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StripModel {
-    /// 整条是否可见（没连接过就整条收起，不占高度）。
+    /// 是否有链路事实可讲（连过、或留有结束后的快照）。
+    ///
+    /// 这**不**决定宿主画不画这一条：D-089 要求它在任何业务页都能被发现，
+    /// 所以宿主始终画。它只决定折叠行说的是「未关联的现状」还是「一段真实
+    /// 链路的历史」。
     pub visible: bool,
     pub badge: String,
     /// 设备与地址：`Board tdpi · 192.168.1.100:7401`。
@@ -87,6 +91,10 @@ pub struct StripModel {
     pub run_label: String,
     /// 就地故障提示（一行）。`None` 表示没有要提的。
     pub failure: Option<String>,
+    /// 链路自己这一侧的说明：为什么结束、为什么判为停滞。`None` 表示没什么
+    /// 要说的。与 `failure` 分开：一个是「这次运行里出了什么故障」，一个是
+    /// 「这条链路本身怎么了」，混在一句里会让人以为是节点报的。
+    pub note: Option<String>,
     pub picker: Vec<PickerSlot>,
     /// 选择器右端「还有几条没显示」的说明。
     pub picker_overflow: Option<String>,
@@ -106,7 +114,8 @@ impl StripModel {
                 // 还没收到 `hello`：只写用户给的地址，不猜主机名。
                 None => format!("Board · {address}"),
             },
-            None => String::new(),
+            // 从没连过也要写一句：底部那一条是用户唯一的入口，空着就等于没入口。
+            None => "No board connected".to_string(),
         };
 
         let picker = picker_slots(inputs.selection, inputs.flows);
@@ -128,9 +137,13 @@ impl StripModel {
         let (run_label, summary, failure) = match (inputs.selection, selected_run) {
             (None, _) => (
                 "Not linked to a run".to_string(),
-                match link_failure_hint(inputs.flows) {
-                    Some(hint) => hint,
-                    None => "Not linked to a run".to_string(),
+                match (inputs.address, link_failure_hint(inputs.flows)) {
+                    // 从未连接：告诉用户在这里就能连，而不是让他去别处找。
+                    (None, _) => {
+                        "Connect below to watch a board's nodes and logs".to_string()
+                    }
+                    (Some(_), Some(hint)) => hint,
+                    (Some(_), None) => "Not linked to a run".to_string(),
                 },
                 None,
             ),
@@ -182,6 +195,7 @@ impl StripModel {
             summary,
             run_label,
             failure,
+            note: state_note(&inputs.state),
             picker,
             picker_overflow,
             nodes,
@@ -200,6 +214,22 @@ fn badge_text(state: &LiveState) -> String {
         LiveState::Disconnected { .. } => "ENDED".to_string(),
         LiveState::Connecting => "Connecting".to_string(),
         LiveState::Idle => "Not connected".to_string(),
+    }
+}
+
+/// 链路自己的说明。断开必须写出原因：只说「已结束」而不说为什么，用户没
+/// 办法判断是自己点的、对端关的，还是从来没连上。
+fn state_note(state: &LiveState) -> Option<String> {
+    match state {
+        LiveState::Disconnected { reason } if !reason.trim().is_empty() => {
+            Some(format!("Link ended · {}", reason.trim()))
+        }
+        LiveState::Disconnected { .. } => Some("Link ended".to_string()),
+        LiveState::Stalled { quiet } => Some(format!(
+            "No data for {}s · quiet is not the same as broken",
+            quiet.as_secs()
+        )),
+        _ => None,
     }
 }
 
@@ -493,10 +523,77 @@ mod tests {
             run: None,
             state: LiveState::Idle,
         });
-        assert!(!model.visible);
+        assert!(!model.visible, "没有链路事实，就不假装有历史");
         assert_eq!(model.badge, "Not connected");
         assert!(model.picker.is_empty());
-        assert_eq!(model.device, "");
+        // 但用来发现它的那一行不能是空的：空行等于没有入口。
+        assert_eq!(model.device, "No board connected");
+        assert_eq!(model.run_label, "Not linked to a run");
+        assert_eq!(
+            model.summary,
+            "Connect below to watch a board's nodes and logs"
+        );
+    }
+
+    #[test]
+    fn an_ended_link_says_why_and_keeps_what_was_seen() {
+        let flows = [flow(FAILED, 3, 1)];
+        let run = run_with_sink_failure();
+        let model = StripModel::build(StripInputs {
+            address: Some("tdpi:7401"),
+            view: StripView::Expanded,
+            selection: Some(FAILED),
+            flows: &flows,
+            run: Some(&run),
+            state: LiveState::Disconnected {
+                reason: "connect failed · Connection refused".to_string(),
+            },
+        });
+
+        assert_eq!(model.badge, "ENDED");
+        assert_eq!(
+            model.note.as_deref(),
+            Some("Link ended · connect failed · Connection refused"),
+            "只说「已结束」而不说为什么，用户判断不了是自己点的还是连不上"
+        );
+        // 结束不清空：最后看到的那次故障仍在屏幕上。
+        assert_eq!(model.failure.as_deref(), Some("▲ f071_sink failed · exit 1"));
+        assert!(!model.logs.is_empty());
+        assert!(model.visible, "断线后面板仍要在，否则故障现场消失");
+    }
+
+    #[test]
+    fn a_quiet_link_is_reported_with_its_quiet_time_not_as_a_failure() {
+        let model = StripModel::build(StripInputs {
+            address: Some("tdpi:7401"),
+            view: StripView::Collapsed,
+            selection: None,
+            flows: &[],
+            run: None,
+            state: LiveState::Stalled {
+                quiet: std::time::Duration::from_secs(6),
+            },
+        });
+        assert_eq!(model.badge, "STALE");
+        assert_eq!(
+            model.note.as_deref(),
+            Some("No data for 6s · quiet is not the same as broken"),
+            "静默不是故障：不能写成 failed"
+        );
+        assert_eq!(model.failure, None);
+    }
+
+    #[test]
+    fn a_live_link_has_nothing_to_explain() {
+        let model = StripModel::build(StripInputs {
+            address: Some("tdpi:7401"),
+            view: StripView::Collapsed,
+            selection: None,
+            flows: &[],
+            run: None,
+            state: LiveState::Streaming,
+        });
+        assert_eq!(model.note, None, "链路上没出事就不要占一行说没事");
     }
 
     #[test]

@@ -19,17 +19,19 @@
 //! 3. **只读**。这一层只读 socket，没有任何回写入口，也没有凭据；协议
 //!    `dorobot-live-status/1` 本身只有板 → PC 一个方向。
 //!
-//! 数据层见 [`run`]，界面文字见 [`strip`]。
+//! 数据层见 [`run`]，连接与选择的持有见 [`session`]，界面文字见 [`strip`]。
 
 pub mod hub;
 pub mod model;
 pub mod run;
+pub mod session;
 pub mod strip;
 
-pub use hub::{subscribe, Feed, FlowSummary, Subscription};
+pub use hub::{open_addresses, subscribe, watch, Feed, FlowSummary, Subscription, Watcher};
 pub use model::{LogLine, MAX_LOG_LINES};
 pub use run::{
     classify, Address, Envelope, Incoming, LiveEvent, LiveHealth, LiveLink, LiveNode, LiveRun,
     LiveState, CONNECT_TIMEOUT, DEFAULT_PORT, HEARTBEAT_EVERY, PROTOCOL, STALL_AFTER,
 };
-pub use strip::{StripModel, StripView};
+pub use session::{clear_details, details_pending, request_details, take_details, StripSession};
+pub use strip::{StripInputs, StripModel, StripView, MAX_PICKER_SLOTS, MAX_STRIP_LOGS};

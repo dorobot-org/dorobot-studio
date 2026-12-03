@@ -1,5 +1,8 @@
 // DoRobot Studio: real datasets and LeRobot capture, with explicit --demo fixtures.
 
+use dorobot_studio_core::live_status::{
+    self, StripModel, StripSession, StripView, MAX_PICKER_SLOTS,
+};
 use dorobot_studio_plugin::{PanelContext, PanelDescriptor, PluginRegistry};
 use dorobot_flex::api::{files::FileBackend, mock::MockBackend, Backend, Intent, Screen};
 use dorobot_flex::api::nexus::{NexusIntent, NexusKind};
@@ -110,6 +113,43 @@ script_mod! {
             }
         }
     }
+    // ---- 底部状态条（D-089）的文字件 ----
+    //
+    // 都是单行/限行的 Label，不建子面板：状态条要薄，不能把主画面挤掉。文字颜色
+    // 与 strip 背景同源，用同一个 `light` 实例取值，明暗切换时一起走。
+    let StripText = Label{width: Fit text: "" max_lines: 1 text_overflow: Ellipsis
+        draw_text +: {
+            light: instance(0.0)
+            text_style: mod.widgets.ux.TEXT_META{}
+            get_color: fn() { return mix(#xE6E6EC, #x1C1C1E, self.light) }
+        }}
+    let StripMono = Label{width: Fill text: "" max_lines: 8
+        draw_text +: {
+            light: instance(0.0)
+            text_style: mod.widgets.nx.T_MONO{}
+            get_color: fn() { return mix(#xC9C9D2, #x3A3A3C, self.light) }
+        }}
+    // 故障行：唯一允许用告警色的地方，且只在真有故障时显示。
+    let StripAlert = Label{width: Fill text: "" max_lines: 1 text_overflow: Ellipsis
+        draw_text +: {
+            light: instance(0.0)
+            text_style: mod.widgets.ux.TEXT_META{}
+            get_color: fn() { return mix(#xFF9F0A, #xB25000, self.light) }
+        }}
+    let StripNote = Label{width: Fill text: "" max_lines: 2
+        draw_text +: {
+            light: instance(0.0)
+            text_style: mod.widgets.ux.TEXT_META{}
+            get_color: fn() { return mix(#xB0B0B8, #x5B5B63, self.light) }
+        }}
+    // 多行的数据区（节点行）：`StripText` 是单行省略号，用它装 nodes 只会剩下
+    // 第一行，而标题写着「3 nodes」——用户会以为其余节点丢了。这里必须让它换行。
+    let StripLines = Label{width: Fill text: "" max_lines: 16
+        draw_text +: {
+            light: instance(0.0)
+            text_style: mod.widgets.ux.TEXT_META{}
+            get_color: fn() { return mix(#xE6E6EC, #x1C1C1E, self.light) }
+        }}
     startup() do #(App::script_component(vm)){
         ui: Root{
 
@@ -277,6 +317,88 @@ script_mod! {
                             page_eval := EvalScreen{visible: false}
 
                         }
+                        // D-089：整条 Studio **一个**宿主级底部状态条。放在 `pages`
+                        // 之后、`workspace` 之内，所以切页面它不动，连接与选中的
+                        // 运行也不动。折叠时只占一行（徽标 + 设备 + 运行摘要 +
+                        // 就地故障），展开才露出运行选择器、节点与最近日志。
+                        //
+                        // 配色与 node_status 面板同源：成对的明暗常量 + 一个
+                        // `light` 实例，因此背景和文字任何时候都配得上，不依赖
+                        // 宿主的 `mod.theme.*`。
+                        node_strip := View{
+                            width: Fill height: Fit flow: Down visible: false
+                            show_bg: true
+                            draw_bg +: {
+                                light: instance(0.0)
+                                pixel: fn() {
+                                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                    sdf.rect(0.0, 0.0, self.rect_size.x, self.rect_size.y)
+                                    sdf.fill(mix(#x1A1A1E, #xF2F2F7, self.light))
+                                    return sdf.result
+                                }
+                            }
+                            strip_head := View{
+                                width: Fill height: 34 flow: Right spacing: 10.0
+                                align: Align{y: 0.5}
+                                padding: Inset{left: 14. right: 10. top: 0. bottom: 0.}
+                                // 折叠状态下唯一能说明「这一条是什么」的文字。没有
+                                // 它，用户看到的是一排数字与按钮，不知道入口叫节点状态。
+                                strip_title := Label{width: Fit text: "Node status"
+                                    draw_text +: {
+                                        light: instance(0.0)
+                                        text_style: mod.widgets.ux.TEXT_TITLE{}
+                                        get_color: fn() { return mix(#xF2F2F5, #x1C1C1E, self.light) }
+                                    }}
+                                strip_badge := Label{width: Fit text: ""
+                                    draw_text +: {
+                                        light: instance(0.0)
+                                        text_style: mod.widgets.ux.TEXT_CHIP{}
+                                        get_color: fn() { return mix(#xB0B0B8, #x5B5B63, self.light) }
+                                    }}
+                                strip_device := Label{width: Fit text: ""
+                                    draw_text +: {
+                                        light: instance(0.0)
+                                        text_style: mod.widgets.ux.TEXT_META{}
+                                        get_color: fn() { return mix(#xB0B0B8, #x5B5B63, self.light) }
+                                    }}
+                                strip_run := StripText{}
+                                strip_summary := StripText{}
+                                strip_toggle := mod.widgets.ux.ToolButton{text: "Expand"}
+                            }
+                            // 故障与链路说明各占一行：一个是「这次运行里出了什么」，
+                            // 一个是「这条链路本身怎么了」。混成一句会让人以为是
+                            // 节点报的。
+                            strip_failure := StripAlert{visible: false}
+                            strip_note := StripNote{}
+                            // 默认收起：一开始只占一行，不给主画面让位的事免谈。
+                            strip_body := View{
+                                width: Fill height: Fit flow: Down spacing: 8.0 visible: false
+                                padding: Inset{left: 14. right: 10. top: 6. bottom: 10.}
+                                strip_picker := View{
+                                    width: Fill height: Fit flow: Right spacing: 6.0
+                                    align: Align{y: 0.5}
+                                    strip_pick_0 := mod.widgets.ux.ToolButton{text: "" visible: false}
+                                    strip_pick_1 := mod.widgets.ux.ToolButton{text: "" visible: false}
+                                    strip_pick_2 := mod.widgets.ux.ToolButton{text: "" visible: false}
+                                    strip_pick_3 := mod.widgets.ux.ToolButton{text: "" visible: false}
+                                    strip_overflow := StripNote{}
+                                }
+                                strip_nodes := StripLines{}
+                                strip_logs := StripMono{}
+                                strip_actions := View{
+                                    width: Fill height: Fit flow: Right spacing: 8.0
+                                    align: Align{y: 0.5}
+                                    // 项目自己的文本框（与「任务描述」「录制目录」同一个件），
+                                    // 所以底色/描边/明暗跟着宿主走；占位符不留 makepad 的
+                                    // 出厂 "Your text here"，写成用户看得懂的地址提示。
+                                    strip_addr := WorkflowInput{width: Fill height: 28 min_height: 28
+                                        empty_text: "Board address · host:port"}
+                                    strip_connect := mod.widgets.ux.ToolButton{text: "Connect"}
+                                    strip_stop := mod.widgets.ux.ToolButton{text: "Disconnect"}
+                                    strip_details := mod.widgets.ux.ToolButton{text: "Details"}
+                                }
+                            }
+                        }
                     }
                     language_hint := Tooltip{
                         width: 0 height: 0
@@ -352,6 +474,26 @@ pub struct App {
     resizing_sidebar: bool,
     #[rust(Screen::Library)]
     data_screen: Screen,
+
+    // ---- 底部状态条（D-089）----
+    //
+    // 连接与运行选择住在 App 里，不在任何一个插件面板里：面板随页面可见性
+    // 起落，而这条链路要跨页面活着。
+    #[rust]
+    strip: StripSession,
+    #[rust(StripView::Collapsed)]
+    strip_view: StripView,
+    /// 上一帧写进去的字。相同就不重写——`set_text` 会触发布局，每帧都写等于
+    /// 每帧重排一次。
+    #[rust]
+    strip_drawn: Option<StripModel>,
+    /// 上一次下发给这条的明暗值；变化时才重新推送。
+    #[rust]
+    strip_theme: Option<f64>,
+    /// 地址框是否已经预填过。只填一次：用户清空它多半是要换地址，反复回填等于
+    /// 跟他抢键盘。
+    #[rust]
+    strip_addr_seeded: bool,
 }
 
 impl App {
@@ -447,6 +589,27 @@ impl App {
             "pages.node_status.body.nodes_card.nodes",
             "pages.node_status.body.logs_card.logs_head.logs_title",
             "pages.node_status.body.logs_card.logs",
+        ] {
+            protect(path);
+        }
+        // 底部状态条同理：徽标、设备、运行短名、摘要、故障行、链路说明、节点行、
+        // 日志行、选择器上的短名与溢出说明，全是**观测到的数据**。宿主每帧的
+        // localize 若参与，会把上一轮缓存的旧文字写回去，屏幕上就会「连着却一直
+        // 显示旧状态」。按钮文字（展开/连接/断开/详情）不在此列，仍随语言切换。
+        for path in [
+            "node_strip.strip_head.strip_badge",
+            "node_strip.strip_head.strip_device",
+            "node_strip.strip_head.strip_run",
+            "node_strip.strip_head.strip_summary",
+            "node_strip.strip_failure",
+            "node_strip.strip_note",
+            "node_strip.strip_body.strip_nodes",
+            "node_strip.strip_body.strip_logs",
+            "node_strip.strip_body.strip_picker.strip_overflow",
+            "node_strip.strip_body.strip_picker.strip_pick_0",
+            "node_strip.strip_body.strip_picker.strip_pick_1",
+            "node_strip.strip_body.strip_picker.strip_pick_2",
+            "node_strip.strip_body.strip_picker.strip_pick_3",
         ] {
             protect(path);
         }
@@ -621,6 +784,152 @@ impl App {
             }
         }
     }
+    /// 底部状态条：折叠一行说清现状，展开看运行、节点与最近日志。
+    ///
+    /// 返回「这次真的改了屏上的字」。调用方据此决定要不要 `redraw`：数据在
+    /// 后台线程里更新，没人替我们申请重绘。
+    fn sync_strip(&mut self, cx: &mut Cx) -> bool {
+        // 别人（独立详情面板）已经连上的链路，状态条也显示：用户不必在两个地方
+        // 各连一次。这里只是旁观，不会把那条连接钉住，所以详情面板点「断开」时
+        // 连接真的会断。
+        if !self.strip.visible() {
+            self.strip.adopt_open();
+        }
+        self.strip.sync();
+        // **始终**画这一条。它是用户唯一的入口：新启动、还没连板时也得看得见
+        // 「未连接」，否则入口只存在于独立详情页，业务页上根本发现不了它。
+        // 本函数每秒被调十次，只在真藏起来时才写，免掉一次脚本调用。
+        let mut node_strip = self.ui.widget(cx, ids!(node_strip));
+        if !node_strip.visible() {
+            node_strip.set_visible(cx, true);
+        }
+
+        let light = frame::light_mode();
+        if self.strip_theme != Some(light) {
+            self.strip_theme = Some(light);
+            frame::apply_light(
+                cx,
+                &self.ui,
+                &[
+                    (ids!(node_strip), frame::Themed::Bg),
+                    (ids!(node_strip.strip_failure), frame::Themed::Text),
+                    (ids!(node_strip.strip_note), frame::Themed::Text),
+                    (ids!(node_strip.strip_head.strip_title), frame::Themed::Text),
+                    (ids!(node_strip.strip_head.strip_badge), frame::Themed::Text),
+                    (ids!(node_strip.strip_head.strip_device), frame::Themed::Text),
+                    (ids!(node_strip.strip_head.strip_run), frame::Themed::Text),
+                    (ids!(node_strip.strip_head.strip_summary), frame::Themed::Text),
+                    (ids!(node_strip.strip_body.strip_picker.strip_overflow), frame::Themed::Text),
+                    (ids!(node_strip.strip_body.strip_nodes), frame::Themed::Text),
+                    (ids!(node_strip.strip_body.strip_logs), frame::Themed::Text),
+                    (ids!(node_strip.strip_head.strip_toggle), frame::Themed::Both),
+                    (ids!(node_strip.strip_body.strip_actions.strip_connect), frame::Themed::Both),
+                    (ids!(node_strip.strip_body.strip_actions.strip_stop), frame::Themed::Both),
+                    (ids!(node_strip.strip_body.strip_actions.strip_details), frame::Themed::Both),
+                    // 地址框是项目的 `WorkflowInput`：它只声明了 `draw_bg.light`，
+                    // 因此只推 Bg。少了这一条，亮色下就是这个面板唯一的深底黑字。
+                    (ids!(node_strip.strip_body.strip_actions.strip_addr), frame::Themed::Bg),
+                    (ids!(node_strip.strip_body.strip_picker.strip_pick_0), frame::Themed::Both),
+                    (ids!(node_strip.strip_body.strip_picker.strip_pick_1), frame::Themed::Both),
+                    (ids!(node_strip.strip_body.strip_picker.strip_pick_2), frame::Themed::Both),
+                    (ids!(node_strip.strip_body.strip_picker.strip_pick_3), frame::Themed::Both),
+                ],
+                light,
+            );
+        }
+
+        // 地址框预填：整条会话只填一次，且只在它是空的时候。绝不覆盖用户正在
+        // 敲的字，也不在他清空之后又把旧地址塞回去。
+        if !self.strip_addr_seeded {
+            if let Some(address) = self.strip.address() {
+                let empty = self
+                    .ui
+                    .text_input(cx, ids!(node_strip.strip_body.strip_actions.strip_addr))
+                    .text()
+                    .is_empty();
+                if empty {
+                    self.ui
+                        .text_input(cx, ids!(node_strip.strip_body.strip_actions.strip_addr))
+                        .set_text(cx, &address);
+                }
+                self.strip_addr_seeded = true;
+            }
+        }
+
+        let model = self.strip.model_with(self.strip_view, self.strip.error());
+        if self.strip_drawn.as_ref() == Some(&model) {
+            return false;
+        }
+        self.strip_drawn = Some(model.clone());
+
+        let write = |cx: &mut Cx, path: &[LiveId], text: &str| {
+            self.ui.label(cx, path).set_text(cx, text);
+        };
+        write(cx, ids!(node_strip.strip_head.strip_badge), &model.badge);
+        write(cx, ids!(node_strip.strip_head.strip_device), &model.device);
+        write(cx, ids!(node_strip.strip_head.strip_run), &model.run_label);
+        write(cx, ids!(node_strip.strip_head.strip_summary), &model.summary);
+        write(
+            cx,
+            ids!(node_strip.strip_body.strip_picker.strip_overflow),
+            model.picker_overflow.as_deref().unwrap_or(""),
+        );
+        // 展开/收起是界面文字，不是观测数据：这里自己过一遍词典，否则 `localize`
+        // 把它译成中文、下一次模型变化又写回英文，按钮会在两种语言间跳。
+        self.ui
+            .button(cx, ids!(node_strip.strip_head.strip_toggle))
+            .set_text(cx, &i18n::text(self.language, self.strip_view.toggle_label()));
+
+        // 故障就地一行，不抢焦点、不遮挡主画面；链路自己的说明另起一行。
+        let failure = self.ui.label(cx, ids!(node_strip.strip_failure));
+        failure.set_visible(cx, model.failure.is_some());
+        failure.set_text(cx, model.failure.as_deref().unwrap_or(""));
+        write(
+            cx,
+            ids!(node_strip.strip_note),
+            model.note.as_deref().unwrap_or(""),
+        );
+
+        // 展开区：没展开就整块收起，不占高度。
+        self.ui
+            .widget(cx, ids!(node_strip.strip_body))
+            .set_visible(cx, self.strip_view.is_expanded());
+
+        let picker: [&[LiveId]; MAX_PICKER_SLOTS] = [
+            ids!(node_strip.strip_body.strip_picker.strip_pick_0),
+            ids!(node_strip.strip_body.strip_picker.strip_pick_1),
+            ids!(node_strip.strip_body.strip_picker.strip_pick_2),
+            ids!(node_strip.strip_body.strip_picker.strip_pick_3),
+        ];
+        for (index, path) in picker.iter().enumerate() {
+            let slot = model.picker.get(index);
+            let mut button = self.ui.widget(cx, path);
+            button.set_visible(cx, slot.is_some());
+            if let Some(slot) = slot {
+                // 标记跟着数据走：选中的 `▶`、有失败的 `▲`。两者可以同时出现。
+                let mark = match (slot.selected, slot.failed) {
+                    (true, true) => "▶ ▲",
+                    (true, false) => "▶",
+                    (false, true) => "▲",
+                    (false, false) => "·",
+                };
+                button.set_text(cx, &format!("{mark} {}", slot.label));
+            }
+        }
+
+        let nodes = match (&model.nodes_empty, model.nodes.is_empty()) {
+            (Some(empty), true) => empty.clone(),
+            _ => model.nodes.join("\n"),
+        };
+        write(cx, ids!(node_strip.strip_body.strip_nodes), &nodes);
+        let logs = match (&model.logs_empty, model.logs.is_empty()) {
+            (Some(empty), true) => empty.clone(),
+            _ => model.logs.join("\n"),
+        };
+        write(cx, ids!(node_strip.strip_body.strip_logs), &logs);
+        true
+    }
+
     /// Repaint every screen from the current backend snapshot.
     fn sync(&mut self, cx: &mut Cx) {
         self.ui
@@ -697,6 +1006,11 @@ impl App {
             self.ui
                 .play_screen(cx, ids!(monitor_play))
                 .sync(cx, self.backend.playback());
+        }
+        // 底部状态条不属于任何页面：它在 `pages` 之外，所以每帧都同步一次，
+        // 切页面时它的连接与选中运行原地不动。
+        if self.sync_strip(cx) {
+            self.ui.redraw(cx);
         }
         // Overlay flow: exactly one page is visible at a time.
         let screen = self.backend.screen();
@@ -792,6 +1106,10 @@ mod navigation_tests {
             workflow_help: false, workflow_more: false, playback_timer: Timer::default(),
             last_tick: None, last_refresh: None, hub_upload: None, folder_request: None,
             monitor_open: false, sidebar_width: 196.0, resizing_sidebar: false, data_screen: Screen::Play,
+            // 产品路径靠 `#[rust(..)]` 的默认值构造，测试这里是字面量，必须逐个写明；
+            // 否则 `--tests` 构建缺字段，而 `--bin` 构建照样通过。
+            strip: StripSession::new(), strip_view: StripView::Collapsed,
+            strip_drawn: None, strip_theme: None, strip_addr_seeded: false,
         }
     }
 
@@ -970,6 +1288,13 @@ impl MatchEvent for App {
             .is_none_or(|t| t.elapsed().as_millis() >= 100)
         {
             self.last_refresh = Some(now);
+            // 状态条的数据来自后台线程，跟「哪一页在前台」无关。如果只在 `sync()`
+            // 里刷新，它就只有切屏/切换 nexus 时才动一次——实测表现是遥操页连上
+            // 板后一直停在 Connecting，切到数采页才突然变 LIVE。10 Hz 同步一次，
+            // 只有内容真的变了才重绘。
+            if self.sync_strip(cx) {
+                self.ui.redraw(cx);
+            }
             self.sync_live_controls(cx);
             self.ui.play_screen(cx, ids!(page_play)).adapt_layout(cx);
             if matches!(self.backend.screen(), Screen::Live | Screen::Record) && self.backend.playback().live.is_some() {
@@ -1352,6 +1677,90 @@ impl MatchEvent for App {
         }
         if let Some(panel) = self.plugins.toolbox_selection(cx, actions).or_else(|| self.plugins.tab_selection(actions)) {
             self.open_panel(panel);
+            dirty = true;
+        }
+        // ---- 底部状态条（D-089）----
+        //
+        // 四个动作都在业务页上直接可做：展开/收起、连一条新链路、断开、跳到
+        // 详情。详情带上用户**明确选中的那条** flow，不交给详情页自己去挑第一条。
+        if self
+            .ui
+            .button(cx, ids!(node_strip.strip_head.strip_toggle))
+            .clicked(actions)
+        {
+            self.strip_view = self.strip_view.toggled();
+            self.strip_drawn = None;
+            dirty = true;
+        }
+        if self
+            .ui
+            .button(cx, ids!(node_strip.strip_body.strip_actions.strip_connect))
+            .clicked(actions)
+        {
+            let address = self
+                .ui
+                .text_input(cx, ids!(node_strip.strip_body.strip_actions.strip_addr))
+                .text();
+            if self.strip.connect(&address).is_ok() {
+                self.strip_view = StripView::Expanded;
+            }
+            self.strip_drawn = None;
+            dirty = true;
+        }
+        if self
+            .ui
+            .button(cx, ids!(node_strip.strip_body.strip_actions.strip_stop))
+            .clicked(actions)
+        {
+            self.strip.disconnect();
+            // 断开就不再有任何「去详情看某条运行」的待办：留着它，详情页一打开
+            // 就会替用户重新连上，等于没断。
+            live_status::clear_details();
+            self.strip_drawn = None;
+            dirty = true;
+        }
+        // 运行选择：每一格都带上它自己的 `dataflow_id`，不猜。
+        for (index, path) in [
+            ids!(node_strip.strip_body.strip_picker.strip_pick_0) as &[LiveId],
+            ids!(node_strip.strip_body.strip_picker.strip_pick_1),
+            ids!(node_strip.strip_body.strip_picker.strip_pick_2),
+            ids!(node_strip.strip_body.strip_picker.strip_pick_3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !self.ui.button(cx, path).clicked(actions) {
+                continue;
+            }
+            // 选的是**这一格**记着的 id：界面上的文字只是短名，不能反查回去。
+            if let Some(flow) = self
+                .strip
+                .model(self.strip_view)
+                .picker
+                .get(index)
+                .and_then(|slot| slot.flow.clone())
+            {
+                self.strip.select(&flow);
+            }
+            self.strip_drawn = None;
+            dirty = true;
+        }
+        if self
+            .ui
+            .button(cx, ids!(node_strip.strip_body.strip_actions.strip_details))
+            .clicked(actions)
+        {
+            if let (Some(address), Some(flow)) =
+                (self.strip.address(), self.strip.selection().map(str::to_string))
+            {
+                // 把眼下这条点过去：详情页认它，不认自己的「第一条」。
+                live_status::request_details(&address, &flow);
+            }
+            self.open_panel(PanelDescriptor {
+                id: "node_status",
+                title: "Node status & logs",
+                legacy_screen: None,
+            });
             dirty = true;
         }
         if self.ui.button(cx,ids!(help_toggle)).clicked(actions) { self.workflow_help = !self.workflow_help; dirty = true; }

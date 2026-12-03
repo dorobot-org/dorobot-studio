@@ -313,6 +313,92 @@ impl Drop for Subscription {
     }
 }
 
+/// 一个**不持有**会话的旁观句柄。
+///
+/// 底部状态条要在每个页面上都显示同一条链路，但它不该是「谁在用」的那个
+/// 观察者：如果它也计一份观察者，用户在详情面板点「断开」后连接会因为这个
+/// 旁观者仍被计着而不肯关，屏幕上就会出现「点了断开却还在收数据」。
+///
+/// 所以这里只拿 [`Weak`]：它读得到当前事实，却不能让会话活着。会话真正结束
+/// （最后一个观察者离开）时它自然失效，调用方据此改说「已结束」并保留手里
+/// 最后那份快照。
+pub struct Watcher {
+    feed: Weak<Feed>,
+}
+
+impl Watcher {
+    /// 会话是否还活着（还有观察者，且没有被关掉）。
+    pub fn is_alive(&self) -> bool {
+        self.feed
+            .upgrade()
+            .is_some_and(|feed| !feed.is_closed() && !feed.is_stopped())
+    }
+
+    /// 规范化后的 `host:port`。会话已释放时返回 `None`。
+    pub fn address(&self) -> Option<String> {
+        self.feed.upgrade().map(|feed| feed.address.clone())
+    }
+
+    pub fn hostname(&self) -> Option<String> {
+        self.feed.upgrade().and_then(|feed| feed.hostname())
+    }
+
+    pub fn state(&self) -> Option<LiveState> {
+        self.feed.upgrade().map(|feed| feed.state())
+    }
+
+    pub fn flows(&self) -> Vec<FlowSummary> {
+        self.feed
+            .upgrade()
+            .map(|feed| feed.flows())
+            .unwrap_or_default()
+    }
+
+    pub fn view(&self, flow: &str) -> Option<LiveRun> {
+        self.feed.upgrade().and_then(|feed| feed.view(flow))
+    }
+
+    /// 链路级告警（读错误、无法解析的字节、缓冲溢出）。
+    pub fn notices(&self) -> Vec<String> {
+        self.feed
+            .upgrade()
+            .map(|feed| feed.notices())
+            .unwrap_or_default()
+    }
+}
+
+/// 旁观一条已存在的会话；没有在册会话时返回 `None`。
+///
+/// 这与 [`subscribe`] 的区别只在所有权：`subscribe` 会**建立**连接并让它活着，
+/// 这里只读已经有人建好的那条。地址由 [`open_addresses`] 列出的规范键给出。
+pub fn watch(address: &str) -> Option<Watcher> {
+    let key = match Address::parse(address) {
+        Some(parsed) => format!("{}:{}", parsed.host, parsed.port),
+        None => address.trim().to_string(),
+    };
+    let registry = registry_lock();
+    registry
+        .get(&key)
+        .and_then(Weak::upgrade)
+        .map(|feed| Watcher {
+            feed: Arc::downgrade(&feed),
+        })
+}
+
+/// 当前在册且仍活着的会话地址，按 `host:port` 排序（注册表本身就是有序的）。
+///
+/// 只列真正有人订阅的会话：面板不会因此凭空多出一条连接，也不做发现。
+pub fn open_addresses() -> Vec<String> {
+    let registry = registry_lock();
+    registry
+        .iter()
+        .filter_map(|(key, weak)| {
+            let feed = weak.upgrade()?;
+            (!feed.is_closed() && !feed.is_stopped()).then(|| key.clone())
+        })
+        .collect()
+}
+
 static REGISTRY: OnceLock<Mutex<BTreeMap<String, Weak<Feed>>>> = OnceLock::new();
 
 fn registry_lock() -> MutexGuard<'static, BTreeMap<String, Weak<Feed>>> {

@@ -202,6 +202,48 @@ fn a_closed_link_keeps_what_it_received_and_says_it_ended() {
 }
 
 #[test]
+fn a_watcher_reads_the_link_without_keeping_it_alive() {
+    // 底部状态条要在每个页面上显示同一条链路，但它不能是「谁在用」的那个观察
+    // 者：否则详情面板上点「断开」，连接会因为状态条还计着观察者而不肯关。
+    let relay = Relay::start(FIXTURE);
+    let sub = dorobot_studio_core::live_status::subscribe(&relay.address()).expect("subscribe");
+    assert!(wait_until(Duration::from_secs(10), || sub.flows().len() >= 2));
+
+    let address = relay.address();
+    assert!(
+        dorobot_studio_core::live_status::open_addresses().contains(&address),
+        "在册会话要能被列出来，状态条才知道该看哪条"
+    );
+
+    let watcher = dorobot_studio_core::live_status::watch(&address).expect("watch the open link");
+    assert!(watcher.is_alive());
+    assert_eq!(watcher.address().as_deref(), Some(address.as_str()));
+    assert_eq!(watcher.hostname().as_deref(), Some("tdpi"));
+    assert_eq!(watcher.flows().len(), 2, "旁观拿到的是同一条链路的两条运行");
+    let failed = watcher.view(FAILED_FLOW).expect("失败运行");
+    assert!(failed.nodes().iter().any(|node| node.health() == LiveHealth::Failed));
+    let healthy = watcher.view(HEALTHY_FLOW).expect("健康运行");
+    assert_eq!(healthy.mismatch(), None);
+
+    // 旁观不建第二条连接，也不改观察者计数。
+    assert_eq!(relay.accepts.load(Ordering::SeqCst), 1, "旁观不得另开 TCP");
+
+    // 真正的观察者离开后，会话结束；旁观者随之失效，但它手里最后那份快照
+    // 仍然可用（调用方靠它继续显示「已结束」而不是把所有内容抹掉）。
+    drop(sub);
+    assert!(
+        wait_until(Duration::from_secs(10), || !watcher.is_alive()),
+        "最后一个观察者离开后，旁观不得把会话钉住"
+    );
+    assert!(
+        !dorobot_studio_core::live_status::open_addresses().contains(&address),
+        "结束的会话不再列在在册清单里"
+    );
+    // 手里那份快照还完整：面板据此继续显示「已结束 + 最后看到的东西」。
+    assert!(!failed.logs().is_empty(), "结束不清空已经看到的内容");
+}
+
+#[test]
 fn an_address_without_a_port_uses_the_relay_default() {
     // 只校验解析，不建链：默认端口的约定属于数据层，不该在测试里拨真端口。
     let parsed = dorobot_studio_core::live_status::Address::parse("tdpi").expect("默认端口");

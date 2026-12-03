@@ -72,6 +72,7 @@ impl StudioPlugin for NodeStatusPlugin {
                     live_sub: None,
                     live_filter: None,
                     live_explicit: false,
+                    live_pinned: false,
                     live_error: None,
                     live_polled: None,
                     live_drawn: 0,
@@ -210,6 +211,9 @@ struct NodeStatusPanel {
     live_filter: Option<String>,
     /// 用户是否亲自选过实时筛选；没选过就一直跟随失败节点。
     live_explicit: bool,
+    /// 看哪条运行是否由**别人**（宿主底部状态条）点名；点名后不再跟随「第一条」，
+    /// 也不许日志进度把它改回去。
+    live_pinned: bool,
     /// 连接层面的错误（地址为空、连不上）。
     live_error: Option<String>,
     /// 上次读 socket 的时刻；用来把宿主每帧的 `sync` 限频到 5 次/秒。
@@ -340,6 +344,7 @@ impl NodeStatusPanel {
         self.live_run.clear();
         self.live_filter = None;
         self.live_explicit = false;
+        self.live_pinned = false;
         self.live_error = None;
         self.live_drawn = 0;
         self.live_reported.clear();
@@ -390,6 +395,10 @@ impl NodeStatusPanel {
     /// **不写任何控件**：渲染在 [`Self::render_live`]，与离线导入走同一条根标签
     /// 路径。socket 的读取与 flow 分桶都在共享层里，这里只取一份副本。
     fn drive_live(&mut self) {
+        // 先认宿主点名的运行：这一步可能**建立**订阅，所以必须排在「没有订阅就
+        // 返回」之前，否则详情页首次打开时请求永远没人接。
+        self.take_pending_details();
+
         // 没有订阅就没有新内容可看：断开后内容留在屏上（`live_run` 不清空）。
         let Some(sub) = self.live_sub.as_ref() else {
             return;
@@ -427,6 +436,38 @@ impl NodeStatusPanel {
         self.log_live_progress();
     }
 
+    /// 认下宿主点名的运行。
+    ///
+    /// 只读一次；地址对不上当前订阅就按它重连（同一地址复用在册会话，不另开
+    /// TCP）。点名的 flow 还没出现在链路上时不该被抹掉——用户要看的正是它，
+    /// 抹掉就退回「第一条」那条错路，所以先记下选择再等它出现。
+    fn take_pending_details(&mut self) {
+        let Some((address, flow)) = live_status::take_details() else {
+            return;
+        };
+        // 从这一刻起这条选择是点名的：即使链路上还没出现它，也不能退回第一条。
+        self.live_pinned = true;
+        let same_link = self
+            .live_sub
+            .as_ref()
+            .is_some_and(|sub| sub.address() == address);
+        if !same_link {
+            match live_status::subscribe(&address) {
+                Ok(sub) => {
+                    self.live_sub = Some(sub);
+                    self.live_polled = None;
+                    self.live_error = None;
+                }
+                Err(error) => {
+                    // 连不上就说清楚，并且**不要**留下半条链路去显示别的数据。
+                    self.live_error = Some(error);
+                    return;
+                }
+            }
+        }
+        self.live_flow = Some(flow);
+    }
+
     /// 少量可核对的诊断日志：设备与 flow、daemon 判定出的失败、状态变化。
     ///
     /// 只写地址（用户输入的主机与端口）、flow id、节点名、退出码与 mismatch 行；
@@ -443,7 +484,8 @@ impl NodeStatusPanel {
             self.live_reported = badge.to_owned();
         }
         if let Some(flow) = self.live_run.dataflow_id() {
-            if self.live_flow.as_deref() != Some(flow) {
+            // 点名的运行优先：日志只是进度记录，不许把用户要看的 flow 改成别的。
+            if !self.live_pinned && self.live_flow.as_deref() != Some(flow) {
                 ::log::info!(
                     "node_status live · host {} · flow {flow} · first event {}",
                     self.live_run.hostname().unwrap_or("-"),
@@ -700,6 +742,10 @@ impl PluginPanel for NodeStatusPanel {
     /// socket 已超过 [`POLL_EVERY`]。断开并画完之后立刻停止申请，屏幕不再空转，
     /// 也不会因为每帧重写标签而反复触发布局。
     fn wants_frame(&self) -> bool {
+        // 宿主刚点名要某条 flow：哪怕还没订阅，也要立刻要一帧把它认下来。
+        if live_status::details_pending() {
+            return true;
+        }
         if self.live_run.generation() != self.live_drawn {
             return true;
         }

@@ -464,5 +464,9 @@
   "Logs": "日志",
   "No log messages": "暂无日志",
   "Nodes": "节点",
-  "No nodes": "暂无节点"
+  "No nodes": "暂无节点",
+  "Node status": "节点状态",
+  "Board address · host:port": "板卡地址 · host:port",
+  "Collapse": "收起",
+  "Expand": "展开"
 }
