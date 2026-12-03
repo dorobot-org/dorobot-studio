@@ -19,7 +19,6 @@
 //! 记录格式见 [`record`]；界面文字由 [`report`] 派生，便于在没有窗口的
 //! 单元测试里核对「失败的节点和它的日志确实可见」。
 
-pub mod live;
 pub mod record;
 pub mod report;
 
@@ -27,7 +26,7 @@ use dorobot_studio_core::api::Backend;
 use dorobot_studio_core::ui::frame::{self, apply_light, Themed};
 use dorobot_studio_plugin::*;
 use record::{ExportRecord, LoadError};
-use live::{LiveLink, LiveRun};
+use dorobot_studio_core::live_status::{self, LiveRun, LiveState, Subscription};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -70,7 +69,7 @@ impl StudioPlugin for NodeStatusPlugin {
                     awaiting_pick: false,
                     theme: None,
                     live_run: LiveRun::new(),
-                    live_link: None,
+                    live_sub: None,
                     live_filter: None,
                     live_explicit: false,
                     live_error: None,
@@ -204,8 +203,9 @@ struct NodeStatusPanel {
     // 的失败方式是静默的——路径查不到就什么都不画，而且不报错。
     /// 实时流的事实与判定。
     live_run: LiveRun,
-    /// 到板端中继的连接。`None` 表示未连接或已被对端关闭。
-    live_link: Option<LiveLink>,
+    /// 到板端中继的共享订阅。同一地址若宿主底部状态条也连着，这里拿到的是
+    /// **同一条 TCP** 的另一个观察者，不会多开连接。
+    live_sub: Option<Subscription>,
     /// 实时视图的日志筛选（与离线导入的 `filter` 分开，切换来源不串）。
     live_filter: Option<String>,
     /// 用户是否亲自选过实时筛选；没选过就一直跟随失败节点。
@@ -336,7 +336,7 @@ impl NodeStatusPanel {
     /// 只在用户显式选择离线来源时调用：实时虽已断开，内容仍要留在屏幕上，
     /// 所以「断开」走 [`Self::disconnect_live`]，而不是这个。
     fn leave_live(&mut self) {
-        self.live_link = None;
+        self.live_sub = None;
         self.live_run.clear();
         self.live_filter = None;
         self.live_explicit = false;
@@ -359,9 +359,9 @@ impl NodeStatusPanel {
         // 换流前清空：上一次的故障不能冒充这一条流的内容。
         self.leave_live();
         self.live_run.begin(&address, Instant::now());
-        match LiveLink::connect(&address) {
-            Ok(link) => {
-                self.live_link = Some(link);
+        match live_status::subscribe(&address) {
+            Ok(sub) => {
+                self.live_sub = Some(sub);
                 ::log::info!("node_status live · connecting to {address}");
             }
             Err(error) => {
@@ -379,21 +379,21 @@ impl NodeStatusPanel {
     /// 只在实际还握着连接时改写状态：对端先关闭时已经把真实原因写在屏幕上，
     /// 不能因为用户随后点了 Disconnect 就把它换成一句「用户断开」。
     fn disconnect_live(&mut self) {
-        if self.live_link.take().is_some() {
+        if self.live_sub.take().is_some() {
             self.live_run.disconnect("disconnected by user");
             ::log::info!("node_status live · disconnected by user");
         }
     }
 
-    /// 从宿主既有的定时器里读一次 socket（经 `sync` 调用），限频到 5 次/秒。
+    /// 从共享订阅里取一次当前内容（经 `sync` 调用），限频到 5 次/秒。
     ///
     /// **不写任何控件**：渲染在 [`Self::render_live`]，与离线导入走同一条根标签
-    /// 路径。
+    /// 路径。socket 的读取与 flow 分桶都在共享层里，这里只取一份副本。
     fn drive_live(&mut self) {
-        // 没有连接的句柄就没有可读的东西：断开后内容留在屏上，但不再需要读。
-        if self.live_link.is_none() {
+        // 没有订阅就没有新内容可看：断开后内容留在屏上（`live_run` 不清空）。
+        let Some(sub) = self.live_sub.as_ref() else {
             return;
-        }
+        };
         let now = Instant::now();
         if self
             .live_polled
@@ -403,20 +403,27 @@ impl NodeStatusPanel {
         }
         self.live_polled = Some(now);
 
-        let mut closed = None;
-        if let Some(link) = self.live_link.as_mut() {
-            if let Err(error) = link.read_into(&mut self.live_run, now) {
-                closed = Some(error.to_string());
+        // 只借用一次，随后把要用的东西取成局部值：下面要改 `self.live_run`。
+        //
+        // 看哪条运行：面板选过就用它，否则用链路上第一条真实出现的。一条都没有
+        // 时什么都不换——不编造内容。
+        let (flow, view, link_state) = {
+            let target = self.live_flow.clone().or_else(|| sub.first_flow());
+            let view = target.as_deref().and_then(|flow| sub.view(flow));
+            (target, view, sub.state())
+        };
+
+        if let Some(view) = view {
+            self.live_run = view;
+            self.live_flow = flow;
+        }
+        // 这条 flow 已经不在这条链路上时保留最后看到的快照；链路断开的原因要写
+        // 到屏幕上，否则用户只看到「不实时」却不知道发生了什么。
+        if let LiveState::Disconnected { reason } = link_state {
+            if !matches!(self.live_run.state(), LiveState::Disconnected { .. }) {
+                self.live_run.disconnect(reason);
             }
         }
-        if let Some(reason) = closed {
-            // 保留已收到的内容，明确标成不实时。
-            self.live_link = None;
-            self.live_run.disconnect(reason.clone());
-            ::log::info!("node_status live · link closed · {reason}");
-        }
-        // 即使没有数据也要 tick：静默超过阈值必须降级，不能继续宣称实时。
-        self.live_run.tick(now);
         self.log_live_progress();
     }
 
@@ -446,9 +453,7 @@ impl NodeStatusPanel {
             }
         }
         // 失败只认记录里的判定（daemon 的 `exited with code N`），与界面同源。
-        let failed: Vec<(String, String)> = self
-            .live_run
-            .snapshot()
+        let failed: Vec<(String, String)> = record::from_live(&self.live_run)
             .failed_nodes()
             .map(|row| (row.node.clone(), row.status.clone()))
             .collect();
@@ -465,7 +470,7 @@ impl NodeStatusPanel {
 
     fn cycle_live_filter(&mut self) {
         self.live_explicit = true;
-        let record = self.live_run.snapshot();
+        let record = record::from_live(&self.live_run);
         let names = record.node_names();
         self.live_filter = if names.is_empty() {
             None
@@ -515,7 +520,7 @@ impl NodeStatusPanel {
             clear_body(cx, &self.root);
             return;
         }
-        let record = self.live_run.snapshot();
+        let record = record::from_live(&self.live_run);
         if !self.live_explicit {
             // 没有用户选择时一直跟随故障节点：板上先到的是 echo 的正常行，
             // 故障 sink 往往晚到几十毫秒；在第一次渲染就锁死节点，真正的失败
@@ -698,7 +703,7 @@ impl PluginPanel for NodeStatusPanel {
         if self.live_run.generation() != self.live_drawn {
             return true;
         }
-        self.live_link.as_ref().is_some_and(|_| {
+        self.live_sub.as_ref().is_some_and(|_| {
             self.live_polled
                 .is_none_or(|last| last.elapsed() >= POLL_EVERY)
         })

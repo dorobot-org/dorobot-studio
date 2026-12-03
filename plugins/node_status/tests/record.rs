@@ -381,6 +381,49 @@ fn an_exported_zero_is_a_reading_and_survives_as_zero() {
 }
 
 #[test]
+fn a_live_run_projects_unknown_readings_instead_of_zeros() {
+    // 实时链路只转发日志：没有 pid、cpu、内存、重启次数。投影出来必须是
+    // 「unknown」，不能写成 0——`0` 会被读成「观测到 0 次」，那是另一件事。
+    //
+    // 用的行照抄外环抓到的真实双流输入（失败那条运行的 sink 退出记录）。
+    use dorobot_studio_core::live_status::LiveRun;
+    use std::time::Instant;
+
+    let now = Instant::now();
+    let mut run = LiveRun::new();
+    run.begin("tdpi:7401", now);
+    run.accept_line(
+        r#"{"schema":"dorobot-live-status/1","kind":"hello","host":"tdpi","source":"dora run --log-format json (board stdin)"}"#,
+        now,
+    );
+    run.accept_line(
+        r#"{"dataflow_id":"01a23afa-d8b9-7c44-84be-5ada96f2f2f3","node_id":"f071_sink","level":"stdout","message":"[sink] FAIL seq=0 mismatch_on=['correlation_id']","timestamp":"2026-12-03T07:29:10.264414367Z"}"#,
+        now,
+    );
+    run.accept_line(
+        r#"{"dataflow_id":"01a23afa-d8b9-7c44-84be-5ada96f2f2f3","node_id":"f071_sink","level":"ERROR","target":"daemon","message":"exited with code 1 with stderr output:\nRuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']\n","timestamp":"2026-12-03T07:29:10.472Z"}"#,
+        now,
+    );
+
+    let record = record::from_live(&run);
+    assert_eq!(record.flow.as_deref(), Some("01a23afa-d8b9-7c44-84be-5ada96f2f2f3"));
+    assert_eq!(record.hostname.as_deref(), Some("tdpi"));
+    assert_eq!(record.nodes.len(), 1);
+    assert_eq!(record.nodes[0].health(), NodeHealth::Failed);
+
+    let table = report::node_text(&record);
+    assert!(table.contains("pid unknown"), "{table}");
+    assert!(table.contains("restarts unknown"), "{table}");
+    assert!(!table.contains("pid 0"), "没观测到的读数不能写成 0：{table}");
+    assert!(!table.contains("restarts 0"), "没观测到的读数不能写成 0：{table}");
+
+    let failure = report::failure_text(&record);
+    assert!(failure.contains("f071_sink"), "{failure}");
+    assert!(failure.contains("correlation_id"), "{failure}");
+    assert!(!failure.contains("pid 0"), "{failure}");
+}
+
+#[test]
 fn large_log_file_keeps_the_tail_where_the_crash_is() {
     let fixture = Fixture::empty();
     // 超过读取上限的日志：开头是无关行，崩溃现场在最后几行。读开头会让失败

@@ -37,8 +37,11 @@ pub const EXPECTED_FILES: [&str; 7] = [
 /// （例如整盘、日志库）时仍然快速失败而不是把界面拖死。
 pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// 界面一次渲染的日志行数。`--tail 200` 的导出远小于此值。
-pub const MAX_LOG_LINES: usize = 400;
+use dorobot_studio_core::live_status::run::LiveRun;
+
+/// 一行日志与行数上限都来自共享的数据层：离线导入和实时订阅显示的是同一种
+/// 记录，不该有两份定义各说各话。
+pub use dorobot_studio_core::live_status::model::{LogLine, MAX_LOG_LINES};
 
 /// 面板最多列出的节点行数；超出部分汇总成一条提示。
 pub const MAX_NODE_ROWS: usize = 100;
@@ -86,23 +89,6 @@ pub struct NodeRow {
 impl NodeRow {
     pub fn health(&self) -> NodeHealth {
         NodeHealth::parse(&self.status)
-    }
-}
-
-/// 一条日志。`raw` 保留导出文件里的原文，界面直接显示它。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogLine {
-    pub at: String,
-    pub stream: String,
-    /// 仅当节点名与 `nodes.txt` 里的节点一致时才归属，避免把正文误当节点。
-    pub node: Option<String>,
-    pub text: String,
-    pub raw: String,
-}
-
-impl LogLine {
-    pub fn from_node(&self, node: &str) -> bool {
-        self.node.as_deref() == Some(node)
     }
 }
 
@@ -159,6 +145,39 @@ impl ExportRecord {
     }
     pub fn node_names(&self) -> Vec<String> {
         self.nodes.iter().map(|row| row.node.clone()).collect()
+    }
+}
+
+/// 把一次实时订阅投影成 [`ExportRecord`]，让失败卡片、节点表、日志区复用同一
+/// 套渲染。
+///
+/// `dir` 填的是用户输入的地址，只作标识；来源行由 `report::live_source_line`
+/// 生成，不会被说成 “Offline export”。
+///
+/// 实时链路上**没有** pid / cpu / 内存 / 重启次数：这几个字段留空字符串，界面
+/// 写 `unknown`。写成 `0` 等于把「没观测到」说成「观测到 0 次」——这正是联验时
+/// 被指出的那类错误。
+pub fn from_live(run: &LiveRun) -> ExportRecord {
+    let nodes = run
+        .nodes()
+        .iter()
+        .map(|node| NodeRow {
+            node: node.node.clone(),
+            status: node.health().status().to_string(),
+            pid: String::new(),
+            cpu: String::new(),
+            memory: String::new(),
+            restarts: String::new(),
+        })
+        .collect();
+    ExportRecord {
+        dir: PathBuf::from(run.target()),
+        flow: run.dataflow_id().map(str::to_string),
+        hostname: run.hostname().map(str::to_string),
+        nodes,
+        logs: run.logs().to_vec(),
+        warnings: run.warnings(),
+        ..Default::default()
     }
 }
 

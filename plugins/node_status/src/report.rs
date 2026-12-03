@@ -3,7 +3,7 @@
 //! 这里是纯函数，面板只负责把结果写到对应控件。这样「来源、离线状态、
 //! 失败节点、可见日志」都能在没有窗口的单元测试里核对。
 
-use crate::live::LiveState;
+use dorobot_studio_core::live_status::{LiveRun, LiveState};
 use crate::record::{ExportRecord, NodeHealth, MAX_LOG_LINES, MAX_NODE_ROWS};
 
 /// 界面上显示的一行日志：`16:29:27 stdout f071_sink: [sink] ...`
@@ -229,7 +229,7 @@ pub fn offline_badge() -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// 标题旁的徽标。只有真正在收数据时才写 `LIVE`。
-pub fn live_badge(run: &crate::live::LiveRun) -> &'static str {
+pub fn live_badge(run: &LiveRun) -> &'static str {
     match run.state() {
         LiveState::Idle => offline_badge(),
         LiveState::Connecting => "CONNECTING · no data yet",
@@ -240,7 +240,7 @@ pub fn live_badge(run: &crate::live::LiveRun) -> &'static str {
 }
 
 /// 来源行：地址、板端主机、flow。
-pub fn live_source_line(run: &crate::live::LiveRun) -> String {
+pub fn live_source_line(run: &LiveRun) -> String {
     let mut parts = vec![format!("Board relay · {}", run.target())];
     if let Some(host) = run.hostname() {
         parts.push(format!("host {host}"));
@@ -252,7 +252,7 @@ pub fn live_source_line(run: &crate::live::LiveRun) -> String {
 }
 
 /// 明细行：收到的区间、行数、以及直接点出 mismatch 的那一行。
-pub fn live_detail_line(run: &crate::live::LiveRun) -> String {
+pub fn live_detail_line(run: &LiveRun) -> String {
     let mut parts = Vec::new();
     match (run.first_event_at(), run.last_event_at()) {
         (Some(first), Some(last)) if first != last => {
@@ -270,7 +270,7 @@ pub fn live_detail_line(run: &crate::live::LiveRun) -> String {
 
 /// 链路状态行。**只有** `Streaming` 会出现 `LIVE` 字样；停滞与断开都必须
 /// 明确写出“下面不是实时”。
-pub fn live_state_line(run: &crate::live::LiveRun) -> String {
+pub fn live_state_line(run: &LiveRun) -> String {
     match run.state() {
         LiveState::Idle => String::new(),
         LiveState::Connecting => format!(
@@ -295,7 +295,7 @@ pub fn live_state_line(run: &crate::live::LiveRun) -> String {
 }
 
 /// 中继提示与读取告警。断开后仍要保留，方便回看为什么断了。
-pub fn live_notice_text(run: &crate::live::LiveRun) -> String {
+pub fn live_notice_text(run: &LiveRun) -> String {
     let mut lines: Vec<String> = run.notices().to_vec();
     lines.extend(run.warnings());
     lines.join("\n")

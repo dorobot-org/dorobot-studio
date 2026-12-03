@@ -1,4 +1,9 @@
-//! 实时板端订阅：把 `dora run --log-format json` 的 stdout 行流读成节点状态与日志。
+//! 实时板端订阅的数据层：把 `dora run --log-format json` 的 stdout 行流读成
+//! 节点状态与日志。
+//!
+//! 这一层放在 `dorobot-studio-core` 里，而不是某个插件里：多个业务页要看的
+//! 是同一条板端运行，一条 `host:port` 只应有一条连接（见 [`super::feed`]）。
+//! 数据层只认链路本身，不认识任何界面控件，因此可以在没有窗口的测试里跑。
 //!
 //! 数据来源必须显式：用户在面板里输入 `host:port`，PC 主动连接板端由
 //! `tools/f072-live-status/live_status.py` 启动的**只读**单向中继。协议
@@ -24,12 +29,11 @@
 //! `heartbeat`，超过 [`STALL_AFTER`] 没有任何**有效**输入即 [`LiveState::Stalled`]；
 //! TCP 关闭或读错误即 [`LiveState::Disconnected`]，已收到的内容保留但标为不实时。
 
-use crate::record::{ExportRecord, LogLine, NodeRow, MAX_LOG_LINES};
+use super::model::{LogLine, MAX_LOG_LINES};
 use serde_json::Value;
 use std::{
     io::{self, Read},
     net::{TcpStream, ToSocketAddrs},
-    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -68,7 +72,8 @@ pub enum LiveHealth {
 }
 
 impl LiveHealth {
-    fn status(self) -> &'static str {
+    /// 节点表里显示的状态词，与导出记录的 `status` 字段同形。
+    pub fn status(self) -> &'static str {
         match self {
             Self::Failed => "Failed",
             Self::Unknown => "Unknown",
@@ -205,14 +210,22 @@ impl LiveEvent {
     /// 3. **不能因此丢掉现场**。若整段都没有带具体取值的那行，仍要返回一条
     ///    含 mismatch 的行，而不是 None。
     ///
+    /// 4. **“mismatch” 出现在别的词里不算**。配置自述行
+    ///    `[echo] run_id=… inject_mismatch=False` 说的是「这次**不**注入错位」，
+    ///    恰恰是健康的证据。只按子串找，会把这条自述当成故障，让健康的那条并行
+    ///    运行凭空多出一个错误——真实双流联调里就撞到过。
+    ///
     /// 因此顺序是：先找带具体取值的行（`mismatch on [...]` / `mismatch_on=[...]`），
-    /// 再找非源码行，最后才退回第一条含 mismatch 的行。
+    /// 再找非源码行，最后才退回第一条含 mismatch 的行。候选行的判定见
+    /// [`mentions_mismatch`]（独立成词）与 [`is_concrete_mismatch`]（写出了字段名）。
     pub fn mismatch_line(&self) -> Option<String> {
         let candidates: Vec<&str> = self
             .message
             .lines()
             .map(str::trim)
-            .filter(|line| !line.is_empty() && line.to_ascii_lowercase().contains("mismatch"))
+            // 两种接受方式：独立成词地提到 mismatch，或者写出了具体字段名
+            // （`mismatch_on=[…]` 里的下划线让词边界判不出来，但那条恰恰是铁证）。
+            .filter(|line| !line.is_empty() && (mentions_mismatch(line) || is_concrete_mismatch(line)))
             .collect();
         candidates
             .iter()
@@ -244,6 +257,35 @@ impl LiveEvent {
     }
 }
 
+/// 这一行里是否**独立成词**地提到 mismatch。
+///
+/// 落在标识符里的 `mismatch` 不算：
+///
+/// - `inject_mismatch=False`：这是 `inject_mismatch` 这个配置项，说的是「不注入
+///   错位」，健康运行自己的自述。
+/// - `mismatch_on=[...]`：虽然紧跟 `_`，但它已经把具体字段名写出来了，由
+///   [`is_concrete_mismatch`] 单独判定，所以这里刻意不认。
+///
+/// 换句话说：这个词必须左右都不是标识符字符（字母、数字、下划线），才是真的在
+/// 说「值对不上」。
+fn mentions_mismatch(line: &str) -> bool {
+    const WORD: &str = "mismatch";
+    let lower = line.to_ascii_lowercase();
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0usize;
+    while let Some(offset) = lower[from..].find(WORD) {
+        let start = from + offset;
+        let end = start + WORD.len();
+        let before = lower[..start].chars().next_back();
+        let after = lower[end..].chars().next();
+        if !before.is_some_and(ident) && !after.is_some_and(ident) {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 /// 这一行是否已经把 mismatch 的**实际字段名**写出来了。
 ///
 /// `mismatch on ['correlation_id']`（节点与 daemon 的最终报错）与
@@ -251,11 +293,18 @@ impl LiveEvent {
 /// `… mismatch on {mismatch}` 里的 `{mismatch}` 是模板占位符，不算。
 fn is_concrete_mismatch(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("mismatch on [") || lower.contains("mismatch_on=[") {
-        return true;
+    let mut from = 0usize;
+    while let Some(offset) = lower[from..].find("mismatch") {
+        let start = from + offset;
+        let tail = &lower[start + "mismatch".len()..];
+        // `mismatch on [...]`、`mismatch_on=[...]`、`mismatch_on = [...]` 三种
+        // 写法都写了具体字段名；`mismatch on {mismatch}` 是模板（`{` 开头），不算。
+        if tail.starts_with(" on [") || tail.starts_with("_on=[") || tail.starts_with("_on = [") {
+            return true;
+        }
+        from = start + "mismatch".len();
     }
-    // `mismatch_on = [...]` 这类带空格的写法。
-    lower.contains("mismatch_on = [")
+    false
 }
 
 /// 是否是 traceback 里的源码行（`raise …`、`File "…", line N`、带 `{…}` 的 f-string）。
@@ -278,7 +327,9 @@ fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<St
 }
 
 /// 一行输入被归成什么。只有前三种算“有效输入”，能刷新存活时间。
-enum Incoming {
+/// 一行输入的分类。共享订阅要把「信封」和「某条 flow 的事件」分流到不同地方，
+/// 所以分类结果对外可见。
+pub enum Incoming {
     /// 中继信封（`hello` / `heartbeat` / `notice`）。
     Envelope(Envelope),
     /// 一条可解析的 `dora` 日志记录。
@@ -287,7 +338,8 @@ enum Incoming {
     Junk,
 }
 
-enum Envelope {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Envelope {
     Hello { host: Option<String>, source: Option<String> },
     Heartbeat,
     Notice(String),
@@ -295,8 +347,12 @@ enum Envelope {
     UnknownKind,
 }
 
-/// 一次实时订阅的全部事实。与 [`ExportRecord`] 不同，这里没有快照文件，
-/// 所有内容都来自链路上收到的事件。
+/// 一次实时订阅（或其中一条 flow）的全部事实。这里没有快照文件，所有内容都
+/// 来自链路上收到的事件。
+///
+/// 可以克隆：共享订阅里一个观察者拿到的是它关注那条 flow 的一份私有副本，
+/// 因此界面读数据时不会和读取 socket 的线程抢同一把锁。
+#[derive(Clone, Debug)]
 pub struct LiveRun {
     /// 用户输入的地址原文，界面原样显示。
     target: String,
@@ -323,7 +379,7 @@ pub struct LiveRun {
     /// 属于其它 flow、被隔离掉的事件数。
     foreign_events: u64,
     overflowed: bool,
-    /// 内容版本号：每次有效输入就加一。面板据此决定要不要重算 `snapshot()`，
+    /// 内容版本号：每次有效输入就加一。面板据此决定要不要重算界面文字，
     /// 否则 60fps 下每帧都要克隆几百行日志。
     generation: u64,
 }
@@ -366,6 +422,17 @@ impl LiveRun {
         fresh.state = LiveState::Connecting;
         fresh.started = Some(now);
         *self = fresh;
+    }
+
+    /// 记下中继 `hello` 声明的主机名。
+    ///
+    /// 共享订阅里，一条 flow 的视图往往在 `hello` 之后才建立（第一条事件到达时
+    /// 才知道有这条 flow）；`hello` 本身没有 flow 字段，所以由连接层把已经收到
+    /// 的主机名转抄过来，而不是让每个 flow 的视图各猜一次。
+    pub fn set_hostname(&mut self, host: &str) {
+        if !host.trim().is_empty() {
+            self.hostname = Some(host.trim().to_string());
+        }
     }
 
     /// 回到未订阅状态（面板改用离线导入时调用）。
@@ -469,44 +536,83 @@ impl LiveRun {
         self.total_lines += 1;
 
         match classify(raw) {
-            Incoming::Envelope(envelope) => {
-                self.mark_input(now);
-                match envelope {
-                    Envelope::Hello { host, source } => {
-                        if let Some(host) = host {
-                            self.hostname = Some(host);
-                        }
-                        if let Some(source) = source {
-                            self.note(format!("board relay · {source}"));
-                        }
-                    }
-                    Envelope::Heartbeat => {}
-                    Envelope::Notice(message) => {
-                        if !message.trim().is_empty() {
-                            self.note(message);
-                        }
-                    }
-                    Envelope::UnknownKind => {
-                        // 带我们的 schema 但 kind 不认识：不保活，提示一次。
-                        self.penalise(format!("中继信封的 kind 不认识 · {}", clip(raw, 120)));
-                        return false;
-                    }
-                }
-                self.generation += 1;
-                true
-            }
-            Incoming::Event(event) => {
-                self.mark_input(now);
-                self.on_event(*event);
-                self.generation += 1;
-                true
-            }
+            Incoming::Envelope(envelope) => self.feed_envelope(&envelope, now),
+            Incoming::Event(event) => self.feed_event(*event, now),
             Incoming::Junk => {
                 // 关键：不刷新 `last_input`，junk 不能把链路“保活”。
                 self.penalise(format!("无法解析的中继数据 · {}", clip(raw, 160)));
                 false
             }
         }
+    }
+
+    /// 交给本次订阅一条**已经分类过**的信封。返回是否算有效输入。
+    ///
+    /// 共享订阅层必须先分类才能把事件分流到各自的 flow，所以它不会再让这里
+    /// 重新解析同一行；这条入口就是给它用的。语义与 [`Self::accept_line`] 完全
+    /// 一致：合法信封保活，`unknown` 的 kind 只提示不保活。
+    pub fn feed_envelope(&mut self, envelope: &Envelope, now: Instant) -> bool {
+        match envelope {
+            Envelope::UnknownKind => {
+                // 带我们的 schema 但 kind 不认识：不保活，提示一次。
+                self.penalise("中继信封的 kind 不认识 · 已忽略".into());
+                return false;
+            }
+            Envelope::Hello { host, source } => {
+                self.mark_input(now);
+                if let Some(host) = host {
+                    self.hostname = Some(host.clone());
+                }
+                if let Some(source) = source {
+                    self.note(format!("board relay · {source}"));
+                }
+            }
+            Envelope::Heartbeat => self.mark_input(now),
+            Envelope::Notice(message) => {
+                self.mark_input(now);
+                if !message.trim().is_empty() {
+                    self.note(message.clone());
+                }
+            }
+        }
+        self.generation += 1;
+        true
+    }
+
+    /// 把信封里的**链路事实**同步给一条 flow 视图。
+    ///
+    /// 一条连接上同时跑着多条运行，心跳证明的是「这条连接还在」，不是「这次运行
+    /// 还在。所以这里只同步主机名与存活时间，**不**增加该 flow 的记录条数、也
+    /// **不**把链路的 notice 复制进每一次运行（告警属于链路，复制过去会让用户
+    /// 以为三条运行各出了一次问题）。
+    ///
+    /// 不认识的 kind 同样不保活，与 [`Self::feed_envelope`] 一致。
+    pub fn observe_envelope(&mut self, envelope: &Envelope, now: Instant) {
+        match envelope {
+            Envelope::Hello { host, .. } => {
+                self.touch(now);
+                if let Some(host) = host {
+                    self.hostname = Some(host.clone());
+                }
+            }
+            Envelope::Heartbeat | Envelope::Notice(_) => self.touch(now),
+            Envelope::UnknownKind => return,
+        }
+        self.generation += 1;
+    }
+
+    /// 交给本次订阅一条**已经解析过**的日志记录。调用方负责保证它属于这
+    /// 条订阅的 flow——共享订阅按 flow 分桶，读到这里的事件不会串流。
+    pub fn feed_event(&mut self, event: LiveEvent, now: Instant) -> bool {
+        self.mark_input(now);
+        self.on_event(event);
+        self.generation += 1;
+        true
+    }
+
+    /// 链路被对端关闭或读失败时由连接层调用：内容保留，状态改成不实时。
+    pub fn closed(&mut self, reason: impl Into<String>) {
+        self.disconnect(reason);
     }
 
     /// 中继心跳（也可由面板在收到 `heartbeat` 信封时直接调用）。
@@ -553,11 +659,28 @@ impl LiveRun {
 
     /// 记录一次有效输入：刷新存活时间，并把 `Connecting`/`Stalled` 拉回 `Streaming`。
     fn mark_input(&mut self, now: Instant) {
-        self.last_input = Some(now);
         self.valid_lines += 1;
+        self.touch(now);
+    }
+
+    /// 只刷新「这条链路还活着」，不增加任何计数。
+    ///
+    /// 共享订阅里，信封（心跳、notice）属于**整条连接**；把它们也算进某一次运行
+    /// 的条数，会让「这条运行收到多少条记录」虚高，而那个数字正是用户拿来判断
+    /// 「它还在动吗」的依据。
+    fn touch(&mut self, now: Instant) {
+        self.last_input = Some(now);
         if !matches!(self.state, LiveState::Streaming) {
             self.state = LiveState::Streaming;
         }
+    }
+
+    /// 记一行**无法解析**的字节。共享订阅层自己分流，需要的是记账而不是解析，
+    /// 所以给它一条直接入口；语义与 `accept_line` 的 junk 分支一致：只计数、
+    /// 只留前几条原文，绝不刷新存活时间。
+    pub fn penalise_junk(&mut self, raw: &str) {
+        self.total_lines += 1;
+        self.penalise(format!("无法解析的中继数据 · {}", clip(raw, 160)));
     }
 
     fn penalise(&mut self, message: String) {
@@ -595,9 +718,20 @@ impl LiveRun {
             self.last_event_at = Some(stamp);
         }
 
-        // 真正的 mismatch 行优先保留：daemon 的多行报错首行不是它。
+        // 一条 mismatch **事实**需要证据说明值确实对不上，只有两种：
+        //
+        // 1. 行里已经写出具体字段名（`mismatch on ['correlation_id']`）。
+        // 2. 这是 daemon 的权威失败记录（`exited with code N`），正文里提到了
+        //    mismatch——节点因此退出了。
+        //
+        // 其余的「提到 mismatch」只是配置叙述：失败那条流里的
+        // `[echo] inject mismatch seq=0`（在说它注入了错位，还没验），健康那条流
+        // 里的 `inject_mismatch=False`（在说不注入）。它们都不构成故障，尤其不能
+        // 让健康流继承一条错误。
         if let Some(line) = event.mismatch_line() {
-            self.mismatch = Some(line);
+            if event.is_node_exit() || is_concrete_mismatch(&line) {
+                self.mismatch = Some(line);
+            }
         }
 
         let Some(node_id) = event.node_id.clone() else {
@@ -668,54 +802,12 @@ impl LiveRun {
         }
     }
 
-    /// 转成 [`ExportRecord`]，让失败卡片、节点表、日志区复用同一套渲染。
-    ///
-    /// `dir` 填的是用户输入的地址，只作为标识；来源行由
-    /// `report::live_source_line` 生成，不会被说成 “Offline export”。
-    pub fn snapshot(&self) -> ExportRecord {
-        let nodes = self
-            .nodes
-            .iter()
-            .map(|row| NodeRow {
-                node: row.node.clone(),
-                status: row.health.status().to_string(),
-                // 实时链路没有这些读数：留空，界面显示 `—`，不编造。
-                pid: String::new(),
-                cpu: String::new(),
-                memory: String::new(),
-                restarts: String::new(),
-            })
-            .collect();
-        ExportRecord {
-            dir: PathBuf::from(self.target.as_str()),
-            schema: None,
-            captured_at: None,
-            flow: self.dataflow_id.clone(),
-            hostname: self.hostname.clone(),
-            dora_version: None,
-            invocation: None,
-            coordinator: None,
-            code_sha: None,
-            code_dirty: None,
-            tail: None,
-            capture_status: None,
-            run_outcome: None,
-            run_outcome_note: None,
-            complete: None,
-            failed_commands: Vec::new(),
-            commands: Vec::new(),
-            artifacts: Vec::new(),
-            nodes,
-            logs: self.logs.clone(),
-            present: Vec::new(),
-            missing: Vec::new(),
-            warnings: self.warnings(),
-        }
-    }
 }
 
-/// 一行输入的分类。中继信封要求 `schema` 与 [`PROTOCOL`] 完全相等。
-fn classify(raw: &str) -> Incoming {
+/// 把一行原始字节分类。中继信封要求 `schema` 与 [`PROTOCOL`] 完全相等。
+///
+/// 共享订阅层用它来决定：信封给所有观察者，事件只给对应 flow，垃圾字节只计数。
+pub fn classify(raw: &str) -> Incoming {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
         return Incoming::Junk;
     };
@@ -814,6 +906,8 @@ pub(crate) fn plain(text: &str) -> String {
 pub struct LiveLink {
     stream: TcpStream,
     buffer: Vec<u8>,
+    /// 半行缓冲溢出过一次：对端大概没在发 NDJSON。由调用方取走并记一笔。
+    overflowed: bool,
 }
 
 impl LiveLink {
@@ -835,6 +929,7 @@ impl LiveLink {
                     return Ok(Self {
                         stream,
                         buffer: Vec::new(),
+                        overflowed: false,
                     });
                 }
                 Err(error) => last_error = Some(error),
@@ -857,13 +952,34 @@ impl LiveLink {
     /// `Ok(n)` 表示本次读到的字节数（0 表示暂无新数据，不是关闭）；`Err` 表示
     /// 链路结束，调用方应转成 [`LiveRun::disconnect`]。
     pub fn read_into(&mut self, run: &mut LiveRun, now: Instant) -> io::Result<usize> {
+        let read = self.read_lines(|line| {
+            run.accept_line(line, now);
+        });
+        if std::mem::take(&mut self.overflowed) {
+            run.note_overflow();
+        }
+        read
+    }
+
+    /// 取走「半行缓冲溢出」这件事，取走后清零。共享订阅的泵线程用它记账。
+    pub fn take_overflow(&mut self) -> bool {
+        std::mem::take(&mut self.overflowed)
+    }
+
+    /// 把目前可读的数据读完，**每一行**原样交给 `sink`。
+    ///
+    /// 共享订阅层要把不同的行交给不同的 flow，所以读取与解释必须能分开：
+    /// 这里只管切行（含半行缓冲、对端关闭时交出尾巴），怎么处理交给调用方。
+    /// `Ok(n)` 是本次读到的字节数（0 表示暂无新数据，不是关闭）；`Err` 表示
+    /// 链路结束，调用方应转成一次断开。
+    pub fn read_lines(&mut self, mut sink: impl FnMut(&str)) -> io::Result<usize> {
         let mut chunk = [0u8; 8192];
         let mut total = 0usize;
         loop {
             match self.stream.read(&mut chunk) {
                 Ok(0) => {
                     // 对端关闭：先把缓冲里没换行的尾巴交出去，再报断开。
-                    self.flush_tail(run, now);
+                    self.flush_tail(&mut sink);
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "板端中继关闭了连接",
@@ -876,7 +992,7 @@ impl LiveLink {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => {
-                    self.flush_tail(run, now);
+                    self.flush_tail(&mut sink);
                     return Err(error);
                 }
             }
@@ -884,34 +1000,35 @@ impl LiveLink {
                 break;
             }
         }
-        self.drain_lines(run, now);
+        self.drain_lines(&mut sink);
         Ok(total)
     }
 
-    fn drain_lines(&mut self, run: &mut LiveRun, now: Instant) {
+    fn drain_lines(&mut self, sink: &mut impl FnMut(&str)) {
         let mut start = 0usize;
         while let Some(offset) = self.buffer[start..].iter().position(|byte| *byte == b'\n') {
             let end = start + offset;
             let line = String::from_utf8_lossy(&self.buffer[start..end]).into_owned();
-            run.accept_line(&line, now);
+            sink(&line);
             start = end + 1;
         }
         if start > 0 {
             self.buffer.drain(0..start);
         }
+        // 缓冲溢出只说明对端没在发 NDJSON：丢弃并让界面看见，不无限增长。
         if self.buffer.len() > MAX_BUFFER {
             self.buffer.clear();
-            run.note_overflow();
+            self.overflowed = true;
         }
     }
 
-    fn flush_tail(&mut self, run: &mut LiveRun, now: Instant) {
+    fn flush_tail(&mut self, sink: &mut impl FnMut(&str)) {
         if self.buffer.is_empty() {
             return;
         }
         let line = String::from_utf8_lossy(&self.buffer).into_owned();
         self.buffer.clear();
-        run.accept_line(&line, now);
+        sink(&line);
     }
 }
 
@@ -923,7 +1040,14 @@ pub struct Address {
 }
 
 impl Address {
+    /// 地址只写主机与端口。带 scheme 的 URL（`tcp://tdpi:7401`）被拒绝，而不是
+    /// 把 `tcp://tdpi` 当成主机名去解析——那只会得到一句难懂的 DNS 错误。
     pub fn parse(text: &str) -> Option<Self> {
+        let parsed = Self::parse_raw(text)?;
+        (!parsed.host.contains(['/', ' ', '\t'])).then_some(parsed)
+    }
+
+    fn parse_raw(text: &str) -> Option<Self> {
         let text = text.trim();
         if text.is_empty() {
             return None;
@@ -964,10 +1088,10 @@ mod tests {
 
     /// 板上真实样本（`realtime/board-live-shape.jsonl`），逐字节照抄，
     /// 用来证明解析器能读真实输出而不是我编的格式。
-    const SINK_STDOUT: &str = include_str!("../tests/fixtures/live/sink-stdout.jsonl");
-    const SINK_RAISE: &str = include_str!("../tests/fixtures/live/sink-raise.jsonl");
-    const DAEMON_DEBUG: &str = include_str!("../tests/fixtures/live/daemon-debug.jsonl");
-    const DAEMON_ERROR: &str = include_str!("../tests/fixtures/live/daemon-error.jsonl");
+    const SINK_STDOUT: &str = include_str!("../../tests/fixtures/live/sink-stdout.jsonl");
+    const SINK_RAISE: &str = include_str!("../../tests/fixtures/live/sink-raise.jsonl");
+    const DAEMON_DEBUG: &str = include_str!("../../tests/fixtures/live/daemon-debug.jsonl");
+    const DAEMON_ERROR: &str = include_str!("../../tests/fixtures/live/daemon-error.jsonl");
 
     fn hello() -> String {
         format!(r#"{{"schema": "{PROTOCOL}", "kind": "hello", "host": "tdpi", "source": "dora run --log-format json"}}"#)
@@ -1092,7 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn the_failed_node_and_its_correlation_error_survive_into_the_record() {
+    fn the_failed_node_and_its_correlation_error_survive_in_the_run() {
         let now = Instant::now();
         let mut run = LiveRun::new();
         run.begin("tdpi:7401", now);
@@ -1119,22 +1243,21 @@ mod tests {
         assert!(mismatch.contains("mismatch on ['correlation_id']"), "{mismatch}");
         assert!(!mismatch.starts_with("exited with code"), "{mismatch}");
 
-        let snapshot = run.snapshot();
-        assert_eq!(snapshot.failed_nodes().count(), 1);
-        assert_eq!(snapshot.nodes[0].status, "Failed");
-        // 实时没有 pid/cpu：留空由界面显示 `—`，不编造数字。
-        assert!(snapshot.nodes[0].pid.is_empty());
-        assert!(snapshot.nodes[0].cpu.is_empty());
-
-        let card = crate::report::failure_text(&snapshot);
-        assert!(card.contains("▲ f071_sink failed"), "{card}");
-        assert!(card.contains("correlation_id"), "{card}");
-        let logs = crate::report::log_text(&snapshot, Some("f071_sink"));
+        // 日志与离线导出的 `logs.txt` 同形：界面两条来源显示同样的话。
+        let raw: Vec<&str> = run
+            .logs()
+            .iter()
+            .filter(|line| line.from_node("f071_sink"))
+            .map(|line| line.raw.as_str())
+            .collect();
         assert!(
-            logs.contains("07:29:10 stdout f071_sink: [sink] FAIL"),
-            "{logs}"
+            raw.iter().any(|line| line.contains("07:29:10 stdout f071_sink: [sink] FAIL")),
+            "{raw:?}"
         );
-        assert!(logs.contains("exited with code 1"), "权威失败行也要进日志");
+        assert!(
+            raw.iter().any(|line| line.contains("exited with code 1")),
+            "权威失败行也要进日志：{raw:?}"
+        );
     }
 
     #[test]
@@ -1266,7 +1389,7 @@ mod tests {
             LiveHealth::Unknown,
             "普通日志行不证明节点在运行"
         );
-        assert_eq!(run.snapshot().nodes[0].status, "Unknown");
+        assert!(!run.nodes().iter().any(|row| row.health() == LiveHealth::Failed));
     }
 
     #[test]
@@ -1281,7 +1404,7 @@ mod tests {
         assert!(run.has_data());
         assert!(!run.state().is_live());
         assert_eq!(run.state().label(), "disconnected");
-        assert_eq!(run.snapshot().failed_nodes().count(), 1);
+        assert!(run.nodes().iter().any(|row| row.health() == LiveHealth::Failed));
     }
 
     #[test]
@@ -1410,9 +1533,10 @@ mod tests {
     }
 
     #[test]
-    fn a_live_board_never_claims_a_restart_count_it_was_not_told() {
-        // 板端只转发日志，没有重启次数。写成 `0 restarts` 等于把「没观测到」
-        // 说成「观测到 0 次」；节点表与故障卡必须一致地写 unknown。
+    fn a_live_node_only_reports_what_the_daemon_actually_said() {
+        // 板端只转发日志：没有 pid、没有 cpu、没有重启次数。这些读数的界面
+        // 文字（unknown 而不是 0）在节点状态插件的投影测试里核对；这里确认
+        // 数据层根本没有可被误读成「观测到 0」的字段，也没有替它们编值。
         let mut run = LiveRun::new();
         run.begin("tdpi:7401", Instant::now());
         run.accept_line(&hello(), Instant::now());
@@ -1426,14 +1550,93 @@ mod tests {
             ),
             Instant::now(),
         );
-        let record = run.snapshot();
-        let table = crate::report::node_text(&record);
-        assert!(table.contains("restarts unknown"), "{table}");
-        assert!(!table.contains("restarts 0"), "{table}");
-        let failure = crate::report::failure_text(&record);
-        assert!(failure.contains("restarts unknown"), "{failure}");
-        assert!(!failure.contains("0 restarts"), "{failure}");
-        assert!(!failure.contains("pid 0"), "pid 未知要写 unknown：{failure}");
+        let node = &run.nodes()[0];
+        assert_eq!(node.node, "f071_sink");
+        assert_eq!(node.health(), LiveHealth::Failed);
+        assert_eq!(node.exit_code, Some(1), "退出码是 daemon 明说的");
+        assert_eq!(run.mismatch().map(|m| m.contains("correlation_id")), Some(true));
+        // 复原出来的节点行在节点状态插件里只有这些字段可填（见
+        // `plugins/node_status/src/lib.rs` 的投影），没有 pid/cpu/memory/restarts。
+        assert_eq!(run.nodes().len(), 1);
+    }
+
+    #[test]
+    fn a_config_echo_saying_no_injection_is_not_a_mismatch() {
+        // 真实双流夹具里健康那条运行只有这一行：
+        // `[echo] run_id=f072-multi-qkz4Mlsr-b inject_mismatch=False`。
+        // 它说的是「这次不注入错位」，是健康的自述。把它当成故障，健康流就会凭空
+        // 多出一条错误——联调时正是这条断言挂了。
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7401", Instant::now());
+        run.accept_line(
+            &event(
+                "f071_echo",
+                "flow-b",
+                "stdout",
+                None,
+                "[echo] run_id=f072-multi-qkz4Mlsr-b inject_mismatch=False",
+            ),
+            Instant::now(),
+        );
+        assert_eq!(run.mismatch(), None, "配置自述不是故障");
+        assert_eq!(run.nodes().len(), 1);
+        assert_eq!(run.nodes()[0].health(), LiveHealth::Unknown, "也不能把节点判成失败");
+    }
+
+    #[test]
+    fn an_injection_echo_alone_does_not_establish_a_mismatch() {
+        // 失败那条流里也有 `[echo] inject mismatch seq=0`：它在说「我注入了错位」，
+        // 还没验。真正的故障证据是 sink 的 FAIL 行与 daemon 的退出记录。
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7401", Instant::now());
+        for seq in 0..3 {
+            run.accept_line(
+                &event("f071_echo", "flow-a", "stdout", None, &format!("[echo] inject mismatch seq={seq}")),
+                Instant::now(),
+            );
+        }
+        assert_eq!(run.mismatch(), None, "注入自述本身不是「值对不上」");
+    }
+
+    #[test]
+    fn a_mismatch_is_still_reported_when_the_values_really_differ() {
+        // 收紧之后不能把真故障一起丢掉：具体取值行与权威退出记录都仍要说出来。
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7401", Instant::now());
+        run.accept_line(
+            &event(
+                "f071_sink",
+                "flow-a",
+                "stdout",
+                None,
+                "[sink] FAIL seq=0 mismatch_on=['correlation_id']",
+            ),
+            Instant::now(),
+        );
+        assert_eq!(
+            run.mismatch(),
+            Some("[sink] FAIL seq=0 mismatch_on=['correlation_id']".to_string())
+        );
+
+        // 再来一条只有注入自述的运行：仍不得被它顶掉或伪造。
+        let mut other = LiveRun::new();
+        other.begin("tdpi:7401", Instant::now());
+        other.accept_line(
+            &event("f071_echo", "flow-b", "stdout", None, "[echo] inject mismatch seq=0"),
+            Instant::now(),
+        );
+        assert_eq!(other.mismatch(), None);
+    }
+
+    #[test]
+    fn the_word_mismatch_inside_an_identifier_is_ignored() {
+        assert!(!mentions_mismatch("inject_mismatch=False"));
+        assert!(!mentions_mismatch("[echo] run_id=x inject_mismatch=True"));
+        assert!(mentions_mismatch("mismatch on ['correlation_id']"));
+        assert!(mentions_mismatch("[echo] inject mismatch seq=0"));
+        // 具体取值那种写法由 `is_concrete_mismatch` 认，词边界不认是刻意的。
+        assert!(!mentions_mismatch("mismatch_on=['correlation_id']"));
+        assert!(is_concrete_mismatch("mismatch_on=['correlation_id']"));
     }
 
     #[test]
