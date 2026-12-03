@@ -32,7 +32,9 @@ libc = "0.2"
 ctrlc = { version = "3", features = ["termination"] }
 # Pinned to the same release as the dora-cli the supervisor requires
 # (`protocol::DORA_CLI`): a 1.1 CLI with a 1.0 node library is not a tested pair.
-# A 1.0.1 install needs its own build from the previous manifest, not a flag.
+# The Python workflows in this repository (robots/adora_nano_feetech,
+# tools/aisle-validation) pin their own dora-rs, so `dora` on PATH may be that
+# release instead; `DOROBOT_DORA` selects this one without changing PATH.
 dora-node-api = { version = "=1.1.0", default-features = false }
 gilrs = "0.11"
 serialport = { version = "4", default-features = false }

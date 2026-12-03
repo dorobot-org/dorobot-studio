@@ -14,6 +14,13 @@ import json
 import math
 
 VERSION = 1
+
+# `teleop::parse` accepts a sequence up to 2**53 (the largest integer a float
+# holds exactly) and truncates a fractional value with `as u64`. A larger number
+# is rejected there, so it must be rejected here too: forwarding it would make
+# the bridge count an "invalid" packet on the runtime side while reporting a
+# successful send.
+MAX_SEQUENCE = 2**53
 KIND = "leader_joints"
 KIND_RATES = "right_arm_rates"
 ENTITY = "teleop/right_arm"
@@ -231,11 +238,22 @@ def validate(payload: bytes) -> dict:
     kind = packet.get("kind")
     if kind not in (KIND, KIND_RATES):
         raise Invalid(f"unexpected teleop kind {kind!r} (want {KIND} or {KIND_RATES})")
+    # Same vectors as `teleop::parse_sequence`: whole numbers only, zero or
+    # more, at most 2**53. The range test comes before `isfinite` on purpose —
+    # a Python integer can be too large to convert to a float at all
+    # (`10**400` raises `OverflowError`), and a huge negative integer would hit
+    # that before the `< 0` test.
     sequence = packet.get("sequence")
     if isinstance(sequence, bool) or not isinstance(sequence, (int, float)):
         raise Invalid("missing or non-numeric sequence")
-    if not math.isfinite(sequence) or sequence < 0:
+    if isinstance(sequence, float) and not math.isfinite(sequence):
         raise Invalid(f"invalid sequence {sequence!r}")
+    if sequence < 0:
+        raise Invalid(f"invalid sequence {sequence!r} (must be zero or more)")
+    if sequence > MAX_SEQUENCE:
+        raise Invalid(f"sequence {sequence!r} is above {MAX_SEQUENCE}")
+    if isinstance(sequence, float) and not sequence.is_integer():
+        raise Invalid(f"invalid sequence {sequence!r} (must be a whole number)")
     if kind == KIND_RATES:
         _validate_rates(packet)
     else:

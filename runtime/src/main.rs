@@ -5,7 +5,7 @@ use serde_json::json;
 use std::{
     fs,
     os::unix::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -71,12 +71,27 @@ struct Session {
     /// Gain/offset trim file for the six leader joints.
     #[arg(long)]
     teleop_map: Option<PathBuf>,
-    /// Local socket the leader publisher writes to; defaults to `<output>/teleop.sock`.
+    /// Local socket the leader publisher writes to. Defaults to
+    /// `$TMPDIR/dorobot-teleop-<pid>.sock`: `<output>/teleop.sock` is longer
+    /// than the Unix socket limit once the run directory is nested.
     #[arg(long)]
     teleop_socket: Option<PathBuf>,
     /// `robot_id` in `dviz/<robot_id>/teleop/right_arm`.
     #[arg(long, default_value = "nano-pc")]
     robot_id: String,
+}
+/// Absolute form of a path the operator typed.
+///
+/// The supervisor's cwd is the repository; the nodes run under `dora run` with
+/// the output directory as their cwd. Resolving here keeps both processes
+/// looking at the same file.
+fn absolute(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::env::current_dir()
+        .context("Runtime working directory")?
+        .join(path))
 }
 fn dora() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("DOROBOT_DORA") {
@@ -118,6 +133,40 @@ fn supervisor(args: Session, base: bool) -> Result<()> {
     if let Some(path) = &args.teleop_map {
         ensure!(path.is_file(), "Teleop mapping file is missing: {}", path.display());
     }
+    // Resolve the two teleop paths here, while the supervisor's working
+    // directory is still the one the operator typed them in.
+    //
+    // The nodes run under `dora run`, whose cwd is the output directory, so a
+    // relative `--teleop-map calib/right_arm.json` that checks out here was
+    // then read as `<output>/calib/right_arm.json` and aborted the run, and a
+    // relative `--teleop-socket teleop.sock` bound inside the run directory
+    // while the publisher looked for it next to itself.
+    let teleop_map = match &args.teleop_map {
+        Some(path) => Some(absolute(path)?),
+        None => None,
+    };
+    let teleop_socket = match args.teleop.as_str() {
+        "so101" => {
+            let path = args
+                .teleop_socket
+                .clone()
+                .unwrap_or_else(dorobot_nano_runtime::teleop::default_socket);
+            Some(absolute(&path)?)
+        }
+        _ => match &args.teleop_socket {
+            Some(path) => Some(absolute(path)?),
+            None => None,
+        },
+    };
+    // The bind happens inside the sim node, long after the run directory and
+    // dataflow exist; a path past `sun_path` must fail here instead. Only
+    // `so101` binds a socket, so a stray `--teleop-socket` in another mode is
+    // passed through untouched rather than rejected for a limit it never hits.
+    if args.teleop == "so101" {
+        if let Some(path) = &teleop_socket {
+            dorobot_nano_runtime::teleop::check_socket_path(path)?;
+        }
+    }
     fs::create_dir_all(&args.output)?;
     let output = args.output.canonicalize()?;
     let socket = args.socket.unwrap_or_else(|| {
@@ -131,14 +180,6 @@ fn supervisor(args: Session, base: bool) -> Result<()> {
         .join("../../studio/data/adora_nano/adora_nano.urdf");
     let model = args.model.unwrap_or(default_model);
     ensure!(base || model.is_file(), "Nano URDF is missing");
-    let teleop_socket = match args.teleop.as_str() {
-        "so101" => Some(
-            args.teleop_socket
-                .clone()
-                .unwrap_or_else(|| dorobot_nano_runtime::teleop::default_socket(&output)),
-        ),
-        _ => args.teleop_socket.clone(),
-    };
     let mut config = Config {
         model,
         output: output.clone(),
@@ -152,7 +193,7 @@ fn supervisor(args: Session, base: bool) -> Result<()> {
         self_test: args.self_test,
         teleop: args.teleop.clone(),
         teleop_socket,
-        teleop_map: args.teleop_map.clone(),
+        teleop_map,
         robot_id: args.robot_id.clone(),
         dora_cli: None,
     };
@@ -173,8 +214,9 @@ fn supervisor(args: Session, base: bool) -> Result<()> {
     ensure!(
         text == dorobot_nano_runtime::protocol::DORA_CLI,
         "This runtime links dora-node-api {} and needs {}, found {text:?}. \
-         Install the matching dora-cli (see runtime/README.md); a 1.0.x install \
-         must use a build from the previous manifest, not this one.",
+         Install that dora-cli version, or point DOROBOT_DORA at it: the Python \
+         tools in this repository pin their own CLI, so one `dora` on PATH \
+         cannot serve both (see runtime/README.md).",
         dorobot_nano_runtime::protocol::DORA_NODE_API,
         dorobot_nano_runtime::protocol::DORA_CLI
     );

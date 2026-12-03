@@ -478,6 +478,246 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(newest.accept({"sequence": 0}, 1_400_000_000))
 
 
+class SequenceVectorTests(unittest.TestCase):
+    """The same vectors as `teleop.rs::tests::sequence_vectors_match_the_python_contract`.
+
+    A bridge that accepts what the runtime rejects reports a packet as accepted
+    while the arm never moves, and the log then blames the sender.
+    """
+
+    VECTORS = [
+        ("0", True),
+        ("1", True),
+        ("9007199254740992", True),   # 2**53, the largest exact JSON double
+        ("9007199254740993", False),  # 2**53+1: rounds to 2**53 as an f64
+        ("1e17", False),
+        ("3.7", False),
+        ("1.0", True),
+        ("-1", False),
+        ('"1"', False),
+    ]
+
+    def test_whole_number_only_and_bounded(self):
+        for raw, accepted in self.VECTORS:
+            body = (
+                '{"version":1,"kind":"leader_joints","sequence":%s,'
+                '"joints":[0,0,0,0,0,0]}' % raw
+            )
+            with self.subTest(sequence=raw):
+                if accepted:
+                    self.assertEqual(packet.validate(body.encode())["sequence"], float(raw))
+                else:
+                    with self.assertRaises(packet.Invalid):
+                        packet.validate(body.encode())
+
+    def test_integers_too_large_for_a_float_are_rejected_not_raised(self):
+        # `math.isfinite` raises `OverflowError` on an integer this big, so the
+        # range test has to come first — on either side of zero.
+        for huge in (10**400, -(10**400)):
+            body = (
+                '{"version":1,"kind":"leader_joints","sequence":%s,'
+                '"joints":[0,0,0,0,0,0]}' % huge
+            )
+            with self.subTest(sequence=huge > 0):
+                with self.assertRaises(packet.Invalid):
+                    packet.validate(body.encode())
+
+
+class SinkRecoveryTests(unittest.TestCase):
+    """The bridge's socket survives the simulation restarting."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="teleop-sink-")
+        self.path = os.path.join(self.dir, "teleop.sock")
+        self.listener = self.bind()
+        self.sink = bridge.Sink(self.path)
+        self.payload = packet.build(1, [0.0] * 6)
+
+    def tearDown(self):
+        self.sink.close()
+        self.close_listener()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def bind(self):
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        listener.bind(self.path)
+        listener.settimeout(2.0)
+        return listener
+
+    def close_listener(self):
+        try:
+            self.listener.close()
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+    def test_a_second_packet_while_still_lost_returns_false(self):
+        self.assertTrue(self.sink.send(self.payload))
+        self.assertEqual(self.listener.recv(4096), self.payload)
+        # The simulation stopped: the path is gone, so the send fails and the
+        # socket is dropped. The next packet must report the same way instead of
+        # raising `AttributeError` on a closed handle.
+        self.close_listener()
+        self.assertFalse(self.sink.send(self.payload))
+        self.assertFalse(self.sink.send(self.payload))
+        self.assertEqual(self.sink.lost, 2)
+
+    def test_recovers_when_the_runtime_binds_again(self):
+        self.close_listener()
+        self.assertFalse(self.sink.send(self.payload), "unreachable")
+        # The runtime restarted and bound the same path (a new inode).
+        self.listener = self.bind()
+        self.assertTrue(self.sink.send(self.payload))
+        self.assertEqual(self.listener.recv(4096), self.payload)
+        self.assertEqual(self.sink.reconnects, 1)
+        self.assertEqual(self.sink.lost, 1)
+
+    def test_a_dead_socket_file_is_not_mistaken_for_a_live_peer(self):
+        # A file left by a process that exited still exists; connecting to it
+        # raises `ECONNREFUSED`, which must also be a `False`, not an exception.
+        self.listener.close()
+        self.assertFalse(self.sink.send(self.payload))
+        self.assertTrue(os.path.exists(self.path))
+
+    def test_close_then_send_reconnects(self):
+        self.sink.close()
+        self.assertTrue(self.sink.send(self.payload))
+        self.assertEqual(self.listener.recv(4096), self.payload)
+
+
+class PerProcessSocketTests(unittest.TestCase):
+    """The runtime's default socket names one pid, so a restart moves it."""
+
+    def test_only_the_pid_named_default_counts_as_per_process(self):
+        self.assertTrue(bridge.per_process("/tmp/dorobot-teleop-4242.sock"))
+        self.assertTrue(bridge.per_process("dorobot-teleop-1.sock"))
+        self.assertFalse(bridge.per_process("/tmp/nano-teleop/teleop.sock"))
+        self.assertFalse(bridge.per_process("/tmp/dorobot-teleop-demo.sock"))
+        self.assertFalse(bridge.per_process("/tmp/dorobot-teleop-4242.sock.bak"))
+
+    def test_a_per_process_sink_stops_instead_of_waiting(self):
+        directory = tempfile.mkdtemp(prefix="teleop-pid-")
+        path = os.path.join(directory, "dorobot-teleop-424242.sock")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        listener.bind(path)
+        sink = bridge.Sink(path)
+        try:
+            payload = packet.build(1, [0.0] * 6)
+            self.assertTrue(sink.send(payload))
+            # The simulation exited: it cannot rebind a pid-named path, so the
+            # first failure has to be terminal rather than "waiting".
+            listener.close()
+            os.unlink(path)
+            with contextlib.redirect_stderr(io.StringIO()) as captured:
+                self.assertFalse(sink.send(payload))
+            self.assertIsNotNone(sink.stopped, "the sink must stop, not retry")
+            self.assertIn("config.json", sink.stopped)
+            self.assertIn("per-process", sink.stopped)
+            self.assertIn("per-process", captured.getvalue())
+            # Further packets are refused without touching the disk again.
+            self.assertFalse(sink.send(payload))
+            self.assertEqual(sink.lost, 1)
+        finally:
+            sink.close()
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def test_an_explicit_path_keeps_retrying_with_a_rate_limited_notice(self):
+        directory = tempfile.mkdtemp(prefix="teleop-stable-")
+        path = os.path.join(directory, "teleop.sock")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        listener.bind(path)
+        sink = bridge.Sink(path)
+        try:
+            payload = packet.build(1, [0.0] * 6)
+            self.assertTrue(sink.send(payload))
+            listener.close()
+            os.unlink(path)
+            with contextlib.redirect_stderr(io.StringIO()) as captured:
+                for _ in range(5):
+                    self.assertFalse(sink.send(payload))
+            self.assertIsNone(sink.stopped, "a stable path may come back")
+            # One notice, not one per packet: 30 packets a second would bury it.
+            self.assertEqual(captured.getvalue().count("teleop socket is gone"), 1)
+            self.assertEqual(sink.lost, 5)
+        finally:
+            sink.close()
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+class BridgeProcessExitTests(unittest.TestCase):
+    """`main` itself exits on a per-process socket, not just the `Sink`.
+
+    The send happens on a Zenoh callback thread, so a `Sink` that only returned
+    `False` would leave the process forwarding into nothing; this runs `main`
+    against a stub session and checks that it really terminates.
+    """
+
+    class _Config:
+        def insert_json5(self, *_args):
+            pass
+
+    def test_main_exits_with_the_restart_hint(self):
+        directory = tempfile.mkdtemp(prefix="teleop-main-")
+        path = os.path.join(directory, "dorobot-teleop-777.sock")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        listener.bind(path)
+        sessions = {}
+
+        class Subscriber:
+            def __init__(self, callback):
+                sessions["callback"] = callback
+
+            def undeclare(self):
+                pass
+
+        class Session:
+            def declare_subscriber(self, _key, callback):
+                return Subscriber(callback)
+
+            def close(self):
+                pass
+
+        stub = type(
+            "zenoh",
+            (),
+            {
+                "Config": staticmethod(lambda: BridgeProcessExitTests._Config()),
+                "open": staticmethod(lambda _config: Session()),
+            },
+        )
+        exit_reason = {}
+
+        def run():
+            try:
+                bridge.main(["--robot-id", "nano-pc", "--socket", path])
+            except SystemExit as exit:
+                exit_reason["code"] = exit.code
+
+        with unittest.mock.patch.dict(sys.modules, {"zenoh": stub}):
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            for _ in range(200):
+                if "callback" in sessions:
+                    break
+                time.sleep(0.01)
+            self.assertIn("callback", sessions, "main never subscribed")
+            payload = packet.build(1, [0.0] * 6)
+            sessions["callback"](type("Sample", (), {"payload": payload})())
+            self.assertEqual(listener.recv(4096), payload)
+            listener.close()
+            os.unlink(path)
+            # A new sequence: a repeat of 1 would be dropped as stale before it
+            # ever reaches the socket, which is a different code path.
+            payload = packet.build(2, [0.0] * 6)
+            sessions["callback"](type("Sample", (), {"payload": payload})())
+            worker.join(5.0)
+        shutil.rmtree(directory, ignore_errors=True)
+        self.assertFalse(worker.is_alive(), "main kept forwarding into nothing")
+        self.assertIn("code", exit_reason, "main must exit, not spin")
+        self.assertIn("config.json", str(exit_reason["code"]))
+        self.assertIn("per-process", str(exit_reason["code"]))
+
+
 class BridgeSocketTests(unittest.TestCase):
     """The forwarder end to end over a real Unix datagram socket."""
 

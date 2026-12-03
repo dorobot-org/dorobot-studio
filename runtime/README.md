@@ -45,6 +45,13 @@ Makepad's JIT dependency pins. Development Studio finds
 that location. Put native `dora` beside the executable, on PATH, or select it
 with `DOROBOT_DORA`. Installed Studio resolves both inside its relocated bundle.
 
+The CLI must report exactly `dora-cli 1.1.0` (`protocol::DORA_CLI`); the
+supervisor refuses anything else, because a mismatched CLI fails on the node
+protocol while the run still looks like it started. The Python workflows here
+(`robots/adora_nano_feetech/run.py`, `tools/aisle-validation/`) pin their own
+Dora 1.0.1 and read `PATH`, so a machine running both needs `DOROBOT_DORA`
+pointing at the 1.1.0 binary rather than a single `dora` that satisfies one side.
+
 The SO-101 workflow uses the separate `dorobot-so101-session` binary from the
 same runtime workspace. It loads the SO-101 URDF and the cube-to-plate scene on
 Nexus. It samples the front RGB camera, joint targets and measured positions

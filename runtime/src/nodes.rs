@@ -206,7 +206,8 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
             let path = config
                 .teleop_socket
                 .clone()
-                .unwrap_or_else(|| crate::teleop::default_socket(&config.output));
+                .unwrap_or_else(crate::teleop::default_socket);
+            crate::teleop::check_socket_path(&path)?;
             Some(crate::teleop::Source::bind(&path)?)
         }
         _ => None,
@@ -344,7 +345,17 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
                                 // simulation already holds, so a pad cannot drag
                                 // an arm it never commanded towards zero. A
                                 // released enable is exactly zero rate: hold.
-                                arm.scatter(&sample.rates().unwrap_or([0.0; 6]), sim.targets.len())
+                                //
+                                // The map applies here too: a joint declared
+                                // flipped (gain -1) must flip for the pad the
+                                // same way it flips for the leader. Offsets do
+                                // not apply to a rate, and `scale_rates` clamps
+                                // again so a large gain cannot exceed the rate
+                                // limit the simulation is tuned to.
+                                arm.scatter(
+                                    &mapping.scale_rates(&sample.rates().unwrap_or([0.0; 6])),
+                                    sim.targets.len(),
+                                )
                             }
                         } else {
                             vec![0.0; sim.targets.len()]
@@ -404,14 +415,40 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
                 {
                     recording = false;
                 }
-                // Both teleop modes read their words from `crate::teleop::phase`,
-                // which is also what the UI matches on: a live stream is
-                // "Following", a stopped one is "Hold", and the controller is
-                // named there too ("SO-101 leader · Right arm" / "F710 · Right arm").
+                // A fresh stream is not the same fact as a commanding one: a
+                // rate packet with `enabled: false` arrives on time and asks
+                // for a hold. Reading freshness alone printed `Following` while
+                // `progress.json` on that same frame said `enabled: false`, so
+                // the banner claimed the arm was following a leader that had
+                // explicitly let go.
+                let teleop_enabled = teleop_fresh
+                    && teleop
+                        .as_ref()
+                        .and_then(|s| s.latest())
+                        .is_some_and(|s| s.enabled());
+                // Both teleop modes read their words from `crate::teleop`, which
+                // is also what the UI matches on: the line always carries
+                // "· Right arm ·" so the joints light up, and it ends in
+                // "Moving" while the arm is actually commanded.
                 let status = if teleop.is_some() {
-                    crate::teleop::phase("so101", teleop_fresh)
+                    crate::teleop::phase("so101", teleop_enabled)
                 } else if arm.is_some() {
-                    crate::teleop::phase("f710", fresh)
+                    // The pad has the richer state of its own: "Paused",
+                    // "Hold L1 to move", "Moving". Reporting only the stream's
+                    // freshness said "Following" after a timeout, when the arm
+                    // was in fact waiting for L1 to be released first — the
+                    // operator had no way to tell why it would not move.
+                    let f710 = command.as_ref().map_or("Hold L1 to move", |c| c.status.as_str());
+                    crate::teleop::phase_with(
+                        "f710",
+                        if !fresh {
+                            "Input timed out · release L1"
+                        } else if rearm {
+                            "Release L1 and center sticks"
+                        } else {
+                            f710
+                        },
+                    )
                 } else {
                     format!(
                         "Gamepad · {} · {}",
@@ -441,7 +478,12 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
                 } else {
                     command.as_ref().map_or("Drive", |c| c.mode.as_str())
                 };
-                let enabled = if remote { teleop_fresh } else { armed };
+                // Same fact as the phase line above, so `progress.json` and the
+                // banner cannot disagree about whether the arm is commanded.
+                let enabled = if remote { teleop_enabled } else { armed };
+                // `teleop_fresh` keeps its own meaning: packets are arriving.
+                // A reader asking "is the link alive" must not be told no
+                // because the sender is holding.
                 let controller_fresh = if remote { teleop_fresh } else { fresh };
                 let input_sequence = if remote {
                     teleop_last.as_ref().map(|(sequence, _)| *sequence)

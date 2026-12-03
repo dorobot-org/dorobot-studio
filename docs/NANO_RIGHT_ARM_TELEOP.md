@@ -119,8 +119,14 @@ the Nano right arm is trimmed with a mapping file:
 * **250 ms** without a packet (`control::TIMEOUT_NS`) ⇒ following stops, the
   right arm holds its last target, phase becomes
   `Preview only · SO-101 leader · Right arm · Hold`, recording continues.
-  Letting go of the pad is *not* this: `f710` keeps publishing zero rates with
-  `enabled: false`, so the phase stays `Following` while the arm holds.
+  Letting go of the pad is *not* this: `f710` keeps publishing, so the phase
+  shows the pad's own state (`Hold L1 to move`, `L1 held · move a stick or
+  D-pad`, …) instead of a timeout.
+* A rate packet with `enabled: false` is a hold even while packets keep
+  arriving: the right arm stops and the phase reads `… · Hold`, matching the
+  `enabled: false` on the same frame of `progress.json`. Only the phase and that
+  flag change — `teleop_fresh` and `controller_fresh` keep saying the link is
+  alive, because it is.
 * Reconnect needs no action: the next valid packet resumes following, and the
   per-joint rate bound (4 rad/s) turns the jump into a ramp from the held pose.
 * Out-of-order, duplicate, malformed and out-of-limit packets are counted and
@@ -132,6 +138,12 @@ the Nano right arm is trimmed with a mapping file:
   socket, and before replacing a socket file it probes it: a live peer accepts
   the probe (a zero-length datagram, which is ignored, never counted), a dead
   file answers `ECONNREFUSED` and is removed.
+* **Restarting the simulation moves the default socket.** The default is
+  `$TMPDIR/dorobot-teleop-<pid>.sock`, which names the process, so a new run
+  binds a new path. `bridge.py` exits on the first failed send and points at the
+  new run's `config.json` (`teleop_socket`) or `scene-info.json`
+  (`teleop.socket`). Give both sides a fixed `--teleop-socket` and the bridge
+  reconnects by itself when the runtime comes back at that path.
 * `f710` mode pins the mapper to the right arm and re-baselines only the six
   right joints when the pad is released, so the base, left arm and head keep
   their targets.
@@ -142,14 +154,14 @@ the Nano right arm is trimmed with a mapping file:
 runtime/target/release/dorobot-nano-runtime sim \
   --model data/adora_nano/adora_nano.urdf \
   --output /tmp/nano-teleop --socket /tmp/nano-teleop-sim.sock \
-  --teleop so101 --robot-id nano-pc
+  --teleop so101 --teleop-socket /tmp/dorobot-teleop-demo.sock --robot-id nano-pc
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--teleop off\|f710\|so101` | `off` | `off` keeps today's behaviour; `f710` pins the gamepad to the right arm (no mode cycling); `so101` binds the leader socket |
 | `--robot-id` | `nano-pc` | `robot_id` in the key expression |
-| `--teleop-socket` | `<output>/teleop.sock` | leader datagram path; created under `--output` unless given |
+| `--teleop-socket` | `$TMPDIR/dorobot-teleop-<pid>.sock` | leader datagram path. The default is short on purpose: a Unix socket path is capped at 108 bytes (104 on macOS), and a run directory nested in a checkout pushes `<output>/teleop.sock` past it. Relative paths are resolved against the shell's directory, not the run directory |
 | `--teleop-map` | identity | gain/offset file above |
 
 The runtime has **no Zenoh flags**. It binds a Unix datagram socket and never
@@ -159,7 +171,9 @@ opens a session, so `bridge.py` owns both ends of the Zenoh hop and the
 Studio starts the same binary: set `DOROBOT_NANO_TELEOP=so101`, optionally
 `DOROBOT_NANO_ROBOT_ID` and `DOROBOT_NANO_TELEOP_MAP` before launching the app,
 then **Robot control → Robot setup → Simulation → Start**. Nothing else is read
-from the environment; the socket lives in the run directory Studio creates.
+from the environment. The socket path Studio picks is in the run's
+`scene-info.json` (`teleop.socket`) and in `config.json`; pass that path to
+`bridge.py --socket`.
 Unset variables keep today's gamepad take unchanged.
 
 Recording is the existing flow: **Record → Stop → Save**. `progress.json` in the
@@ -182,9 +196,10 @@ pip install 'lerobot' 'evdev==1.7.1'  # only for the so101 / f710 inputs
 
 ```sh
 # term 2 — PC: own the session, forward to the run's socket
+#   (the path the simulation reports in scene-info.json `teleop.socket`)
 python3 tools/teleop_source/bridge.py --robot-id nano-pc \
   --listen tcp/127.0.0.1:7448 \
-  --socket /tmp/nano-teleop/teleop.sock
+  --socket /tmp/dorobot-teleop-demo.sock
 
 # term 3 — sender: join that session
 #   scripted stand-in, 30 Hz, no hardware
@@ -229,19 +244,20 @@ a board run and a PC run can be compared line by line.
 
 ## Verify without hardware
 
-Three terminals, one `robot_id` (`nano-pc`) and one socket
-(`/tmp/nano-teleop/teleop.sock`, the default under `--output /tmp/nano-teleop`).
+Three terminals, one `robot_id` (`nano-pc`) and one socket. The socket is **not**
+inside the output directory by default — pass the same `--teleop-socket` to the
+simulation and `--socket` to the bridge.
 
 ```sh
 # term 1: simulation, right arm from the leader socket
 runtime/target/release/dorobot-nano-runtime sim \
   --model data/adora_nano/adora_nano.urdf \
   --output /tmp/nano-teleop --socket /tmp/nano-teleop-sim.sock \
-  --teleop so101 --robot-id nano-pc
+  --teleop so101 --teleop-socket /tmp/dorobot-teleop-demo.sock --robot-id nano-pc
 
 # term 2: Zenoh session -> that socket
 python3 tools/teleop_source/bridge.py --robot-id nano-pc \
-  --listen tcp/127.0.0.1:7448 --socket /tmp/nano-teleop/teleop.sock
+  --listen tcp/127.0.0.1:7448 --socket /tmp/dorobot-teleop-demo.sock
 
 # term 3: the scripted leader, as a client of term 2
 python3 tools/teleop_source/publish.py --robot-id nano-pc script \
@@ -280,3 +296,28 @@ python3 -m unittest discover -s tools/teleop_source -v
 * Dora version provenance: the runtime records the `dora-cli` version it ran
   against (`dora_cli` in `progress.json`); a 1.0.x run must not be reported as a
   1.1.x result.
+
+## Two Dora CLIs on one machine
+
+The native runtime needs `dora-cli` **1.1.0** (it refuses anything else), while
+the Python graphs in this repository — `robots/adora_nano_feetech/run.py` and
+`tools/aisle-validation/` — pin **1.0.1** and read `dora` from `PATH`. One `PATH`
+entry cannot be both, so give the runtime its own binary and leave `PATH` to the
+Python side. Both commands are complete; run them in the repository root.
+
+```sh
+# A private 1.1.0 CLI, not installed on PATH.
+python3 -m venv /tmp/dora-1-1
+/tmp/dora-1-1/bin/pip install 'dora-rs-cli==1.1.0'
+export DOROBOT_DORA=/tmp/dora-1-1/bin/dora
+"$DOROBOT_DORA" --version    # must print: dora-cli 1.1.0
+
+# PATH keeps the 1.0.1 the Python workflows check for.
+dora --version               # must print: dora-cli 1.0.1
+```
+
+Studio and `dorobot-nano-runtime` use `DOROBOT_DORA`; the Python workflows keep
+using `dora` and their own `dora-rs` wheel. Swap the two lines if this machine is
+the other way round. If the second `dora --version` is not 1.0.1, install it
+there (`uv tool install --with 'dora-rs==1.0.1' 'dora-rs-cli==1.0.1'`) — the
+Python runners abort on a mismatch rather than running an untested pair.

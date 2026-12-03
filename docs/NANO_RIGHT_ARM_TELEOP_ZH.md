@@ -6,15 +6,24 @@
 
 ## 准备 Studio
 
-在本分支的 Studio 仓库根目录执行命令。Studio 界面和 Nano runtime 各有独立的 Cargo 工程。先按[运行时构建说明](../runtime/README.md#build)准备 GPU、着色器工具链及 FFmpeg，再构建两个程序。确认 PATH 中的 Dora CLI 为 1.1.0，与本分支的节点库匹配。
+在本分支的 Studio 仓库根目录执行命令。Studio 界面和 Nano runtime 各有独立的 Cargo 工程。先按[运行时构建说明](../runtime/README.md#build)准备 GPU、着色器工具链及 FFmpeg，再构建两个程序。节点库要求 `dora-cli` **1.1.0**，而本仓库的 Python 工作流（`robots/adora_nano_feetech/run.py`、`tools/aisle-validation/`）锁定 **1.0.1** 并从 `PATH` 取 `dora`。同一条 `PATH` 无法同时满足两者，因此给 runtime 单独指定一个 1.1.0 可执行文件，`PATH` 留给 Python 侧。
 
 ```bash
+# 一个不装进 PATH 的 1.1.0 CLI
+python3 -m venv /tmp/dora-1-1
+/tmp/dora-1-1/bin/pip install 'dora-rs-cli==1.1.0'
+export DOROBOT_DORA=/tmp/dora-1-1/bin/dora
+"$DOROBOT_DORA" --version   # 应输出 dora-cli 1.1.0
+
+# PATH 保持 Python 工作流需要的 1.0.1
+dora --version              # 应输出 dora-cli 1.0.1
+
 cargo build --locked --release -p dorobot-flex --features video
 cargo build --locked --release --manifest-path runtime/Cargo.toml --bin dorobot-nano-runtime
-dora --version
 export DOROBOT_NATIVE_RUNTIME="$PWD/runtime/target/release/dorobot-nano-runtime"
-export DOROBOT_DORA="$(command -v dora)"
 ```
+
+Studio 与 `dorobot-nano-runtime` 使用 `DOROBOT_DORA`；Python 工作流继续用 `PATH` 里的 `dora` 和自带的 `dora-rs`。若本机恰好相反（`PATH` 里已是 1.1.0），把两组命令对调即可。若第二条 `dora --version` 不是 1.0.1，请先装上（`uv tool install --with 'dora-rs==1.0.1' 'dora-rs-cli==1.0.1'`）——Python 脚本会在版本不符时直接报错退出，不会用未验证的组合继续运行。
 
 ## F710 直连 PC
 
@@ -56,6 +65,8 @@ python3 tools/teleop_source/bridge.py --robot-id nano-pc --mode client \
 ```
 
 观察桥接器输出的接收计数。移动主臂或使能 F710 后，Operate 页应显示右臂响应。也可用 `publish.py script` 替代板端设备输入，以合成轨迹验证链路。主臂角度、夹爪开度及可选映射文件见[协议与单位说明](NANO_RIGHT_ARM_TELEOP.md)。
+
+状态行会跟随实际输入：主臂停发超过 250 ms 时右臂保持在最后目标上，状态显示 `保持`；发送端持续发来 `enabled: false` 的速率包时同样显示 `保持`，并且同一帧 `progress.json` 的 `enabled` 为 `false`，而 `teleop_fresh` 仍为 `true`（链路正常，只是发送端要求保持）。F710 松开 LB 时状态显示手柄自己的提示，例如 `按住 L1 开始控制`。
 
 ## 录制、保存与回放
 

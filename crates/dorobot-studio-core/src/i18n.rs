@@ -106,6 +106,44 @@ fn substitute(template: &str, values: &[&str]) -> String {
     out
 }
 
+/// Translate one runtime status line, segment by segment.
+///
+/// The runtime builds these as ` · `-joined parts (`LIVE · Simulation ·
+/// SO-101 leader · Right arm · Hold`), and each part is an independent catalog
+/// entry. Translating only the whole string would leave every part in English
+/// unless someone had catalogued every combination; splitting lets a new
+/// status word work without a new entry. A part the catalog does not know —
+/// `J1`, a path, a camera name — is returned unchanged, and only one level is
+/// walked because no part contains the separator itself.
+///
+/// Some entries contain the separator themselves (`Input timed out · release
+/// L1` is one prompt, not two), so the longest run of parts that is a single
+/// catalog entry wins before falling back to part-by-part translation.
+fn status_line(language: Language, source: &str) -> String {
+    let parts: Vec<&str> = source.split(" · ").collect();
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    let mut at = 0;
+    while at < parts.len() {
+        let merged = (at + 2..=parts.len()).rev().find_map(|end| {
+            let joined = parts[at..end].join(" · ");
+            catalog()
+                .get(&joined)
+                .map(|translated| (translated.clone(), end))
+        });
+        match merged {
+            Some((translated, end)) => {
+                out.push(translated);
+                at = end;
+            }
+            None => {
+                out.push(text(language, parts[at]));
+                at += 1;
+            }
+        }
+    }
+    out.join(" · ")
+}
+
 pub fn text(language: Language, source: &str) -> String {
     if language == Language::English || source.is_empty() {
         return source.to_owned();
@@ -115,13 +153,20 @@ pub fn text(language: Language, source: &str) -> String {
     }
     // These are structured, app-owned controller/status lines, never dataset
     // task strings. Other unmatched text (including native diagnostics) survives.
+    // Longest first: this is an allowlist, not a decision that depends on
+    // order, but a reader looking for `Preview only · SO-101 leader · …` should
+    // find that line before the bare `Preview only · ` that also covers it.
     if [
+        "Preview only · SO-101 leader · ",
+        "Preview only · F710 · ",
+        "Recording · SO-101 leader · ",
+        "Recording · F710 · ",
+        "Recording · Gamepad · ",
+        "Preview only · ",
         "LIVE · ",
         "STALE · ",
         "ENDED · ",
         "Simulation · ",
-        "Preview only · ",
-        "Recording · Gamepad · ",
         "Connecting · ",
         "Disconnected · ",
         "Reconnecting · ",
@@ -132,11 +177,7 @@ pub fn text(language: Language, source: &str) -> String {
     .iter()
     .any(|prefix| source.starts_with(prefix))
     {
-        return source
-            .split(" · ")
-            .map(|part| text(language, part))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        return status_line(language, source);
     }
     let rig_hint = "Rig loaded. Continue starts LeRobot calibration; follow the prompts and press Continue when asked.";
     if let Some(prefix) = source
@@ -329,6 +370,74 @@ mod tests {
         assert_eq!(text(Language::Chinese, "Found a port: /dev/Record\nRig loaded. Continue starts LeRobot calibration; follow the prompts and press Continue when asked."),
             "发现串口：/dev/Record\n设备配置已加载。点击“继续”开始校准，随后按提示操作。");
     }
+    #[test]
+    fn teleop_phase_lines_keep_the_controller_and_the_status_in_chinese() {
+        // The runtime emits `<Recording|Preview only> · <controller> · Right
+        // arm · <status>`; every part has to survive into the Chinese line, or
+        // an operator reading 手持界面 cannot tell which input is driving the
+        // arm or why it is holding.
+        assert_eq!(
+            text(Language::Chinese, "Preview only · SO-101 leader · Right arm · Hold"),
+            "仅预览 · SO-101 主臂 · 右臂 · 保持"
+        );
+        assert_eq!(
+            text(Language::Chinese, "Recording · SO-101 leader · Right arm · Following"),
+            "录制中 · SO-101 主臂 · 右臂 · 跟随中"
+        );
+        assert_eq!(
+            text(Language::Chinese, "Recording · F710 · Right arm · Moving"),
+            "录制中 · F710 手柄 · 右臂 · 移动中"
+        );
+        // The two stuck-pad states: the operator needs the instruction, not
+        // just "Following".
+        assert_eq!(
+            text(Language::Chinese, "Preview only · F710 · Right arm · Input timed out · release L1"),
+            "仅预览 · F710 手柄 · 右臂 · 输入超时 · 请松开 L1"
+        );
+        assert_eq!(
+            text(
+                Language::Chinese,
+                "Preview only · F710 · Right arm · Release L1 and center sticks"
+            ),
+            "仅预览 · F710 手柄 · 右臂 · 请松开 L1 并将摇杆回中"
+        );
+        // The LIVE banner carries the same line behind its own prefix, and the
+        // gamepad form must read exactly as before.
+        assert_eq!(
+            text(
+                Language::Chinese,
+                "LIVE · Simulation · SO-101 leader · Right arm · Hold · ● Recording · 2.8 fps preview"
+            ),
+            "实时 · 仿真 · SO-101 主臂 · 右臂 · 保持 · ● 录制中 · 预览 2.8 fps"
+        );
+        assert_eq!(
+            text(Language::Chinese, "LIVE · Simulation · Drive · Controller disconnected · ● Recording · 2.8 fps preview"),
+            "实时 · 仿真 · 底盘 · 手柄未连接 · ● 录制中 · 预览 2.8 fps"
+        );
+        // `ConnectionState::summary` also emits the form without a controller,
+        // and a joint label must keep its joint name: `J1` is an identifier,
+        // not a word to translate.
+        assert_eq!(
+            text(Language::Chinese, "LIVE · Recording off · 2.8 fps preview · 3 cameras · last frame 12 ms ago"),
+            "实时 · 未录制 · 预览 2.8 fps · 3 路相机 · 上一帧距今 12 毫秒"
+        );
+        assert_eq!(text(Language::Chinese, "Left · J1"), "左侧 · J1");
+        assert_eq!(
+            text(Language::Chinese, "Left · J1 0.35 rad"),
+            "左侧 · J1 0.35 rad"
+        );
+        // A prompt that is itself two catalogued words joined by the separator
+        // is one entry, so it must not be split into "Input timed out" and
+        // "release L1" and come back untranslated.
+        assert_eq!(
+            text(
+                Language::Chinese,
+                "LIVE · Simulation · F710 · Right arm · Input timed out · release L1 · ● Recording · 2.8 fps preview"
+            ),
+            "实时 · 仿真 · F710 手柄 · 右臂 · 输入超时 · 请松开 L1 · ● 录制中 · 预览 2.8 fps"
+        );
+    }
+
     #[test]
     fn catalog_parameters_are_complete_and_unambiguous() {
         fn slots(s: &str) -> Vec<String> {

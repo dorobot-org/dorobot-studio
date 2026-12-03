@@ -109,8 +109,20 @@ impl Default for ConnectionState {
 impl ConnectionState {
     pub fn summary(&self) -> String {
         if self.phase == ConnectionPhase::Streaming {
-            if let Some(mode) = self.detail.split_once(" · Gamepad · ").map(|(_,mode)|mode) {
-                return format!("LIVE · Simulation · {} · {} · {:.1} fps preview", mode, if self.detail.starts_with("Recording") { "● Recording" } else { "Recording off" }, self.preview_fps);
+            // The runtime's phase line is `<Recording|Preview only> · <controller>
+            // · <mode> · <status>`. Keep everything after the recording word so
+            // the controller and mode survive whatever they are called: this
+            // used to look only for ` · Gamepad · `, which silently dropped the
+            // controller from `F710 · Right arm · Moving` and from every leader
+            // line, leaving the LIVE banner with no mode at all.
+            if let Some(rest) = self
+                .detail
+                .strip_prefix("Recording · ")
+                .or_else(|| self.detail.strip_prefix("Preview only · "))
+            {
+                return format!("LIVE · Simulation · {rest} · {} · {:.1} fps preview",
+                    if self.detail.starts_with("Recording · ") { "● Recording" } else { "Recording off" },
+                    self.preview_fps);
             }
             format!(
                 "LIVE · {}{:.1} fps preview · 3 cameras · last frame {} ms ago",

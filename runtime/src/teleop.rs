@@ -41,6 +41,10 @@ pub const ENTITY: &str = "teleop/right_arm";
 pub const MAX_JOINT_RAD: f64 = 10.0;
 /// Fastest joint motion the follower will accept, radians per second.
 pub const RATE_LIMIT: f64 = 4.0;
+/// Largest accepted `sequence`: the largest integer a JSON double holds
+/// exactly. `packet.py` enforces the same bound, so the two ends accept and
+/// reject the same vectors instead of one forwarding what the other drops.
+pub const MAX_SEQUENCE: u64 = 1 << 53;
 /// Approach stiffness, 1/s: `velocity = clamp((target - measured) * GAIN)`.
 pub const GAIN: f64 = 12.0;
 
@@ -114,7 +118,7 @@ struct Packet {
     version: u32,
     kind: String,
     #[serde(default)]
-    sequence: Option<f64>,
+    sequence: Option<serde_json::Number>,
     #[serde(default)]
     stamp_ns: Option<f64>,
     #[serde(default)]
@@ -140,15 +144,37 @@ fn finite(value: f64, what: &str) -> Result<f64> {
     Ok(value)
 }
 
+/// The packet's `sequence`, as an exact integer.
+///
+/// Kept as a JSON number rather than an `f64`: `9007199254740993` is a valid
+/// JSON integer that an `f64` rounds to `9007199254740992`, so a float field
+/// would silently accept a value the publisher never sent. A fraction is
+/// rejected too — `packet.py` rejects it, and truncating here would make the
+/// two ends disagree about which packets count as the same sample.
+fn parse_sequence(value: &serde_json::Number) -> Result<u64> {
+    if let Some(integer) = value.as_u64() {
+        ensure!(integer <= MAX_SEQUENCE, "Sequence {integer} is above {MAX_SEQUENCE}");
+        return Ok(integer);
+    }
+    ensure!(!value.is_i64(), "Invalid sequence {value} (must be zero or more)");
+    let float = value
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .with_context(|| format!("Invalid sequence {value}"))?;
+    ensure!(float >= 0.0, "Invalid sequence {value} (must be zero or more)");
+    ensure!(float <= MAX_SEQUENCE as f64, "Sequence {value} is above {MAX_SEQUENCE}");
+    ensure!(
+        float.fract() == 0.0,
+        "Invalid sequence {value} (must be a whole number)"
+    );
+    Ok(float as u64)
+}
+
 /// Parse and validate one published packet.
 pub fn parse(bytes: &[u8]) -> Result<Sample> {
     let packet: Packet = serde_json::from_slice(bytes).context("Leader packet is not JSON")?;
     ensure!(packet.version == 1, "Unsupported teleop version {}", packet.version);
-    let sequence = packet.sequence.context("Missing sequence")?;
-    ensure!(
-        sequence.is_finite() && sequence >= 0.0 && sequence <= 9_007_199_254_740_992.0,
-        "Invalid sequence"
-    );
+    let sequence = parse_sequence(packet.sequence.as_ref().context("Missing sequence")?)?;
     let command = match packet.kind.as_str() {
         KIND => Command::Joints {
             joints: parse_joints(packet.joints, packet.positions)?,
@@ -162,7 +188,7 @@ pub fn parse(bytes: &[u8]) -> Result<Sample> {
         other => anyhow::bail!("Unexpected teleop kind {other:?} (want {KIND} or {KIND_RATES})"),
     };
     Ok(Sample {
-        sequence: sequence as u64,
+        sequence,
         command,
         source: packet.source.unwrap_or_else(|| "leader".into()),
         calibration: packet.calibration.unwrap_or_else(|| "unspecified".into()),
@@ -252,6 +278,20 @@ impl Mapping {
             let raw = self.gains[i] * joints[i] + self.offsets[i];
             raw.clamp(limits[i][0], limits[i][1])
         })
+    }
+    /// The rate form of [`Mapping::apply`]: gains only.
+    ///
+    /// A rate has no absolute pose to trim, so offsets do not apply — but a
+    /// gain of `-1` is how a flipped joint is declared, and a rate that skipped
+    /// it would drive that joint the wrong way for the pad while the leader
+    /// moved it correctly.
+    ///
+    /// Re-clamped to [`RATE_LIMIT`]: [`Sample::rates`] already clamps, so
+    /// mapping afterwards would push a gain of `|g| > 1` past the limit the
+    /// simulation is built around. Clamping again keeps the profile identical
+    /// to an unmapped stream.
+    pub fn scale_rates(&self, rates: &[f64; 6]) -> [f64; 6] {
+        std::array::from_fn(|i| (self.gains[i] * rates[i]).clamp(-RATE_LIMIT, RATE_LIMIT))
     }
 }
 
@@ -409,17 +449,54 @@ impl Source {
     }
 }
 
-/// Socket path for a run directory; also what the publisher is told to use.
-pub fn default_socket(output: &Path) -> PathBuf {
-    output.join("teleop.sock")
+/// Longest `sun_path` value this platform accepts, in bytes, excluding the
+/// terminating NUL: `sockaddr_un` is 108 bytes on Linux and 104 on macOS.
+pub fn socket_path_limit() -> usize {
+    if cfg!(target_os = "macos") {
+        103
+    } else {
+        107
+    }
+}
+
+/// Reject a socket path that cannot bind, before an output directory exists.
+///
+/// `UnixDatagram::bind` fails with `EINVAL: path must be shorter than SUN_LEN`,
+/// which names neither the limit nor the path length, and it fails *after* the
+/// run directory and dataflow were written.
+pub fn check_socket_path(path: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let length = path.as_os_str().as_bytes().len();
+    ensure!(
+        length <= socket_path_limit(),
+        "Teleop socket path is {length} bytes; this platform allows {}. \
+         Pass a shorter --teleop-socket or leave it unset to use the temp directory: {}",
+        socket_path_limit(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// Default socket path, short enough for any working directory.
+///
+/// This used to be `<run>/teleop.sock`. A run directory under a dev checkout
+/// (`…/tools/aisle-validation/runs/studio-1764700000000/`) puts that at ~112
+/// bytes, past the 108-byte `sun_path` limit, so `so101` teleop failed to bind
+/// and Dora stopped the whole run. The temp directory keeps it well inside the
+/// limit regardless of where the repository lives; the chosen path is written
+/// to `config.json` and `scene-info.json`, which is where the publisher
+/// (`tools/teleop_source/bridge.py --socket`) reads it from.
+pub fn default_socket() -> PathBuf {
+    std::env::temp_dir().join(format!("dorobot-teleop-{}.sock", std::process::id()))
 }
 
 /// Whether a process is still bound to this datagram socket path.
 ///
 /// A file left behind by a dead process still exists but nothing reads it, and
 /// Linux answers a datagram to it with `ECONNREFUSED`; a live peer accepts it.
-/// The probe is a zero-length datagram, which [`parse`] rejects, so a running
-/// session counts one rejected packet and keeps its own state untouched.
+/// The probe is a zero-length datagram. [`Source::poll`] drops those before
+/// [`parse`] is reached, and does not count them as rejected or record an
+/// error, so probing a running session leaves its state and counters alone.
 fn held(path: &Path) -> bool {
     let Ok(probe) = UnixDatagram::unbound() else {
         return false;
@@ -427,21 +504,31 @@ fn held(path: &Path) -> bool {
     probe.connect(path).is_ok() && probe.send(&[]).is_ok()
 }
 
-/// The `controller · mode · status` middle of the phase line.
+/// The `controller · Right arm · status` middle of the phase line.
 ///
 /// `nodes.rs` prepends `Recording`/`Preview only` and the UI keys off these
-/// words, so both sides read one function instead of two strings that drifts
-/// apart: a stream that stops is a **Hold** (the arm keeps its pose), a live
-/// stream is **Following**. Letting go is not a stream stop, so a released pad
-/// never produces a hold from this path.
-pub fn phase(mode: &str, fresh: bool) -> String {
+/// words, so both sides read one function instead of two strings that drift
+/// apart.
+pub fn phase_with(mode: &str, status: &str) -> String {
     let controller = match mode {
         "so101" => "SO-101 leader",
         "f710" => "F710",
         _ => return "Preview only".into(),
     };
-    let status = if fresh { "Following" } else { "Hold" };
     format!("{controller} · Right arm · {status}")
+}
+
+/// The leader's own two states: a stream that stops is a **Hold** (the arm
+/// keeps its pose), a live stream is **Following**.
+///
+/// `live` means "fresh *and* enabled": a rate packet with `enabled: false`
+/// arrives on time and asks for a hold, so freshness alone would print
+/// `Following` for a leader that had explicitly let go — while
+/// `progress.json`, reading the same sample's `enabled` flag, said the arm was
+/// not commanded. The pad has richer states of its own and goes through
+/// [`phase_with`] instead.
+pub fn phase(mode: &str, live: bool) -> String {
+    phase_with(mode, if live { "Following" } else { "Hold" })
 }
 
 /// Short pause so a test waits for a datagram rather than spinning forever.
@@ -661,6 +748,114 @@ mod tests {
             assert!(!live.contains("Hold") && !stopped.contains("Following"));
         }
         assert_eq!(phase("off", false), "Preview only");
+    }
+
+    #[test]
+    fn a_fresh_but_disabled_rate_packet_is_a_hold() {
+        // Seen on a real PC run: a synthetic leader kept sending valid
+        // `right_arm_rates` packets with `enabled: false`, and the frame in
+        // `progress.json` read `enabled: false` while the phase line still said
+        // `Following`. The banner has to describe the same fact the counter
+        // does: fresh packets that ask for a hold are a hold.
+        let raw = br#"{"version":1,"kind":"right_arm_rates","sequence":9,"enabled":false,"rates":[0.0,0.0,0.0,0.0,0.0,0.0]}"#;
+        let sample = parse(raw).expect("a valid rate packet");
+        assert!(!sample.enabled(), "enabled: false is parsed, not ignored");
+        assert_eq!(sample.rates(), Some([0.0; 6]), "a hold is exactly zero rate");
+        assert_eq!(
+            phase("so101", sample.enabled()),
+            "SO-101 leader · Right arm · Hold"
+        );
+        let live = br#"{"version":1,"kind":"right_arm_rates","sequence":10,"enabled":true,"rates":[0.0,0.1,0.0,0.0,0.0,0.0]}"#;
+        assert!(parse(live).expect("a valid rate packet").enabled());
+    }
+
+    #[test]
+    fn sequence_vectors_match_the_python_contract() {
+        // The same table as `test_teleop_source.py::SequenceVectorTests`:
+        // `packet.py` and `parse` must agree on every one, or a bridge forwards
+        // what the runtime drops (or the reverse) and the packet count lies.
+        // `9007199254740993` is the case that needs an exact integer: as an
+        // `f64` it rounds to `9007199254740992` and would be accepted.
+        let cases = [
+            ("0", true),
+            ("1", true),
+            ("9007199254740992", true),
+            ("9007199254740993", false),
+            ("1e17", false),
+            ("3.7", false),
+            ("1.0", true),
+            ("-1", false),
+            ("\"1\"", false),
+        ];
+        for (sequence, accepted) in cases {
+            let raw = format!(
+                r#"{{"version":1,"kind":"leader_joints","sequence":{sequence},"joints":[0,0,0,0,0,0]}}"#
+            );
+            let parsed = parse(raw.as_bytes());
+            assert_eq!(parsed.is_ok(), accepted, "sequence {sequence}: {parsed:?}");
+        }
+        assert_eq!(parse(
+            br#"{"version":1,"kind":"leader_joints","sequence":9007199254740992,"joints":[0,0,0,0,0,0]}"#
+        ).unwrap().sequence, MAX_SEQUENCE);
+    }
+
+    #[test]
+    fn a_socket_path_past_the_platform_limit_is_named_before_binding() {
+        let limit = socket_path_limit();
+        let fits = format!("/tmp/{}", "a".repeat(limit - 5));
+        let too_long = format!("/tmp/{}", "a".repeat(limit - 4));
+        assert_eq!(fits.len(), limit);
+        assert!(check_socket_path(Path::new(&fits)).is_ok(), "{limit} bytes must fit");
+        let error = check_socket_path(Path::new(&too_long)).unwrap_err().to_string();
+        assert!(error.contains(&(limit + 1).to_string()), "names the length: {error}");
+        assert!(error.contains(&limit.to_string()), "names the limit: {error}");
+
+        // The old default was `<output>/teleop.sock`, which a run directory
+        // inside a dev checkout pushed past the limit on this platform. Built
+        // here at exactly `limit + 1` bytes from a realistic prefix, so the
+        // case tests the boundary rather than the depth of one machine's
+        // home directory: a literal path that happened to be short enough
+        // passed on Linux while the defect it describes was real.
+        let root = "/home/dev/dorobot-studio/tools/aisle-validation/runs/studio-1764700000000";
+        let tail = "/teleop.sock";
+        // `root`, then `/`, then the padding, then `tail`: `limit + 1` bytes.
+        let pad = limit - root.len() - tail.len();
+        let old_default = format!("{root}/{}", "r".repeat(pad)) + tail;
+        assert_eq!(old_default.len(), limit + 1);
+        assert!(
+            check_socket_path(Path::new(&old_default)).is_err(),
+            "the old `<output>/teleop.sock` default must be rejected near the limit"
+        );
+        let shortened = format!("{root}/{}", "r".repeat(pad - 1)) + tail;
+        assert_eq!(shortened.len(), limit);
+        assert!(check_socket_path(Path::new(&shortened)).is_ok(), "one byte shorter binds");
+
+        // The replacement default stays short however the repository is nested.
+        let default = default_socket();
+        let length = default.to_string_lossy().len();
+        assert!(length <= limit, "default {default:?} is {length} bytes");
+        assert!(check_socket_path(&default).is_ok());
+        assert!(
+            default.to_string_lossy().contains("dorobot-teleop-"),
+            "the default is per-process, so two runs cannot collide: {default:?}"
+        );
+    }
+
+    #[test]
+    fn mapped_rates_keep_the_rate_limit() {
+        // `Sample::rates` clamps, so a gain of 3 would otherwise triple the
+        // limit the simulation is tuned to; a flipped joint keeps its sign.
+        let map = Mapping {
+            gains: [3.0, -1.0, 0.5, 1.0, 1.0, 5.0],
+            offsets: [1.0; 6],
+        };
+        let out = map.scale_rates(&[2.0, 1.5, 1.0, 0.0, -0.0, -3.0]);
+        assert_eq!(out[0], RATE_LIMIT);
+        assert_eq!(out[1], -1.5, "a flipped joint keeps the sign, not the offset");
+        assert_eq!(out[2], 0.5);
+        assert_eq!(out[5], -RATE_LIMIT);
+        // Offsets are for absolute poses only; a rate has no pose to trim.
+        assert_eq!(map.scale_rates(&[0.0; 6]), [0.0; 6]);
     }
 
     #[test]

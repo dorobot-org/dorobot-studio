@@ -1864,7 +1864,12 @@ fn control_joints(st: &PlaybackState) -> (Vec<String>, Vec<String>) {
         else if phase.contains("· Drive ·") { "wheel_" }
         else { return (Vec::new(), Vec::new()); };
     let selected: Vec<_> = st.state_names.iter().filter(|name| name.starts_with(prefix)).cloned().collect();
-    let moving = live.connected && !live.finished && phase.ends_with("· Moving");
+    // `Moving` is the gamepad's word for a commanded joint. A leader stream
+    // says `Following` instead — it is the same fact (a live command stream is
+    // being integrated), so the highlight must not depend on which one it is.
+    let moving = live.connected
+        && !live.finished
+        && (phase.ends_with("· Moving") || phase.ends_with("· Following"));
     let active = if moving {
         st.action_series.iter().filter(|channel| {
             selected.contains(&channel.name) && channel.points.len() >= 2 && {
@@ -2292,5 +2297,18 @@ mod control_joint_tests {
         assert!(control_joints(&state).1.is_empty());
         state.stats.task = "Preview only · Gamepad · Right arm · Moving".into();
         assert_eq!(control_joints(&state).0, ["right_j1_yaw"]);
+    }
+
+    #[test]
+    fn a_leader_hold_is_not_a_command_but_following_is() {
+        // A rate packet with `enabled: false` arrives on time and asks for a
+        // hold, so the runtime writes `Hold` on a stream that is still fresh.
+        // The highlight keys off that word, which is why it must not treat
+        // every fresh leader stream as a live command.
+        let mut state = moving_arm();
+        state.stats.task = "Preview only · SO-101 leader · Right arm · Following".into();
+        assert_eq!(control_joints(&state).1, ["right_j1_yaw"]);
+        state.stats.task = "Preview only · SO-101 leader · Right arm · Hold".into();
+        assert!(control_joints(&state).1.is_empty());
     }
 }
