@@ -4,6 +4,8 @@ use std::{collections::BTreeMap, path::Path};
 
 pub const TIMEOUT_NS: u64 = 250_000_000;
 pub const MODES: [&str; 4] = ["Drive", "Left arm", "Right arm", "Head"];
+/// Index of `"Right arm"` in [`MODES`]: the only mode teleop may command.
+pub const RIGHT_ARM_MODE: usize = 2;
 pub const SO101_JOINTS: [&str; 6] = [
     "shoulder_pan",
     "shoulder_lift",
@@ -93,6 +95,8 @@ pub fn wheel_rates(forward: f64, lateral: f64, turn: f64) -> [f64; 3] {
 pub struct Mapper {
     names: Vec<String>,
     mode: usize,
+    /// When set, the mode button no longer cycles: the arm stays on this mode.
+    pinned: Option<usize>,
     paused: bool,
     ready: bool,
     connected: bool,
@@ -103,11 +107,20 @@ impl Mapper {
         Self {
             names,
             mode: 0,
+            pinned: None,
             paused: false,
             ready: false,
             connected: false,
             previous: BTreeMap::new(),
         }
+    }
+    /// Fix the mapper to one mode (right arm teleop: [`RIGHT_ARM_MODE`]) so a
+    /// gamepad take cannot wander onto the base, the left arm or the head.
+    pub fn pin(&mut self, mode: usize) -> Result<()> {
+        ensure!(mode < MODES.len(), "Unknown controller mode {mode}");
+        self.mode = mode;
+        self.pinned = Some(mode);
+        Ok(())
     }
     pub fn command(&mut self, input: &Input) -> Result<Command> {
         let mut axes = [0.0; 4];
@@ -133,8 +146,11 @@ impl Mapper {
             self.ready = false;
         }
         if input.button("mode") && !self.previous.get("mode").copied().unwrap_or(false) {
-            self.mode = (self.mode + 1) % 4;
-            self.ready = false;
+            // A pinned mapper keeps its mode: teleop must not leave the right arm.
+            if self.pinned.is_none() {
+                self.mode = (self.mode + 1) % 4;
+                self.ready = false;
+            }
         }
         let enabled = input.connected && self.ready && held && !self.paused;
         let mut velocity = vec![0.0; self.names.len()];
