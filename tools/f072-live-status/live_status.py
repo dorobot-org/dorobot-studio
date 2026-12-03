@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""板端只读中继：把 `dora run --log-format json` 的行流单向广播给 PC。
+"""【历史】板端只读中继：把 `dora run --log-format json` 的行流单向广播给 PC。
+
+> **这个脚本已不在产品链路上。** D-090 把 Studio 的实时状态改成 Zenoh
+> pub/sub + 快照，用 `tools/f072-live-status/zenoh_board.py` 发布，端口 7447，
+> 键空间 `dviz/<robot>/f072/{logs,alive,state,snapshot}`。Studio 里没有任何
+> 读取本脚本（`dorobot-live-status/1`、端口 7401）的路径。
+>
+> 保留它是为了两件事：读得懂旧回放夹具里的历史记录，以及解释
+> `docs/NODE_STATUS_LOGS.md` 里那几轮旧通道实测是怎么产生的。**不要**据此
+> 操作当前版本，也不要把它重新接回产品。
 
 给 Studio 的 Node status 面板用。协议 `dorobot-live-status/1` 只有**板 → PC**
 一个方向：本进程接受 TCP 连接，只往套接字里写，从不读取、解析或执行 PC 发来

@@ -86,7 +86,7 @@ pub struct StripModel {
     /// 链路的历史」。
     pub visible: bool,
     pub badge: String,
-    /// 设备与地址：`Board tdpi · 192.168.1.100:7401`。
+    /// 设备与地址：`Board tdpi · 192.168.1.100:7447`。
     pub device: String,
     /// 折叠时那一行摘要。
     pub summary: String,
