@@ -142,7 +142,7 @@ pub struct LiveEvent {
 }
 
 impl LiveEvent {
-    /// 从一行解析。没有 `level` 字段的对象不是日志记录（例如中继信封），返回
+    /// 从一行解析。没有 `level` 字段的对象不是日志记录（例如旧中继信封），返回
     /// `None`，由调用方按信封或 junk 处理。
     pub fn parse(raw: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(raw).ok()?;
@@ -327,7 +327,7 @@ fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<St
 /// 一行输入的分类。共享订阅要把「信封」和「某条 flow 的事件」分流到不同地方，
 /// 所以分类结果对外可见。
 pub enum Incoming {
-    /// 中继信封（`hello` / `heartbeat` / `notice`）。
+    /// 旧中继信封（`hello` / `heartbeat` / `notice`）：D-090 之后只出现在回放夹具里。
     Envelope(Envelope),
     /// 一条可解析的 `dora` 日志记录。
     Event(Box<LiveEvent>),
@@ -353,7 +353,7 @@ pub enum Envelope {
 pub struct LiveRun {
     /// 用户输入的地址原文，界面原样显示。
     target: String,
-    /// 中继 `hello` 里声明的板端主机名。
+    /// `hello` 里声明的板端主机名（新链路来自快照的 `host`）。
     hostname: Option<String>,
     /// 这块板在 Zenoh key 里的设备名（`dviz/<robot>/f072/...`）。
     ///
@@ -370,7 +370,7 @@ pub struct LiveRun {
     alive_at: Option<Instant>,
     nodes: Vec<LiveNode>,
     logs: Vec<LogLine>,
-    /// 中继 `notice` 与读取告警，界面单独列出。
+    /// 板端 `notice` 与读取告警，界面单独列出。
     notices: Vec<String>,
     /// 最近一条真正的 mismatch 原文。
     mismatch: Option<String>,
@@ -439,7 +439,7 @@ impl LiveRun {
         *self = fresh;
     }
 
-    /// 记下中继 `hello` 声明的主机名。
+    /// 记下 `hello` 声明的主机名。
     ///
     /// 共享订阅里，一条 flow 的视图往往在 `hello` 之后才建立（第一条事件到达时
     /// 才知道有这条 flow）；`hello` 本身没有 flow 字段，所以由连接层把已经收到
@@ -554,7 +554,7 @@ impl LiveRun {
         let mut warnings = Vec::new();
         if self.unparsed > 0 {
             warnings.push(format!(
-                "{} 行中继数据无法解析为 hello/heartbeat 或 dora 日志记录",
+                "{} 行板端数据无法解析为 hello/heartbeat 或 dora 日志记录",
                 self.unparsed
             ));
         }
@@ -592,7 +592,7 @@ impl LiveRun {
             Incoming::Event(event) => self.feed_event(*event, now),
             Incoming::Junk => {
                 // 关键：不刷新 `last_input`，junk 不能把链路“保活”。
-                self.penalise(format!("无法解析的中继数据 · {}", clip(raw, 160)));
+                self.penalise(format!("无法解析的板端数据 · {}", clip(raw, 160)));
                 false
             }
         }
@@ -607,7 +607,7 @@ impl LiveRun {
         match envelope {
             Envelope::UnknownKind => {
                 // 带我们的 schema 但 kind 不认识：不保活，提示一次。
-                self.penalise("中继信封的 kind 不认识 · 已忽略".into());
+                self.penalise("板端信封的 kind 不认识 · 已忽略".into());
                 return false;
             }
             Envelope::Hello { host, source } => {
@@ -616,7 +616,7 @@ impl LiveRun {
                     self.hostname = Some(host.clone());
                 }
                 if let Some(source) = source {
-                    self.note(format!("board relay · {source}"));
+                    self.note(format!("board · {source}"));
                 }
             }
             Envelope::Heartbeat => self.mark_input(now),
@@ -667,7 +667,7 @@ impl LiveRun {
         self.disconnect(reason);
     }
 
-    /// 中继心跳（也可由面板在收到 `heartbeat` 信封时直接调用）。
+    /// 心跳（也可由面板在收到 `heartbeat` 信封时直接调用）。
     pub fn heartbeat(&mut self, now: Instant) {
         self.mark_input(now);
         self.generation += 1;
@@ -829,7 +829,7 @@ impl LiveRun {
     /// 只留前几条原文，绝不刷新存活时间。
     pub fn penalise_junk(&mut self, raw: &str) {
         self.total_lines += 1;
-        self.penalise(format!("无法解析的中继数据 · {}", clip(raw, 160)));
+        self.penalise(format!("无法解析的板端数据 · {}", clip(raw, 160)));
     }
 
     fn penalise(&mut self, message: String) {
@@ -953,7 +953,7 @@ impl LiveRun {
 
 }
 
-/// 把一行原始字节分类。中继信封要求 `schema` 与 [`PROTOCOL`] 完全相等。
+/// 把一行原始字节分类。旧中继信封要求 `schema` 与 [`PROTOCOL`] 完全相等。
 ///
 /// 共享订阅层用它来决定：信封给所有观察者，事件只给对应 flow，垃圾字节只计数。
 pub fn classify(raw: &str) -> Incoming {
@@ -1571,7 +1571,7 @@ mod tests {
         run.begin("tdpi:7401", now);
         run.accept_line(SINK_STDOUT.trim(), now);
         run.accept_line(DAEMON_ERROR.trim(), now);
-        run.disconnect("板端中继关闭了连接");
+        run.disconnect("板端关闭了连接");
         assert!(run.is_active(), "断线后内容仍要显示");
         assert!(run.has_data());
         assert!(!run.state().is_live());

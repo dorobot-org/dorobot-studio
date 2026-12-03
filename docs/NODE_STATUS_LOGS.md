@@ -1,11 +1,18 @@
 # 节点状态与日志（离线导入 + 实时订阅）
 
+> **历史文档。** 本文写的是 D-090 之前的自定义 TCP 行中继（`live_status.py`、
+> `dorobot-live-status/1`）与它那套手动联调步骤。那条通道**已从产品里撤掉**：
+> 现在的实时订阅走 Zenoh pub/sub，接口见 [`NODE_STATUS_ZENOH.md`](NODE_STATUS_ZENOH.md)。
+> 本文保留有两个用途：解释旧记录/回放夹其中的 `dorobot-live-status/1` 行从哪来，
+> 以及留存那一轮真板联调的原始步骤作证。文中的徽标（`LIVE · board relay`）、
+> 端口（7401）与地址写法都属于旧通道，**不要**据此操作当前版本。
+
 侧栏「Node status」面板有两种**互不冒充**的数据来源：
 
 | 来源 | 数据从哪来 | 界面上怎么标 |
 | --- | --- | --- |
 | **离线导入** | 用户选定的 `dorobot status --export` 目录 | 徽标 `OFFLINE · imported file`，来源行 `Offline export · <目录> · captured …` |
-| **实时订阅** | PC 主动连板端只读中继，读 `dora run --log-format json` 的行流 | 徽标 `LIVE · board relay`；停滞/断开各有明确文字，绝不写 LIVE |
+| **实时订阅**（旧） | PC 主动连板端只读中继，读 `dora run --log-format json` 的行流 | 徽标 `LIVE · board relay`；停滞/断开各有明确文字，绝不写 LIVE |
 
 两种来源共用同一套渲染（失败卡片、节点表、日志筛选），所以同一份数据在两边读
 起来一致；但来源行与徽标始终写明这一屏的读数属于哪一次运行。

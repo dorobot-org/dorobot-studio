@@ -1,6 +1,6 @@
 //! 板上行流与离线导出共用的一行日志。
 //!
-//! 离线导入（`dorobot status --export` 的 `logs.txt`）与实时订阅（中继转发的
+//! 离线导入（`dorobot status --export` 的 `logs.txt`）与实时订阅（Zenoh 送来的
 //! `dora run --log-format json`）读到的都是「一行就是一条记录」，字段含义相同：
 //! 板端时钟、流、节点、正文、原文。放在 core 里是因为两类界面都要显示它，而它
 //! 本身不含任何界面或连接语义。

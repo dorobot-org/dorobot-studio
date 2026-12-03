@@ -233,7 +233,7 @@ pub fn live_badge(run: &LiveRun) -> &'static str {
     match run.state() {
         LiveState::Idle => offline_badge(),
         LiveState::Connecting => "CONNECTING · no data yet",
-        LiveState::Streaming => "LIVE · board relay",
+        LiveState::Streaming => "LIVE · board link",
         LiveState::Stalled { .. } => "STALLED · not live",
         LiveState::Disconnected { .. } => "DISCONNECTED · not live",
         // 这既不是「连着」也不是「断了」：这个地址上有好几块板，还没点明看哪块。
@@ -243,7 +243,7 @@ pub fn live_badge(run: &LiveRun) -> &'static str {
 
 /// 来源行：地址、板端主机、flow。
 pub fn live_source_line(run: &LiveRun) -> String {
-    let mut parts = vec![format!("Board relay · {}", run.target())];
+    let mut parts = vec![format!("Board link · {}", run.target())];
     if let Some(host) = run.hostname() {
         parts.push(format!("host {host}"));
     }
@@ -287,7 +287,7 @@ pub fn live_state_line(run: &LiveRun) -> String {
             text
         }
         LiveState::Stalled { quiet } => format!(
-            "STALLED · nothing received for {}s · the relay may have stopped; the readings below are not current",
+            "STALLED · nothing received for {}s · the board may have stopped; the readings below are not current",
             quiet.as_secs()
         ),
         LiveState::Disconnected { reason } => format!(
@@ -301,7 +301,7 @@ pub fn live_state_line(run: &LiveRun) -> String {
     }
 }
 
-/// 中继提示与读取告警。断开后仍要保留，方便回看为什么断了。
+/// 板端提示与读取告警。断开后仍要保留，方便回看为什么断了。
 pub fn live_notice_text(run: &LiveRun) -> String {
     let mut lines: Vec<String> = run.notices().to_vec();
     lines.extend(run.warnings());
