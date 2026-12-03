@@ -188,14 +188,34 @@ impl LiveEvent {
 
     /// 消息里真正说明 mismatch 的那一行。
     ///
-    /// 不能取首行：daemon 的多行报错首行是 `exited with code 1 with stderr
-    /// output:`，mismatch 在更下面；节点样本的首行恰好是 `[sink] FAIL …`，但
-    /// 也不能依赖这个顺序。这里找**含 `mismatch` 的行**。
+    /// 取行有三个坑，按严重程度依次是：
+    ///
+    /// 1. **首行不是原因**。daemon 的多行报错首行是 `exited with code 1 with
+    ///    stderr output:`，mismatch 在更下面。
+    /// 2. **traceback 里的源码行先出现**。真实样本里先有
+    ///    `raise RuntimeError(f"sink verification failed for seq={seq}: mismatch
+    ///    on {mismatch}")`，那是模板，字段名根本没填；真正的取值在它后面那行
+    ///    `RuntimeError: sink verification failed for seq=0: mismatch on
+    ///    ['correlation_id']`。只按“含 mismatch”取第一行，界面上就会显示一句
+    ///    带 `{mismatch}` 的源码，等于什么都没说。
+    /// 3. **不能因此丢掉现场**。若整段都没有带具体取值的那行，仍要返回一条
+    ///    含 mismatch 的行，而不是 None。
+    ///
+    /// 因此顺序是：先找带具体取值的行（`mismatch on [...]` / `mismatch_on=[...]`），
+    /// 再找非源码行，最后才退回第一条含 mismatch 的行。
     pub fn mismatch_line(&self) -> Option<String> {
-        self.message
+        let candidates: Vec<&str> = self
+            .message
             .lines()
             .map(str::trim)
-            .find(|line| !line.is_empty() && line.to_ascii_lowercase().contains("mismatch"))
+            .filter(|line| !line.is_empty() && line.to_ascii_lowercase().contains("mismatch"))
+            .collect();
+        candidates
+            .iter()
+            .copied()
+            .find(|line| is_concrete_mismatch(line))
+            .or_else(|| candidates.iter().copied().find(|line| !is_source_line(line)))
+            .or_else(|| candidates.first().copied())
             .map(str::to_string)
     }
 
@@ -218,6 +238,31 @@ impl LiveEvent {
             String::new()
         }
     }
+}
+
+/// 这一行是否已经把 mismatch 的**实际字段名**写出来了。
+///
+/// `mismatch on ['correlation_id']`（节点与 daemon 的最终报错）与
+/// `mismatch_on=['correlation_id']`（sink 自己打印的 FAIL 行）都算；而
+/// `… mismatch on {mismatch}` 里的 `{mismatch}` 是模板占位符，不算。
+fn is_concrete_mismatch(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("mismatch on [") || lower.contains("mismatch_on=[") {
+        return true;
+    }
+    // `mismatch_on = [...]` 这类带空格的写法。
+    lower.contains("mismatch_on = [")
+}
+
+/// 是否是 traceback 里的源码行（`raise …`、`File "…", line N`、带 `{…}` 的 f-string）。
+///
+/// 这些行可能含 mismatch 字样，但它们是代码模板，不是这一场的实际取值。
+fn is_source_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("raise ")
+        || trimmed.starts_with("return ")
+        || trimmed.starts_with("File \"")
+        || (trimmed.contains('{') && trimmed.contains('}'))
 }
 
 fn string_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
@@ -934,6 +979,24 @@ mod tests {
             .contains("mismatch_on=['correlation_id']"));
         let raise = LiveEvent::parse(SINK_RAISE.trim()).unwrap();
         assert!(raise.mismatch_line().unwrap().contains("correlation_id"));
+    }
+
+    #[test]
+    fn mismatch_line_skips_the_traceback_source_line_with_the_template() {
+        // 真实 daemon 报错里，先出现的是源码模板
+        //   raise RuntimeError(f"... mismatch on {mismatch}")
+        // 再出现实际取值
+        //   RuntimeError: ... mismatch on ['correlation_id']
+        // 取前者等于给用户看一句没填参数的代码。
+        let event = LiveEvent::parse(DAEMON_ERROR.trim()).unwrap();
+        let line = event.mismatch_line().expect("mismatch line");
+        assert!(
+            line.starts_with("RuntimeError:"),
+            "应当取最终报错行而不是源码行：{line}"
+        );
+        assert!(line.contains("['correlation_id']"), "{line}");
+        assert!(!line.contains("{mismatch}"), "不能返回带占位符的模板：{line}");
+        assert!(!line.trim_start().starts_with("raise "), "{line}");
     }
 
     #[test]
