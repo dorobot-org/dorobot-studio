@@ -1,0 +1,4037 @@
+{
+  "schema": "dorobot.environment.v1",
+  "id": "workshop-four-stations",
+  "version": 1,
+  "title": {
+    "zh-CN": "四工位室内实验室",
+    "en": "Four-station indoor workshop"
+  },
+  "bounds": {
+    "min": [
+      -7,
+      -6,
+      -0.2
+    ],
+    "max": [
+      7,
+      6,
+      3.2
+    ]
+  },
+  "overview": {
+    "lookat": [
+      0,
+      0,
+      0.9
+    ],
+    "distance": 15.5,
+    "azimuth": 135,
+    "elevation": -32
+  },
+  "stations": [
+    {
+      "id": "blocks",
+      "title": {
+        "zh-CN": "积木重排",
+        "en": "Block rearrangement"
+      },
+      "kind": "rigid-manipulation",
+      "table_id": "table-blocks",
+      "navigation_goal": {
+        "position": [
+          -3,
+          1.85,
+          0
+        ],
+        "yaw": 1.5707963267948966
+      },
+      "capabilities": {
+        "rigid-scene": {
+          "status": "available",
+          "reason": {
+            "zh-CN": "已接入桌面、容器与刚体道具；可供物理和渲染使用。",
+            "en": "Tables, containers and rigid props are available to physics and rendering."
+          }
+        },
+        "task-controller": {
+          "status": "not_integrated",
+          "reason": {
+            "zh-CN": "任务控制器与成功判定尚未接入；场景加载不代表任务完成。",
+            "en": "Task controllers and success criteria are not integrated; loading a scene does not complete a task."
+          }
+        }
+      }
+    },
+    {
+      "id": "cloth",
+      "title": {
+        "zh-CN": "衣物折叠",
+        "en": "Garment folding"
+      },
+      "kind": "cloth-manipulation",
+      "table_id": "table-cloth",
+      "navigation_goal": {
+        "position": [
+          3,
+          1.85,
+          0
+        ],
+        "yaw": 1.5707963267948966
+      },
+      "capabilities": {
+        "rigid-scene": {
+          "status": "available",
+          "reason": {
+            "zh-CN": "已接入桌面、容器与刚体道具；可供物理和渲染使用。",
+            "en": "Tables, containers and rigid props are available to physics and rendering."
+          }
+        },
+        "task-controller": {
+          "status": "not_integrated",
+          "reason": {
+            "zh-CN": "任务控制器与成功判定尚未接入；场景加载不代表任务完成。",
+            "en": "Task controllers and success criteria are not integrated; loading a scene does not complete a task."
+          }
+        },
+        "cloth-solver": {
+          "status": "not_integrated",
+          "reason": {
+            "zh-CN": "T恤仅为固定参考网格，尚无布料形变、自碰撞或抓取求解。",
+            "en": "The T-shirt is a fixed reference mesh; deformation, self-contact and cloth grasping are not integrated."
+          }
+        }
+      }
+    },
+    {
+      "id": "screw",
+      "title": {
+        "zh-CN": "双手螺丝刀",
+        "en": "Bimanual screwdriver"
+      },
+      "kind": "screw-manipulation",
+      "table_id": "table-screw",
+      "navigation_goal": {
+        "position": [
+          -3,
+          -1.85,
+          0
+        ],
+        "yaw": -1.5707963267948966
+      },
+      "capabilities": {
+        "rigid-scene": {
+          "status": "available",
+          "reason": {
+            "zh-CN": "已接入桌面、容器与刚体道具；可供物理和渲染使用。",
+            "en": "Tables, containers and rigid props are available to physics and rendering."
+          }
+        },
+        "task-controller": {
+          "status": "not_integrated",
+          "reason": {
+            "zh-CN": "任务控制器与成功判定尚未接入；场景加载不代表任务完成。",
+            "en": "Task controllers and success criteria are not integrated; loading a scene does not complete a task."
+          }
+        },
+        "thread-and-torque": {
+          "status": "not_integrated",
+          "reason": {
+            "zh-CN": "螺钉与夹具为刚体参考；螺纹约束、接合、扭矩与拧紧判定尚未接入。",
+            "en": "Screws and fixtures are rigid references; thread constraints, engagement, torque and tightening criteria are not integrated."
+          }
+        }
+      }
+    },
+    {
+      "id": "scale",
+      "title": {
+        "zh-CN": "容器与面粉称重",
+        "en": "Container and flour weighing"
+      },
+      "kind": "powder-weighing",
+      "table_id": "table-scale",
+      "navigation_goal": {
+        "position": [
+          3,
+          -1.85,
+          0
+        ],
+        "yaw": -1.5707963267948966
+      },
+      "capabilities": {
+        "rigid-scene": {
+          "status": "available",
+          "reason": {
+            "zh-CN": "已接入桌面、容器与刚体道具；可供物理和渲染使用。",
+            "en": "Tables, containers and rigid props are available to physics and rendering."
+          }
+        },
+        "task-controller": {
+          "status": "not_integrated",
+          "reason": {
+            "zh-CN": "任务控制器与成功判定尚未接入；场景加载不代表任务完成。",
+            "en": "Task controllers and success criteria are not integrated; loading a scene does not complete a task."
+          }
+        },
+        "powder-and-weighing": {
+          "status": "not_integrated",
+          "reason": {
+            "zh-CN": "容器与面粉袋为刚体参考；粉体、质量流量和秤的力学读数尚未接入。",
+            "en": "The container and flour bag are rigid references; powder, mass flow and physical scale readings are not integrated."
+          }
+        }
+      }
+    }
+  ],
+  "objects": [
+    {
+      "id": "room-floor",
+      "motion": "fixed",
+      "position": [
+        0,
+        0,
+        -0.1
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            14,
+            12,
+            0.2
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#8f959a"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            14,
+            12,
+            0.2
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "floor"
+    },
+    {
+      "id": "wall-back",
+      "motion": "fixed",
+      "position": [
+        0,
+        5.94,
+        1.5
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            14,
+            0.12,
+            3
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#d4d8dc"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            14,
+            0.12,
+            3
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "wall"
+    },
+    {
+      "id": "wall-left",
+      "motion": "fixed",
+      "position": [
+        -6.94,
+        0,
+        1.5
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.12,
+            12,
+            3
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#c4ccd4"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.12,
+            12,
+            3
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "wall"
+    },
+    {
+      "id": "wall-right",
+      "motion": "fixed",
+      "position": [
+        6.94,
+        0,
+        1.5
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.12,
+            12,
+            3
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#c4ccd4"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.12,
+            12,
+            3
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "wall"
+    },
+    {
+      "id": "central-walkway",
+      "motion": "fixed",
+      "position": [
+        0,
+        0,
+        0.001
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.8,
+            10,
+            0.001
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#aab1b5"
+        }
+      ],
+      "colliders": [],
+      "semantic": "navigation-marking"
+    },
+    {
+      "id": "walkway-edge-left",
+      "motion": "fixed",
+      "position": [
+        -0.92,
+        0,
+        0.002
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.035,
+            10,
+            0.001
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#c3c9c6"
+        }
+      ],
+      "colliders": [],
+      "semantic": "navigation-marking"
+    },
+    {
+      "id": "walkway-edge-right",
+      "motion": "fixed",
+      "position": [
+        0.92,
+        0,
+        0.002
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.035,
+            10,
+            0.001
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#c3c9c6"
+        }
+      ],
+      "colliders": [],
+      "semantic": "navigation-marking"
+    },
+    {
+      "id": "table-blocks",
+      "motion": "fixed",
+      "position": [
+        -3,
+        2.8,
+        0
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.6,
+            0.8,
+            0.06
+          ],
+          "position": [
+            0,
+            0,
+            0.71
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a18f75"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            1.6,
+            0.8,
+            0.06
+          ],
+          "position": [
+            0,
+            0,
+            0.71
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "worktable"
+    },
+    {
+      "id": "partition-blocks",
+      "motion": "fixed",
+      "position": [
+        -3,
+        3.8,
+        0.75
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            2.5,
+            0.08,
+            1.5
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#769aaa"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            2.5,
+            0.08,
+            1.5
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "partition"
+    },
+    {
+      "id": "station-marker-blocks",
+      "motion": "fixed",
+      "position": [
+        -3,
+        3.7479999999999998,
+        1.2
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.58,
+            0.02,
+            0.22
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#e4e6e4"
+        }
+      ],
+      "colliders": [],
+      "semantic": "station-sign"
+    },
+    {
+      "id": "ceiling-light-blocks",
+      "motion": "fixed",
+      "position": [
+        -3,
+        2.8,
+        2.85
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.1,
+            0.22,
+            0.045
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#d8dbd8"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.98,
+            0.18,
+            0.012
+          ],
+          "position": [
+            0,
+            0,
+            -0.028
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#f0eee6"
+        }
+      ],
+      "colliders": [],
+      "semantic": "light-fixture"
+    },
+    {
+      "id": "table-cloth",
+      "motion": "fixed",
+      "position": [
+        3,
+        2.8,
+        0
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.6,
+            0.8,
+            0.06
+          ],
+          "position": [
+            0,
+            0,
+            0.71
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a18f75"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            1.6,
+            0.8,
+            0.06
+          ],
+          "position": [
+            0,
+            0,
+            0.71
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "worktable"
+    },
+    {
+      "id": "partition-cloth",
+      "motion": "fixed",
+      "position": [
+        3,
+        3.8,
+        0.75
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            2.5,
+            0.08,
+            1.5
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#91a69b"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            2.5,
+            0.08,
+            1.5
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "partition"
+    },
+    {
+      "id": "station-marker-cloth",
+      "motion": "fixed",
+      "position": [
+        3,
+        3.7479999999999998,
+        1.2
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.58,
+            0.02,
+            0.22
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#e4e6e4"
+        }
+      ],
+      "colliders": [],
+      "semantic": "station-sign"
+    },
+    {
+      "id": "ceiling-light-cloth",
+      "motion": "fixed",
+      "position": [
+        3,
+        2.8,
+        2.85
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.1,
+            0.22,
+            0.045
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#d8dbd8"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.98,
+            0.18,
+            0.012
+          ],
+          "position": [
+            0,
+            0,
+            -0.028
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#f0eee6"
+        }
+      ],
+      "colliders": [],
+      "semantic": "light-fixture"
+    },
+    {
+      "id": "table-screw",
+      "motion": "fixed",
+      "position": [
+        -3,
+        -2.8,
+        0
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.6,
+            0.8,
+            0.06
+          ],
+          "position": [
+            0,
+            0,
+            0.71
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a18f75"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            1.6,
+            0.8,
+            0.06
+          ],
+          "position": [
+            0,
+            0,
+            0.71
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "worktable"
+    },
+    {
+      "id": "partition-screw",
+      "motion": "fixed",
+      "position": [
+        -3,
+        -3.8,
+        0.75
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            2.5,
+            0.08,
+            1.5
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#ad997a"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            2.5,
+            0.08,
+            1.5
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "partition"
+    },
+    {
+      "id": "station-marker-screw",
+      "motion": "fixed",
+      "position": [
+        -3,
+        -3.7479999999999998,
+        1.2
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.58,
+            0.02,
+            0.22
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#e4e6e4"
+        }
+      ],
+      "colliders": [],
+      "semantic": "station-sign"
+    },
+    {
+      "id": "ceiling-light-screw",
+      "motion": "fixed",
+      "position": [
+        -3,
+        -2.8,
+        2.85
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.1,
+            0.22,
+            0.045
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#d8dbd8"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.98,
+            0.18,
+            0.012
+          ],
+          "position": [
+            0,
+            0,
+            -0.028
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#f0eee6"
+        }
+      ],
+      "colliders": [],
+      "semantic": "light-fixture"
+    },
+    {
+      "id": "table-scale",
+      "motion": "fixed",
+      "position": [
+        3,
+        -2.8,
+        0
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.6,
+            0.8,
+            0.06
+          ],
+          "position": [
+            0,
+            0,
+            0.71
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a18f75"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#657583"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            1.6,
+            0.8,
+            0.06
+          ],
+          "position": [
+            0,
+            0,
+            0.71
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            -0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            -0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.08,
+            0.68
+          ],
+          "position": [
+            0.7,
+            0.3,
+            0.34
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            1.48,
+            0.035,
+            0.1
+          ],
+          "position": [
+            0,
+            0.3,
+            0.58
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "worktable"
+    },
+    {
+      "id": "partition-scale",
+      "motion": "fixed",
+      "position": [
+        3,
+        -3.8,
+        0.75
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            2.5,
+            0.08,
+            1.5
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#9c91a5"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            2.5,
+            0.08,
+            1.5
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "partition"
+    },
+    {
+      "id": "station-marker-scale",
+      "motion": "fixed",
+      "position": [
+        3,
+        -3.7479999999999998,
+        1.2
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.58,
+            0.02,
+            0.22
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#e4e6e4"
+        }
+      ],
+      "colliders": [],
+      "semantic": "station-sign"
+    },
+    {
+      "id": "ceiling-light-scale",
+      "motion": "fixed",
+      "position": [
+        3,
+        -2.8,
+        2.85
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            1.1,
+            0.22,
+            0.045
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#d8dbd8"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.98,
+            0.18,
+            0.012
+          ],
+          "position": [
+            0,
+            0,
+            -0.028
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#f0eee6"
+        }
+      ],
+      "colliders": [],
+      "semantic": "light-fixture"
+    },
+    {
+      "id": "block-red",
+      "motion": "dynamic",
+      "position": [
+        -3.52,
+        2.56,
+        0.765
+      ],
+      "rpy": [
+        0,
+        0,
+        0.15
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.05,
+            0.05,
+            0.05
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#b85d55"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.05,
+            0.05,
+            0.05
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "manipulable-block",
+      "mass_kg": 0.06
+    },
+    {
+      "id": "block-blue",
+      "motion": "dynamic",
+      "position": [
+        -3.32,
+        2.55,
+        0.76
+      ],
+      "rpy": [
+        0,
+        0,
+        -0.2
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.1,
+            0.05,
+            0.04
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#587fa4"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.1,
+            0.05,
+            0.04
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "manipulable-block",
+      "mass_kg": 0.1
+    },
+    {
+      "id": "block-cylinder",
+      "motion": "dynamic",
+      "position": [
+        -3.1,
+        2.55,
+        0.775
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "cylinder",
+          "radius": 0.03,
+          "length": 0.07,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#c1a45f"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "cylinder",
+          "radius": 0.03,
+          "length": 0.07,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "manipulable-block",
+      "mass_kg": 0.1
+    },
+    {
+      "id": "block-sphere",
+      "motion": "dynamic",
+      "position": [
+        -2.89,
+        2.56,
+        0.77
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "sphere",
+          "radius": 0.03,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#6f9e87"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "sphere",
+          "radius": 0.03,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "manipulable-block",
+      "mass_kg": 0.055
+    },
+    {
+      "id": "block-arch",
+      "motion": "dynamic",
+      "position": [
+        -2.65,
+        2.56,
+        0.74
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.025,
+            0.045,
+            0.06
+          ],
+          "position": [
+            -0.0375,
+            0,
+            0.03
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#9680ac"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.025,
+            0.045,
+            0.06
+          ],
+          "position": [
+            0.0375,
+            0,
+            0.03
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#9680ac"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.1,
+            0.045,
+            0.025
+          ],
+          "position": [
+            0,
+            0,
+            0.0725
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#9680ac"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.025,
+            0.045,
+            0.06
+          ],
+          "position": [
+            -0.0375,
+            0,
+            0.03
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.025,
+            0.045,
+            0.06
+          ],
+          "position": [
+            0.0375,
+            0,
+            0.03
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.1,
+            0.045,
+            0.025
+          ],
+          "position": [
+            0,
+            0,
+            0.0725
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "manipulable-block",
+      "mass_kg": 0.12
+    },
+    {
+      "id": "block-target-1",
+      "motion": "fixed",
+      "position": [
+        -3.4,
+        2.98,
+        0.741
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.18,
+            0.008,
+            0.001
+          ],
+          "position": [
+            0,
+            -0.09,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.18,
+            0.008,
+            0.001
+          ],
+          "position": [
+            0,
+            0.09,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.18,
+            0.001
+          ],
+          "position": [
+            -0.09,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.18,
+            0.001
+          ],
+          "position": [
+            0.09,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        }
+      ],
+      "colliders": [],
+      "semantic": "target-marking"
+    },
+    {
+      "id": "block-target-2",
+      "motion": "fixed",
+      "position": [
+        -3,
+        2.98,
+        0.741
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.18,
+            0.008,
+            0.001
+          ],
+          "position": [
+            0,
+            -0.09,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.18,
+            0.008,
+            0.001
+          ],
+          "position": [
+            0,
+            0.09,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.18,
+            0.001
+          ],
+          "position": [
+            -0.09,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.18,
+            0.001
+          ],
+          "position": [
+            0.09,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        }
+      ],
+      "colliders": [],
+      "semantic": "target-marking"
+    },
+    {
+      "id": "block-target-3",
+      "motion": "fixed",
+      "position": [
+        -2.6,
+        2.98,
+        0.741
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.18,
+            0.008,
+            0.001
+          ],
+          "position": [
+            0,
+            -0.09,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.18,
+            0.008,
+            0.001
+          ],
+          "position": [
+            0,
+            0.09,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.18,
+            0.001
+          ],
+          "position": [
+            -0.09,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.18,
+            0.001
+          ],
+          "position": [
+            0.09,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#718d88"
+        }
+      ],
+      "colliders": [],
+      "semantic": "target-marking"
+    },
+    {
+      "id": "shirt-reference",
+      "motion": "fixed",
+      "position": [
+        3,
+        2.76,
+        0.746
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "mesh",
+          "vertices": [
+            [
+              -0.3,
+              0.15,
+              0
+            ],
+            [
+              -0.23,
+              0.06,
+              0
+            ],
+            [
+              -0.16,
+              0.11,
+              0
+            ],
+            [
+              -0.16,
+              -0.26,
+              0
+            ],
+            [
+              0.16,
+              -0.26,
+              0
+            ],
+            [
+              0.16,
+              0.11,
+              0
+            ],
+            [
+              0.23,
+              0.06,
+              0
+            ],
+            [
+              0.3,
+              0.15,
+              0
+            ],
+            [
+              0.16,
+              0.26,
+              0
+            ],
+            [
+              0.08,
+              0.28,
+              0
+            ],
+            [
+              0.06,
+              0.23,
+              0
+            ],
+            [
+              -0.06,
+              0.23,
+              0
+            ],
+            [
+              -0.08,
+              0.28,
+              0
+            ],
+            [
+              -0.16,
+              0.26,
+              0
+            ]
+          ],
+          "triangles": [
+            [
+              13,
+              0,
+              1
+            ],
+            [
+              13,
+              1,
+              2
+            ],
+            [
+              2,
+              3,
+              4
+            ],
+            [
+              13,
+              2,
+              4
+            ],
+            [
+              13,
+              4,
+              5
+            ],
+            [
+              5,
+              6,
+              7
+            ],
+            [
+              5,
+              7,
+              8
+            ],
+            [
+              5,
+              8,
+              9
+            ],
+            [
+              5,
+              9,
+              10
+            ],
+            [
+              5,
+              10,
+              11
+            ],
+            [
+              13,
+              5,
+              11
+            ],
+            [
+              11,
+              12,
+              13
+            ]
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#709cb9"
+        }
+      ],
+      "colliders": [],
+      "semantic": "static-cloth-reference"
+    },
+    {
+      "id": "cloth-storage-tray",
+      "motion": "fixed",
+      "position": [
+        3.55,
+        2.9,
+        0.76
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.27,
+            0.32,
+            0.04
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#b6b6ab"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.27,
+            0.32,
+            0.04
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "rigid-tray"
+    },
+    {
+      "id": "screw-fixture",
+      "motion": "fixed",
+      "position": [
+        -3,
+        -2.86,
+        0.78
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.6,
+            0.3,
+            0.08
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#7b858e"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.32,
+            0.14
+          ],
+          "position": [
+            -0.34,
+            0,
+            0.03
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#5c6a78"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.32,
+            0.14
+          ],
+          "position": [
+            0.34,
+            0,
+            0.03
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#5c6a78"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.6,
+            0.3,
+            0.08
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.32,
+            0.14
+          ],
+          "position": [
+            -0.34,
+            0,
+            0.03
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.08,
+            0.32,
+            0.14
+          ],
+          "position": [
+            0.34,
+            0,
+            0.03
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "screw-fixture"
+    },
+    {
+      "id": "screw-1",
+      "motion": "fixed",
+      "position": [
+        -3.18,
+        -2.86,
+        0.83
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "cylinder",
+          "radius": 0.012,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#aeb7bd"
+        },
+        {
+          "kind": "cylinder",
+          "radius": 0.006,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            -0.025
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#8b959d"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "cylinder",
+          "radius": 0.012,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "cylinder",
+          "radius": 0.006,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            -0.025
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "thread-reference"
+    },
+    {
+      "id": "screw-2",
+      "motion": "fixed",
+      "position": [
+        -3,
+        -2.86,
+        0.83
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "cylinder",
+          "radius": 0.012,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#aeb7bd"
+        },
+        {
+          "kind": "cylinder",
+          "radius": 0.006,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            -0.025
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#8b959d"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "cylinder",
+          "radius": 0.012,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "cylinder",
+          "radius": 0.006,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            -0.025
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "thread-reference"
+    },
+    {
+      "id": "screw-3",
+      "motion": "fixed",
+      "position": [
+        -2.82,
+        -2.86,
+        0.83
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "cylinder",
+          "radius": 0.012,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#aeb7bd"
+        },
+        {
+          "kind": "cylinder",
+          "radius": 0.006,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            -0.025
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#8b959d"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "cylinder",
+          "radius": 0.012,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "cylinder",
+          "radius": 0.006,
+          "length": 0.025,
+          "position": [
+            0,
+            0,
+            -0.025
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "thread-reference"
+    },
+    {
+      "id": "screwdriver",
+      "motion": "dynamic",
+      "position": [
+        -3,
+        -2.51,
+        0.764
+      ],
+      "rpy": [
+        0,
+        0,
+        1.5707963267948966
+      ],
+      "visuals": [
+        {
+          "kind": "cylinder",
+          "radius": 0.024,
+          "length": 0.12,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            1.5707963267948966,
+            0,
+            0
+          ],
+          "color": "#ad7853"
+        },
+        {
+          "kind": "cylinder",
+          "radius": 0.004,
+          "length": 0.14,
+          "position": [
+            0,
+            0.13,
+            0
+          ],
+          "rpy": [
+            1.5707963267948966,
+            0,
+            0
+          ],
+          "color": "#b1b8be"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.022,
+            0.003
+          ],
+          "position": [
+            0,
+            0.207,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#8f999f"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "cylinder",
+          "radius": 0.024,
+          "length": 0.12,
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            1.5707963267948966,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "cylinder",
+          "radius": 0.004,
+          "length": 0.14,
+          "position": [
+            0,
+            0.13,
+            0
+          ],
+          "rpy": [
+            1.5707963267948966,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.022,
+            0.003
+          ],
+          "position": [
+            0,
+            0.207,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "screwdriver",
+      "mass_kg": 0.12
+    },
+    {
+      "id": "scale-base",
+      "motion": "fixed",
+      "position": [
+        3,
+        -2.83,
+        0.765
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.48,
+            0.36,
+            0.05
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#aab3b9"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.4,
+            0.3,
+            0.018
+          ],
+          "position": [
+            0,
+            0,
+            0.034
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#bfc5c8"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.16,
+            0.015,
+            0.025
+          ],
+          "position": [
+            0,
+            0.188,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#35444d"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.48,
+            0.36,
+            0.05
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.4,
+            0.3,
+            0.018
+          ],
+          "position": [
+            0,
+            0,
+            0.034
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.16,
+            0.015,
+            0.025
+          ],
+          "position": [
+            0,
+            0.188,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "scale-reference"
+    },
+    {
+      "id": "weighing-container",
+      "motion": "dynamic",
+      "position": [
+        3,
+        -2.83,
+        0.809
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.26,
+            0.2,
+            0.008
+          ],
+          "position": [
+            0,
+            0,
+            0.004
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a1aeb5"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.2,
+            0.1
+          ],
+          "position": [
+            -0.126,
+            0,
+            0.058
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a1aeb5"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.2,
+            0.1
+          ],
+          "position": [
+            0.126,
+            0,
+            0.058
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a1aeb5"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.244,
+            0.008,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.096,
+            0.058
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a1aeb5"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.244,
+            0.008,
+            0.1
+          ],
+          "position": [
+            0,
+            0.096,
+            0.058
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a1aeb5"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.26,
+            0.2,
+            0.008
+          ],
+          "position": [
+            0,
+            0,
+            0.004
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.2,
+            0.1
+          ],
+          "position": [
+            -0.126,
+            0,
+            0.058
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.008,
+            0.2,
+            0.1
+          ],
+          "position": [
+            0.126,
+            0,
+            0.058
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.244,
+            0.008,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.096,
+            0.058
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.244,
+            0.008,
+            0.1
+          ],
+          "position": [
+            0,
+            0.096,
+            0.058
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "weighing-container",
+      "mass_kg": 0.12
+    },
+    {
+      "id": "flour-bag",
+      "motion": "fixed",
+      "position": [
+        3.55,
+        -2.79,
+        0.865
+      ],
+      "rpy": [
+        0,
+        0,
+        0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            0.17,
+            0.13,
+            0.25
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#d4c7a8"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.17,
+            0.13,
+            0.025
+          ],
+          "position": [
+            0,
+            0,
+            0.135
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#b5a88b"
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.11,
+            0.005,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.068,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ],
+          "color": "#a68f66"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            0.17,
+            0.13,
+            0.25
+          ],
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.17,
+            0.13,
+            0.025
+          ],
+          "position": [
+            0,
+            0,
+            0.135
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "kind": "box",
+          "size": [
+            0.11,
+            0.005,
+            0.1
+          ],
+          "position": [
+            0,
+            -0.068,
+            0
+          ],
+          "rpy": [
+            0,
+            0,
+            0
+          ]
+        }
+      ],
+      "semantic": "sealed-flour-bag"
+    }
+  ]
+}

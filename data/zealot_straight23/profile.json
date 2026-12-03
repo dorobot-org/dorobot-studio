@@ -1,0 +1,69 @@
+{
+  "schema": "dorobot.zealot-g1-walk23-straight.v1",
+  "runner": "zealot-g1-walk23-straight",
+  "worker_protocol": "dorobot.zealot-walk23-straight-worker.v1",
+  "command": [
+    0.3,
+    0,
+    0
+  ],
+  "actor": [
+    82,
+    256,
+    256,
+    128,
+    12
+  ],
+  "critic": [
+    92,
+    512,
+    256,
+    128,
+    1
+  ],
+  "source_task": "zealot-g1-walk23",
+  "geometry": "g1_23dof_rev_1_0",
+  "observations": {
+    "actor_prefix": "walk23.v2 79 inputs",
+    "critic_prefix": "walk23.v2 90 inputs",
+    "actor_suffix": [
+      "signed_heading_error_rad",
+      "signed_cross_track_m",
+      "cross_track_interval_rate_m_s"
+    ],
+    "critic_suffix": [
+      "signed_heading_error_rad",
+      "signed_cross_track_m"
+    ],
+    "coordinates": "Displacement from initial measured pelvis, left normal of initial pelvis yaw. Heading is wrapped current minus initial yaw.",
+    "rate": "Finite difference of successive same-episode cross-track samples at completed physical timestamps. The frozen cadence is four 200 Hz motor steps per 50 Hz policy action. Duplicate frames at the same timestamp retain the previous estimate. A changed pose at unchanged time is invalid. Terminal poses retain the last measured interval. A reset seeds a new origin and publishes zero, marked invalid until the next physical sample.",
+    "rate_validity": "path_rate_estimate_valid is telemetry outside the actor and critic. A constant virtual target-line translation leaves the derivative unchanged.",
+    "normalization": "saved Zealot Welford mean/m2/count per actor and critic. Clamp ±5."
+  },
+  "path_reward": {
+    "heading": {
+      "magnitude": 0.04,
+      "scale_rad": 0.12
+    },
+    "cross_track": {
+      "magnitude": 0.04,
+      "scale_m": 0.15
+    },
+    "formula": "per 20 ms, magnitude/(1+(error/scale)^2), additive to the walk23 reward"
+  },
+  "promotion": {
+    "max_abs_heading_rad": 0.12,
+    "max_abs_cross_track_m": 0.15,
+    "window": "All 501 native poses over a 10 s episode including reset. Also require every original fixed 0.3 m/s motion, contact and actuator gate."
+  },
+  "warm_initialization": {
+    "schema": "dorobot.zealot-straight23-widen-81.v1",
+    "source_actor_sha256": "888c6fda640c0959206b7fb07b0eb4248745d54abb94022855fa4210d1f81926",
+    "source_header": "97ca18c1af770fda5e305397477c50763fa87e92384b870e643327e7d2bbb893",
+    "new_column": 0,
+    "new_mean": 0,
+    "new_sd_m_s": 0.15,
+    "preserve": "All old tensors and Welford counts; 81 actor columns, full 92-input critic. New Adam and rollout state."
+  },
+  "provenance": "Uses the fixed parent robot, contact spheres, reference table and ID/PD table shipped with walk23. Their original offline asset/FK/ID generation used MuJoCo. Inference, native PPO, evaluation and rebuilding this profile consume the pinned outputs."
+}
