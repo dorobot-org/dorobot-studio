@@ -684,6 +684,38 @@ pub enum Themed {
     Both,
 }
 
+/// Whether `light` still has to be written into a widget that currently holds
+/// `applied`.
+///
+/// Comparing against the last *desired* value is not enough. `sync_appearance`
+/// reinstalls the style sheet on the frame the appearance changes, and the
+/// reload puts every `light` instance back to the value its DSL declares —
+/// `instance(0.0)`, that is dark. Anything that re-applies unconditionally each
+/// frame heals on the next frame and nobody sees it; anything that keeps a
+/// "already applied this value" flag stays wrong forever, because the flag says
+/// there is nothing left to do. That is exactly how the bottom strip stayed
+/// dark after switching back to light.
+///
+/// So read the value the widget really carries and compare with that.
+pub fn light_needs_apply(applied: Option<f64>, desired: f64) -> bool {
+    match applied {
+        None => false,
+        Some(current) => (current - desired).abs() > 0.5,
+    }
+}
+
+/// The `light` value a draw really carries right now.
+///
+/// `None` when the draw declares no `light` instance (or is not mounted): there
+/// is then nothing to correct, and writing an undeclared field would only log a
+/// script-VM error. Reads the instance instead of a cached "what we last
+/// wrote", which is the only way to notice a style reload resetting it.
+pub fn read_light(cx: &mut Cx, draw: &DrawVars) -> Option<f64> {
+    let mut value = [f32::NAN];
+    draw.get_instance(cx, live_id!(light), &mut value);
+    value[0].is_finite().then(|| value[0] as f64)
+}
+
 /// Push the theme value into a set of widgets.
 ///
 /// Widgets are listed explicitly rather than walked: applying a field a widget
@@ -780,4 +812,30 @@ pub fn theme_chip(cx: &mut Cx, chip: &WidgetRef, light: f64) {
         script_apply_eval!(cx, c, { draw_bg +: { light: #(light) } });
     }
     apply_light(cx, chip, &[(ids!(label), Themed::Text)], light);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::light_needs_apply;
+
+    #[test]
+    fn a_value_that_already_matches_needs_no_write() {
+        assert!(!light_needs_apply(Some(1.0), 1.0));
+        assert!(!light_needs_apply(Some(0.0), 0.0));
+    }
+
+    #[test]
+    fn a_style_reload_that_dropped_the_value_is_detected() {
+        // 切回浅色：样式表重装把 1.0 打回 DSL 默认的 0.0。目标值没变，但控件
+        // 现在的值不对，必须再写一次。
+        assert!(light_needs_apply(Some(0.0), 1.0));
+        assert!(light_needs_apply(Some(1.0), 0.0));
+    }
+
+    #[test]
+    fn a_widget_without_a_light_instance_is_left_alone() {
+        // 读不到就不猜：这个 draw 没声明 `light`，写进去只会报脚本错误。
+        assert!(!light_needs_apply(None, 1.0));
+        assert!(!light_needs_apply(None, 0.0));
+    }
 }

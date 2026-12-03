@@ -235,6 +235,32 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     assert_eq!(children[9].1.text(), "Robots");
 }
 
+/// D-091：侧栏少一格，能力不能少。
+///
+/// 只关掉侧栏按钮，插件仍须注册、面板仍须能创建——底部的「详情」正是靠
+/// `create("node_status")` 打开缓存详情与离线历史导入。这条测试同时钉住
+/// 两件事：工具箱里没有它，注册表里还有它。
+#[test]
+fn node_status_leaves_the_toolbox_but_keeps_its_panel() {
+    let (mut cx, mut registry) = setup();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount_toolbox(&mut cx, &container).unwrap();
+    let children = container.borrow::<View>().unwrap().children.clone();
+    assert!(
+        !children.iter().any(|(_, w)| w.text() == "Node status"),
+        "侧栏不该再有节点状态这一格"
+    );
+    assert_eq!(registry.panel_owner("node_status"), Some("dorobot.node_status"));
+    let instance = cx
+        .with_vm(|vm| registry.create_instance("node_status", vm))
+        .expect("底部「详情」要能创建这个面板");
+    assert!(!instance.root().is_empty());
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
 #[test]
 fn dviz_panel_is_registered_and_creates_independent_views() {
     let (mut cx, registry) = setup();
@@ -1482,6 +1508,527 @@ fn diagnostics_blocks_replay_while_a_session_is_active() {
     assert!(notice.contains("Opening"), "notice was {notice:?}");
 }
 
+/// 与测试记录仓 `pilot-1`（单独检出）`tests/F-07.2/inputs/` 里的两份板验导出
+/// 同形：成功样本全 Running，故障样本的 `f071_sink` 为 Failed 且日志尾部有
+/// correlation_id mismatch。这里内联写出而不是读那份记录仓，测试不依赖它是否已检出。
+fn write_export(dir: &std::path::Path, mismatch: bool) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("meta.json"),
+        if mismatch {
+            r#"{"schema":"dorobot-run-record/1","created_at":"2026-11-23T08:29:32+00:00","hostname":"tdpi","coordinator":{"addr":"127.0.0.1","port":"6013"},"flow":"f071_mismatch-20261123T082925Z-984a9f","tail":200,"code":{"sha":"dc186fc435bbdcc74a774a76d3fab27f970fe78a","dirty":false}}"#
+        } else {
+            r#"{"schema":"dorobot-run-record/1","created_at":"2026-11-23T08:29:18+00:00","hostname":"tdpi","coordinator":{"addr":"127.0.0.1","port":"6013"},"flow":"f071_success-20261123T082911Z-e9000c","tail":200,"code":{"sha":"dc186fc435bbdcc74a774a76d3fab27f970fe78a","dirty":false}}"#
+        },
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("summary.json"),
+        r#"{"capture_status":"ok","run_outcome":"not_evaluated","run_outcome_note":"the exporter never infers a dataflow pass/fail.","failed_commands":[],"complete":true}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("nodes.txt"),
+        if mismatch {
+            concat!(
+                r#"{"node":"f071_echo","status":"Running","pid":"229277","cpu":"0.0%","memory":"136 MB","restarts":"0"}"#, "\n",
+                r#"{"node":"f071_sink","status":"Failed","pid":"0","cpu":"0.0%","memory":"0 MB","restarts":"0"}"#, "\n",
+                r#"{"node":"f071_source","status":"Running","pid":"229280","cpu":"1.5%","memory":"135 MB","restarts":"0"}"#, "\n",
+            )
+        } else {
+            concat!(
+                r#"{"node":"f071_echo","status":"Running","pid":"227103","cpu":"0.0%","memory":"135 MB","restarts":"0"}"#, "\n",
+                r#"{"node":"f071_sink","status":"Running","pid":"227105","cpu":"0.0%","memory":"136 MB","restarts":"0"}"#, "\n",
+                r#"{"node":"f071_source","status":"Running","pid":"227106","cpu":"1.0%","memory":"135 MB","restarts":"0"}"#, "\n",
+            )
+        },
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("logs.txt"),
+        if mismatch {
+            concat!(
+                "16:29:27 stdout f071_echo: [echo] relayed seq=9 hop=1\n",
+                "16:29:27 stdout f071_sink: [sink] FAIL seq=0 mismatch_on=['correlation_id']\n",
+                "16:29:27 stdout f071_sink: RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']\n",
+            )
+        } else {
+            concat!(
+                "16:29:12 stdout f071_echo: [echo] run_id=success inject_mismatch=False\n",
+                "16:29:13 stdout f071_sink: [sink] complete status=pass received=10\n",
+            )
+        },
+    )
+    .unwrap();
+    std::fs::write(dir.join("commands.json"), "[]").unwrap();
+    std::fs::write(dir.join("artifacts.json"), "{}").unwrap();
+    std::fs::write(dir.join("dora-version.txt"), "dora-cli 1.1.0\n").unwrap();
+}
+
+#[test]
+fn node_status_panel_imports_an_export_and_shows_the_failed_node_and_its_logs() {
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("node_status", vm))
+        .unwrap();
+    let first_root = panel.root().widget_uid();
+    let second = cx
+        .with_vm(|vm| registry.create_instance("node_status", vm))
+        .unwrap();
+    assert_ne!(first_root, second.root().widget_uid(), "实例之间不共享状态");
+
+    let base = std::env::temp_dir().join(format!("dorobot-node-status-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let bad = base.join("mismatch");
+    let good = base.join("success");
+    write_export(&bad, true);
+    write_export(&good, false);
+
+    let mut backend = MockBackend::new();
+    // 两个主题下都要渲染出来，且不产生脚本错误（配色成对下发的回归）。
+    for light in [0.0_f64, 1.0] {
+        dorobot_studio_core::ui::frame::set_light_mode(light);
+        panel
+            .root()
+            .text_input(&mut cx, ids!(path_input))
+            .set_text(&mut cx, &bad.to_string_lossy());
+        let load_uid = panel.root().button(&mut cx, ids!(load_path)).widget_uid();
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(load_uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+        panel.sync(
+            &mut cx,
+            &PanelContext {
+                backend: &backend,
+                language: dorobot_studio_core::i18n::Language::English,
+                rig_editing: false,
+                show_help: false,
+                show_details: false,
+                live_controls: false,
+            },
+        );
+        cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "light={light} {errors:?}");
+        });
+
+        let nodes = panel.root().label(&mut cx, ids!(nodes)).text();
+        assert!(nodes.contains("f071_sink"), "{nodes}");
+        assert!(nodes.contains("Failed"), "{nodes}");
+        let failure = panel.root().label(&mut cx, ids!(failure)).text();
+        assert!(failure.contains("correlation_id"), "{failure}");
+        let logs = panel.root().label(&mut cx, ids!(logs)).text();
+        assert!(logs.contains("[sink] FAIL seq=0"), "{logs}");
+        let source = panel.root().label(&mut cx, ids!(source)).text();
+        assert!(source.contains("Offline export"), "{source}");
+    }
+
+    // 换源：成功样本全 Running，不能残留上一份的 Failed。
+    panel
+        .root()
+        .text_input(&mut cx, ids!(path_input))
+        .set_text(&mut cx, &good.to_string_lossy());
+    let load_uid = panel.root().button(&mut cx, ids!(load_path)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(load_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &backend,
+            language: dorobot_studio_core::i18n::Language::English,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+    assert!(!panel.root().label(&mut cx, ids!(nodes)).text().contains("Failed"));
+    // 换源后不能残留上一份的失败节点：卡片隐藏，文案也换成「本记录没有失败节点」。
+    let failure = panel.root().label(&mut cx, ids!(failure)).text();
+    assert!(failure.contains("No node reports a failed status"), "{failure}");
+    assert!(!failure.contains("correlation_id"), "{failure}");
+    assert!(
+        !panel.root().widget(&cx, ids!(failure_card)).visible(),
+        "成功记录上失败卡片应隐藏"
+    );
+
+    // 损坏目录：清空旧结果并写出原因。
+    let empty = base.join("empty-folder");
+    std::fs::create_dir_all(&empty).unwrap();
+    panel
+        .root()
+        .text_input(&mut cx, ids!(path_input))
+        .set_text(&mut cx, &empty.to_string_lossy());
+    let load_uid = panel.root().button(&mut cx, ids!(load_path)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(load_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &backend,
+            language: dorobot_studio_core::i18n::Language::English,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+    assert!(panel.root().label(&mut cx, ids!(source)).text().contains("Import failed"));
+    assert_eq!(panel.root().label(&mut cx, ids!(nodes)).text(), "");
+    assert_eq!(panel.root().label(&mut cx, ids!(logs)).text(), "");
+
+    dorobot_studio_core::ui::frame::set_light_mode(0.0);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// 实时订阅的整条链路：一块**真的 Zenoh 板**（pub/sub + 存活令牌 + 具体 key
+/// 的 `snapshot` queryable）→ 面板 `sync` 读共享订阅 → 用与离线导入相同的
+/// 根标签路径写字。
+///
+/// 这条测试针对真实联验暴露的故障：连接建立、数据到达，但面板一直停在
+/// `OFFLINE`。它不依赖真实板端，只依赖一个遵守 D-090 协议的 Zenoh 对端，因此
+/// 在宿主机上跑得通；板端程序与板端测试仍只由外环在板上执行。
+///
+/// 早先这条用例自己写了一个裸 TCP 中继喂 `dorobot-live-status/1` 四行。D-090
+/// 把那条通道整个撤掉了，用例却还在跑：绿灯只证明旧路还在，证明不了产品用的那
+/// 条路通——所以这里改成真 Zenoh peer，接线方式与 `zenoh_board.py` 相同。
+mod zenoh_board {
+    use serde_json::{json, Value};
+    use std::{
+        any::Any,
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    use zenoh::{qos::CongestionControl, Wait};
+
+    /// 订阅与查询都要一点时间在 peer 之间传播。
+    const SETTLE: Duration = Duration::from_secs(5);
+
+    fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if done() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 一块冒充板子的 Zenoh peer：监听一个端口，并按 D-090 的 key 约定开三个出口。
+    pub struct Board {
+        session: zenoh::Session,
+        port: u16,
+        robot: String,
+        /// 存活令牌与快照 queryable 的句柄。
+        ///
+        /// **必须留着**：Zenoh 的声明在句柄被丢弃时隐式撤销。当临时值丢掉，
+        /// 板子就只剩一个空的监听端口——查询回不了话、令牌也不存在。
+        _handles: Vec<Box<dyn Any>>,
+    }
+
+    impl Board {
+        pub fn new(robot: &str) -> Self {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut config = zenoh::Config::default();
+            config.insert_json5("mode", r#""peer""#).unwrap();
+            config
+                .insert_json5("listen/endpoints", &format!(r#"["tcp/127.0.0.1:{port}"]"#))
+                .unwrap();
+            config.insert_json5("connect/endpoints", "[]").unwrap();
+            config
+                .insert_json5("scouting/multicast/enabled", "false")
+                .unwrap();
+            config
+                .insert_json5("transport/shared_memory/enabled", "false")
+                .unwrap();
+            let session = zenoh::open(config).wait().unwrap();
+
+            let router = format!("dviz/{robot}/f072");
+            let mut handles: Vec<Box<dyn Any>> = Vec::new();
+
+            // 存活令牌：板端发布器在跑。PC 靠它区分「没人发」与「安静」。
+            let token = session
+                .liveliness()
+                .declare_token(format!("{router}/alive"))
+                .wait()
+                .unwrap();
+            handles.push(Box::new(token));
+
+            // 快照：一份空摘要。所有事实都走实时消息，两种来源不会在同一组断言
+            // 里打架；快照这条路径另有专门的用例。
+            let key = format!("{router}/snapshot");
+            let body = json!({
+                "schema": "dorobot-live-status/2",
+                "host": robot,
+                "state": "streaming",
+                "runs": [],
+                "notices": [],
+            })
+            .to_string();
+            // 回包用自己声明的那个具体 key：PC 会校验回复 key 是不是本设备的。
+            let reply_key = key.clone();
+            let queryable = session
+                .declare_queryable(key)
+                .callback(move |query| {
+                    let _ = query
+                        .reply(reply_key.clone(), body.clone().into_bytes())
+                        .wait();
+                })
+                .wait()
+                .unwrap();
+            handles.push(Box::new(queryable));
+
+            Self {
+                session,
+                port,
+                robot: robot.to_string(),
+                _handles: handles,
+            }
+        }
+
+        /// 面板要填的地址：设备名写死，不让面板去猜这个 endpoint 上还有谁。
+        pub fn address(&self) -> String {
+            format!("{}@127.0.0.1:{}", self.robot, self.port)
+        }
+
+        /// 一条 dora 记录 → dviz `log` 信封，发到这块板的 `.../logs`。
+        ///
+        /// 等订阅者出现再发：订阅是面板连上之后才声明的，早发就打在空气里。
+        pub fn log(&self, node: &str, flow: &str, level: &str, message: &str) {
+            let key = format!("dviz/{}/f072/logs", self.robot);
+            let publisher = self
+                .session
+                .declare_publisher(key.clone())
+                .congestion_control(CongestionControl::Block)
+                .wait()
+                .unwrap();
+            assert!(
+                wait_until(SETTLE, || publisher
+                    .matching_status()
+                    .wait()
+                    .is_ok_and(|status| status.matching())),
+                "日志订阅者没有出现：{key}"
+            );
+            let daemon = level.eq_ignore_ascii_case("ERROR");
+            let payload = json!({
+                "type": "log",
+                "timestamp": Value::Null,
+                "data": {
+                    "level": level,
+                    "message": message,
+                    "node_id": node,
+                    "metadata": {
+                        "dataflow_id": flow,
+                        "target": if daemon { "daemon" } else { "node" },
+                        "timestamp": "2026-12-03T07:29:10.264Z",
+                        "stream": if daemon { "stderr" } else { "stdout" },
+                    },
+                },
+            })
+            .to_string();
+            publisher.put(payload.into_bytes()).wait().unwrap();
+        }
+
+        /// 在 `.../state` 上宣告：还在跑 / 结束了 / 关掉了。
+        ///
+        /// stdin EOF 之后发布器还会留着快照一段时间，那段安静是正常收尾；板端
+        /// 讲清楚，PC 才不用靠「多久没消息」去猜。
+        pub fn announce(&self, state: &str, ended_by: Option<&str>) {
+            let key = format!("dviz/{}/f072/state", self.robot);
+            let publisher = self.session.declare_publisher(key.clone()).wait().unwrap();
+            assert!(
+                wait_until(SETTLE, || publisher
+                    .matching_status()
+                    .wait()
+                    .is_ok_and(|status| status.matching())),
+                "状态订阅者没有出现：{key}"
+            );
+            let mut body = json!({ "schema": "dorobot-live-status/2", "state": state });
+            if let Some(ended_by) = ended_by {
+                body["ended_by"] = json!(ended_by);
+            }
+            publisher.put(body.to_string().into_bytes()).wait().unwrap();
+        }
+    }
+}
+
+/// 面板从 `OFFLINE` 走到 `LIVE`，再到「已结束但内容留着」，最后交还离线导入。
+#[test]
+fn node_status_panel_follows_a_live_board_and_shows_the_failed_node() {
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("node_status", vm))
+        .unwrap();
+    let mut backend = MockBackend::new();
+    // 写成自由函数而不是闭包：闭包推断不出「返回值里的引用来自参数」，
+    // 会被要求 `'1: '2`（宿主报 `lifetime may not live long enough`）。
+    fn context(backend: &MockBackend) -> PanelContext<'_> {
+        PanelContext {
+            backend,
+            language: dorobot_studio_core::i18n::Language::English,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        }
+    }
+
+    // 未连接：离线空态，且不申请帧（空闲不得空转）。
+    panel.sync(&mut cx, &context(&backend));
+    let badge = panel.root().label(&mut cx, ids!(badge)).text();
+    assert!(badge.contains("OFFLINE"), "{badge}");
+    assert!(!panel.wants_frame(), "空闲时不该向宿主申请帧");
+
+    // 板子先起来：`Board::new` 的 `open().wait()` 返回时监听已经就位。
+    let board = zenoh_board::Board::new("tdpi");
+    panel
+        .root()
+        .text_input(&mut cx, ids!(live_addr))
+        .set_text(&mut cx, &board.address());
+    let connect_uid = panel.root().button(&mut cx, ids!(live_connect)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(connect_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    panel.sync(&mut cx, &context(&backend));
+
+    // 板端发三条记录：源节点的一行、失败节点自己的一行、daemon 的退出记录。
+    // 每条都等订阅者匹配上再发——订阅是面板连上之后才声明的。
+    const FLOW: &str = "01a23ace-97cf-7260-a9ad-56d03a6f09df";
+    board.log("f071_source", FLOW, "INFO", "[source] emitted seq=0");
+    board.log(
+        "f071_sink",
+        FLOW,
+        "INFO",
+        "[sink] FAIL seq=0 mismatch_on=['correlation_id']",
+    );
+    board.log(
+        "f071_sink",
+        FLOW,
+        "ERROR",
+        "exited with code 1 with stderr output:\nTraceback (most recent call last):\n  File \"/root/f071_sink.py\", line 42, in <module>\n    raise RuntimeError(f\"sink verification failed: mismatch on {mismatch}\")\nRuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']\n",
+    );
+
+    // 泵线程 100 ms 一轮、Zenoh 建链还要传播一会儿，所以有界轮询而不是假定一帧就到。
+    let mut seen = String::new();
+    for _ in 0..300 {
+        panel.sync(&mut cx, &context(&backend));
+        seen = panel.root().label(&mut cx, ids!(badge)).text();
+        if seen.contains("LIVE") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        seen.contains("LIVE"),
+        "读到数据后徽标必须变成实时，实际是 {seen:?}"
+    );
+    let source = panel.root().label(&mut cx, ids!(source)).text();
+    assert!(source.contains("tdpi"), "来源行要写出这块板：{source}");
+    assert!(
+        source.contains("01a23ace-97cf-7260-a9ad-56d03a6f09df"),
+        "来源行要写出这次运行的 flow：{source}"
+    );
+    let nodes = panel.root().label(&mut cx, ids!(nodes)).text();
+    assert!(nodes.contains("f071_sink"), "{nodes}");
+    assert!(nodes.contains("Failed"), "{nodes}");
+    // 摘要行（`detail`）里的 mismatch 必须是**实值那一行**：traceback 先出现的
+    // 是源码模板 `raise RuntimeError(f"... mismatch on {mismatch}")`，把模板当
+    // 结论等于给用户看一句没填参数的代码。
+    let detail = panel.root().label(&mut cx, ids!(detail)).text();
+    assert!(detail.contains("mismatch"), "{detail}");
+    assert!(
+        detail.contains("['correlation_id']"),
+        "摘要要给实值，不是模板：{detail}"
+    );
+    assert!(
+        !detail.contains("{mismatch}"),
+        "摘要不许带未填参数的模板：{detail}"
+    );
+    // 但原始日志**一个字都不删**：失败卡片里的日志尾巴与日志区都是原文，traceback
+    // 的源码行、`raise` 那一行都照旧保留——用户要能对着原始输出自己判断。
+    let failure = panel.root().label(&mut cx, ids!(failure)).text();
+    assert!(failure.contains("f071_sink"), "{failure}");
+    assert!(
+        failure.contains("raise RuntimeError"),
+        "失败卡片里的原始 traceback 不该被删：{failure}"
+    );
+    assert!(
+        failure.contains("RuntimeError: sink verification failed"),
+        "{failure}"
+    );
+    let logs = panel.root().label(&mut cx, ids!(logs)).text();
+    assert!(logs.contains("[sink] FAIL seq=0"), "{logs}");
+    assert!(
+        logs.contains("raise RuntimeError"),
+        "日志区保留原始输出：{logs}"
+    );
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+
+    // 板端宣告结束：内容保留，但不得再宣称实时。
+    board.announce("ended", Some("upstream ended · stdin EOF"));
+    let mut ended = String::new();
+    for _ in 0..300 {
+        panel.sync(&mut cx, &context(&backend));
+        ended = panel.root().label(&mut cx, ids!(badge)).text();
+        if !ended.contains("LIVE") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !ended.contains("LIVE"),
+        "板端说结束后不得继续标实时，实际是 {ended:?}"
+    );
+    assert!(
+        panel
+            .root()
+            .label(&mut cx, ids!(nodes))
+            .text()
+            .contains("f071_sink"),
+        "结束前的失败节点仍要留在屏幕上"
+    );
+
+    // 用户断开之后不再需要新帧。
+    let stop_uid = panel.root().button(&mut cx, ids!(live_stop)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(stop_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    assert!(!panel.wants_frame(), "断开并画完之后不该再申请帧");
+
+    // 交还离线导入：实时内容清空，回到离线空态。
+    panel
+        .root()
+        .text_input(&mut cx, ids!(path_input))
+        .set_text(&mut cx, "");
+    let load_uid = panel.root().button(&mut cx, ids!(load_path)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(load_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    panel.sync(&mut cx, &context(&backend));
+    let badge = panel.root().label(&mut cx, ids!(badge)).text();
+    assert!(badge.contains("OFFLINE"), "{badge}");
+    assert_eq!(panel.root().label(&mut cx, ids!(nodes)).text(), "");
+    assert_eq!(panel.root().label(&mut cx, ids!(live_state)).text(), "");
+}
 
 #[test]
 fn robot_manager_is_an_independent_sdk_page_with_its_own_preview_and_context() {
