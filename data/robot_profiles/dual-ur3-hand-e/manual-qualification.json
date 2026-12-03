@@ -1,0 +1,55 @@
+{
+  "schema": "dorobot.hand-e-manual-product-qualification.v1",
+  "model_sha256": "9bfd9965b82cf7ac8d12a6ff21dbac4a916c78dc7315265c6af66619b6cc422a",
+  "assembly_sha256": "6654a0400cf91d867af97fd83e861b7a01cf136d8b3cd2197c77314bb61eea94",
+  "operation_sha256": "621f7f0142a1370753edfa79afd79ebb5c122aae8aac4806f0ce5864dd99b1a4",
+  "capabilities": {
+    "runtime": true,
+    "cameras": true,
+    "manual_capture": true,
+    "training": false,
+    "automatic_teacher": false,
+    "learned_policy": false,
+    "hardware_fit": false
+  },
+  "product_cases": [
+    "C2-left-v3",
+    "C3-right-v3-bound"
+  ],
+  "product_result": {
+    "passed": true,
+    "cases": [
+      {
+        "side": "left",
+        "passed": true,
+        "controls": 570,
+        "sim_time": 11.4,
+        "minimum_hold_rise_m": 0.08187919855117798,
+        "final_xy_error_m": 0.000425526551339794,
+        "settle_displacement_m": 5.481415428221226e-07,
+        "retreat_distance_m": 0.10262517048871903,
+        "qualification_scope": "Native 20ms endpoints and same-tick product RGB-D; not all-substep contact impulse/SAT acceptance"
+      },
+      {
+        "side": "right",
+        "passed": true,
+        "controls": 570,
+        "sim_time": 11.4,
+        "minimum_hold_rise_m": 0.08191055059432983,
+        "final_xy_error_m": 0.0005446950976820649,
+        "settle_displacement_m": 7.152557373046875e-07,
+        "retreat_distance_m": 0.10257543071142887,
+        "qualification_scope": "Native 20ms endpoints and same-tick product RGB-D; not all-substep contact impulse/SAT acceptance"
+      }
+    ],
+    "gpu_used": true,
+    "readiness_changed": false,
+    "teacher_used": false,
+    "attached_object": false,
+    "substep_contact_requalified": false
+  },
+  "product_result_sha256": "6f0c408e6fdbb323a8eb7150b55f2023833b81f04c6619c2b44b7537bf820514",
+  "evidence": "tmp/ur3-hande-product/product-native-01/run-001",
+  "scope": "Finite simulation control and same-tick three-camera RGB-D on the fixed blocks bench. Manual capture is available; automatic teacher, training/policy adapters, learned task quality and hardware fit are separate gates.",
+  "source_amendment_sha256": "437963fde0d558eda1cc8e8628f0d3bdc3eb898d9aca5a3df6b444381f596fa3"
+}

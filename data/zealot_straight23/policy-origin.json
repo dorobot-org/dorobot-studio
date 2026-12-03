@@ -1,0 +1,29 @@
+{
+  "schema": "dorobot.straight23-policy-origin.v1",
+  "weights_sha256": "4c6c6c401762efb6dc129bef16a333dc0e20750338b00ad6852c334c0032cbdb",
+  "source_header": "b66dcc0c0f1cb3eb4e4ea2adad423c85e51449f87056b157ed9192f5eddcae8a",
+  "source_recipe_sha256": "cc9236abc172ce341fa72ccf7ee5e08a88b3f9acc7c7a19b6a2b996a2936844b",
+  "source_tree_sha256": "3839ed2bfa8d03faed55f146f4bf27a2263bf783fa31ed81642d4c6bbd3639b6",
+  "source_eval_sha256": "542a25ef1fac80db4e269ffab12bc39c047656dccdd0492decbdc55edbae6306",
+  "reservation_sha256": "2e8c136657ca7ad78dfec72c5dade828ed6c008291358444bdefa1d0882673e0",
+  "evidence_sha256": "6a500a03341fcd395a45cd1d2721cc50a430e47a51048cee46f313b251c9ffdd",
+  "results": [
+    {
+      "seed": 1282174016,
+      "frames": 501,
+      "strict_pass": true,
+      "max_abs_cross_track_m": 0.09546158598216221,
+      "max_abs_heading_rad": 0.0227354651977247,
+      "trace_sha256": "68ede3a50653720591d757a8db56e9546538318fa86cea7fdd94b2adfcaa6d3a"
+    },
+    {
+      "seed": 392359862,
+      "frames": 501,
+      "strict_pass": true,
+      "max_abs_cross_track_m": 0.11228382000881905,
+      "max_abs_heading_rad": 0.02699618099659221,
+      "trace_sha256": "747ffc69dc098b72b9a138f8ca165cde1f5121cb900927940c67506ecaa3e5e8"
+    }
+  ],
+  "scope": "Source-build qualification on two reserved seeds for 10 s of forward walking on flat ground with fixed 0.3 m/s command. No hardware or running qualification."
+}

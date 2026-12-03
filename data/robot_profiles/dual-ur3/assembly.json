@@ -1,0 +1,50 @@
+{
+  "schema": "dorobot.dual-ur3-assembly.v1",
+  "robot_profile": "dual-ur3-2f85-3cam",
+  "qualification": "candidate-simulation-assembly; not capture/training qualified",
+  "world_axes": "right-handed; metres; +Z up",
+  "pose_convention": "parent-from-child; row-major 4x4; rotation maps child vectors into parent",
+  "base_mounts": {
+    "left": {"parent": "simulation_world", "position": [0, 0.3, 0.78], "rpy_rad": [0, 0, -1.5707963267948966]},
+    "right": {"parent": "simulation_world", "position": [0, -0.3, 0.78], "rpy_rad": [0, 0, 1.5707963267948966]}
+  },
+  "gripper_mounts": {
+    "left": {"parent": "left_tool0", "child": "left_robotiq_85_base_link", "position": [0, 0, 0], "rpy_rad": [0, 0, 0]},
+    "right": {"parent": "right_tool0", "child": "right_robotiq_85_base_link", "position": [0, 0, 0], "rpy_rad": [0, 0, 0]}
+  },
+  "flange_adapter": "URDF tool-frame coincident mount for simulation; hardware adapter mass/geometry not qualified",
+  "camera_model": "ideal pinhole; RGB/depth share K; no distortion; synthetic calibration, not a physical camera specification",
+  "optical_axes": "+X right; +Y down; +Z forward",
+  "depth": "float32 optical-Z metres; top-left image origin",
+  "cameras": {
+    "head": {
+      "role": "external-fixed-environment",
+      "parent": "simulation_world",
+      "position": [1.1, 0, 1.55],
+      "rotation": [[0, 0.4788521306805733, -0.8778955729143844], [1, 0, 0], [0, -0.8778955729143844, -0.4788521306805733]],
+      "width": 640, "height": 480,
+      "intrinsics": [[500, 0, 320], [0, 500, 240], [0, 0, 1]],
+      "near": 0.05, "far": 3.0
+    },
+    "left_wrist": {
+      "role": "left-wrist",
+      "parent": "left_tool0",
+      "position": [0.055, 0, 0.04],
+      "rotation": [[0.9396926207859084, 0, -0.3420201433256687], [0, 1, 0], [0.3420201433256687, 0, 0.9396926207859084]],
+      "width": 640, "height": 480,
+      "intrinsics": [[500, 0, 320], [0, 500, 240], [0, 0, 1]],
+      "near": 0.03, "far": 1.5
+    },
+    "right_wrist": {
+      "role": "right-wrist",
+      "parent": "right_tool0",
+      "position": [0.055, 0, 0.04],
+      "rotation": [[0.9396926207859084, 0, -0.3420201433256687], [0, 1, 0], [0.3420201433256687, 0, 0.9396926207859084]],
+      "width": 640, "height": 480,
+      "intrinsics": [[500, 0, 320], [0, 500, 240], [0, 0, 1]],
+      "near": 0.03, "far": 1.5
+    }
+  },
+  "required_gates": ["physical gripper linkage/contact validation", "wrist bracket collision/mass and visibility", "metric RGB-D known-geometry validation", "inter-arm/self collisions", "14-dimensional capture and learned policy integration"],
+  "qualified": false
+}
