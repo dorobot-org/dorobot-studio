@@ -977,8 +977,13 @@ mod tests {
     }
     fn event(node: &str, flow: &str, level: &str, target: Option<&str>, message: &str) -> String {
         let target = target.map(|t| format!("\"{t}\"")).unwrap_or("null".into());
+        // `message` 必须走 JSON 编码再拼进去：真实链路里这些字节是 daemon 的
+        // `serde_json` 序列化的，换行写成 `\n`、ESC 写成 `\u001b`。手写双引号
+        // 直接内插，一个换行就让整行不是合法 JSON——测试会以为解析器坏了，
+        // 实际是夹具本身坏了。
+        let message = serde_json::to_string(message).expect("JSON string");
         format!(
-            r#"{{"dataflow_id": "{flow}", "node_id": "{node}", "level": "{level}", "target": {target}, "message": "{message}", "timestamp": "2026-12-03T07:29:10.000000000Z"}}"#
+            r#"{{"dataflow_id": "{flow}", "node_id": "{node}", "level": "{level}", "target": {target}, "message": {message}, "timestamp": "2026-12-03T07:29:10.000000000Z"}}"#
         )
     }
 
