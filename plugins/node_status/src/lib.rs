@@ -14,7 +14,7 @@ use dorobot_studio_core::api::Backend;
 use dorobot_studio_core::ui::frame::{self, apply_light, Themed};
 use dorobot_studio_plugin::*;
 use record::{ExportRecord, LoadError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct NodeStatusPlugin;
 
@@ -45,6 +45,7 @@ impl StudioPlugin for NodeStatusPlugin {
                     record: None,
                     error: None,
                     filter: None,
+                    last_dir: None,
                     awaiting_pick: false,
                     theme: None,
                 }))
@@ -150,6 +151,9 @@ struct NodeStatusPanel {
     error: Option<String>,
     /// 日志筛选：`None` 表示全部节点。
     filter: Option<String>,
+    /// 上一次真正尝试读取的目录。Reload 只认它，不认输入框里后来敲的字：
+    /// 否则加载 A 失败后再点 Reload，会悄悄改成加载输入框里的 B。
+    last_dir: Option<PathBuf>,
     /// 我们自己打开的文件夹对话框尚未返回；避免把宿主的对话框结果当成本面板的。
     awaiting_pick: bool,
     /// 上一次下发给界面的明暗值；变化时才重新推送。
@@ -162,6 +166,9 @@ impl NodeStatusPanel {
         self.record = None;
         self.error = None;
         self.filter = None;
+        if !dir.as_os_str().is_empty() {
+            self.last_dir = Some(dir.to_path_buf());
+        }
         match record::load(dir) {
             Ok(record) => {
                 // 默认聚焦第一个失败节点：故障样本打开即可看见原因。
@@ -176,11 +183,25 @@ impl NodeStatusPanel {
         }
     }
 
+    /// 重新读取上一次尝试过的目录。目录里同一个节点还在时保留当前筛选，
+    /// 这样重导出前后对比同一个节点的日志不会被跳走。
     fn reload(&mut self) {
-        let Some(dir) = self.record.as_ref().map(|record| record.dir.clone()) else {
+        let Some(dir) = self.last_dir.clone() else {
+            self.record = None;
+            self.filter = None;
+            self.error = Some(
+                "Import failed · no folder loaded yet · type a folder or use Choose folder… first."
+                    .into(),
+            );
             return;
         };
+        let keep = self.filter.clone();
         self.load(&dir);
+        if let (Some(record), Some(node)) = (self.record.as_ref(), keep) {
+            if record.nodes.iter().any(|row| row.node == node) {
+                self.filter = Some(node);
+            }
+        }
     }
 
     /// 清空所有结果区：目录损坏、切源或尚无输入时都不留上次的内容。
@@ -312,7 +333,9 @@ impl NodeStatusPanel {
                 self.root
                     .label(cx, ids!(logs))
                     .set_text(cx, &report::log_text(record, self.filter.as_deref()));
-                let multiple = record.nodes.len() > 1;
+                // 只要记录里有节点就显示 Next node：单节点时点过 All nodes
+                // 之后，用户还得能回到那个节点的日志视图。
+                let multiple = !record.nodes.is_empty();
                 self.root
                     .widget(cx, ids!(next_node))
                     .set_visible(cx, multiple);
@@ -350,6 +373,15 @@ impl PluginPanel for NodeStatusPanel {
         self.render(cx);
     }
 
+    /// 面板被切走时放弃「等待本面板对话框」的标记。
+    ///
+    /// 文件夹对话框是异步的（Cocoa 下用户可能切走后才返回结果）。宿主只把
+    /// action 发给可见面板，若不在这里清掉，这个标记会残留；之后别处发起的
+    /// FolderSelected 就会被当成本面板的选择加载。
+    fn on_disable(&mut self, _cx: &mut Cx) {
+        self.awaiting_pick = false;
+    }
+
     fn handle_actions(
         &mut self,
         cx: &mut Cx,
@@ -375,12 +407,20 @@ impl PluginPanel for NodeStatusPanel {
             return true;
         }
         if self.root.button(cx, ids!(reload)).clicked(actions) {
-            match self.record.as_ref() {
-                Some(_) => self.reload(),
-                None => {
-                    // 刷新也接受输入框里的路径，方便复验失败原因。
-                    let typed = self.root.text_input(cx, ids!(path_input)).text();
-                    let typed = typed.trim().to_owned();
+            if self.last_dir.is_some() {
+                self.reload();
+            } else {
+                // 还没有加载过任何目录：允许直接用输入框里的路径重试，
+                // 但空输入要给出带说明的错误，而不是空路径的「找不到」。
+                let typed = self.root.text_input(cx, ids!(path_input)).text();
+                let typed = typed.trim().to_owned();
+                if typed.is_empty() {
+                    self.record = None;
+                    self.filter = None;
+                    self.error = Some(
+                        "Import failed · type a folder or use Choose folder… first.".into(),
+                    );
+                } else {
                     self.load(Path::new(&typed));
                 }
             }

@@ -7,7 +7,7 @@
 //! 那份记录仓是否已经检出。
 
 use dorobot_plugin_node_status::{
-    record::{self, LoadError, NodeHealth, MAX_LOG_LINES},
+    record::{self, LoadError, NodeHealth, MAX_LOG_LINES, MAX_NODE_ROWS},
     report,
 };
 use std::{
@@ -349,4 +349,121 @@ fn node_rows_without_the_expected_fields_still_display_their_status() {
     let text = report::node_text(&record);
     assert!(text.contains("? a   unknown"), "{text}");
     assert!(text.contains("—"), "缺失字段用破折号，不编数字：{text}");
+}
+
+#[test]
+fn large_log_file_keeps_the_tail_where_the_crash_is() {
+    let fixture = Fixture::empty();
+    // 超过读取上限的日志：开头是无关行，崩溃现场在最后几行。读开头会让失败
+    // 现场整段消失，面板却写着「showing the last N」。
+    let filler = "16:29:27 stdout n: filler filler filler filler filler filler filler filler\n";
+    let mut logs = String::new();
+    while (logs.len() as u64) < record::MAX_FILE_BYTES + 4096 {
+        logs.push_str(filler);
+    }
+    logs.push_str("16:29:27 stdout n: [crash] RuntimeError: boom\n");
+    logs.push_str("16:29:28 stdout n: [crash] last line\n");
+    fixture
+        .write("nodes.txt", "{\"node\":\"n\",\"status\":\"Failed\"}\n")
+        .write("logs.txt", &logs);
+    let record = record::load(fixture.path()).unwrap();
+
+    // 最后一行就是文件最后一行，没有被换成文件中间的内容。
+    assert_eq!(
+        record.logs.last().unwrap().raw,
+        "16:29:28 stdout n: [crash] last line"
+    );
+    assert!(report::log_text(&record, None).contains("[crash] RuntimeError: boom"));
+    // 首行必须是完整行：从中间截断时残行要丢掉，不能显示半截 filler。
+    let first = &record.logs.first().unwrap().raw;
+    assert!(first.starts_with("16:29:27 stdout n: "), "{first}");
+    assert!(report::failure_text(&record).contains("[crash] last line"));
+    // 两条提示分别说清楚：文件大于上限、显示的是尾部。
+    assert!(
+        record.warnings.iter().any(|w| w.contains("larger than")),
+        "{:?}",
+        record.warnings
+    );
+    assert!(
+        record.warnings.iter().any(|w| w.contains("showing the last")),
+        "{:?}",
+        record.warnings
+    );
+}
+
+#[test]
+fn failed_node_past_the_table_cap_still_surfaces_with_its_logs() {
+    let fixture = Fixture::empty();
+    let mut nodes = String::new();
+    for index in 0..(MAX_NODE_ROWS + 20) {
+        let status = if index == MAX_NODE_ROWS + 10 {
+            "Failed"
+        } else {
+            "Running"
+        };
+        nodes.push_str(&format!(
+            "{{\"node\":\"node{index:03}\",\"status\":\"{status}\",\"pid\":\"1\",\"cpu\":\"0.0%\",\"memory\":\"1 MB\",\"restarts\":\"0\"}}\n"
+        ));
+    }
+    let late = format!("node{:03}", MAX_NODE_ROWS + 10);
+    fixture
+        .write("nodes.txt", &nodes)
+        .write("logs.txt", &format!("16:29:27 stdout {late}: boom at the end\n"));
+    let record = record::load(fixture.path()).unwrap();
+
+    // 数据不被截断：排在表尾之后的失败节点必须仍被统计到。
+    assert_eq!(record.nodes.len(), MAX_NODE_ROWS + 20);
+    let failed: Vec<_> = record.failed_nodes().map(|row| row.node.clone()).collect();
+    assert_eq!(failed, vec![late.clone()], "排在表尾之后的失败节点不能消失");
+    let failure = report::failure_text(&record);
+    assert!(failure.contains(&late), "{failure}");
+    assert!(failure.contains("boom at the end"), "{failure}");
+    // 表格只显示前 MAX_NODE_ROWS 行，并说明还有多少没列出。
+    let table = report::node_text(&record);
+    assert!(!table.contains(&format!("● {late}")), "{table}");
+    assert!(table.contains("20 more node(s) not listed here"), "{table}");
+    // 它的日志仍然可以按节点读到。
+    assert!(report::log_text(&record, Some(&late)).contains("boom at the end"));
+}
+
+#[test]
+fn unreadable_record_folder_reports_permissions_not_a_missing_record() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // root 无视权限位：这个用例只在普通用户下有判别力。
+    if is_root() {
+        eprintln!("skipping: running as root, permission bits are not enforced");
+        return;
+    }
+    let fixture = Fixture::empty();
+    fixture
+        .write("meta.json", r#"{"schema":"dorobot-run-record/1"}"#)
+        .write("nodes.txt", "{\"node\":\"n\",\"status\":\"Running\"}\n")
+        .write("logs.txt", "16:29:27 stdout n: hi\n");
+    fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o000)).unwrap();
+    let result = record::load(fixture.path());
+    // 先恢复权限，Drop 才能删掉目录。
+    fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let error = result.expect_err("不可读目录不能当成功");
+    assert!(matches!(error, LoadError::Unreadable(_, _)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("Cannot read the run record"), "{text}");
+    assert!(text.contains("permission"), "{text}");
+    // 关键：不能再说成「找不到 / 没有记录」，那会把用户引向错误方向。
+    assert!(!text.contains("No run record"), "{text}");
+    assert!(!text.contains("Export folder not found"), "{text}");
+}
+
+fn is_root() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|rest| rest.split_whitespace().next().map(str::to_owned))
+        })
+        .map(|uid| uid == "0")
+        .unwrap_or(false)
 }

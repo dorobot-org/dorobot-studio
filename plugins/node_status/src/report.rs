@@ -3,7 +3,7 @@
 //! 这里是纯函数，面板只负责把结果写到对应控件。这样「来源、离线状态、
 //! 失败节点、可见日志」都能在没有窗口的单元测试里核对。
 
-use crate::record::{ExportRecord, NodeHealth, MAX_LOG_LINES};
+use crate::record::{ExportRecord, NodeHealth, MAX_LOG_LINES, MAX_NODE_ROWS};
 
 /// 界面上显示的一行日志：`16:29:27 stdout f071_sink: [sink] ...`
 pub fn log_text(record: &ExportRecord, node_filter: Option<&str>) -> String {
@@ -100,8 +100,16 @@ pub fn node_text(record: &ExportRecord) -> String {
     if record.nodes.is_empty() {
         return "No node rows in this record.".into();
     }
-    record
-        .nodes
+    // 只截断表格，不动数据：失败节点判定和日志归属用的是完整列表。
+    let shown = record.nodes.len().min(MAX_NODE_ROWS);
+    // 每行都去扫全部日志是 O(节点×日志)；先统计一次再查表。
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for line in &record.logs {
+        if let Some(node) = line.node.as_deref() {
+            *counts.entry(node).or_insert(0) += 1;
+        }
+    }
+    let mut text = record.nodes[..shown]
         .iter()
         .map(|row| {
             let marker = match row.health() {
@@ -122,11 +130,18 @@ pub fn node_text(record: &ExportRecord) -> String {
                 cpu = if row.cpu.trim().is_empty() { "—" } else { row.cpu.as_str() },
                 memory = if row.memory.trim().is_empty() { "—" } else { row.memory.as_str() },
                 restarts = if row.restarts.trim().is_empty() { "—" } else { row.restarts.as_str() },
-                logs = record.log_count_for(&row.node),
+                logs = counts.get(row.node.as_str()).copied().unwrap_or(0),
             )
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    if record.nodes.len() > shown {
+        text.push_str(&format!(
+            "\n… {} more node(s) not listed here · filter the logs by name to read any of them",
+            record.nodes.len() - shown
+        ));
+    }
+    text
 }
 
 /// 故障摘要：哪个节点 Failed、它的最后几行日志。没有失败节点时明确说明。

@@ -163,16 +163,23 @@ impl ExportRecord {
 }
 
 /// 导入失败的原因。目录不存在与「目录里没有记录」分开，便于用户改正。
+/// 「存在但读不了」（权限、I-O 错误）也单列：把它说成「找不到」会让用户
+/// 一直去翻路径，而不是去改权限。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
     NotFound(PathBuf),
     NotADirectory(PathBuf),
     NoRecordFiles(PathBuf),
+    /// 目录或记录文件存在，但读取失败（`EACCES`、`EIO` 等）。
+    Unreadable(PathBuf, String),
 }
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotFound(dir) if dir.as_os_str().is_empty() => {
+                write!(f, "Export folder not found · no folder given")
+            }
             Self::NotFound(dir) => write!(f, "Export folder not found · {}", dir.display()),
             Self::NotADirectory(dir) => write!(
                 f,
@@ -182,6 +189,11 @@ impl fmt::Display for LoadError {
             Self::NoRecordFiles(dir) => write!(
                 f,
                 "No run record in {} · expected meta.json, nodes.txt or logs.txt",
+                dir.display()
+            ),
+            Self::Unreadable(dir, error) => write!(
+                f,
+                "Cannot read the run record in {} · {error} · check file permissions",
                 dir.display()
             ),
         }
@@ -196,7 +208,13 @@ pub fn load(dir: &Path) -> Result<ExportRecord, LoadError> {
     match fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => return Err(LoadError::NotADirectory(dir.to_path_buf())),
-        Err(_) => return Err(LoadError::NotFound(dir.to_path_buf())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(LoadError::NotFound(dir.to_path_buf()))
+        }
+        // 目录在，但进不去/读不了：这是权限或 I/O 问题，不是「找不到」。
+        Err(error) => {
+            return Err(LoadError::Unreadable(dir.to_path_buf(), error.to_string()))
+        }
     }
 
     let mut record = ExportRecord {
@@ -214,15 +232,19 @@ pub fn load(dir: &Path) -> Result<ExportRecord, LoadError> {
     if let Some(text) = shelf.take(dir, "nodes.txt") {
         record.nodes = parse_nodes(&text, &mut record.warnings);
         if record.nodes.len() > MAX_NODE_ROWS {
+            // 只限制表格显示，不截断数据：失败节点判定与日志归属要用完整列表，
+            // 否则排在后面的失败节点会凭空消失，失败的运行看起来是健康的。
             record.warnings.push(format!(
-                "nodes.txt · {} nodes · listing the first {MAX_NODE_ROWS}",
+                "nodes.txt · {} nodes · the table lists the first {MAX_NODE_ROWS}",
                 record.nodes.len()
             ));
-            record.nodes.truncate(MAX_NODE_ROWS);
         }
     }
-    if let Some(text) = shelf.take(dir, "logs.txt") {
-        let known = record.node_names();
+    // 日志读尾部：一次采集的崩溃堆栈总在最后，读开头会让失败现场消失。
+    if let Some(text) = shelf.take_tail(dir, "logs.txt") {
+        // 节点可能上百个、日志几百行：用集合做归属判断，避免每行都扫全表。
+        let known: std::collections::HashSet<&str> =
+            record.nodes.iter().map(|row| row.node.as_str()).collect();
         let (mut lines, total) = parse_logs(&text, &known, &mut record.warnings);
         if total > lines.len() {
             record.warnings.push(format!(
@@ -247,6 +269,7 @@ pub fn load(dir: &Path) -> Result<ExportRecord, LoadError> {
             shelf.missing.push(name);
         }
     }
+    let unreadable = shelf.unreadable.take();
     record.present = shelf.present.into_iter().map(str::to_string).collect();
     record.missing = shelf.missing.into_iter().map(str::to_string).collect();
     record.warnings.extend(shelf.warnings);
@@ -254,6 +277,11 @@ pub fn load(dir: &Path) -> Result<ExportRecord, LoadError> {
     // 目录里一个记录文件都没有（空目录、选错路径）：这是「不是导出」而不是
     // 「导出里没有数据」，两者要分开告诉用户。
     if !record.has_data() && record.present.is_empty() {
+        // 文件在、但一个都读不了（典型是权限）：报告真实原因，别让用户以为
+        // 自己选错了目录，也别让「meta.json 明明在」变成可疑现象。
+        if let Some(error) = unreadable {
+            return Err(LoadError::Unreadable(dir.to_path_buf(), error));
+        }
         return Err(LoadError::NoRecordFiles(dir.to_path_buf()));
     }
     // schema 不符时仍然展示内容，只是明确标注。
@@ -272,10 +300,21 @@ struct Shelf {
     present: Vec<&'static str>,
     missing: Vec<&'static str>,
     warnings: Vec<String>,
+    /// 第一个「文件存在但读不了」的 I/O 错误，用于把权限问题与「没有记录」分开。
+    unreadable: Option<String>,
 }
 
 impl Shelf {
     fn take(&mut self, dir: &Path, name: &'static str) -> Option<String> {
+        self.take_with(dir, name, false)
+    }
+
+    /// 读文件尾部。日志的语义是「最后若干行」，大文件时保留结尾。
+    fn take_tail(&mut self, dir: &Path, name: &'static str) -> Option<String> {
+        self.take_with(dir, name, true)
+    }
+
+    fn take_with(&mut self, dir: &Path, name: &'static str, tail: bool) -> Option<String> {
         let path = dir.join(name);
         let meta = match fs::metadata(&path) {
             Ok(meta) => meta,
@@ -285,6 +324,7 @@ impl Shelf {
             }
             Err(error) => {
                 self.missing.push(name);
+                self.note_unreadable(name, &error);
                 self.warnings
                     .push(format!("Cannot read {name} · {error}"));
                 return None;
@@ -304,38 +344,119 @@ impl Shelf {
             return None;
         }
         // 所有读取都走同一条限量路径，绝不 fs::read 整个文件：文件在
-        // metadata 与读取之间增长时，上限依然成立。多读 1 字节用来判断截断。
-        let mut bytes = match read_prefix(&path, MAX_FILE_BYTES + 1) {
-            Ok(bytes) => bytes,
+        // metadata 与读取之间增长时，上限依然成立。截断标志与「是否正好落在
+        // 行首」都取自同一个已打开的 File，不看可能滞后的目录元数据。
+        let read = match read_side(&path, MAX_FILE_BYTES, tail) {
+            Ok(read) => read,
             Err(error) => {
                 self.missing.push(name);
+                self.note_unreadable(name, &error);
                 self.warnings
                     .push(format!("Cannot read {name} · {error}"));
                 return None;
             }
         };
-        let truncated = bytes.len() as u64 > MAX_FILE_BYTES;
-        if truncated {
-            bytes.truncate(MAX_FILE_BYTES as usize);
+        let RawRead {
+            mut bytes,
+            at_line_start,
+            truncated,
+        } = read;
+        if truncated && !at_line_start {
+            // 从一行中间开始读：首行是残行，丢掉，避免日志里出现半截句子。
+            // 偏移正好落在行首时（前一字节是换行）保留首行，不许少一行。
+            Self::drop_partial_first_line(&mut bytes);
         }
         self.present.push(name);
         if truncated {
             self.warnings.push(format!(
-                "{name} larger than {} KiB · showing the first {} KiB only",
+                "{name} larger than {} KiB · showing the {} {} KiB only",
                 MAX_FILE_BYTES / 1024,
+                if tail { "last" } else { "first" },
                 MAX_FILE_BYTES / 1024
             ));
         }
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
+
+    fn drop_partial_first_line(bytes: &mut Vec<u8>) {
+        match bytes.iter().position(|byte| *byte == b'\n') {
+            // Drain 用作语句，读完即释放借用；两个分支都归一为 `()`。
+            Some(index) => {
+                bytes.drain(..=index);
+            }
+            None => bytes.clear(),
+        }
+    }
+
+    fn note_unreadable(&mut self, name: &'static str, error: &io::Error) {
+        if self.unreadable.is_none() {
+            self.unreadable = Some(format!("{name} · {error}"));
+        }
+    }
 }
 
-fn read_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let file = fs::File::open(path)?;
-    let mut buffer = Vec::new();
-    file.take(limit).read_to_end(&mut buffer)?;
-    Ok(buffer)
+/// 一次限量读取的结果。
+struct RawRead {
+    bytes: Vec<u8>,
+    /// 读取起点是否正好落在行首。头部读取恒为真（文件开头就是行首）。
+    at_line_start: bool,
+    /// 文件是否长于上限。取自同一个已打开的 File，而不是目录里的元数据。
+    truncated: bool,
+}
+
+/// 读文件开头或结尾的至多 `limit` 字节。
+///
+/// 两条路径都用 `take(limit)` 封住上限：文件在读的过程中变大，也不会把
+/// 整份内容拉进内存。`tail` 为真时读结尾，并回报起点是否落在行首 ——
+/// 起点前一字节是 `\n` 时首行是完整行，不能当残行丢掉。
+fn read_side(path: &Path, limit: u64, tail: bool) -> io::Result<RawRead> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if !tail {
+        // 多读 1 字节：metadata 滞后时，长度判断仍以真实读到的内容为准。
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        let over = bytes.len() as u64 > limit;
+        if over {
+            bytes.truncate(limit as usize);
+        }
+        return Ok(RawRead {
+            bytes,
+            at_line_start: true,
+            truncated: len > limit || over,
+        });
+    }
+    if len <= limit {
+        // 短文件：同样用 take 封顶，读的时候文件增长也不会无限读下去。
+        let mut bytes = Vec::new();
+        (&mut file).take(limit).read_to_end(&mut bytes)?;
+        let over = bytes.len() as u64 > limit || file.metadata()?.len() > limit;
+        if bytes.len() as u64 > limit {
+            bytes.truncate(limit as usize);
+        }
+        return Ok(RawRead {
+            bytes,
+            // 整份文件：首行天然完整。
+            at_line_start: true,
+            truncated: over,
+        });
+    }
+    let start = len - limit;
+    // 用同一个已打开的 File 判断偏移前一字节，避免元数据与实际内容错位。
+    file.seek(SeekFrom::Start(start - 1))?;
+    let mut previous = [0u8; 1];
+    file.read_exact(&mut previous)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    (&mut file).take(limit).read_to_end(&mut bytes)?;
+    Ok(RawRead {
+        bytes,
+        at_line_start: previous[0] == b'\n',
+        truncated: true,
+    })
 }
 
 fn first_line(text: &str) -> Option<String> {
@@ -457,7 +578,7 @@ fn parse_nodes(text: &str, warnings: &mut Vec<String>) -> Vec<NodeRow> {
 /// 与 `--tail` 的语义一致：越靠后越接近现场。
 fn parse_logs(
     text: &str,
-    known_nodes: &[String],
+    known_nodes: &std::collections::HashSet<&str>,
     warnings: &mut Vec<String>,
 ) -> (Vec<LogLine>, usize) {
     let mut lines = Vec::new();
@@ -495,7 +616,7 @@ fn parse_logs(
     (lines, total)
 }
 
-fn split_log_line(raw: &str, known_nodes: &[String]) -> Option<LogLine> {
+fn split_log_line(raw: &str, known_nodes: &std::collections::HashSet<&str>) -> Option<LogLine> {
     let mut parts = raw.splitn(3, ' ');
     let at = parts.next()?;
     if !looks_like_clock(at) {
@@ -508,7 +629,7 @@ fn split_log_line(raw: &str, known_nodes: &[String]) -> Option<LogLine> {
             let trusted = if known_nodes.is_empty() {
                 looks_like_node(name)
             } else {
-                known_nodes.iter().any(|known| known == name)
+                known_nodes.contains(name)
             };
             if trusted {
                 (Some(name.to_owned()), text.to_owned())
