@@ -3,14 +3,16 @@
 //! 1. **离线导入**：读用户选定的 `dorobot status --export` 目录。来源行写出
 //!    目录与采集时间，徽标写 `OFFLINE`，绝不会被当成实时状态。
 //! 2. **实时订阅**：用户在面板里输入板端中继地址并点 Connect，由 [`live`]
-//!    解析 `dora run --log-format json` 的行流；[`pump`] 用自带定时器读 socket，
-//!    再把内容交给本面板 `sync` 里的 `paint` 写进控件。
+//!    解析 `dora run --log-format json` 的行流。连接与订阅状态直接放在本面板
+//!    的字段里（它是长期存在的对象），由 `sync` 先 `drive_live` 读 socket、再
+//!    `render_live` 写字。
 //!
-//!    读与画必须分开：宿主的定时器不会周期 `sync` 本面板，而 widget 自己的
-//!    事件回调正处在控件遍历中间，那时写子控件会静默失败（实测：连接已建立、
-//!    数据已收到，界面却一直停在 OFFLINE）。所以 [`pump::LivePump::poll`] 只读
-//!    不画，`PluginPanel::sync` 经 `render` 调 [`pump::LivePump::paint`] 才落字；
-//!    面板用 `wants_frame` 在真有新内容时向宿主申请这一次 `sync`。
+//!    这样安排是被真实故障逼出来的：宿主的播放定时器只对少数面板调用
+//!    `sync`，本面板不在其中；而 widget 自己的事件回调正处在控件遍历中间，
+//!    那时写子控件会静默失败——连接已建立、数据已收到，界面却一直停在
+//!    OFFLINE，且没有任何报错。所以：读只发生在 `sync` 里，写走**与离线导入
+//!    完全相同的那条根标签路径**，面板用 `wants_frame` 向宿主申请这次 `sync`。
+//!    没有额外的子 widget，也没有第二个绘制入口。
 //!
 //!    只有真正在收数据时徽标才写 `LIVE`，停滞与断开各有明确文字。
 //!
@@ -18,16 +20,22 @@
 //! 单元测试里核对「失败的节点和它的日志确实可见」。
 
 pub mod live;
-pub mod pump;
 pub mod record;
 pub mod report;
 
 use dorobot_studio_core::api::Backend;
 use dorobot_studio_core::ui::frame::{self, apply_light, Themed};
 use dorobot_studio_plugin::*;
-use pump::LivePump;
 use record::{ExportRecord, LoadError};
+use live::{LiveLink, LiveRun};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// 读 socket 的最小间隔。
+///
+/// `sync` 由宿主每帧驱动，但 TCP 读不需要 60 Hz：5 次/秒足够让故障现场在半秒
+/// 内出现，也不会把每帧都变成 syscall。
+const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub struct NodeStatusPlugin;
 
@@ -61,6 +69,16 @@ impl StudioPlugin for NodeStatusPlugin {
                     last_dir: None,
                     awaiting_pick: false,
                     theme: None,
+                    live_run: LiveRun::new(),
+                    live_link: None,
+                    live_filter: None,
+                    live_explicit: false,
+                    live_error: None,
+                    live_polled: None,
+                    live_drawn: 0,
+                    live_reported: String::new(),
+                    live_flow: None,
+                    live_failures: Vec::new(),
                 }))
             }
             _ => Err(format!("未知节点状态面板：{panel}")),
@@ -71,10 +89,6 @@ impl StudioPlugin for NodeStatusPlugin {
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
-
-    // 定时读板端中继：宿主不会周期调用插件面板的 `sync`，读 socket 与重绘
-    // 必须由这个 widget 自己的 Timer 驱动（见 `pump` 模块的说明）。
-    let LivePumpBase = #(LivePump::register_widget(vm))
 
     // 本面板自带一套成对的明暗配色，不依赖宿主的 `mod.theme.*`：
     // 背景与文字用同一组常量、同一个 `light` 实例取值，因此任何时候都能配对。
@@ -142,7 +156,6 @@ script_mod! {
             live_stop := mod.widgets.ux.ToolButton{text:"Disconnect"}
         }
         live_state := Caption{}
-        live_pump := LivePumpBase{width:Fill height:1}
         source := Caption{}
         detail := Caption{}
         caption_state := Caption{}
@@ -183,6 +196,32 @@ struct NodeStatusPanel {
     awaiting_pick: bool,
     /// 上一次下发给界面的明暗值；变化时才重新推送。
     theme: Option<f64>,
+
+    // ---- 实时订阅 ----
+    //
+    // 状态直接放在面板里，不放进子 widget：面板是长期存在的对象，`sync` 由
+    // 宿主定时器驱动，渲染走与离线导入完全相同的根标签路径。子 widget 方案
+    // 的失败方式是静默的——路径查不到就什么都不画，而且不报错。
+    /// 实时流的事实与判定。
+    live_run: LiveRun,
+    /// 到板端中继的连接。`None` 表示未连接或已被对端关闭。
+    live_link: Option<LiveLink>,
+    /// 实时视图的日志筛选（与离线导入的 `filter` 分开，切换来源不串）。
+    live_filter: Option<String>,
+    /// 用户是否亲自选过实时筛选；没选过就一直跟随失败节点。
+    live_explicit: bool,
+    /// 连接层面的错误（地址为空、连不上）。
+    live_error: Option<String>,
+    /// 上次读 socket 的时刻；用来把宿主每帧的 `sync` 限频到 5 次/秒。
+    live_polled: Option<Instant>,
+    /// 已经画到界面上的内容版本。
+    live_drawn: u64,
+    /// 上一次记录过的状态文字；状态变化时才写日志。
+    live_reported: String,
+    /// 已经记录过的 flow；第一次拿到时写一条日志。
+    live_flow: Option<String>,
+    /// 已经记录过失败的节点，避免每帧重复写日志。
+    live_failures: Vec<String>,
 }
 
 impl NodeStatusPanel {
@@ -287,63 +326,219 @@ impl NodeStatusPanel {
         };
     }
 
-    /// 实时视图是否正占着结果区。
-    fn live_owns_view(&self, cx: &mut Cx) -> bool {
-        self.root
-            .widget(cx, ids!(live_pump))
-            .borrow::<LivePump>()
-            .is_some_and(|pump| pump.is_active())
+    /// 实时视图是否正占着结果区。断开也算：断线前的内容仍要留在屏幕上。
+    fn live_owns_view(&self) -> bool {
+        self.live_run.is_active()
     }
 
     /// 让出实时视图，交还给离线导入。
     ///
     /// 只在用户显式选择离线来源时调用：实时虽已断开，内容仍要留在屏幕上，
-    /// 所以「断开」走 `disconnect`，而不是这个。
-    fn leave_live(&mut self, cx: &mut Cx) {
-        if let Some(mut pump) = self
-            .root
-            .widget(cx, ids!(live_pump))
-            .borrow_mut::<LivePump>()
-        {
-            pump.shutdown();
+    /// 所以「断开」走 [`Self::disconnect_live`]，而不是这个。
+    fn leave_live(&mut self) {
+        self.live_link = None;
+        self.live_run.clear();
+        self.live_filter = None;
+        self.live_explicit = false;
+        self.live_error = None;
+        self.live_drawn = 0;
+        self.live_reported.clear();
+        self.live_flow = None;
+        self.live_failures.clear();
+        self.live_polled = None;
+    }
+
+    /// 显式连接板端中继。地址必须由用户给出——没有自动发现，也没有默认真板。
+    fn connect_live(&mut self, address: &str) {
+        let address = address.trim().to_owned();
+        if address.is_empty() {
+            self.live_error =
+                Some("Live connect · type the board address first, e.g. tdpi:7401".into());
+            return;
+        }
+        // 换流前清空：上一次的故障不能冒充这一条流的内容。
+        self.leave_live();
+        self.live_run.begin(&address, Instant::now());
+        match LiveLink::connect(&address) {
+            Ok(link) => {
+                self.live_link = Some(link);
+                ::log::info!("node_status live · connecting to {address}");
+            }
+            Err(error) => {
+                // 只用地址，不记录任何凭据：地址本身就是用户输入的主机与端口。
+                ::log::warn!("node_status live · connect failed · {address} · {error}");
+                self.live_error = Some(format!("Live connect failed · {error}"));
+                self.live_run.disconnect(format!("connect failed: {error}"));
+            }
+        }
+        self.live_drawn = 0;
+    }
+
+    /// 用户主动断开。内容保留，状态改成断开。
+    ///
+    /// 只在实际还握着连接时改写状态：对端先关闭时已经把真实原因写在屏幕上，
+    /// 不能因为用户随后点了 Disconnect 就把它换成一句「用户断开」。
+    fn disconnect_live(&mut self) {
+        if self.live_link.take().is_some() {
+            self.live_run.disconnect("disconnected by user");
+            ::log::info!("node_status live · disconnected by user");
         }
     }
 
-    /// 确保 [`pump::LivePump`] 挂上了本面板的根并启动了定时器。
+    /// 从宿主既有的定时器里读一次 socket（经 `sync` 调用），限频到 5 次/秒。
     ///
-    /// 必须在有 `Cx` 的地方做：`create` 阶段只有 `ScriptVm`，拿不到 `Timer`。
-    /// 重复调用是幂等的。
-    fn ensure_pump(&mut self, cx: &mut Cx) {
-        if let Some(mut pump) = self
-            .root
-            .widget(cx, ids!(live_pump))
-            .borrow_mut::<LivePump>()
-        {
-            pump.attach(cx);
+    /// **不写任何控件**：渲染在 [`Self::render_live`]，与离线导入走同一条根标签
+    /// 路径。
+    fn drive_live(&mut self) {
+        // 没有连接的句柄就没有可读的东西：断开后内容留在屏上，但不再需要读。
+        if self.live_link.is_none() {
+            return;
         }
+        let now = Instant::now();
+        if self
+            .live_polled
+            .is_some_and(|last| now.saturating_duration_since(last) < POLL_EVERY)
+        {
+            return;
+        }
+        self.live_polled = Some(now);
+
+        let mut closed = None;
+        if let Some(link) = self.live_link.as_mut() {
+            if let Err(error) = link.read_into(&mut self.live_run, now) {
+                closed = Some(error.to_string());
+            }
+        }
+        if let Some(reason) = closed {
+            // 保留已收到的内容，明确标成不实时。
+            self.live_link = None;
+            self.live_run.disconnect(reason.clone());
+            ::log::info!("node_status live · link closed · {reason}");
+        }
+        // 即使没有数据也要 tick：静默超过阈值必须降级，不能继续宣称实时。
+        self.live_run.tick(now);
+        self.log_live_progress();
+    }
+
+    /// 少量可核对的诊断日志：设备与 flow、daemon 判定出的失败、状态变化。
+    ///
+    /// 只写地址（用户输入的主机与端口）、flow id、节点名、退出码与 mismatch 行；
+    /// 不写任何凭据、不写环境变量、不写日志正文以外的内容。
+    fn log_live_progress(&mut self) {
+        let badge = report::live_badge(&self.live_run);
+        if badge != self.live_reported.as_str() {
+            ::log::info!(
+                "node_status live · {} · {} → {}",
+                self.live_run.target(),
+                if self.live_reported.is_empty() { "start" } else { self.live_reported.as_str() },
+                badge
+            );
+            self.live_reported = badge.to_owned();
+        }
+        if let Some(flow) = self.live_run.dataflow_id() {
+            if self.live_flow.as_deref() != Some(flow) {
+                ::log::info!(
+                    "node_status live · host {} · flow {flow} · first event {}",
+                    self.live_run.hostname().unwrap_or("-"),
+                    self.live_run.first_event_at().unwrap_or("-")
+                );
+                self.live_flow = Some(flow.to_owned());
+            }
+        }
+        // 失败只认记录里的判定（daemon 的 `exited with code N`），与界面同源。
+        let failed: Vec<(String, String)> = self
+            .live_run
+            .snapshot()
+            .failed_nodes()
+            .map(|row| (row.node.clone(), row.status.clone()))
+            .collect();
+        for (node, status) in failed {
+            if !self.live_failures.iter().any(|seen| seen == &node) {
+                ::log::info!(
+                    "node_status live · node {node} {status} · {}",
+                    self.live_run.mismatch().unwrap_or("no mismatch line")
+                );
+                self.live_failures.push(node);
+            }
+        }
+    }
+
+    fn cycle_live_filter(&mut self) {
+        self.live_explicit = true;
+        let record = self.live_run.snapshot();
+        let names = record.node_names();
+        self.live_filter = if names.is_empty() {
+            None
+        } else {
+            match self
+                .live_filter
+                .as_ref()
+                .and_then(|current| names.iter().position(|name| name == current))
+            {
+                Some(index) => names.get((index + 1) % names.len()).cloned(),
+                None => names.first().cloned(),
+            }
+        };
+    }
+
+    /// 画实时视图。与离线导入共用 [`render_record`]，所以同一份数据在两处读起来
+    /// 完全一致；区别只在徽标、来源行与状态行。
+    fn render_live(&mut self, cx: &mut Cx) {
+        self.live_drawn = self.live_run.generation();
+        self.root
+        .label(cx, ids!(badge))
+        .set_text(cx, report::live_badge(&self.live_run));
+        self.root
+        .label(cx, ids!(live_state))
+        .set_text(cx, &report::live_state_line(&self.live_run));
+        self.root
+        .label(cx, ids!(source))
+        .set_text(cx, &report::live_source_line(&self.live_run));
+        self.root
+        .label(cx, ids!(detail))
+        .set_text(cx, &report::live_detail_line(&self.live_run));
+        // 实时流没有采集记录，「采集状态」这一行留空而不是编一个出来。
+        self.root.label(cx, ids!(caption_state)).set_text(cx, "");
+
+        let mut notice = report::live_notice_text(&self.live_run);
+        if let Some(error) = self.live_error.as_deref() {
+            if !notice.is_empty() {
+                notice.push('\n');
+            }
+            notice.push_str(error);
+        }
+        let has_notice = !notice.is_empty();
+        self.root.label(cx, ids!(notice)).set_text(cx, &notice);
+        self.root.widget(cx, ids!(notice)).set_visible(cx, has_notice);
+
+        if !self.live_run.has_data() {
+            clear_body(cx, &self.root);
+            return;
+        }
+        let record = self.live_run.snapshot();
+        if !self.live_explicit {
+            // 没有用户选择时一直跟随故障节点：板上先到的是 echo 的正常行，
+            // 故障 sink 往往晚到几十毫秒；在第一次渲染就锁死节点，真正的失败
+            // 会被永远过滤掉。
+            self.live_filter = record
+                .failed_nodes()
+                .next()
+                .map(|row| row.node.clone())
+                .or_else(|| record.nodes.first().map(|row| row.node.clone()));
+        }
+        render_record(cx, &self.root, &record, self.live_filter.as_deref());
     }
 
     fn render(&mut self, cx: &mut Cx) {
         // 配色先同步：即使实时视图接管，`live_state` 等标签也要有正确的前景色。
         self.sync_theme(cx);
-        // 实时视图的绘制必须发生在这里：`render` 由 `sync`/动作处理调用，不在
-        // 任何控件的事件遍历中间，子控件可以安全写入。`LivePump` 的定时器
-        // 只读 socket，不画（详见 `pump` 模块顶部）。
-        self.ensure_pump(cx);
-        let mut live = false;
-        if let Some(mut pump) = self
-            .root
-            .widget(cx, ids!(live_pump))
-            .borrow_mut::<LivePump>()
-        {
-            live = pump.is_active();
-            if live {
-                pump.paint(cx, &self.root);
-            }
-        }
-        if live {
+        // 实时视图与离线导入走同一条根标签路径，只是数据来源不同。
+        if self.live_owns_view() {
+            self.render_live(cx);
             return;
         }
+        // 交还离线视图时清掉实时专用行，避免残留上一屏的状态文字。
+        self.root.label(cx, ids!(live_state)).set_text(cx, "");
         self.root
             .label(cx, ids!(badge))
             .set_text(cx, report::offline_badge());
@@ -355,6 +550,7 @@ impl NodeStatusPanel {
                     .set_text(cx, "Choose the folder an export wrote (meta.json, nodes.txt, logs.txt).");
                 self.root.label(cx, ids!(caption_state)).set_text(cx, "");
                 self.root.label(cx, ids!(notice)).set_text(cx, "");
+                self.root.widget(cx, ids!(notice)).set_visible(cx, false);
                 clear_body(cx, &self.root);
             }
             (Some(record), None) => {
@@ -384,16 +580,18 @@ impl NodeStatusPanel {
                 );
                 self.root.label(cx, ids!(caption_state)).set_text(cx, "");
                 self.root.label(cx, ids!(notice)).set_text(cx, "");
+                self.root.widget(cx, ids!(notice)).set_visible(cx, false);
                 clear_body(cx, &self.root);
             }
         }
     }
 }
 
-/// 清空所有结果区：目录损坏、切源或尚无输入时都不留上次的内容。
+/// 清空所有结果区：目录损坏、切源、尚无输入或实时流还没有数据时，都不留上次
+/// 的内容。
 ///
-/// 写成自由函数是为了让 [`pump::LivePump`] 复用：定时器回调发生在
-/// `handle_event` 里，那时拿不到 `&mut NodeStatusPanel`。
+/// 写成自由函数是因为离线导入与实时订阅两条路径都要用，而它们拿到的只是一个
+/// `&WidgetRef`：同一段清屏代码，不复制第二份。
 pub(crate) fn clear_body(cx: &mut Cx, page: &WidgetRef) {
     page.label(cx, ids!(failure)).set_text(cx, "");
     page.label(cx, ids!(nodes)).set_text(cx, "");
@@ -480,19 +678,30 @@ impl PluginPanel for NodeStatusPanel {
     }
 
     fn sync(&mut self, cx: &mut Cx, _context: &PanelContext<'_>) {
+        // 读 socket 就放在这里：`sync` 由宿主既有的播放定时器驱动，不在任何
+        // 控件的事件遍历中间，随后 `render` 走的是与离线导入相同的那条根标签
+        // 路径。没有额外的子 widget，也没有第二个绘制入口。
+        self.drive_live();
         self.render(cx);
     }
 
-    /// 实时读取时向宿主申请周期 `sync`。
+    /// 需要宿主再给一次 `sync` 吗。
     ///
     /// 宿主的播放定时器只对少数面板调用 `sync_plugins`，本面板不在其中；没有
-    /// 这个申请，`LivePump` 的定时器虽然读到了 socket，却没有任何机会把内容
-    /// 写到控件上（实测表现就是连接存在、数据收到、界面一直停在 OFFLINE）。
-    fn wants_frame(&self, cx: &mut Cx) -> bool {
-        self.root
-            .widget(cx, ids!(live_pump))
-            .borrow::<LivePump>()
-            .is_some_and(|pump| pump.wants_paint())
+    /// 这个申请，socket 读到的内容没有任何写出去的时机（实测表现就是连接
+    /// 存在、数据收到、界面一直停在 OFFLINE）。
+    ///
+    /// 只在真有事要做时申请：已经画过的版本落后于当前版本，或者距上次读
+    /// socket 已超过 [`POLL_EVERY`]。断开并画完之后立刻停止申请，屏幕不再空转，
+    /// 也不会因为每帧重写标签而反复触发布局。
+    fn wants_frame(&self) -> bool {
+        if self.live_run.generation() != self.live_drawn {
+            return true;
+        }
+        self.live_link.as_ref().is_some_and(|_| {
+            self.live_polled
+                .is_none_or(|last| last.elapsed() >= POLL_EVERY)
+        })
     }
 
     /// 面板被切走时放弃「等待本面板对话框」的标记。
@@ -504,13 +713,7 @@ impl PluginPanel for NodeStatusPanel {
         self.awaiting_pick = false;
         // 面板不可见时继续读 socket 没有意义：明确断开并保留已收到的内容，
         // 这样切回来看到的是「已断开 · 不是实时」而不是假装还在收。
-        if let Some(mut pump) = self
-            .root
-            .widget(cx, ids!(live_pump))
-            .borrow_mut::<LivePump>()
-        {
-            pump.disconnect();
-        }
+        self.disconnect_live();
     }
 
     fn handle_actions(
@@ -520,7 +723,7 @@ impl PluginPanel for NodeStatusPanel {
         _backend: &mut dyn Backend,
     ) -> bool {
         if self.root.button(cx, ids!(load_path)).clicked(actions) {
-            self.leave_live(cx);
+            self.leave_live();
             let typed = self.root.text_input(cx, ids!(path_input)).text();
             let typed = typed.trim().to_owned();
             if typed.is_empty() {
@@ -531,16 +734,17 @@ impl PluginPanel for NodeStatusPanel {
             } else {
                 self.load(Path::new(&typed));
             }
+            self.render(cx);
             return true;
         }
         if self.root.button(cx, ids!(browse)).clicked(actions) {
-            self.leave_live(cx);
+            self.leave_live();
             self.awaiting_pick = true;
             cx.open_select_folder_dialog(FileDialog::new().set_id(live_id!(node_status_export)));
             return true;
         }
         if self.root.button(cx, ids!(reload)).clicked(actions) {
-            self.leave_live(cx);
+            self.leave_live();
             if self.last_dir.is_some() {
                 self.reload();
             } else {
@@ -558,64 +762,45 @@ impl PluginPanel for NodeStatusPanel {
                     self.load(Path::new(&typed));
                 }
             }
+            self.render(cx);
             return true;
         }
         // ---- 实时订阅 ----
         if self.root.button(cx, ids!(live_connect)).clicked(actions) {
             let address = self.root.text_input(cx, ids!(live_addr)).text();
-            self.ensure_pump(cx);
-            if let Some(mut pump) = self
-                .root
-                .widget(cx, ids!(live_pump))
-                .borrow_mut::<LivePump>()
-            {
-                pump.connect(&address);
-            }
+            self.connect_live(&address);
             self.render(cx);
             return true;
         }
         if self.root.button(cx, ids!(live_stop)).clicked(actions) {
-            if let Some(mut pump) = self
-                .root
-                .widget(cx, ids!(live_pump))
-                .borrow_mut::<LivePump>()
-            {
-                pump.disconnect();
-            }
             // 断开后仍显示断线前收到的内容，只把状态改成 DISCONNECTED：
             // 这是用户明确要求的「断开不得继续宣称实时」，而不是清屏。
+            self.disconnect_live();
             self.render(cx);
             return true;
         }
-        // 实时视图激活时，日志筛选由 pump 持有（记录只在它那里）。
-        if self.live_owns_view(cx) {
+        // 实时视图激活时，日志筛选走实时自己的状态（与离线导入的 `filter` 分开）。
+        if self.live_owns_view() {
             if self.root.button(cx, ids!(next_node)).clicked(actions) {
-                if let Some(mut pump) = self
-                    .root
-                    .widget(cx, ids!(live_pump))
-                    .borrow_mut::<LivePump>()
-                {
-                    pump.cycle_filter();
-                }
+                self.cycle_live_filter();
+                self.render(cx);
                 return true;
             }
             if self.root.button(cx, ids!(all_nodes)).clicked(actions) {
-                if let Some(mut pump) = self
-                    .root
-                    .widget(cx, ids!(live_pump))
-                    .borrow_mut::<LivePump>()
-                {
-                    pump.all_nodes();
-                }
+                self.live_explicit = true;
+                self.live_filter = None;
+                self.render(cx);
                 return true;
             }
         }
         if self.root.button(cx, ids!(next_node)).clicked(actions) {
             self.cycle_filter();
+            self.render(cx);
             return true;
         }
         if self.root.button(cx, ids!(all_nodes)).clicked(actions) {
             self.filter = None;
+            self.render(cx);
             return true;
         }
         // 宿主的文件夹对话框也在同一个事件流里；只有我们自己发起的这次才接管。
@@ -626,12 +811,13 @@ impl PluginPanel for NodeStatusPanel {
             match dialog {
                 FileDialogAction::FolderSelected(path) if self.awaiting_pick => {
                     self.awaiting_pick = false;
-                    self.leave_live(cx);
+                    self.leave_live();
                     let path = path.clone();
                     self.root
                         .text_input(cx, ids!(path_input))
                         .set_text(cx, &path.to_string_lossy());
                     self.load(&path);
+                    self.render(cx);
                     return true;
                 }
                 FileDialogAction::FolderCancelled if self.awaiting_pick => {

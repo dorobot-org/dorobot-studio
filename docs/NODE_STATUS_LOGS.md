@@ -1,13 +1,26 @@
-# 节点状态与日志（离线导入）
+# 节点状态与日志（离线导入 + 实时订阅）
 
-侧栏「Node status」面板用于查看**一次已完成的运行记录**：哪些节点在跑、哪个
-节点失败、以及那次采集中记录的日志。数据全部来自用户选定的导出目录，不连接
-coordinator，也不订阅实时流。
+侧栏「Node status」面板有两种**互不冒充**的数据来源：
+
+| 来源 | 数据从哪来 | 界面上怎么标 |
+| --- | --- | --- |
+| **离线导入** | 用户选定的 `dorobot status --export` 目录 | 徽标 `OFFLINE · imported file`，来源行 `Offline export · <目录> · captured …` |
+| **实时订阅** | PC 主动连板端只读中继，读 `dora run --log-format json` 的行流 | 徽标 `LIVE · board relay`；停滞/断开各有明确文字，绝不写 LIVE |
+
+两种来源共用同一套渲染（失败卡片、节点表、日志筛选），所以同一份数据在两边读
+起来一致；但来源行与徽标始终写明这一屏的读数属于哪一次运行。
 
 - 插件 ID：`dorobot.node_status`，面板 ID：`node_status`（工具箱直接打开，无旧页面映射）
-- 实现：`plugins/node_status/`（`record.rs` 读取解析、`report.rs` 派生文字、`lib.rs` 面板）
-- 上游缺口：D-03.5（#67）的节点/日志上报契约尚未落地，因此本面板**只做离线导入**。
-  面板上任何一处读数都属于被导入的那次采集，界面上不会出现“实时”“当前”字样。
+- 实现：`plugins/node_status/`
+  - `record.rs` 读取并解释离线导出
+  - `live.rs` 实时流解析、按 flow 隔离、存活判定
+  - 面板字段持有连接与订阅状态，在宿主既有定时器的 `sync` 里读 socket 并渲染
+  - `report.rs` 派生界面文字
+  - `lib.rs` 面板 DSL 与动作
+- 上游缺口：D-03.5（#67）的节点/日志上报契约尚未落地。**实时订阅走的是本任务
+  自己的临时只读协议 `dorobot-live-status/1`**（板 → PC 单向，见下文），它是诊断
+  联调适配，不是 #67 的正式接口，也不声称替代它。缺少 #67 正式接口时，面板不会
+  编造任何 #67 才有的数据（例如实时链路上的 `pid`/`cpu`/`memory` 一律显示 `—`）。
 
 ## 记录来源
 
@@ -93,6 +106,133 @@ coordinator，也不订阅实时流。
 
 目的是选错目录时快速失败，而不是把界面卡住。
 
+## 实时订阅（板端只读中继）
+
+想直接看**正在跑的那一次**运行、而不必先导出记录时，用实时订阅。PC 主动连接板端
+一个只读中继，读 `dora run --log-format json` 的行流。
+
+### 为什么不能自动发现
+
+面板没有任何自动发现、扫描或隐藏的默认板地址。地址必须由用户显式输入并点
+**Connect**，因为“这一屏的读数属于哪台机器、哪一次运行”必须由人指定，不能猜。
+连不上就明确报 `Live connect failed`，不会悄悄退回离线视图假装有数据。
+
+### 板端：启动中继
+
+中继是 `tools/f072-live-status/live_status.py`，**只用 Python 标准库**，不需要在
+板上安装任何依赖。它**只从 stdin 读，不启动、不管理任何进程**：故障流由操作人员
+在板本地按既有方式自己启动，再把输出接过来。
+
+```sh
+# 板本地：先自己启动既有故障流，把 JSON 日志接进中继
+dora run --log-format json /path/to/f071.yml | \
+  python3 tools/f072-live-status/live_status.py --port 7401 --label tdpi
+```
+
+中继只在 stdin 上读，不解析也不执行 PC 发来的任何字节（只用一个 `recv` 探测对端
+是否关闭）。所以这条链路没有远程命令入口、没有凭据、也没有任意代码执行面。
+
+可调项：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--bind` | `0.0.0.0` | 监听地址；只让本机访问时填 `127.0.0.1` |
+| `--port` | `7401` | 监听端口，面板默认也用它 |
+| `--label` | 板的主机名 | 写进 `hello`，面板来源行显示 `host <label>` |
+| `--buffer` | `400` | 为新连上的客户端保留多少行历史 |
+| `--echo` | 关 | 同时把上游行打印到板本地终端 |
+
+`--buffer` 是为了“晚连也看得到”。故障流常常一秒内就结束，PC 可能晚几秒才连上；
+新客户端会先收到 `hello`，再收这段历史（板端时间戳原样保留，所以显示的是故障
+真正发生的时刻），然后才是实时流。
+
+**stdin 结束即结束订阅**：中继先发一条 `notice`（`板上源已结束（stdin EOF），
+本次共 N 条记录`），0.3 秒后关闭所有客户端连接与监听。这是有意的——只停转发却
+继续发心跳，会让面板一直认为链路健康、一直标着实时。
+
+### PC 端：连接
+
+1. 侧栏 **Node status**。
+2. 顶部 `Board address` 输入框填 `主机:端口`（只写主机名时用 7401），点 **Connect**。
+3. 徽标依次为 `CONNECTING · no data yet` → `LIVE · board relay`。
+4. 故障出现后，日志区自动跳到失败节点（`f071_sink`），失败卡片与 mismatch 行随之出现。
+5. **Stop** 断开：内容保留，徽标变 `DISCONNECTED · not live`。
+6. 点 **Load folder** / **Choose folder…** / **Reload** 会交还给离线导入，实时内容清空
+   （两种来源不会混在同一屏）。
+
+### 协议 `dorobot-live-status/1`
+
+板 → PC 单向，一行一个 JSON 对象。中继自己的行带 `schema` 字段：
+
+```json
+{"schema":"dorobot-live-status/1","kind":"hello","host":"tdpi","source":"dora run --log-format json"}
+{"schema":"dorobot-live-status/1","kind":"heartbeat"}
+{"schema":"dorobot-live-status/1","kind":"notice","message":"板上源已结束（stdin EOF），本次共 5 条记录"}
+```
+
+其余行是 `dora` 自己的日志记录，原样转发（含 `level`、`node_id`、`dataflow_id`、
+`timestamp`、`message`）。中继不会把非 JSON 行塞进数据流——SSH 横幅、traceback 之类
+会折成一条 `notice`，这样“对端乱发字节不能算实时”的判定才有意义。
+
+这是本任务的诊断联调适配，**不是 #67（D-03.5）的正式上报接口**，也不声称替代它。
+
+### 四条不许含糊的规则
+
+1. **只有有效输入才算实时。** `hello`/`heartbeat`/`notice` 或可解析的日志记录才会把
+   `CONNECTING` 推进到 `LIVE`；其它字节既不算实时，也不刷新存活时间。
+2. **按 flow 隔离。** 第一条事件确定 `dataflow_id`；之后来自其它 flow 的事件只计数，
+   不进入节点表与日志，绝不把另一条运行的事件算给本屏。
+3. **不推断状态。** 节点失败只认 daemon 的 `target: "daemon"` + `level: "ERROR"` +
+   `exited with code N`。普通日志行不证明节点在运行；实时链路上没有
+   `pid`/`cpu`/`memory` 的来源，一律显示 `—`。
+4. **断开与静默必须能区分，且都不许再写 LIVE。** 见下表。
+
+### 链路状态
+
+| 状态 | 徽标 | 触发 | 内容 |
+| --- | --- | --- | --- |
+| `CONNECTING` | `CONNECTING · no data yet` | 已发起连接，还没有有效输入 | 空态 |
+| `LIVE` | `LIVE · board relay` | 正在收到有效输入 | 实时更新 |
+| `STALLED` | `STALLED · not live` | 15 秒（3 个心跳）没有任何有效输入 | 保留，标明不是当前 |
+| `DISCONNECTED` | `DISCONNECTED · not live` | TCP 关闭、读错误、用户点 Stop、stdin EOF 后中继断链 | 保留断线前内容 |
+
+mid-mismatch 行取的是**带实际字段名**的那一行，不是 traceback 里的源码模板：
+
+```
+RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']
+```
+
+而不是 `raise RuntimeError(f"… mismatch on {mismatch}")`——后者参数根本没填，
+显示出来等于什么都没说。
+
+### 实时视图为什么会“读到却不动”（以及怎么修的）
+
+宿主 `dorobot-flex` 的播放定时器只对 `hardware_live_mirror`、`nexus_*`、`page_record`
+调 `sync_plugins`，其余面板不会被周期 `sync`；而 widget 自己的事件回调正处在父
+`View` 的遍历中间，那时用根 `WidgetRef` 写子控件会静默失败——没有报错，只是什么都
+不写。两个原因叠加，实测表现就是：连接已建立、`ss` 显示 socket 在位、数据也收到了，
+面板却一直停在 `OFFLINE`。
+
+此前一版把读取放在子 widget（`LivePump`）自带的 `Timer` 里，仍然不动，而且多了一个
+死循环式的自我阻塞：`wants_frame` 问的是那个子 widget「有没有待画内容」，而它的
+`Timer` 要等面板第一次 `render` 时才 `attach` 启动——`render` 又只在 `wants_frame`
+为真时才被宿主调用。于是谁都在等对方先动，屏幕一帧都不更新。
+
+修法是把状态和绘制都放回面板本身：
+
+- `LiveRun`/`LiveLink` 是 `NodeStatusPanel` 的字段（面板长期存在），不再藏在子 widget
+  里，也不需要第二个绘制入口；
+- 宿主既有的播放定时器调 `sync` → `drive_live()` 读一次 socket（限频 5 次/秒，只读
+  不画）→ `render()` 走**与离线导入完全相同的那条根标签路径**写字；
+- 面板用 `PluginPanel::wants_frame` 在「有新内容」或「该读 socket 了」时申请这一次
+  `sync`；断开并画完之后立刻停止申请，屏幕不空转。这个判断只读面板自己的字段
+  （连接句柄、上次读取时刻、已画版本），不依赖任何尚未启动的东西，因此不存在
+  「等对方先动」的循环。
+
+还有一处必须一起处理：宿主的 `localize` 每帧都会遍历控件并把上一轮缓存的文字写回
+标签。实时面板的标签写的是观测数据（节点名、时间、mismatch 原文），不能交给它，
+因此这些路径在 `localize()` 里被列为受保护路径，由面板自己负责这一屏的每一个字。
+
 ## 主题与配色
 
 面板自带一对明暗常量，`draw_bg` 与 `draw_text` 读同一个 `light` 实例：
@@ -103,6 +243,18 @@ coordinator，也不订阅实时流。
 `sync_theme()` 每次 sync 读 `frame::light_mode()`，值变化时用 `frame::apply_light`
 把 `light` 下发给卡片（Bg）、文字（Text）和按钮（Both）。颜色永远成对来自同一组
 常量，所以宿主切到浅色或深色，正文都可读。
+
+## 验证状态（区分实测与待测）
+
+| 项 | 状态 | 证据 |
+| --- | --- | --- |
+| 离线导入：故障/成功样本、三类目录错误、坏 JSON、截断 | **已实测** | `cargo test -p dorobot-plugin-node-status`、`dorobot-flex --test plugins -- node_status`，宿主与内环均跑过 |
+| 实时数据层：解析、flow 隔离、存活判定、mismatch 取行 | **已实测** | 宿主 `cargo test -p dorobot-plugin-node-status --lib`：22 个测试通过 |
+| 板端中继：数据路径与 EOF 路径 | **已实测（PC 侧回环）** | 真实 TCP 回环：hello 首行 → 5 条 dora 记录到达 → EOF 前发 notice → TCP EOF → 退出码 0。**未在板 PI 上跑过** |
+| 面板实时显示（连上 tdpi 后徽标与内容更新） | **待测** | `dfdb5bb` 修读/画分离，等宿主隔离 UI 复验 |
+| 板 → PC 真实联验（真 flow、真 sink 失败） | **待测** | 等外环在板上跑中继并接 PC |
+
+板端程序与板端测试**只由外环在板上执行**；内环沙箱的中继回环测试不计入验收。
 
 ## 测试
 
@@ -119,3 +271,50 @@ cargo test --workspace --no-default-features
 `dorobot-flex/tests/plugins.rs::node_status_panel_imports_an_export_and_shows_the_failed_node_and_its_logs`
 在浅色与深色两种 `light` 值下各渲染一次，断言无脚本错误、`f071_sink` 的 `Failed` 与
 `correlation_id` 文本可见、换到成功样本后不残留 `Failed`、损坏目录会清空内容并给出原因。
+
+`plugins/node_status/src/live.rs` 的单元测试（22 条）覆盖：四种真实板端样本的解析、
+`mismatch_line` 跳过 traceback 源码模板取实值行、junk 不刷新存活、junk 不推进
+`CONNECTING`、其它 flow 的事件被隔离、静默 15 秒降级 `STALLED`、断开保留内容、
+日志行数上限保留尾部、真实 TCP 回环的分片/粘包/无换行 EOF、以及地址解析拒绝
+含糊的 IPv6 写法。
+
+中继 `tools/f072-live-status/live_status.py` 可在 PC 上用标准库回环自测
+（不算板端验收）：
+
+```sh
+printf '%s\n' "$(cat plugins/node_status/tests/fixtures/live/sink-stdout.jsonl)" | \
+  python3 tools/f072-live-status/live_status.py --bind 127.0.0.1 --port 7401
+# 另开一个终端连上去看 hello 与转发结果；stdin 结束时应先收到 notice 再收到 EOF
+```
+
+## 手动验证（实时订阅）
+
+一次完整的验收要分两端，**板端步骤只由外环在板上执行**。
+
+板端（外环）：
+
+1. 在板本地按既有方式启动故障流，把 JSON 日志接进中继：
+   `dora run --log-format json /path/to/f071.yml | python3 tools/f072-live-status/live_status.py --port 7401 --label tdpi`
+2. 记下中继打印的 `监听 0.0.0.0:7401`，以及中继是否报出 `stdin 结束`。
+
+PC 端：
+
+3. `cargo run --locked -p dorobot-flex --no-default-features`，侧栏 **Node status**。
+4. 地址填 `tdpi:7401` 点 **Connect**。预期徽标先 `CONNECTING`，收到数据后
+   `LIVE · board relay`，来源行出现 `host tdpi` 与该次运行的 `flow <id>`。
+5. 等 `f071_sink` 失败。预期：日志区自动跳到 `f071_sink`，失败卡片写
+   `▲ f071_sink failed`，并显示
+   `RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']`；
+   明细行出现 `mismatch · …`。
+6. 点 **Stop**。预期徽标 `DISCONNECTED · not live`，已收到的内容仍在，不再更新。
+7. 板端 Ctrl-C / 上游结束。预期 PC 侧先出现
+   `板上源已结束（stdin EOF），本次共 N 条记录`，随即转为断开——**不会**因为中继
+   还在发心跳而继续显示 `LIVE`。
+8. 点 **Load folder** 选 `pilot-1/tests/F-07.2/inputs/mismatch`。预期实时内容清空，
+   回到 `OFFLINE · imported file` 与离线记录的失败卡片。
+
+负向检查（同样重要）：
+
+- 地址填一个没有中继的端口：`Live connect failed`，徽标不出现 `LIVE`。
+- 地址留空点 Connect：提示先填地址，不发连接。
+- 连上后让板端源立刻结束：不得停留在 `LIVE`。

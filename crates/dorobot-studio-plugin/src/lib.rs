@@ -52,7 +52,7 @@ pub trait PluginPanel {
     /// 宿主默认只在用户操作、换屏或少数指定面板上调 `sync`；有自带后台读取
     /// （例如实时日志订阅）的面板用它申请周期刷新。返回 `false` 时宿主完全不
     /// 额外调用，因此实现必须便宜，且只在确实有新内容时返回 `true`。
-    fn wants_frame(&self, _cx: &mut Cx) -> bool {
+    fn wants_frame(&self) -> bool {
         false
     }
 }
@@ -181,11 +181,11 @@ impl PluginRegistry {
     /// 当前面板是否在等宿主再给它一帧（见 [`PluginPanel::wants_frame`]）。
     ///
     /// 只问被选中且可见的面板：隐藏面板不刷，避免后台空转。
-    pub fn wants_frame(&self, cx: &mut Cx) -> bool {
+    pub fn wants_frame(&self) -> bool {
         self.mounted
             .iter()
             .find(|panel| panel.visible && Some(panel.descriptor.id) == self.selected.as_deref())
-            .is_some_and(|panel| panel.instance.wants_frame(cx))
+            .is_some_and(|panel| panel.instance.wants_frame())
     }
     pub fn follow_navigation(&mut self) {
         self.selected = None;

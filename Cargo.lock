@@ -2109,6 +2109,7 @@ version = "0.1.0-rc.2"
 dependencies = [
  "dorobot-studio-core",
  "dorobot-studio-plugin",
+ "log",
  "makepad-widgets",
  "serde_json",
 ]

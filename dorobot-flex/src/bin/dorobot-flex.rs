@@ -429,6 +429,27 @@ impl App {
         if !self.backend.record().profile_label.is_empty() { protect("page_record.sbar.profile.label"); }
         if !self.backend.record().task.is_empty() { protect("page_record.sbar.task"); }
         if !self.backend.eval().checkpoint.is_empty() { protect("page_eval.pbar.ckpt.label"); }
+        // Node status 面板的这些标签写的是**观测到的数据**（节点名、时间戳、
+        // mismatch 原文、计数），不是 UI 文案。宿主的 localize 每帧都会跑一遍，
+        // 若让它参与，它会把上一轮缓存下来的旧文字再写回控件——实测表现就是
+        // 「连接已建立、数据已收到、界面逐字节没变」。逐条列出受保护的标签，
+        // 面板自己负责这一屏的数据文字；标题与按钮仍照常随语言切换。
+        // 路径必须写到实际嵌套层（面板根挂在 `pages` 下，id 即面板 id）。
+        for path in [
+            "pages.node_status.top.badge",
+            "pages.node_status.live_state",
+            "pages.node_status.source",
+            "pages.node_status.detail",
+            "pages.node_status.caption_state",
+            "pages.node_status.notice",
+            "pages.node_status.body.failure_card.failure",
+            "pages.node_status.body.nodes_card.nodes_title",
+            "pages.node_status.body.nodes_card.nodes",
+            "pages.node_status.body.logs_card.logs_head.logs_title",
+            "pages.node_status.body.logs_card.logs",
+        ] {
+            protect(path);
+        }
         for page in ["page_play", "hardware_teleop", "monitor_play"] {
             for path in play::custom_camera_caption_paths(self.backend.playback()) {
                 protect(&format!("{page}.{path}"));
@@ -915,7 +936,7 @@ impl MatchEvent for App {
         if nexus_finished || screen_before != self.backend.screen() || nexus_record_before != self.nexus_record() {
             self.sync(cx);
         } else if self.plugins.selected() == Some("hardware_live_mirror")
-            || self.plugins.wants_frame(cx)
+            || self.plugins.wants_frame()
         {
             // `wants_frame` 让自带后台读取的插件（如 node_status 的实时订阅）
             // 只在真读到新内容时被 sync 一次，空闲时不额外调用。

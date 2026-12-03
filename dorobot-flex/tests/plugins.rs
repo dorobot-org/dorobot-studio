@@ -1641,3 +1641,145 @@ fn node_status_panel_imports_an_export_and_shows_the_failed_node_and_its_logs() 
     dorobot_studio_core::ui::frame::set_light_mode(0.0);
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// 实时订阅的整条链路：一个本地回环中继（说 `dorobot-live-status/1`）→ 面板
+/// `sync` 读 socket → 用与离线导入相同的根标签路径写字。
+///
+/// 这条测试针对的是真实联验暴露的故障：连接建立、数据到达，但面板一直停在
+/// `OFFLINE`。它不依赖真实板端，只依赖一个遵守协议的 TCP 对端，因此可以在宿主机
+/// 上跑；板端程序与板端测试仍只由外环在板上执行。
+#[test]
+fn node_status_panel_follows_a_live_relay_and_shows_the_failed_node() {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let (mut cx, registry) = setup();
+    let mut panel = cx
+        .with_vm(|vm| registry.create_instance("node_status", vm))
+        .unwrap();
+    let mut backend = MockBackend::new();
+    let context = |backend: &MockBackend| PanelContext {
+        backend,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+
+    // 未连接：离线空态，且不申请帧（空闲不得空转）。
+    panel.sync(&mut cx, &context(&backend));
+    let badge = panel.root().label(&mut cx, ids!(badge)).text();
+    assert!(badge.contains("OFFLINE"), "{badge}");
+    assert!(!panel.wants_frame(), "空闲时不该向宿主申请帧");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let board = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let lines = [
+            r#"{"schema":"dorobot-live-status/1","kind":"hello","host":"tdpi","source":"dora run --log-format json"}"#,
+            r#"{"dataflow_id":"01a23ace-97cf-7260-a9ad-56d03a6f09df","node_id":"f071_source","level":"stdout","message":"[source] emitted seq=0","timestamp":"2026-12-03T07:29:10.100Z"}"#,
+            r#"{"dataflow_id":"01a23ace-97cf-7260-a9ad-56d03a6f09df","node_id":"f071_sink","level":"stdout","message":"[sink] FAIL seq=0 mismatch_on=['correlation_id']","timestamp":"2026-12-03T07:29:10.264Z"}"#,
+            r#"{"dataflow_id":"01a23ace-97cf-7260-a9ad-56d03a6f09df","node_id":"f071_sink","level":"ERROR","target":"daemon","message":"exited with code 1 with stderr output:\nRuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']\n","timestamp":"2026-12-03T07:29:10.472Z"}"#,
+        ];
+        for line in lines {
+            stream.write_all(line.as_bytes()).unwrap();
+            stream.write_all(b"\n").unwrap();
+        }
+        stream.flush().unwrap();
+        // 保持连接，让面板在「链路仍活」的状态下读到这批行。
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    });
+
+    panel
+        .root()
+        .text_input(&mut cx, ids!(live_addr))
+        .set_text(&mut cx, &address);
+    let connect_uid = panel.root().button(&mut cx, ids!(live_connect)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(connect_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    panel.sync(&mut cx, &context(&backend));
+
+    // 读 socket 限频 200 ms，所以用有界的轮询等待，而不是假定一帧就到。
+    let mut seen = String::new();
+    for _ in 0..100 {
+        panel.sync(&mut cx, &context(&backend));
+        seen = panel.root().label(&mut cx, ids!(badge)).text();
+        if seen.contains("LIVE") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        seen.contains("LIVE"),
+        "读到数据后徽标必须变成实时，实际是 {seen:?}"
+    );
+    let source = panel.root().label(&mut cx, ids!(source)).text();
+    assert!(source.contains("tdpi"), "来源行要写出这块板：{source}");
+    assert!(
+        source.contains("01a23ace-97cf-7260-a9ad-56d03a6f09df"),
+        "来源行要写出这次运行的 flow：{source}"
+    );
+    let nodes = panel.root().label(&mut cx, ids!(nodes)).text();
+    assert!(nodes.contains("f071_sink"), "{nodes}");
+    assert!(nodes.contains("Failed"), "{nodes}");
+    let failure = panel.root().label(&mut cx, ids!(failure)).text();
+    assert!(failure.contains("correlation_id"), "{failure}");
+    // traceback 里的源码模板不得冒充 mismatch 行。
+    assert!(
+        !failure.contains("raise RuntimeError"),
+        "取的是实值行，不是模板：{failure}"
+    );
+    let logs = panel.root().label(&mut cx, ids!(logs)).text();
+    assert!(logs.contains("[sink] FAIL seq=0"), "{logs}");
+    cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    });
+
+    // 板端结束：内容保留，但不得再宣称实时。
+    board.join().unwrap();
+    let mut ended = String::new();
+    for _ in 0..100 {
+        panel.sync(&mut cx, &context(&backend));
+        ended = panel.root().label(&mut cx, ids!(badge)).text();
+        if !ended.contains("LIVE") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        !ended.contains("LIVE"),
+        "对端关闭后不得继续标实时，实际是 {ended:?}"
+    );
+    assert!(
+        panel.root().label(&mut cx, ids!(nodes)).text().contains("f071_sink"),
+        "断线前的失败节点仍要留在屏幕上"
+    );
+
+    // 用户断开之后不再需要新帧。
+    let stop_uid = panel.root().button(&mut cx, ids!(live_stop)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(stop_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    assert!(!panel.wants_frame(), "断开并画完之后不该再申请帧");
+
+    // 交还离线导入：实时内容清空，回到离线空态。
+    panel
+        .root()
+        .text_input(&mut cx, ids!(path_input))
+        .set_text(&mut cx, "");
+    let load_uid = panel.root().button(&mut cx, ids!(load_path)).widget_uid();
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(load_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &actions, &mut backend));
+    panel.sync(&mut cx, &context(&backend));
+    let badge = panel.root().label(&mut cx, ids!(badge)).text();
+    assert!(badge.contains("OFFLINE"), "{badge}");
+    assert_eq!(panel.root().label(&mut cx, ids!(nodes)).text(), "");
+    assert_eq!(panel.root().label(&mut cx, ids!(live_state)).text(), "");
+}
