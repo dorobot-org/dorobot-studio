@@ -1615,7 +1615,8 @@ mod tests {
         );
         assert_eq!(
             run.mismatch(),
-            Some("[sink] FAIL seq=0 mismatch_on=['correlation_id']".to_string())
+            // `mismatch()` 借出本体的 `&str`，这里就按借出的形状比。
+            Some("[sink] FAIL seq=0 mismatch_on=['correlation_id']")
         );
 
         // 再来一条只有注入自述的运行：仍不得被它顶掉或伪造。

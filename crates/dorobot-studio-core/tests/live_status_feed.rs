@@ -146,7 +146,7 @@ fn two_flows_on_one_socket_stay_separate() {
         .any(|line| line.raw.contains("inject mismatch seq=")));
     assert_eq!(
         failed_view.mismatch(),
-        Some("RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']".to_string()),
+        Some("RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']"),
         "报告的是写出具体字段名的那一行"
     );
 
