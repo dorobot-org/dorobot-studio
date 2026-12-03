@@ -12,6 +12,285 @@ pub struct PanelDescriptor {
     pub legacy_screen: Option<Screen>,
 }
 
+#[cfg(test)]
+mod periodic_sync_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+    struct Factory;
+    impl StudioPlugin for Factory {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "periodic.fixture",
+                title: "Periodic fixture",
+                api_version: API_VERSION,
+                panels: &[
+                    PanelDescriptor {
+                        id: "periodic_active",
+                        title: "Active",
+                        legacy_screen: None,
+                    },
+                    PanelDescriptor {
+                        id: "periodic_hidden",
+                        title: "Hidden",
+                        legacy_screen: None,
+                    },
+                    PanelDescriptor {
+                        id: "periodic_default",
+                        title: "Default",
+                        legacy_screen: None,
+                    },
+                    PanelDescriptor {
+                        id: "periodic_unmounted",
+                        title: "Unmounted",
+                        legacy_screen: None,
+                    },
+                ],
+            }
+        }
+        fn register(&self, _: &mut ScriptVm) {}
+        fn create(&self, _: &str, _: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
+            Err("Fixture panels are explicitly mounted".into())
+        }
+    }
+    struct DefaultPanel;
+    impl PluginPanel for DefaultPanel {
+        fn root(&self) -> WidgetRef {
+            WidgetRef::default()
+        }
+        fn sync(&mut self, _: &mut Cx, _: &PanelContext<'_>) {}
+        fn handle_actions(&mut self, _: &mut Cx, _: &Actions, _: &mut dyn Backend) -> bool {
+            false
+        }
+    }
+    struct AsyncPanel {
+        count: Arc<AtomicUsize>,
+        receiver: mpsc::Receiver<&'static str>,
+        status: Arc<Mutex<&'static str>>,
+    }
+    impl PluginPanel for AsyncPanel {
+        fn root(&self) -> WidgetRef {
+            WidgetRef::default()
+        }
+        fn wants_periodic_sync(&self) -> bool {
+            true
+        }
+        fn sync(&mut self, _: &mut Cx, _: &PanelContext<'_>) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if let Ok(status) = self.receiver.try_recv() {
+                *self.status.lock().unwrap() = status;
+            }
+        }
+        fn handle_actions(&mut self, _: &mut Cx, _: &Actions, _: &mut dyn Backend) -> bool {
+            false
+        }
+    }
+    fn mounted(id: &'static str, instance: Box<dyn PluginPanel>) -> MountedPanel {
+        MountedPanel {
+            owner: "periodic.fixture",
+            descriptor: PanelDescriptor {
+                id,
+                title: id,
+                legacy_screen: None,
+            },
+            instance,
+            visible: false,
+        }
+    }
+    fn context(backend: &dyn Backend) -> PanelContext<'_> {
+        PanelContext {
+            backend,
+            language: dorobot_studio_core::i18n::Language::English,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        }
+    }
+    #[test]
+    fn periodic_capability_is_default_false_and_only_enabled_mounted_active_panels_opt_in() {
+        assert!(!DefaultPanel.wants_periodic_sync());
+        let mut registry = PluginRegistry::default();
+        registry.register(Box::new(Factory)).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let hidden = Arc::new(AtomicUsize::new(0));
+        for (id, count) in [
+            ("periodic_active", active.clone()),
+            ("periodic_hidden", hidden.clone()),
+        ] {
+            let (_, receiver) = mpsc::channel();
+            registry.mounted.push(mounted(
+                id,
+                Box::new(AsyncPanel {
+                    count,
+                    receiver,
+                    status: Arc::new(Mutex::new("loading")),
+                }),
+            ));
+        }
+        registry
+            .mounted
+            .push(mounted("periodic_default", Box::new(DefaultPanel)));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let backend = dorobot_studio_core::api::mock::MockBackend::new();
+        assert!(!registry.wants_periodic_sync());
+        assert!(!registry.sync_periodic(&mut cx, &context(&backend)));
+        registry.select("periodic_active").unwrap();
+        registry.sync(&mut cx, &context(&backend));
+        assert!(registry.wants_periodic_sync());
+        assert!(registry.sync_periodic(&mut cx, &context(&backend)));
+        assert_eq!(active.load(Ordering::SeqCst), 2);
+        assert_eq!(hidden.load(Ordering::SeqCst), 0);
+        registry.select("periodic_default").unwrap();
+        assert!(!registry.wants_periodic_sync());
+        registry.sync(&mut cx, &context(&backend));
+        assert!(!registry.sync_periodic(&mut cx, &context(&backend)));
+        registry.select("periodic_unmounted").unwrap();
+        assert!(!registry.wants_periodic_sync());
+        registry.select("periodic_hidden").unwrap();
+        registry.sync(&mut cx, &context(&backend));
+        assert!(registry.wants_periodic_sync());
+        registry
+            .set_enabled("periodic.fixture", false, &backend)
+            .unwrap();
+        assert!(!registry.wants_periodic_sync());
+        assert!(!registry.sync_periodic(&mut cx, &context(&backend)));
+    }
+    #[test]
+    fn existing_timer_route_consumes_async_completion_without_input_actions() {
+        let mut registry = PluginRegistry::default();
+        registry.register(Box::new(Factory)).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let count = Arc::new(AtomicUsize::new(0));
+        let status = Arc::new(Mutex::new("loading"));
+        registry.mounted.push(mounted(
+            "periodic_active",
+            Box::new(AsyncPanel {
+                count: count.clone(),
+                receiver,
+                status: status.clone(),
+            }),
+        ));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let backend = dorobot_studio_core::api::mock::MockBackend::new();
+        registry.select("periodic_active").unwrap();
+        registry.sync(&mut cx, &context(&backend));
+        assert_eq!(*status.lock().unwrap(), "loading");
+        let (release, gate) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            gate.recv().unwrap();
+            sender.send("ready").unwrap();
+            SignalToUI::set_ui_signal();
+        });
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        // Same SDK route called by host handle_timer; no actions or direct panel.sync.
+        assert!(registry.sync_periodic(&mut cx, &context(&backend)));
+        assert_eq!(*status.lock().unwrap(), "ready");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    struct Factory(PluginDescriptor);
+    impl StudioPlugin for Factory {
+        fn descriptor(&self) -> PluginDescriptor {
+            self.0
+        }
+        fn register(&self, _: &mut ScriptVm) {}
+        fn create(&self, _: &str, _: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
+            Err("Not needed by navigation fixture".into())
+        }
+    }
+    struct Panel {
+        destination: Option<String>,
+        errors: Arc<Mutex<Vec<String>>>,
+    }
+    impl PluginPanel for Panel {
+        fn root(&self) -> WidgetRef {
+            WidgetRef::default()
+        }
+        fn sync(&mut self, _: &mut Cx, _: &PanelContext<'_>) {}
+        fn handle_actions(&mut self, _: &mut Cx, _: &Actions, _: &mut dyn Backend) -> bool {
+            false
+        }
+        fn take_navigation(&mut self) -> Option<String> {
+            self.destination.take()
+        }
+        fn on_navigation_error(&mut self, _: &mut Cx, message: &str) {
+            self.errors.lock().unwrap().push(message.into());
+        }
+    }
+    fn fixture() -> (PluginRegistry, Arc<Mutex<Vec<String>>>) {
+        let mut registry = PluginRegistry::default();
+        for (id, panel) in [
+            ("navigation.source", "navigation_source"),
+            ("navigation.target", "navigation_target"),
+        ] {
+            registry
+                .register(Box::new(Factory(PluginDescriptor {
+                    id,
+                    title: id,
+                    api_version: API_VERSION,
+                    panels: if panel == "navigation_source" {
+                        &[PanelDescriptor {
+                            id: "navigation_source",
+                            title: "Source",
+                            legacy_screen: None,
+                        }]
+                    } else {
+                        &[PanelDescriptor {
+                            id: "navigation_target",
+                            title: "Target",
+                            legacy_screen: None,
+                        }]
+                    },
+                })))
+                .unwrap();
+        }
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        registry.mounted.push(MountedPanel {
+            owner: "navigation.source",
+            descriptor: PanelDescriptor {
+                id: "navigation_source",
+                title: "Source",
+                legacy_screen: None,
+            },
+            instance: Box::new(Panel {
+                destination: Some("navigation_target".into()),
+                errors: errors.clone(),
+            }),
+            visible: true,
+        });
+        registry.select("navigation_source").unwrap();
+        (registry, errors)
+    }
+    #[test]
+    fn visible_panel_navigation_uses_the_existing_registry_selection() {
+        let (mut registry, errors) = fixture();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut backend = dorobot_studio_core::api::mock::MockBackend::new();
+        assert!(registry.handle_actions(&mut cx, &[], &mut backend));
+        assert_eq!(registry.selected(), Some("navigation_target"));
+        assert!(errors.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn disabled_target_is_rejected_and_the_source_receives_the_reason() {
+        let (mut registry, errors) = fixture();
+        registry.plugins[1].enabled = false;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut backend = dorobot_studio_core::api::mock::MockBackend::new();
+        assert!(registry.handle_actions(&mut cx, &[], &mut backend));
+        assert_eq!(registry.selected(), Some("navigation_source"));
+        assert_eq!(errors.lock().unwrap().len(), 1);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PluginDescriptor {
     pub id: &'static str,
@@ -22,6 +301,7 @@ pub struct PluginDescriptor {
 
 pub struct PanelContext<'a> {
     pub backend: &'a dyn Backend,
+    pub language: dorobot_studio_core::i18n::Language,
     pub rig_editing: bool,
     pub show_help: bool,
     pub show_details: bool,
@@ -33,6 +313,9 @@ pub trait StudioPlugin {
     fn descriptor(&self) -> PluginDescriptor;
     fn register(&self, vm: &mut ScriptVm);
     fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String>;
+    /// Release plugin-owned presentation resources when Studio itself exits.
+    /// Page visibility continues to use `PluginPanel::on_disable` independently.
+    fn on_shutdown(&self) {}
     fn can_disable(&self, _backend: &dyn Backend) -> Result<(), String> {
         Ok(())
     }
@@ -41,9 +324,20 @@ pub trait StudioPlugin {
 pub trait PluginPanel {
     fn root(&self) -> WidgetRef;
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>);
+    /// Opt into the host's existing timer to receive asynchronous state and locale updates.
+    /// Hidden, unmounted and disabled panels are never periodically synchronized.
+    fn wants_periodic_sync(&self) -> bool {
+        false
+    }
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, backend: &mut dyn Backend)
         -> bool;
     fn on_disable(&mut self, _cx: &mut Cx) {}
+    /// Optional cross-panel navigation, consumed after the current action pass.
+    /// The registry still validates ownership and plugin enablement.
+    fn take_navigation(&mut self) -> Option<String> {
+        None
+    }
+    fn on_navigation_error(&mut self, _cx: &mut Cx, _message: &str) {}
     fn visible_in(&self, _context: &PanelContext<'_>) -> Option<bool> {
         None
     }
@@ -78,6 +372,11 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
+    pub fn shutdown(&self) {
+        for plugin in &self.plugins {
+            plugin.factory.on_shutdown();
+        }
+    }
     pub fn register(&mut self, factory: Box<dyn StudioPlugin>) -> Result<(), String> {
         let descriptor = factory.descriptor();
         if descriptor.id.is_empty() || descriptor.api_version != API_VERSION {
@@ -438,6 +737,25 @@ impl PluginRegistry {
         });
     }
 
+    pub fn wants_periodic_sync(&self) -> bool {
+        self.mounted.iter().any(|panel| {
+            panel.visible
+                && self.enabled(panel.owner)
+                && self
+                    .selected
+                    .as_ref()
+                    .is_none_or(|selected| selected == panel.descriptor.id)
+                && panel.instance.wants_periodic_sync()
+        })
+    }
+    /// This is the shared timer route, not a new timer or background service.
+    pub fn sync_periodic(&mut self, cx: &mut Cx, context: &PanelContext<'_>) -> bool {
+        if !self.wants_periodic_sync() {
+            return false;
+        }
+        self.sync(cx, context);
+        true
+    }
     pub fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
         let enabled: Vec<_> = self
             .plugins
@@ -470,10 +788,22 @@ impl PluginRegistry {
         backend: &mut dyn Backend,
     ) -> bool {
         let mut changed = false;
-        for panel in &mut self.mounted {
+        let mut navigation = None;
+        for (index, panel) in self.mounted.iter_mut().enumerate() {
             if panel.visible {
                 changed |= panel.instance.handle_actions(cx, actions, backend);
+                if let Some(destination) = panel.instance.take_navigation() {
+                    navigation = Some((index, destination));
+                }
             }
+        }
+        if let Some((source, destination)) = navigation {
+            if let Err(message) = self.select(&destination) {
+                self.mounted[source]
+                    .instance
+                    .on_navigation_error(cx, &message);
+            }
+            changed = true;
         }
         changed
     }
