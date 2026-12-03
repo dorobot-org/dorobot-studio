@@ -36,6 +36,17 @@ pub trait StudioPlugin {
     fn can_disable(&self, _backend: &dyn Backend) -> Result<(), String> {
         Ok(())
     }
+    /// 是否在侧栏工具箱里给这个插件留一个条目。默认留。
+    ///
+    /// D-091：节点状态的日常入口是宿主底部状态条（D-089），侧栏不再重复一条。
+    /// 这个开关只影响侧栏按钮——插件照旧注册、面板照旧可以创建，否则底部的
+    /// 「详情」就点不进去了（缓存详情与离线历史导入都在那个面板里）。
+    ///
+    /// 放在 trait 上而不是 [`PluginDescriptor`] 里，是因为描述符是公开结构体：
+    /// 给它加字段会让所有既有第三方插件的初始化代码编译失败。
+    fn show_in_toolbox(&self) -> bool {
+        true
+    }
 }
 
 pub trait PluginPanel {
@@ -280,7 +291,14 @@ impl PluginRegistry {
 
     /// 侧栏仅显示插件；其面板由右侧顶部标签栏呈现。
     pub fn mount_toolbox(&mut self, cx: &mut Cx, container: &WidgetRef) -> Result<(), String> {
-        for descriptor in self.descriptors() {
+        // 先问一遍工厂（只读），再建按钮：`toolbox_buttons` 要可变借用。
+        let wanted: Vec<PluginDescriptor> = self
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.factory.show_in_toolbox())
+            .map(|plugin| plugin.factory.descriptor())
+            .collect();
+        for descriptor in wanted {
             if self
                 .toolbox_buttons
                 .iter()

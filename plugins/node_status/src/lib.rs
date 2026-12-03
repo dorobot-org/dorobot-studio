@@ -53,6 +53,12 @@ impl StudioPlugin for NodeStatusPlugin {
             panels: PANELS,
         }
     }
+    /// D-091：日常入口是宿主底部状态条（D-089），侧栏不再重复一条。
+    /// 插件本身照旧注册——底部「详情」要能创建这个面板，缓存详情与离线
+    /// 历史导入都在里面。
+    fn show_in_toolbox(&self) -> bool {
+        false
+    }
     fn register(&self, vm: &mut ScriptVm) {
         script_mod(vm);
     }

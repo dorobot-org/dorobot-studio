@@ -809,7 +809,12 @@ impl App {
         }
 
         let light = frame::light_mode();
-        if self.strip_theme != Some(light) {
+        // 主题变化本身也算「这一条要重画」：`apply_light` 只改绘制参数，不改任何
+        // 文字，下面的 model 比较看不出来。不单独记一笔，切明暗时文字没变就提前
+        // return false，调用方不重绘，这一条会停在旧底色上，直到下一次数据变化才
+        // 跟上——实测就是浅色主题下底部仍是深色。
+        let theme_changed = self.strip_theme != Some(light);
+        if theme_changed {
             self.strip_theme = Some(light);
             frame::apply_light(
                 cx,
@@ -864,7 +869,9 @@ impl App {
         // 模型没变、语言也没变，才跳过：`set_text` 会触发布局，每帧重写等于每帧
         // 重排一次；但切语言时必须重写，否则这一条会停在旧语言上。
         if self.strip_drawn.as_ref() == Some(&model) && self.strip_lang == Some(self.language) {
-            return false;
+            // 文字没变也可能要重画：主题刚换过。此时一个 label 都不必重写，
+            // 但必须请一次重绘，让新底色真的画出来。
+            return theme_changed;
         }
         self.strip_drawn = Some(model.clone());
         self.strip_lang = Some(self.language);
@@ -948,11 +955,18 @@ impl App {
 
         let nodes = match (&model.nodes_empty, model.nodes.is_empty()) {
             (Some(empty), true) => i18n::text(language, empty),
-            // 节点行是观测数据：`● f071_sink · Failed · exit 1` 里的节点名、
-            // 退出码不能翻，整行原样写。
-            _ => model.nodes.join("\n"),
+            // 节点行一半是观测数据、一半是界面措辞：`● f071_sink · Failed · exit 1`
+            // 里节点名、退出码原样，`Failed` / `unknown` / `events` 要跟着界面语言走。
+            // 逐行过词典——词典只吃下整行模板（参数按不透明处理），节点名不会被翻，
+            // 也拼不出半句中文；认不出的行原样返回。
+            _ => model
+                .nodes
+                .iter()
+                .map(|line| i18n::text(language, line))
+                .collect::<Vec<_>>()
+                .join("\n"),
         };
-        // 直接写，不过词典：整块是观测数据，一个字都不该翻。
+        // 日志行整块是板的原文，一个字都不翻。
         self.ui
             .label(cx, ids!(node_strip.strip_body.strip_nodes))
             .set_text(cx, &nodes);

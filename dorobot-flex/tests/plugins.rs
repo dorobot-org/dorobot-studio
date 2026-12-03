@@ -220,7 +220,8 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 8, "侧栏应按插件分组，不逐个展开面板");
+    // 7 条：D-091 之后节点状态不再单独占一格，它的入口是宿主底部状态条。
+    assert_eq!(children.len(), 7, "侧栏应按插件分组，不逐个展开面板");
     assert_eq!(children[0].1.text(), "Robot control");
     assert_eq!(children[1].1.text(), "Data collection");
     assert_eq!(children[2].1.text(), "Training & inference");
@@ -228,7 +229,32 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     assert_eq!(children[4].1.text(), "Dviz");
     assert_eq!(children[5].1.text(), "SLAM Nav");
     assert_eq!(children[6].1.text(), "Run diagnostics");
-    assert_eq!(children[7].1.text(), "Node status");
+}
+
+/// D-091：侧栏少一格，能力不能少。
+///
+/// 只关掉侧栏按钮，插件仍须注册、面板仍须能创建——底部的「详情」正是靠
+/// `create("node_status")` 打开缓存详情与离线历史导入。这条测试同时钉住
+/// 两件事：工具箱里没有它，注册表里还有它。
+#[test]
+fn node_status_leaves_the_toolbox_but_keeps_its_panel() {
+    let (mut cx, mut registry) = setup();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount_toolbox(&mut cx, &container).unwrap();
+    let children = container.borrow::<View>().unwrap().children.clone();
+    assert!(
+        !children.iter().any(|(_, w)| w.text() == "Node status"),
+        "侧栏不该再有节点状态这一格"
+    );
+    assert_eq!(registry.panel_owner("node_status"), Some("dorobot.node_status"));
+    let instance = cx
+        .with_vm(|vm| registry.create_instance("node_status", vm))
+        .expect("底部「详情」要能创建这个面板");
+    assert!(!instance.root().is_empty());
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
 }
 
 #[test]
