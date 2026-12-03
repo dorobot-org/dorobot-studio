@@ -52,14 +52,22 @@ cargo build --locked -p dorobot-flex --no-default-features
 
 复验实时订阅（需要一台有中继的板，或本机回环）：
 
-1. 板本地（由外环执行）：
-   `dora run --log-format json /path/to/f071.yml | python3 tools/f072-live-status/live_status.py --port 7401 --label tdpi`
-2. PC 面板地址填 `tdpi:7401` → **Connect**。预期徽标 `CONNECTING` → `LIVE · board relay`，
-   来源行 `host tdpi · flow <id>`。
-3. `f071_sink` 失败后日志区自动跳到该节点并显示
+故障流只活十几秒，**先起流再连板**必然错过现场；顺序是「板端中继就位 → PC 连上
+→ 再启动流」。完整步骤（含 FIFO、临时 cwd、YAML 输出路径重定向）见
+`docs/NODE_STATUS_LOGS.md` 的「手动验证（实时订阅）」，这里只列要点：
+
+1. 板端终端 A（由外环执行）：
+   `tmp=$(mktemp -d); cd $tmp; mkfifo run.jsonl; exec 3<>run.jsonl;`
+   `python3 tools/f072-live-status/live_status.py --port 7401 --label tdpi <&3`
+2. PC 面板地址填 `tdpi:7401` → **Connect**：预期 `LIVE · board relay` +
+   `host tdpi`，此时**还没有** `flow`，明细行写 `waiting for the first event`。
+3. 板端终端 B 才启动流：`dora run --log-format json $tmp/f071.yml > run.jsonl`。
+   YAML 里 `F071_SOURCE_STATE` / `F071_SINK_OUT` 要先改到 `$tmp`。
+4. 故障后日志区自动跳到 `f071_sink` 并显示
    `RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']`。
-4. **Stop** → `DISCONNECTED · not live`，内容保留、不再更新。
-5. 板端上游结束 → PC 先收到「板上源已结束（stdin EOF）」再转断开，不会停在 `LIVE`。
+5. **Disconnect** → `DISCONNECTED · not live`，内容保留、不再更新。
+6. 板端 `exec 3>&-` 关掉写者后，PC 先收到「板上源已结束（stdin EOF）」再转断开，
+   不会停在 `LIVE`。
 
 本机回环自测（PC，无需板；不算板端验收）：
 
@@ -76,7 +84,8 @@ python3 tools/f072-live-status/live_status.py --bind 127.0.0.1 --port 7401
 
 ## 数据来源边界
 
-- 实时链路上没有 `pid`/`cpu`/`memory`/`restarts` 的来源，界面显示 `—`，不编造。
+- 实时链路上没有 `pid`/`cpu`/`memory`/`restarts` 的来源，界面写 `unknown`，不编造；
+  离线导出里真写了值的（包括 `"pid": "0"`）原样显示，只有空字段才是 `unknown`。
 - 节点失败只认 daemon 的 `target: "daemon"` + `level: "ERROR"` + `exited with code N`；
   普通日志行不证明节点在运行。
 - `dorobot-live-status/1` 是本任务的诊断联调适配，**不是** #67（D-03.5）的正式

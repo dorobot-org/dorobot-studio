@@ -156,7 +156,7 @@ dora run --log-format json /path/to/f071.yml | \
 2. 顶部 `Board address` 输入框填 `主机:端口`（只写主机名时用 7401），点 **Connect**。
 3. 徽标依次为 `CONNECTING · no data yet` → `LIVE · board relay`。
 4. 故障出现后，日志区自动跳到失败节点（`f071_sink`），失败卡片与 mismatch 行随之出现。
-5. **Stop** 断开：内容保留，徽标变 `DISCONNECTED · not live`。
+5. **Disconnect** 断开：内容保留，徽标变 `DISCONNECTED · not live`。
 6. 点 **Load folder** / **Choose folder…** / **Reload** 会交还给离线导入，实时内容清空
    （两种来源不会混在同一屏）。
 
@@ -194,7 +194,7 @@ dora run --log-format json /path/to/f071.yml | \
 | `CONNECTING` | `CONNECTING · no data yet` | 已发起连接，还没有有效输入 | 空态 |
 | `LIVE` | `LIVE · board relay` | 正在收到有效输入 | 实时更新 |
 | `STALLED` | `STALLED · not live` | 15 秒（3 个心跳）没有任何有效输入 | 保留，标明不是当前 |
-| `DISCONNECTED` | `DISCONNECTED · not live` | TCP 关闭、读错误、用户点 Stop、stdin EOF 后中继断链 | 保留断线前内容 |
+| `DISCONNECTED` | `DISCONNECTED · not live` | TCP 关闭、读错误、用户点 **Disconnect**、stdin EOF 后中继断链 | 保留断线前内容 |
 
 mid-mismatch 行取的是**带实际字段名**的那一行，不是 traceback 里的源码模板：
 
@@ -246,15 +246,20 @@ RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']
 
 ## 验证状态（区分实测与待测）
 
+板端程序与板端测试**只由外环在板上执行**；内环沙箱的中继回环测试不计入验收。
+
+「已实测」= 有宿主构建/测试日志或有板端与 PC 两侧同时留下的取证（诊断行 + 截图 +
+`board/` 原始输出）。内环沙箱不能编译，因此本表任何一行都不以沙箱结果为依据。
+
 | 项 | 状态 | 证据 |
 | --- | --- | --- |
-| 离线导入：故障/成功样本、三类目录错误、坏 JSON、截断 | **已实测** | `cargo test -p dorobot-plugin-node-status`、`dorobot-flex --test plugins -- node_status`，宿主与内环均跑过 |
-| 实时数据层：解析、flow 隔离、存活判定、mismatch 取行 | **已实测** | 宿主 `cargo test -p dorobot-plugin-node-status --lib`：22 个测试通过 |
-| 板端中继：数据路径与 EOF 路径 | **已实测（PC 侧回环）** | 真实 TCP 回环：hello 首行 → 5 条 dora 记录到达 → EOF 前发 notice → TCP EOF → 退出码 0。**未在板 PI 上跑过** |
-| 面板实时显示（连上 tdpi 后徽标与内容更新） | **待测** | `dfdb5bb` 修读/画分离，等宿主隔离 UI 复验 |
-| 板 → PC 真实联验（真 flow、真 sink 失败） | **待测** | 等外环在板上跑中继并接 PC |
-
-板端程序与板端测试**只由外环在板上执行**；内环沙箱的中继回环测试不计入验收。
+| 离线导入：故障/成功样本、三类目录错误、坏 JSON、截断 | **已实测** | `cargo test -p dorobot-plugin-node-status`、`dorobot-flex --test plugins -- node_status` |
+| 实时数据层：解析、flow 隔离、存活判定、mismatch 取行、剥终端转义 | **已实测** | 宿主 `cargo test -p dorobot-plugin-node-status --lib` |
+| 板端中继：数据路径与 EOF 路径 | **已实测（板端）** | `tdpi`，一轮转发 58 条记录后按 stdin EOF 正常收束（`evidence/2026-12-03-live/studio-831d25a/board/relay.stderr`） |
+| 面板实时显示：显式连板 → `LIVE` → 故障自动呈现 → `DISCONNECTED` | **已实测（三轮）** | 07:57:01/08/10/49Z，flow `01a23ae8-…`（`studio-50e4e53`）；08:00:19/27/28/47Z，flow `01a23aeb-…`（`studio-831d25a`）；08:03:00/10/11/27Z，flow `01a23aed-c175-7d1a-abf3-4e175ec945c2`（`studio-69010d7`）。每轮都有诊断行、三张截图与 `board/` 全套 |
+| 板 → PC 真实联验（真 flow、真 sink 失败） | **已实测** | 同上；三轮都是「PC 先连、板上再启动流」，中继各轮均记 `共转发 58 条记录` 后按 stdin EOF 收束 |
+| `pid`/`cpu`/`memory`/`restarts` 的未知值与显式 `0` 的口径 | **已实测** | `69010d7`：板 → PC 实时行写 `pid unknown` / `restarts unknown`；同一轮的离线回归把原件的 `"pid": "0"`、`"restarts": "0"` 原样保留。宿主 workspace `478 passed / 0 failed / 2 ignored`，Nexus worker `15 tests OK` |
+| 多插件共享订阅与业务页内嵌状态条 | **待做** | 契约与落点见 [多插件的节点状态](PLUGIN_LIVE_STATUS.md) |
 
 ## 测试
 
@@ -289,32 +294,99 @@ printf '%s\n' "$(cat plugins/node_status/tests/fixtures/live/sink-stdout.jsonl)"
 
 ## 手动验证（实时订阅）
 
-一次完整的验收要分两端，**板端步骤只由外环在板上执行**。
+故障流只活十几秒，**先启动流再连板**几乎必然错过现场。所以顺序是固定的：
+中继先就位并保持 stdin 开着 → PC 连上（此时只有 `host`，没有 `flow`）→ 再从板端
+启动流。用文件「闸门」做这件事，而不是用 FIFO：FIFO 方案会让终端 A 永远关不掉
+写端（`<&3` 复制的是读写端，连子进程被杀都还留着一个写端），中继就永远等不到
+EOF。闸门方案没有额外写端，流结束即 EOF。
 
-板端（外环）：
+一次完整的验收分两端，**板端步骤只由外环在板上执行**。
 
-1. 在板本地按既有方式启动故障流，把 JSON 日志接进中继：
-   `dora run --log-format json /path/to/f071.yml | python3 tools/f072-live-status/live_status.py --port 7401 --label tdpi`
-2. 记下中继打印的 `监听 0.0.0.0:7401`，以及中继是否报出 `stdin 结束`。
+本手册用的就是归档里那一份真实 YAML（`#228` 第三轮）：
+`pilot-1/tests/F-07.2/evidence/2026-12-03-live/studio-69010d7/board/dataflow.yml`。
+三个节点 `f071_source` → `f071_echo` → `f071_sink`，源按 2 秒定时输入并注入
+mismatch，sink 因此以退出码 1 结束。
 
-PC 端：
+### 板端 · 终端 A：准备临时 cwd、改 YAML、起中继与闸门
 
-3. `cargo run --locked -p dorobot-flex --no-default-features`，侧栏 **Node status**。
-4. 地址填 `tdpi:7401` 点 **Connect**。预期徽标先 `CONNECTING`，收到数据后
-   `LIVE · board relay`，来源行出现 `host tdpi` 与该次运行的 `flow <id>`。
-5. 等 `f071_sink` 失败。预期：日志区自动跳到 `f071_sink`，失败卡片写
-   `▲ f071_sink failed`，并显示
+```sh
+# 目录名就是本次的 run id（YAML 里的 F071_RUN_ID 与两个输出路径都用它）
+tmp=$(mktemp -d /tmp/f072-demo-XXXXXX)
+cd "$tmp"
+echo "$PWD"          # ← 把这一行打印的路径抄给终端 B
+
+# 取归档里的真实 YAML，把上一轮的 run id 整体换成本轮的目录名：
+# F071_RUN_ID 与 F071_SOURCE_STATE / F071_SINK_OUT 会一起改到 $tmp 下。
+cp /path/to/pilot-1/tests/F-07.2/evidence/2026-12-03-live/studio-69010d7/board/dataflow.yml ./dataflow.yml
+sed -i "s#f072-demo-l03rhb3B#$(basename "$tmp")#g" dataflow.yml
+grep -n "F071_RUN_ID\|F071_SOURCE_STATE\|F071_SINK_OUT" dataflow.yml   # 逐个核对指向 $tmp
+```
+
+`F071_SOURCE_STATE` / `F071_SINK_OUT` **必须**指到 `$tmp`：否则节点会去写上一轮
+留下的路径，归档时读到的就不是这一次的现场。
+
+然后前台执行下面这一条（不要放后台，也不要另开一个写者）：
+
+```sh
+relay=/path/to/dorobot-studio/tools/f072-live-status/live_status.py
+( while [ ! -f trigger ]; do sleep 0.2; done
+  date -Is > started
+  dora run --stop-after 16s --log-format json dataflow.yml 2> board.stderr
+  echo $? > run.exit
+  date -Is > ended
+) | tee board.stdout \
+  | python3 "$relay" --bind 192.168.1.100 --port 7401 --label tdpi 2> relay.stderr
+```
+
+三件事同时发生：
+
+1. 中继**立刻**监听并打印 `监听 192.168.1.100:7401`，所以 PC 可以马上连；
+2. 第一段在 `trigger` 出现之前只睡觉，**不启动任何 Dora 进程**；
+3. `--stop-after 16s` 给流一个硬上限——时间到就退出，不必有人去关 fd。
+
+### PC 端：先连上（此时还没有事件）
+
+1. `cargo run --locked -p dorobot-flex --no-default-features`，侧栏 **Node status**。
+2. 地址填 `tdpi:7401` 点 **Connect**。预期徽标 `LIVE · board relay`，来源行只有
+   `Board relay · tdpi:7401 · host tdpi`——**没有** `flow`；明细行写
+   `connected, waiting for the first event`。这就是“连着但还没有事件”。
+3. 确认链路已建立：面板显示 `LIVE`，或 PC 上 `ss -tnp | grep 7401` 能看到一条到
+   `192.168.1.100:7401` 的 ESTAB。
+
+### 板端 · 终端 B：现在才放行
+
+```sh
+cd /tmp/f072-demo-XXXXXX     # 终端 A echo 出来的路径
+date -Is > trigger
+```
+
+`trigger` 一出现，终端 A 的循环退出，`dora run` 在同一次 0.2 秒内启动。归档里
+`trigger`（16:03:09.599）与 `started`（16:03:09.722）相差 0.12 秒，就是这个间隔。
+
+### PC 端：事件到达
+
+4. 通常 1 秒内来源行补上 `flow <id>`，明细行出现 `events … → …`。
+5. `f071_sink` 失败后：日志区自动跳到该节点，失败卡片写 `▲ f071_sink failed`，并显示
    `RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']`；
    明细行出现 `mismatch · …`。
-6. 点 **Stop**。预期徽标 `DISCONNECTED · not live`，已收到的内容仍在，不再更新。
-7. 板端 Ctrl-C / 上游结束。预期 PC 侧先出现
-   `板上源已结束（stdin EOF），本次共 N 条记录`，随即转为断开——**不会**因为中继
-   还在发心跳而继续显示 `LIVE`。
-8. 点 **Load folder** 选 `pilot-1/tests/F-07.2/inputs/mismatch`。预期实时内容清空，
-   回到 `OFFLINE · imported file` 与离线记录的失败卡片。
+6. `pid` / `cpu` / `memory` / `restarts` 在实时链路上没有来源，一律写 `unknown`；
+   **不要**把它们读成 0。
 
-负向检查（同样重要）：
+### 收尾：EOF 与断开
+
+7. 16 秒后 `dora run` 自己退出（chained 管道的上游结束）→ `tee` 写端关闭 → 中继
+   读到 stdin EOF，先发 `板上源已结束（stdin EOF），本次共 N 条记录`，0.3 秒后
+   关闭连接与监听。PC 侧转为 `DISCONNECTED · not live`，**不会**因为中继还没退
+   而继续显示 `LIVE`。
+8. 想中途结束就点 **Disconnect**：徽标 `DISCONNECTED · not live`，内容保留、
+   不再更新；之后即使流还在跑也不再进面板。
+9. 需要交还离线视图：点 **Load folder** 选 `pilot-1/tests/F-07.2/inputs/mismatch`。
+   预期实时内容清空，回到 `OFFLINE · imported file` 与离线记录的失败卡片。
+
+### 负向检查（同样重要）
 
 - 地址填一个没有中继的端口：`Live connect failed`，徽标不出现 `LIVE`。
 - 地址留空点 Connect：提示先填地址，不发连接。
-- 连上后让板端源立刻结束：不得停留在 `LIVE`。
+- **只连、不放行**：一直停在 `LIVE` + `waiting for the first event`，不得凭空出现
+  节点；超过 15 秒无输入则降级 `STALLED · not live`。
+- 断电/拔网线：PC 侧读错误后转 `DISCONNECTED`，已收到的失败仍然可见。
