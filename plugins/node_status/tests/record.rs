@@ -348,10 +348,36 @@ fn node_rows_without_the_expected_fields_still_display_their_status() {
     assert_eq!(record.nodes[1].health(), NodeHealth::Failed);
     let text = report::node_text(&record);
     assert!(text.contains("? a   unknown"), "{text}");
-    assert!(text.contains("—"), "缺失的读数用破折号，不编数字：{text}");
-    // 重启次数单独说 "unknown"：导出没有这一列时，写 0 会把「没观测到」
-    // 说成「观测到 0 次重启」。
-    assert!(text.contains("restarts unknown"), "{text}");
+    // 缺失的读数写 unknown：不写 0（会被读成「观测到 0」），也不写 `—`
+    // （像排版符号，读者不知道它是空值还是省略）。
+    assert!(text.contains("pid unknown · cpu unknown · unknown · restarts unknown"), "{text}");
+    assert!(!text.contains("restarts 0"), "{text}");
+}
+
+#[test]
+fn an_exported_zero_is_a_reading_and_survives_as_zero() {
+    // 板端上报 pid 0 / restarts 0 是真实读数（例如节点起不来、pid 还没分配），
+    // 不能因为「看起来像缺省值」就改写成 unknown。只有空字段才是 unknown。
+    let fixture = Fixture::empty();
+    fixture
+        .write(
+            "nodes.txt",
+            concat!(
+                "{\"node\":\"f071_sink\",\"status\":\"Failed\",\"pid\":\"0\",",
+                "\"cpu\":\"0.0%\",\"memory\":\"0 MB\",\"restarts\":\"0\"}\n",
+            ),
+        )
+        .write("logs.txt", "16:29:27 stdout f071_sink: boom\n");
+    let record = record::load(fixture.path()).unwrap();
+
+    let table = report::node_text(&record);
+    assert!(table.contains("pid 0"), "显式的 0 要原样显示：{table}");
+    assert!(table.contains("restarts 0"), "{table}");
+
+    let failure = report::failure_text(&record);
+    assert!(failure.contains("pid 0"), "故障卡与节点表口径一致：{failure}");
+    assert!(failure.contains("restarts 0"), "{failure}");
+    assert!(!failure.contains("unknown"), "有值时不得说 unknown：{failure}");
 }
 
 #[test]

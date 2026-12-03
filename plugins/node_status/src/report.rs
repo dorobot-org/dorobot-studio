@@ -124,15 +124,16 @@ pub fn node_text(record: &ExportRecord) -> String {
             } else {
                 row.status.clone()
             };
+            // 空字段一律写 unknown，不写 `—` 也不写 0：`—` 像是排版符号，
+            // `0` 会被读成「观测到 0 次」。导出里真写了值的（包括 `"pid": "0"`）
+            // 原样显示——那是当时的观测。
             format!(
                 "{marker} {node}   {status}   pid {pid} · cpu {cpu} · {memory} · restarts {restarts} · {logs} log lines",
                 node = row.node,
-                pid = if row.pid.trim().is_empty() { "—" } else { row.pid.as_str() },
-                cpu = if row.cpu.trim().is_empty() { "—" } else { row.cpu.as_str() },
-                memory = if row.memory.trim().is_empty() { "—" } else { row.memory.as_str() },
-                // 板端不给重启次数：写 unknown，不写 0——0 是一次观测结果，
-                // 「没有这个数」不是。
-                restarts = if row.restarts.trim().is_empty() { "unknown" } else { row.restarts.as_str() },
+                pid = if row.pid.trim().is_empty() { "unknown" } else { row.pid.trim() },
+                cpu = if row.cpu.trim().is_empty() { "unknown" } else { row.cpu.trim() },
+                memory = if row.memory.trim().is_empty() { "unknown" } else { row.memory.trim() },
+                restarts = if row.restarts.trim().is_empty() { "unknown" } else { row.restarts.trim() },
                 logs = counts.get(row.node.as_str()).copied().unwrap_or(0),
             )
         })
@@ -155,10 +156,12 @@ pub fn failure_text(record: &ExportRecord) -> String {
     }
     let mut blocks = Vec::new();
     for row in failed {
+        // 离线导出里 `"pid": "0"` 是当时真的读到的值，原样显示；只有空值才算
+        // 「这一次没有这个读数」。写 unknown 会把观测结果降级成缺失。
         let mut block = format!(
             "▲ {} failed · pid {} · restarts {}",
             row.node,
-            if row.pid.trim().is_empty() || row.pid.trim() == "0" {
+            if row.pid.trim().is_empty() {
                 "unknown"
             } else {
                 row.pid.trim()
