@@ -1,0 +1,17 @@
+{
+  "source": "https://drive.google.com/uc?export=download&id=1YmQHXSf-elHDRNwJMGQlAI7aqd9TGmN5",
+  "sha256": "72fcb32dab397a27a2fe6681d85cd99651fe48fc5550db22063dffb18d9009de",
+  "units": "mm",
+  "tessellation_deflection_mm": 0.1,
+  "ocp": "7.8.1.1.post1",
+  "meshes": [
+    {
+      "file": "dex1_d405_mount_0.stl",
+      "sha256": "81f05827f7263726cc626de933c2e148a89a75b6371449d851fc2f9e22163b51"
+    },
+    {
+      "file": "dex1_d405_mount_1.stl",
+      "sha256": "d3d63b0d2a743beda261d5d0957682c48521a7903c0e1da08244e86fab921732"
+    }
+  ]
+}
