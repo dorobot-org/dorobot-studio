@@ -1,0 +1,53 @@
+{
+  "schema": "dorobot.zealot-qualified-checkpoint.v1",
+  "checkpoint_sha256": "738f713dc8d244fa66d1c00a9bd42e775c159f850a31362d522d710b41e7264d",
+  "checkpoint_tag": "3ee77c6fda109be122a921ce4087e090047b5331e485de4c939f51ee98188bb0",
+  "training_seed": 231129,
+  "completed_updates": 500,
+  "transitions": 3072000,
+  "native_training_source_sha256": "9a26eed75aac1364aff8a9cb240618470ffbf3d48cb1a4628aa1db2cf6fbafe4",
+  "native_training_binary_sha256": "768a51ea2829bb66622ed350cf4b456e1839525740079e9bfbd4961f00628c4d",
+  "original_eval_binary_sha256": "ec33d56cabeb5f78539d7243e18e18bd3e8a7d40f4a11daf1e411ca75296627d",
+  "experiment_report_sha256": "0a2c0392a8ec83ce9f5f4390fbe875de7f5fa6ceafb16796a39cfb51da7fa856",
+  "scope": "Bare 23-hinge, level ground, fixed 0.3 m/s forward body command; heading and lateral displacement are diagnostics. No running, variable commands or hardware qualification.",
+  "evaluation": [
+    {
+      "seed": 120701,
+      "strict_pass": true,
+      "actual_seconds": 10.0,
+      "alternating_touchdowns": 24,
+      "zero_resets": true,
+      "clipped_leg_samples": 0,
+      "inverse_dynamics_max_error_nm": 0.00011754035949707031,
+      "max_abs_root_applied": 0,
+      "planar_velocity_rmse_m_s": 0.08199539495504608,
+      "yaw_rate_rmse_rad_s": 0.08093992999734695,
+      "heading_tracking_rmse_rad": 0.19292545068761696,
+      "final_heading_error_rad": -0.3531882081825256,
+      "initial_body_displacement_xy_m": [
+        2.8061659219837987,
+        -0.7066145922740672
+      ],
+      "maximum_tilt_degrees": 5.35373667632219
+    },
+    {
+      "seed": 120907,
+      "strict_pass": true,
+      "actual_seconds": 10.0,
+      "alternating_touchdowns": 24,
+      "zero_resets": true,
+      "clipped_leg_samples": 0,
+      "inverse_dynamics_max_error_nm": 9.834766387939453e-05,
+      "max_abs_root_applied": 0,
+      "planar_velocity_rmse_m_s": 0.08179152110931294,
+      "yaw_rate_rmse_rad_s": 0.08092076848526954,
+      "heading_tracking_rmse_rad": 0.18966382113189204,
+      "final_heading_error_rad": -0.34817021307167245,
+      "initial_body_displacement_xy_m": [
+        2.813767579286695,
+        -0.6921859223456269
+      ],
+      "maximum_tilt_degrees": 5.344501463722488
+    }
+  ]
+}

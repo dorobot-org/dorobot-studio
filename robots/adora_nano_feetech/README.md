@@ -36,8 +36,11 @@ reference URDF intentionally stays still; it does not run robot physics.
    Leaving Robot setup/Operate or connecting an external source also stops this
    driver. A stopped/faulted connection requires an explicit reconnect.
 
-Studio uses the native Rust adapter and Dora **1.0.1** bundled with the app.
-No Python or AISLE checkout is needed. For a source build, follow
+Studio uses the native Rust adapter and Dora **1.1.0** bundled with the app.
+`run.py` in this folder is the Python graph, which pins Dora **1.0.1** through
+`pyproject.toml`; the two do not share a CLI, so when the Python pin is on
+`PATH`, point the Rust runtime at its own binary with `DOROBOT_DORA`. No Python
+or AISLE checkout is needed. For a source build, follow
 [`runtime/README.md`](../../runtime/README.md).
 
 ## Dora flow

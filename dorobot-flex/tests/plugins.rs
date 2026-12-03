@@ -157,6 +157,7 @@ fn independent_panel_mounts_without_a_new_screen_variant_and_reuses_its_instance
     registry.sync(
         &mut cx,
         &PanelContext {
+            language: dorobot_studio_core::i18n::Language::English,
             backend: &backend,
             rig_editing: false,
             show_help: false,
@@ -172,6 +173,7 @@ fn independent_panel_mounts_without_a_new_screen_variant_and_reuses_its_instance
     registry.sync(
         &mut cx,
         &PanelContext {
+            language: dorobot_studio_core::i18n::Language::English,
             backend: &backend,
             rig_editing: false,
             show_help: false,
@@ -349,6 +351,7 @@ fn slam_nav_console_registers_alongside_dviz() {
     for light in [1.0, 0.0] {
         dorobot_flex::ui::frame::set_light_mode(light);
         panel.sync(&mut cx, &PanelContext {
+            language: dorobot_studio_core::i18n::Language::English,
             backend: &backend,
             rig_editing: false,
             show_help: false,
@@ -397,6 +400,7 @@ fn slam_nav_console_exposes_the_complete_sidebar_and_settings() {
         assert_eq!(root.button(&mut cx, tab).text(), text);
         click(&mut cx, panel.as_mut(), &mut backend, tab);
         panel.sync(&mut cx, &PanelContext {
+            language: dorobot_studio_core::i18n::Language::English,
             backend: &backend,
             rig_editing: false,
             show_help: false,
@@ -511,7 +515,8 @@ fn slam_nav_attaches_ros_without_routing_dviz_commands() {
         panel.sync(
             &mut cx,
             &PanelContext {
-                backend: &backend,
+                language: dorobot_studio_core::i18n::Language::English,
+            backend: &backend,
                 rig_editing: false,
                 show_help: false,
                 show_details: false,
@@ -548,7 +553,8 @@ fn dviz_panel_syncs_in_both_themes_without_script_errors() {
         panel.sync(
             &mut cx,
             &PanelContext {
-                backend: &backend,
+                language: dorobot_studio_core::i18n::Language::English,
+            backend: &backend,
                 rig_editing: false,
                 show_help: false,
                 show_details: false,
@@ -654,7 +660,8 @@ fn dviz_panel_follows_theme_round_trip() {
         panel.sync(
             &mut cx,
             &PanelContext {
-                backend: &backend,
+                language: dorobot_studio_core::i18n::Language::English,
+            backend: &backend,
                 rig_editing: false,
                 show_help: false,
                 show_details: false,
@@ -686,7 +693,8 @@ fn dviz_panel_keeps_its_theme_across_the_style_reload() {
     let root = pages.widget(&cx, ids!(dviz_view));
     let backend = MockBackend::new();
     let context = PanelContext {
-        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::English,
+            backend: &backend,
         rig_editing: false,
         show_help: false,
         show_details: false,
@@ -787,7 +795,8 @@ fn nav_panel_syncs_in_both_themes() {
     assert!(!root.is_empty());
     let backend = MockBackend::new();
     let context = PanelContext {
-        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::English,
+            backend: &backend,
         rig_editing: false,
         show_help: false,
         show_details: false,
@@ -1025,7 +1034,8 @@ fn disconnected_operate_panel_respects_the_hosts_setup_gate() {
     backend.dispatch(Intent::Navigate(dorobot_flex::api::Screen::Live));
     assert!(backend.playback().live.is_some());
     let context = PanelContext {
-        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::English,
+            backend: &backend,
         rig_editing: false,
         show_help: false,
         show_details: false,
@@ -1288,6 +1298,7 @@ impl Drawn {
     fn frame(&mut self) {
         let backend = MockBackend::new();
         let context = PanelContext {
+            language: dorobot_studio_core::i18n::Language::English,
             backend: &backend,
             rig_editing: false,
             show_help: false,
@@ -1394,7 +1405,8 @@ fn diagnostics_panel_syncs_read_only_without_script_errors() {
     assert!(!panel.root().is_empty());
     let backend = MockBackend::new();
     let context = PanelContext {
-        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::English,
+            backend: &backend,
         rig_editing: false,
         show_help: false,
         show_details: false,
@@ -1454,6 +1466,7 @@ fn diagnostics_blocks_replay_while_a_session_is_active() {
     panel.sync(
         &mut cx,
         &PanelContext {
+            language: dorobot_studio_core::i18n::Language::English,
             backend: &idle,
             rig_editing: false,
             show_help: false,

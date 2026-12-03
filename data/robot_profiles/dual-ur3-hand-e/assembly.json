@@ -1,0 +1,193 @@
+{
+  "schema": "dorobot.dual-ur3-hand-e-design.v1",
+  "profile_id": "dual-ur3-hande-3cam-candidate-v1",
+  "status": "simulation-candidate",
+  "hardware_fit_verified": false,
+  "arm_bases": [
+    {
+      "side": "left",
+      "xyz_m": [
+        0,
+        0.3,
+        0.78
+      ],
+      "rpy_rad": [
+        0,
+        0,
+        -1.5707963267948966
+      ]
+    },
+    {
+      "side": "right",
+      "xyz_m": [
+        0,
+        -0.3,
+        0.78
+      ],
+      "rpy_rad": [
+        0,
+        0,
+        1.5707963267948966
+      ]
+    }
+  ],
+  "coupler": {
+    "kind": "independently-authored-solid-cylinder-envelope",
+    "radius_m": 0.0375,
+    "length_m": 0.011,
+    "density_kg_m3": 2699.0,
+    "source": "Published 50 mm PCD/4xM6 interface and reference dimensions; 11 mm opposing seat spacing measured in local vendor evaluation. This is a separately authored envelope, not the OEM coupler.",
+    "reference_manual": "https://assets.robotiq.com/website-assets/support_documents/document/Hand-E_Manual_UniversalRobots_PDF_20191219.pdf",
+    "omissions": [
+      "bolt holes",
+      "clamp details",
+      "electronics",
+      "cable and strain relief"
+    ],
+    "hardware_fit_verified": false
+  },
+  "gripper": {
+    "model": "Robotiq Hand-E standard 50 mm",
+    "opening_m": 0.05,
+    "slide_travel_m": 0.025,
+    "body_mount_z_m": 0.011,
+    "slide_origins_m": [
+      [
+        -0.025,
+        0,
+        0.099
+      ],
+      [
+        0.025,
+        0,
+        0.099
+      ]
+    ],
+    "device_tcp_base_z_m": 0.1325,
+    "task_contact_base_z_m": 0.139,
+    "moving_density_kg_m3": 2699.0,
+    "inertia_basis": "Uniform aluminum-equivalent density integrated over the closed BSD visual mesh, not OEM STEP volume. Rack alloy, fasteners and hardware tensors are unverified.",
+    "body_visual_frame_override": "Pinned hand-e.dae advertises Y_UP but its raw link-coordinate vertices align with the official Z-up collision STL and slider origins; retain raw coordinates for this exact source SHA.",
+    "collision_slices_m": {
+      "rack": [
+        -0.016,
+        -0.006,
+        0.002
+      ],
+      "upright": [
+        0,
+        0.002,
+        0.01,
+        0.02,
+        0.026,
+        0.03,
+        0.036,
+        0.043,
+        0.048
+      ]
+    }
+  },
+  "controller": {
+    "id": "dual-ur3-hande-independent-finger-pd.candidate.v1",
+    "mechanism": "independent-finger-PD engineering approximation; no hardware gear synchronization or generalized-coordinate coupling constraint",
+    "arm": {
+      "kp": 180.0,
+      "kd": 18.0,
+      "damping": 0.5,
+      "armature": 0.005
+    },
+    "finger": {
+      "kp": 900.0,
+      "kd": 5.0,
+      "effort": 8.0,
+      "damping": 1.0,
+      "armature": 0.03,
+      "velocity": 0.075
+    },
+    "qualified": false
+  },
+  "camera": {
+    "width": 640,
+    "height": 480,
+    "K": [
+      [
+        500.0,
+        0,
+        320.0
+      ],
+      [
+        0,
+        500.0,
+        240.0
+      ],
+      [
+        0,
+        0,
+        1.0
+      ]
+    ],
+    "optical_axes": "+X right +Y down +Z forward",
+    "depth": "optical Z metres",
+    "calibration": "synthetic ideal",
+    "external_position_m": [
+      0.845,
+      0,
+      1.0725
+    ],
+    "external_lookat_m": [
+      0.245,
+      0,
+      0.8
+    ],
+    "wrist_optical_position_m": [
+      0,
+      0.077,
+      0.047
+    ],
+    "wrist_aim_offset_m": [
+      0.077,
+      0.105
+    ],
+    "clip_m": {
+      "head": [
+        0.05,
+        3.0
+      ],
+      "left_wrist": [
+        0.03,
+        1.5
+      ],
+      "right_wrist": [
+        0.03,
+        1.5
+      ]
+    },
+    "mounts": "Independent synthetic housing/bracket dimensions and density; hardware fit and optical calibration unverified"
+  },
+  "coordinates": {
+    "pose": "parent-from-child, metres, radians, Z up",
+    "wrist3_command_envelope_rad": [
+      -6.283185307179586,
+      6.283185307179586
+    ]
+  },
+  "physics": {
+    "status": "unqualified",
+    "production_recipe": null,
+    "required_capabilities": [
+      "fixed dual-arm branches",
+      "explicit per-collider contact groups",
+      "verified exposed-pad and inter-arm contacts",
+      "same-tick native optical poses and RGB-D"
+    ],
+    "isolated_patch_is_production": false
+  },
+  "readiness": {
+    "available": false,
+    "runtime": false,
+    "capture": false,
+    "training": false,
+    "automatic_teacher": false,
+    "hardware_fit": false
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schema": "dorobot.zealot-g1-stand23.v1",
+  "recipe": "dorobot.zealot-stand23-ppo.v1",
+  "command": [0.0, 0.0, 0.0],
+  "observation_dim": 79,
+  "critic_observation_dim": 90,
+  "actions": 12,
+  "reference": "Frozen frame zero of the retained 23-axis reference, zero reference velocities, double support and tau_static inverse dynamics",
+  "evaluation": {
+    "seconds": 10.0,
+    "planar_rmse": 0.15,
+    "yaw_rmse": 0.15,
+    "stationary_drift": 0.25,
+    "tilt_degrees": 30.0,
+    "minimum_seconds": 10.0,
+    "automatic_reset": false
+  },
+  "scope": "Independent standing task on the existing 23-axis bare robot. Same Zealot PPO and capped-effort physics; fresh training has no qualified checkpoint. No walking model or historical 25-axis weights are accepted."
+}

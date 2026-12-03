@@ -1,7 +1,7 @@
 # Native Studio runtime
 
 Studio launches `dorobot-nano-runtime` for Nano. The executable supervises a native Dora
-1.0.1 graph; it does not invoke Python, uv, OpenCV or the AISLE Python package.
+1.1.0 graph; it does not invoke Python, uv, OpenCV or the AISLE Python package.
 
 Simulation graph:
 
@@ -21,6 +21,8 @@ contact audit; vendor workspace membership and local dependency patches are adju
 Studio and the Nano runtime use Rust for the application, nodes, serial
 control and recording. Video codecs use dynamically linked FFmpeg. On macOS
 the app also uses Metal and AVFoundation.
+
+For Nano right-arm control and recording from a calibrated leader or F710, see the [right-arm teleoperation guide](../docs/NANO_RIGHT_ARM_TELEOP.md).
 
 ## Build
 
@@ -42,6 +44,13 @@ Makepad's JIT dependency pins. Development Studio finds
 `runtime/target/release/dorobot-nano-runtime`; `DOROBOT_NATIVE_RUNTIME` overrides
 that location. Put native `dora` beside the executable, on PATH, or select it
 with `DOROBOT_DORA`. Installed Studio resolves both inside its relocated bundle.
+
+The CLI must report exactly `dora-cli 1.1.0` (`protocol::DORA_CLI`); the
+supervisor refuses anything else, because a mismatched CLI fails on the node
+protocol while the run still looks like it started. The Python workflows here
+(`robots/adora_nano_feetech/run.py`, `tools/aisle-validation/`) pin their own
+Dora 1.0.1 and read `PATH`, so a machine running both needs `DOROBOT_DORA`
+pointing at the 1.1.0 binary rather than a single `dora` that satisfies one side.
 
 The SO-101 workflow uses the separate `dorobot-so101-session` binary from the
 same runtime workspace. It loads the SO-101 URDF and the cube-to-plate scene on
@@ -81,11 +90,11 @@ AISLE's native `aisle-nano rollout` supervisor. It loads a supplied furnished
 scene and connects typed Arrow RGB/depth, camera transforms and measured joint
 state to AISLE's Rust perception/IK policy. A separate guard supplies the only
 motion input; an independent judge receives object/contact truth. The complete
-robot rollout uses Rust and Dora 1.0.1.
+robot rollout uses Rust and Dora 1.1.0.
 
 Use AISLE's `feat/nano-rust-indoor` branch and its `docs/nano-native.md` guide.
 Supply this checkout's `data/adora_nano/adora_nano.urdf`, the built native runtime,
-and Dora CLI 1.0.1 to the AISLE launcher. `aisle-node` itself expects the generated
+and Dora CLI 1.1.0 to the AISLE launcher. `aisle-node` itself expects the generated
 Dora environment and is not a standalone command to drive physical hardware.
 
 Each observation waits for a guarded command and judge acknowledgement. Missing

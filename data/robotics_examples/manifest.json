@@ -1,0 +1,247 @@
+{
+  "schema": "dorobot.studio-robotics-examples.v1",
+  "version": 1,
+  "distribution": {
+    "provider": "huggingface",
+    "repo_id": "Ace2022/dorobot-studio-robotics-examples",
+    "revision": "3a9b1fe362c169e9932eadca34983a732a320efc"
+  },
+  "license": "MIT",
+  "license_declaration": "Cargo.toml workspace.package.license; original upstream notices retained in licenses/",
+  "upstream_licenses": [
+    {
+      "file": "licenses/UNITREE-BSD-3-Clause.txt",
+      "source": "https://github.com/unitreerobotics/unitree_ros/blob/157ff950351e5f535e03c5d85a16b7d594b3dbcc/LICENSE",
+      "sha256": "84aac59fd3246e3ddc49d1387644e8fcf43b0def4f0b9fe687f372e90446df2d"
+    },
+    {
+      "file": "licenses/LEROBOT-Apache-2.0.txt",
+      "source": "https://github.com/huggingface/lerobot/blob/v0.6.0/LICENSE",
+      "sha256": "0583375a0ec642ec79c447781f34322b0cfa66baff31258214d040f1f6d86d7c"
+    },
+    {
+      "file": "licenses/TORCHVISION-BSD-3-Clause.txt",
+      "source": "https://github.com/pytorch/vision/blob/v0.24.1/LICENSE",
+      "sha256": "c06363f9d33627dc5173b13522444cc85fbb4739f63e16d4587d5c0a165b5b1e"
+    }
+  ],
+  "examples": [
+    {
+      "id": "g1-stand23",
+      "version": 1,
+      "provider": "native",
+      "runner": "zealot-g1-stand23",
+      "model": "g1-stand23/policy.safetensors",
+      "license": "MIT",
+      "inference_only": true,
+      "full_resume": false,
+      "scene": {
+        "environment": "flat",
+        "base_mode": "floating",
+        "robot_profile": "zealot-g1-stand23"
+      },
+      "command": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "source_weight_sha256": "3c0f894f962cdf799f6a9823d5851fac43cf93513af58a3868772e799609ac12",
+      "source_contract_sha256": "9cf6cde46ea924e7df800a8a80e8eb651c7aedb491ecf3ddbbf1ee0321224086",
+      "scope": "Pinned G1 23-axis simulation on flat ground only; no hardware, running, arbitrary terrain or command qualification.",
+      "files": {
+        "policy.json": {
+          "bytes": 16661,
+          "sha256": "9cf6cde46ea924e7df800a8a80e8eb651c7aedb491ecf3ddbbf1ee0321224086"
+        },
+        "policy.safetensors": {
+          "bytes": 1329968,
+          "sha256": "3c0f894f962cdf799f6a9823d5851fac43cf93513af58a3868772e799609ac12"
+        }
+      },
+      "import_command": "mise run robotics:import --model data/robotics_examples/g1-stand23/policy.safetensors",
+      "bytes": 1346629
+    },
+    {
+      "id": "g1-walk23",
+      "version": 1,
+      "provider": "native",
+      "runner": "zealot-g1-walk23",
+      "model": "g1-walk23/policy.safetensors",
+      "license": "MIT",
+      "inference_only": true,
+      "full_resume": false,
+      "scene": {
+        "environment": "flat",
+        "base_mode": "floating",
+        "robot_profile": "zealot-g1-walk23"
+      },
+      "command": [
+        0.3,
+        0.0,
+        0.0
+      ],
+      "source_weight_sha256": "738f713dc8d244fa66d1c00a9bd42e775c159f850a31362d522d710b41e7264d",
+      "source_contract_sha256": "724e27cca0f85388d6f53d30db29f8dd7577786e1edee95df3e7817378804298",
+      "scope": "Pinned G1 23-axis simulation on flat ground only; no hardware, running, arbitrary terrain or command qualification.",
+      "files": {
+        "policy.json": {
+          "bytes": 18219,
+          "sha256": "0dc01d5aea24770de0b621f3bd829a08fdb028c443fc3f300e1687ecfe366e00"
+        },
+        "policy.safetensors": {
+          "bytes": 1329968,
+          "sha256": "738f713dc8d244fa66d1c00a9bd42e775c159f850a31362d522d710b41e7264d"
+        }
+      },
+      "import_command": "mise run robotics:import --model data/robotics_examples/g1-walk23/policy.safetensors",
+      "bytes": 1348187
+    },
+    {
+      "id": "g1-woodblock-act4002",
+      "version": 1,
+      "provider": "act",
+      "model": "g1-woodblock-act4002",
+      "license": "MIT",
+      "training_step": 4002,
+      "inference_only": true,
+      "full_resume": false,
+      "source_weight_sha256": "ef5d78cbc0ffd539db2bfadfb86aa918212daeed1e3b2003ec44cdce12a0cde6",
+      "source_contract_sha256": "fdd6db2f444570d2cc81ebc0989725008a5ace3b4618f539ff10af69a89bb479",
+      "scene": {
+        "environment": "g1-nearbench-blocks",
+        "robot_profile": "g1-23dof-rev-1-0-dex1-3cam-candidate-v1",
+        "base_mode": "fixed"
+      },
+      "task_configuration": {
+        "template_id": "pick-place-left",
+        "workflow": {
+          "schema": "dorobot.g1-task-workflow.v1",
+          "template_id": "pick-place-left",
+          "goal": "Left arm contact pick and place",
+          "success": {
+            "kind": "pick-place",
+            "side": "left",
+            "object_id": "block",
+            "target_id": "placement-target",
+            "min_lift_m": 0.035,
+            "max_penetration_m": 0.002,
+            "tolerance_m": 0.03,
+            "hold_seconds": 0.3,
+            "timeout_seconds": 30.0
+          },
+          "collection": {
+            "method": "agent",
+            "target_episodes": 15,
+            "seed": 98105,
+            "variation": {
+              "object_positions_m": [
+                [
+                  0.3,
+                  0.14,
+                  0.74
+                ],
+                [
+                  0.3,
+                  0.17,
+                  0.74
+                ],
+                [
+                  0.3,
+                  0.2,
+                  0.74
+                ],
+                [
+                  0.29,
+                  0.23,
+                  0.74
+                ],
+                [
+                  0.28,
+                  0.26,
+                  0.74
+                ]
+              ],
+              "position_jitter_m": 0.0,
+              "yaw_jitter_rad": 0.0
+            }
+          },
+          "posture_profile": "g1-23.custom-dex1-inclined-jaw-y.v3"
+        },
+        "example_scope": {
+          "kind": "fixed-initial-single-case",
+          "generalization": "unverified"
+        }
+      },
+      "initial_state": {
+        "operation": "native_operation",
+        "parameters": {
+          "operation": "prepare_task_initial_state",
+          "confirmed_task_initial_state": true
+        },
+        "index": 0,
+        "position_index": 0,
+        "object_position_m": [
+          0.3,
+          0.14,
+          0.74
+        ],
+        "teacher_executed": false
+      },
+      "load_parameters": {
+        "device": "cpu",
+        "fixed_example_mode": true,
+        "diagnostic_episode": "20261201-094424-9b08a481",
+        "n_action_steps": 10
+      },
+      "test_parameters": {
+        "episodes": 1,
+        "seed": 42,
+        "reset_before_test": false
+      },
+      "scope": "Fixed initial single woodblock pick/place simulation case. Explicit first-example preparation before loading; execute 10 actions per inference, no teacher fallback. Position generalization and hardware are unverified. Diagnostic episode is an identity label, not a data-file dependency.",
+      "files": {
+        "act-contract.json": {
+          "bytes": 42558,
+          "sha256": "22c222705f4e1270fd86fa25f134c8c0bda6e6e20905e79cb5707e3fdbc36bdb"
+        },
+        "config.json": {
+          "bytes": 1545,
+          "sha256": "b5ab6fdc569461fd467989c09b9a436d9bcbd8063eead9a3854d6f3a8d2cd4d8"
+        },
+        "dataset-stats.json": {
+          "bytes": 2010,
+          "sha256": "92c935f739e30a1bdc4c5afd2efbad95efb5dd53f79b26fd6e814b9dcf0a9a9a"
+        },
+        "model.safetensors": {
+          "bytes": 206380272,
+          "sha256": "ef5d78cbc0ffd539db2bfadfb86aa918212daeed1e3b2003ec44cdce12a0cde6"
+        },
+        "policy_postprocessor.json": {
+          "bytes": 692,
+          "sha256": "370684e59c473a4dccbfcf4dc5173b4059e5c73193293c4be8c9b4d9d9c1f25c"
+        },
+        "policy_postprocessor_step_0_unnormalizer_processor.safetensors": {
+          "bytes": 1080,
+          "sha256": "45fdc6c1865c32e168392abc0fba331ab8110a5d9ff7378cf04e65efcf026930"
+        },
+        "policy_preprocessor.json": {
+          "bytes": 1581,
+          "sha256": "372bed4cf7d7e8ce4668720fb2a02ed442c974343f4251e6de4194fc650cf050"
+        },
+        "policy_preprocessor_step_3_normalizer_processor.safetensors": {
+          "bytes": 1104,
+          "sha256": "c84e7ce1fb1c1adb7faf88bc71d2807dac16da52baa8ee70b48fa855cd53fe03"
+        }
+      },
+      "import_command": "mise run robotics:import --model data/robotics_examples/g1-woodblock-act4002",
+      "bytes": 206430842
+    }
+  ],
+  "omitted": [
+    "optimizer/trainer state",
+    "training episodes/images/actions",
+    "run logs and UI evidence",
+    "local caches/venvs",
+    "LLM endpoint/key configuration"
+  ]
+}
