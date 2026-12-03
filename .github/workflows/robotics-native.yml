@@ -92,12 +92,33 @@ jobs:
         shell: bash
         run: |
           mkdir -p tmp/native-ci
-          echo "TEMP=$GITHUB_WORKSPACE/tmp/native-ci" >> "$GITHUB_ENV"
-          echo "TMP=$GITHUB_WORKSPACE/tmp/native-ci" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
         with:
           install_args: python@3.12.16 rust@1.100.0
           cache: false
+      - name: Configure Python for native linking and test loading
+        shell: bash
+        run: |
+          mise exec python@3.12.16 -- python - <<'PY'
+          import os, pathlib, sys, sysconfig
+          temporary = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'tmp/native-ci'
+          values = {'PYO3_PYTHON': str(pathlib.Path(sys.executable).resolve()),
+                    'TEMP': str(temporary), 'TMP': str(temporary)}
+          # Configure scratch after mise-action: its Windows installer renames
+          # from system TEMP into the user tool directory on the same volume.
+          if sys.platform == 'win32':
+              with open(os.environ['GITHUB_PATH'], 'a', encoding='utf-8') as output:
+                  output.write(str(pathlib.Path(sys.base_prefix)) + '\n')
+          elif sys.platform == 'darwin':
+              libdir = sysconfig.get_config_var('LIBDIR')
+              if not libdir or not pathlib.Path(libdir).is_dir():
+                  raise RuntimeError('Selected Python has no usable shared-library directory')
+              values['PYO3_TEST_LIBDIR'] = libdir
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              for name, value in values.items():
+                  output.write(f'{name}={value}\n')
+          print('Configured native tests for', values['PYO3_PYTHON'])
+          PY
       - name: Compile platform display adapter and run CPU contracts
         shell: bash
         run: |
@@ -105,6 +126,11 @@ jobs:
           mise exec rust@1.100.0 python@3.12.16 -- cargo build --locked --features gpu-display --manifest-path crates/nexus-presentation/Cargo.toml 2>&1 | tee tmp/native-ci/presentation-build.log
           # Link Python normally for test executables; the production cdylib above
           # uses extension-module. Tests do not open a display or request a GPU.
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # Export inside this shell because macOS can strip DYLD variables
+            # inherited by system shell executables.
+            export DYLD_LIBRARY_PATH="$PYO3_TEST_LIBDIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          fi
           mise exec rust@1.100.0 python@3.12.16 -- cargo test --locked --lib --no-default-features --features gpu-display --manifest-path crates/nexus-presentation/Cargo.toml 2>&1 | tee tmp/native-ci/presentation-test.log
 
   simulation:
