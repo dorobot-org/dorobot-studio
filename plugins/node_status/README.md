@@ -52,22 +52,29 @@ cargo build --locked -p dorobot-flex --no-default-features
 
 复验实时订阅（需要一台有中继的板，或本机回环）：
 
-故障流只活十几秒，**先起流再连板**必然错过现场；顺序是「板端中继就位 → PC 连上
-→ 再启动流」。完整步骤（含 FIFO、临时 cwd、YAML 输出路径重定向）见
-`docs/NODE_STATUS_LOGS.md` 的「手动验证（实时订阅）」，这里只列要点：
+故障流只活十几秒，**先起流再连板**必然错过现场；顺序是「中继就位 → PC 连上 →
+再启动流」。完整步骤见 `docs/NODE_STATUS_LOGS.md`「手动验证（实时订阅）」，这里
+只列要点：
 
-1. 板端终端 A（由外环执行）：
-   `tmp=$(mktemp -d); cd $tmp; mkfifo run.jsonl; exec 3<>run.jsonl;`
-   `python3 tools/f072-live-status/live_status.py --port 7401 --label tdpi <&3`
-2. PC 面板地址填 `tdpi:7401` → **Connect**：预期 `LIVE · board relay` +
+1. 板端终端 A：`tmp=$(mktemp -d /tmp/f072-demo-XXXXXX); cd "$tmp"; echo "$PWD"`，
+   把归档里的真实 YAML（`pilot-1/tests/F-07.2/evidence/2026-12-03-live/studio-69010d7/board/dataflow.yml`）
+   拷成 `./dataflow.yml`，用 `sed` 把上一轮 run id 换成本轮目录名，使
+   `F071_SOURCE_STATE` / `F071_SINK_OUT` 落在 `$tmp`。
+2. 同一终端前台跑：
+   `( while [ ! -f trigger ]; do sleep 0.2; done; date -Is > started;
+   dora run --stop-after 16s --log-format json dataflow.yml 2> board.stderr;
+   echo $? > run.exit; date -Is > ended ) | tee board.stdout |
+   python3 tools/f072-live-status/live_status.py --bind <板 IP> --port 7401`。
+   中继立刻监听，流要等 `trigger`。
+3. PC 面板地址填 `tdpi:7401` → **Connect**：预期 `LIVE · board relay` +
    `host tdpi`，此时**还没有** `flow`，明细行写 `waiting for the first event`。
-3. 板端终端 B 才启动流：`dora run --log-format json $tmp/f071.yml > run.jsonl`。
-   YAML 里 `F071_SOURCE_STATE` / `F071_SINK_OUT` 要先改到 `$tmp`。
-4. 故障后日志区自动跳到 `f071_sink` 并显示
+4. 板端终端 B 进入 A 打印的绝对路径后 `date -Is > trigger`，流在 0.2 秒内启动。
+   故障后日志区自动跳到 `f071_sink` 并显示
    `RuntimeError: sink verification failed for seq=0: mismatch on ['correlation_id']`。
 5. **Disconnect** → `DISCONNECTED · not live`，内容保留、不再更新。
-6. 板端 `exec 3>&-` 关掉写者后，PC 先收到「板上源已结束（stdin EOF）」再转断开，
-   不会停在 `LIVE`。
+6. 16 秒后流自己退出、`tee` 关掉写端，中继读到真 EOF 后收束，不会停在 `LIVE`。
+
+不要用 FIFO：`exec 3<>run.jsonl` 复制的是读写端，写端永不归零，中继等不到 EOF。
 
 本机回环自测（PC，无需板；不算板端验收）：
 
