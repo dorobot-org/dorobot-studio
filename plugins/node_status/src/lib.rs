@@ -223,60 +223,6 @@ impl NodeStatusPanel {
         }
     }
 
-/// 清空所有结果区：目录损坏、切源或尚无输入时都不留上次的内容。
-///
-/// 写成自由函数是为了让 [`pump::LivePump`] 复用：定时器回调发生在
-/// `handle_event` 里，那时拿不到 `&mut NodeStatusPanel`。
-pub(crate) fn clear_body(cx: &mut Cx, page: &WidgetRef) {
-        page.label(cx, ids!(failure)).set_text(cx, "");
-        page.label(cx, ids!(nodes)).set_text(cx, "");
-        page.label(cx, ids!(logs)).set_text(cx, "");
-        page.label(cx, ids!(logs_title)).set_text(cx, "Logs");
-        page
-            .widget(cx, ids!(failure_card))
-            .set_visible(cx, false);
-        page
-            .widget(cx, ids!(nodes_card))
-            .set_visible(cx, false);
-        page
-            .widget(cx, ids!(logs_card))
-            .set_visible(cx, false);
-        page.widget(cx, ids!(next_node)).set_visible(cx, false);
-        page.widget(cx, ids!(all_nodes)).set_visible(cx, false);
-}
-
-/// 把一个记录画进结果区。离线导入与实时订阅共用，保证同一份数据在两处
-/// 读起来完全一致（同样的失败卡片、节点表、日志筛选规则）。
-pub(crate) fn render_record(
-    cx: &mut Cx,
-    page: &WidgetRef,
-    record: &ExportRecord,
-    filter: Option<&str>,
-) {
-    let failed = record.failed_nodes().count();
-    page.widget(cx, ids!(failure_card))
-        .set_visible(cx, failed > 0);
-    page.label(cx, ids!(failure))
-        .set_text(cx, &report::failure_text(record));
-
-    page.widget(cx, ids!(nodes_card)).set_visible(cx, true);
-    page.label(cx, ids!(nodes_title))
-        .set_text(cx, &format!("Nodes · {}", record.nodes.len()));
-    page.label(cx, ids!(nodes)).set_text(cx, &report::node_text(record));
-
-    page.widget(cx, ids!(logs_card)).set_visible(cx, true);
-    page.label(cx, ids!(logs_title))
-        .set_text(cx, &format!("Logs · {}", record.logs.len()));
-    page.label(cx, ids!(logs))
-        .set_text(cx, &report::log_text(record, filter));
-    // 只要记录里有节点就显示 Next node：单节点时点过 All nodes 之后，
-    // 用户还得能回到那个节点的日志视图。
-    page.widget(cx, ids!(next_node))
-        .set_visible(cx, !record.nodes.is_empty());
-    page.widget(cx, ids!(all_nodes))
-        .set_visible(cx, filter.is_some());
-}
-
     /// 把宿主当前的明暗值下发到本面板的每一处配色。
     ///
     /// 面板自绘底色，因此必须自己接收主题：`draw_bg` 与 `draw_text` 读同一个
@@ -422,6 +368,60 @@ pub(crate) fn render_record(
             }
         }
     }
+}
+
+/// 清空所有结果区：目录损坏、切源或尚无输入时都不留上次的内容。
+///
+/// 写成自由函数是为了让 [`pump::LivePump`] 复用：定时器回调发生在
+/// `handle_event` 里，那时拿不到 `&mut NodeStatusPanel`。
+pub(crate) fn clear_body(cx: &mut Cx, page: &WidgetRef) {
+    page.label(cx, ids!(failure)).set_text(cx, "");
+    page.label(cx, ids!(nodes)).set_text(cx, "");
+    page.label(cx, ids!(logs)).set_text(cx, "");
+    page.label(cx, ids!(logs_title)).set_text(cx, "Logs");
+    page
+        .widget(cx, ids!(failure_card))
+        .set_visible(cx, false);
+    page
+        .widget(cx, ids!(nodes_card))
+        .set_visible(cx, false);
+    page
+        .widget(cx, ids!(logs_card))
+        .set_visible(cx, false);
+    page.widget(cx, ids!(next_node)).set_visible(cx, false);
+    page.widget(cx, ids!(all_nodes)).set_visible(cx, false);
+}
+
+/// 把一个记录画进结果区。离线导入与实时订阅共用，保证同一份数据在两处
+/// 读起来完全一致（同样的失败卡片、节点表、日志筛选规则）。
+pub(crate) fn render_record(
+    cx: &mut Cx,
+    page: &WidgetRef,
+    record: &ExportRecord,
+    filter: Option<&str>,
+) {
+    let failed = record.failed_nodes().count();
+    page.widget(cx, ids!(failure_card))
+    .set_visible(cx, failed > 0);
+    page.label(cx, ids!(failure))
+    .set_text(cx, &report::failure_text(record));
+
+    page.widget(cx, ids!(nodes_card)).set_visible(cx, true);
+    page.label(cx, ids!(nodes_title))
+    .set_text(cx, &format!("Nodes · {}", record.nodes.len()));
+    page.label(cx, ids!(nodes)).set_text(cx, &report::node_text(record));
+
+    page.widget(cx, ids!(logs_card)).set_visible(cx, true);
+    page.label(cx, ids!(logs_title))
+    .set_text(cx, &format!("Logs · {}", record.logs.len()));
+    page.label(cx, ids!(logs))
+    .set_text(cx, &report::log_text(record, filter));
+    // 只要记录里有节点就显示 Next node：单节点时点过 All nodes 之后，
+    // 用户还得能回到那个节点的日志视图。
+    page.widget(cx, ids!(next_node))
+    .set_visible(cx, !record.nodes.is_empty());
+    page.widget(cx, ids!(all_nodes))
+    .set_visible(cx, filter.is_some());
 }
 
 fn describe(error: &LoadError) -> String {

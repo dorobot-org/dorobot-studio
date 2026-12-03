@@ -45,9 +45,13 @@ pub struct LivePump {
     /// 已经渲染过的内容版本；用来避免每 0.2s 无谓重排文字。
     #[rust]
     rendered: u64,
-    /// 是否已经做过「默认聚焦第一个失败节点」的决定。
+    /// 用户是否亲自选过日志筛选（Next node / All nodes）。
+    ///
+    /// 没选过时筛选取「当前失败节点」，而且**每次渲染都重算**：板上先到的是
+    /// echo 的正常行，故障 sink 往往晚到几十毫秒，若在第一次渲染就锁死节点，
+    /// 之后真正的失败就永远被过滤掉了。
     #[rust]
-    focused: bool,
+    explicit: bool,
     /// 连接层面的错误（地址写错、连不上）。与 `run` 的提示分开保存，
     /// 这样重连失败不会被后续心跳冲掉。
     #[rust]
@@ -85,7 +89,7 @@ impl LivePump {
         self.record = None;
         self.filter = None;
         self.rendered = 0;
-        self.focused = false;
+        self.explicit = false;
         self.error = None;
         self.run.begin(&address, Instant::now());
         match LiveLink::connect(&address) {
@@ -108,7 +112,7 @@ impl LivePump {
         self.run.clear();
         self.record = None;
         self.filter = None;
-        self.focused = false;
+        self.explicit = false;
         self.error = None;
         self.rendered = 0;
     }
@@ -123,7 +127,10 @@ impl LivePump {
     }
 
     /// 「Next node」：在实时记录里轮换筛选。
+    ///
+    /// 这是用户的显式选择，此后不再自动跟随失败节点。
     pub fn cycle_filter(&mut self, cx: &mut Cx) {
+        self.explicit = true;
         let names = self
             .record
             .as_ref()
@@ -144,8 +151,9 @@ impl LivePump {
         self.render(cx);
     }
 
-    /// 「All nodes」：去掉筛选。
+    /// 「All nodes」：去掉筛选。同样是显式选择。
     pub fn all_nodes(&mut self, cx: &mut Cx) {
+        self.explicit = true;
         self.filter = None;
         self.render(cx);
     }
@@ -202,14 +210,16 @@ impl LivePump {
         }
 
         let record = self.run.snapshot();
-        if !self.focused {
-            // 与离线导入同一条规则：故障样本一打开就聚焦失败节点。
+        if !self.explicit {
+            // 没有用户选择时一直跟随故障节点：第一次渲染可能只有 echo 的
+            // 正常行，等到 daemon 报 sink 退出后，这里会自己跳到 f071_sink，
+            // 日志区随即显示它的 mismatch。用户点过 Next/All nodes 之后
+            // `explicit` 为真，就不再擅自改变他的选择。
             self.filter = record
                 .failed_nodes()
                 .next()
                 .map(|row| row.node.clone())
                 .or_else(|| record.nodes.first().map(|row| row.node.clone()));
-            self.focused = true;
         }
         self.record = Some(record);
         if let Some(record) = self.record.as_ref() {
