@@ -901,9 +901,22 @@ impl App {
             ids!(node_strip.strip_body.strip_picker.strip_pick_2),
             ids!(node_strip.strip_body.strip_picker.strip_pick_3),
         ];
+        // 板名与运行共用这四格：同一时刻只会有一种。板还没定时没有任何运行可
+        // 选，所以两边不会打架。
+        let boards_only = !model.boards.is_empty();
         for (index, path) in picker.iter().enumerate() {
-            let slot = model.picker.get(index);
             let mut button = self.ui.widget(cx, path);
+            if boards_only {
+                match model.boards.get(index) {
+                    Some(board) => {
+                        button.set_visible(cx, true);
+                        button.set_text(cx, &format!("· {board}"));
+                    }
+                    None => button.set_visible(cx, false),
+                }
+                continue;
+            }
+            let slot = model.picker.get(index);
             button.set_visible(cx, slot.is_some());
             if let Some(slot) = slot {
                 // 标记跟着数据走：选中的 `▶`、有失败的 `▲`。两者可以同时出现。
@@ -1732,14 +1745,33 @@ impl MatchEvent for App {
             if !self.ui.button(cx, path).clicked(actions) {
                 continue;
             }
+            let model = self.strip.model(self.strip_view);
+            // 板还没定时，这四格是**板名**：点一下就把设备名补进地址再连，
+            // 等于用户亲手点明了是哪一块，不是我们替他挑的。
+            if let Some(board) = model.boards.get(index).cloned() {
+                if let Some(target) = self.strip.address().and_then(|address| {
+                    let parsed = live_status::Address::parse(&address)?;
+                    Some(
+                        live_status::Address {
+                            robot: Some(board),
+                            ..parsed
+                        }
+                        .canonical(),
+                    )
+                }) {
+                    self.ui
+                        .text_input(cx, ids!(node_strip.strip_body.strip_actions.strip_addr))
+                        .set_text(cx, &target);
+                    if self.strip.connect(&target).is_ok() {
+                        self.strip_view = StripView::Expanded;
+                    }
+                }
+                self.strip_drawn = None;
+                dirty = true;
+                continue;
+            }
             // 选的是**这一格**记着的 id：界面上的文字只是短名，不能反查回去。
-            if let Some(flow) = self
-                .strip
-                .model(self.strip_view)
-                .picker
-                .get(index)
-                .and_then(|slot| slot.flow.clone())
-            {
+            if let Some(flow) = model.picker.get(index).and_then(|slot| slot.flow.clone()) {
                 self.strip.select(&flow);
             }
             self.strip_drawn = None;

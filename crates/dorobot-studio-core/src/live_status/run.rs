@@ -5,15 +5,19 @@
 //! 是同一条板端运行，一条 `host:port` 只应有一条连接（见 [`super::feed`]）。
 //! 数据层只认链路本身，不认识任何界面控件，因此可以在没有窗口的测试里跑。
 //!
-//! 数据来源必须显式：用户在面板里输入 `host:port`，PC 主动连接板端由
-//! `tools/f072-live-status/live_status.py` 启动的**只读**单向中继。协议
-//! `dorobot-live-status/1` 只有板 → PC 一个方向：板端只写、PC 只读，板端不接受
-//! 任何指令，因此这里没有远程命令入口，也没有凭据。
+//! 数据来源必须显式：用户在面板里输入 `host:port`（板端 Zenoh 的监听端口），
+//! PC 作为 Zenoh 会话连过去，订阅板端发布器
+//! `tools/f072-live-status/zenoh_board.py` 发出的消息（见 [`super::hub`]）。
+//! 通道仍然只有板 → PC：板端发布、PC 订阅，PC 侧没有任何发布或命令入口，也没有
+//! 凭据。`dorobot-live-status/1` 的旧 TCP 行协议已经退役，这里保留它的解析只
+//! 为了两件事——回放既有夹具（`preflight-two-flows.ndjson` 等真实板端字节），
+//! 以及读旧导出记录，**不再**有连接走那条路。
 //!
-//! 中继转发的是 `dora run --log-format json` 的原始记录，每行一个对象，字段见
-//! `board-live-shape.jsonl`（板上实际样本）。权威失败信号是 daemon 自己写的：
-//! `target: "daemon"` + `level: "ERROR"` + `message: "exited with code N ..."`；
-//! 节点自己抛出的 `mismatch on ['correlation_id']` 出现在 `level: "stdout"` 行里。
+//! 板端发来的是 dviz 信封（`{"type":"log","data":{…}}`），一条消息就是一条
+//! `dora run --log-format json` 记录，`data` 与 `dviz_protocol::LogData` 同形。
+//! 权威失败信号仍是 daemon 自己写的：`target: "daemon"` + `level: "ERROR"` +
+//! `message: "exited with code N ..."`；节点自己抛出的
+//! `mismatch on ['correlation_id']` 出现在 stdout/stderr 行里。
 //!
 //! # 三条不许含糊的规则
 //!
@@ -25,40 +29,27 @@
 //! 3. **不推断**。节点失败只认 daemon 的 `exited with code N`；普通日志行不证明
 //!    节点在运行，`pid`/`cpu`/`memory` 在实时链路上没有来源，一律留空显示 `—`。
 //!
-//! 断开与静默必须能区分，断开后不得再宣称实时：中继每 [`HEARTBEAT_EVERY`] 发一条
-//! `heartbeat`，超过 [`STALL_AFTER`] 没有任何**有效**输入即 [`LiveState::Stalled`]；
-//! TCP 关闭或读错误即 [`LiveState::Disconnected`]，已收到的内容保留但标为不实时。
+//! 断开与静默必须能区分，断开后不得再宣称实时：板端的 liveliness 令牌消失即
+//! [`LiveState::Disconnected`]（发布者真的走了），已收到的内容保留但标为不实时；
+//! 令牌还在、只是没有新记录，超过 [`STALL_AFTER`] 才降级为 [`LiveState::Stalled`]
+//! ——「安静」不等于「坏了」。**不**用「最近没日志」推断节点失败。
 
 use super::model::{LogLine, MAX_LOG_LINES};
 use serde_json::Value;
-use std::{
-    io::{self, Read},
-    net::{TcpStream, ToSocketAddrs},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-/// 中继与面板约定的协议名。中继自己的行都带这个 `schema`。
+/// 旧 TCP 中继的协议名。**实时链路已不再产生它**，保留只为回放既有夹具与旧记录。
 pub const PROTOCOL: &str = "dorobot-live-status/1";
 
-/// 中继的默认端口。用户只写主机名时用它，避免“连上了但连错端口”。
-pub const DEFAULT_PORT: u16 = 7401;
+/// 板端 Zenoh 的默认端口。用户只写主机名时用它，避免「连上了但连错端口」。
+pub const DEFAULT_PORT: u16 = 7447;
 
-/// 中继发心跳的间隔（板端脚本同值）。
-pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
-
-/// 多久没有任何有效输入就判定链路停滞。取 3 个心跳周期：偶发丢一条不至于误报，
-/// 真断线时约 15 秒内就会从“实时”降级。
+/// 多久没有任何新事实就判定链路「安静」。livelihood 令牌还在时不会因此降级；
+/// 令牌消失是另一件事（[`LiveState::Disconnected`]）。
 pub const STALL_AFTER: Duration = Duration::from_secs(15);
 
 /// 建链超时。板子不在时不要卡住界面。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// 单次 `poll` 最多读取的字节数：一帧只花有限时间，帧率不被大流量拖死。
-const MAX_READ_PER_POLL: usize = 1024 * 1024;
-
-/// 未成行的半行缓冲上限。超出说明对端没在发 NDJSON（例如连错服务），
-/// 丢掉缓冲并记一条提示，而不是无限增长。
-const MAX_BUFFER: usize = 1024 * 1024;
 
 /// 节点状态。实时视图能确认的只有两种：
 ///
@@ -105,14 +96,19 @@ impl LiveNode {
 pub enum LiveState {
     /// 没有订阅，面板显示离线导入。
     Idle,
-    /// 已建立 TCP，但还没收到任何**有效**输入。
+    /// 已连上，但还没收到任何**有效**输入。
     Connecting,
-    /// 收到过有效输入且心跳新鲜。
+    /// 收到过有效输入，且最近确实有消息或存活令牌。
     Streaming,
-    /// 曾经连通，但已经静默超过 [`STALL_AFTER`]。
+    /// 曾经连通，但已经静默超过 [`STALL_AFTER`]，且发布者也不再声明存活。
     Stalled { quiet: Duration },
-    /// 链路已断（用户断开、TCP 关闭、读错误）。
+    /// 链路已断（用户断开、发布者离开、板端宣告结束、读错误）。
     Disconnected { reason: String },
+    /// 这个 endpoint 上挂着不止一台板，必须由用户点明是哪一台。
+    ///
+    /// 不自动挑一台、更不合并：同一地址上另一台的故障若进了这块面板，用户会
+    /// 看到一台本该正常的板「炸了」。宁可先让用户选。
+    NeedsChoice { sources: Vec<String> },
 }
 
 impl LiveState {
@@ -127,6 +123,7 @@ impl LiveState {
             Self::Streaming => "live",
             Self::Stalled { .. } => "stalled",
             Self::Disconnected { .. } => "disconnected",
+            Self::NeedsChoice { .. } => "choose",
         }
     }
 }
@@ -358,11 +355,19 @@ pub struct LiveRun {
     target: String,
     /// 中继 `hello` 里声明的板端主机名。
     hostname: Option<String>,
+    /// 这块板在 Zenoh key 里的设备名（`dviz/<robot>/f072/...`）。
+    ///
+    /// 与 `hostname` 不是一回事：`hostname` 是板端自报的名字，`robot` 是订阅时
+    /// 认准的那一段 key。同一 endpoint 上可能挂着不止一台，界面必须写清看的是
+    /// 哪一台，所以两个都留着，各自照实显示。
+    robot: Option<String>,
     /// 第一条事件确定的 flow。之后其它 flow 的事件一律不归入。
     dataflow_id: Option<String>,
     state: LiveState,
     started: Option<Instant>,
     last_input: Option<Instant>,
+    /// 最近一次从 liveliness 得知板端发布器还在。
+    alive_at: Option<Instant>,
     nodes: Vec<LiveNode>,
     logs: Vec<LogLine>,
     /// 中继 `notice` 与读取告警，界面单独列出。
@@ -378,7 +383,15 @@ pub struct LiveRun {
     unparsed: u64,
     /// 属于其它 flow、被隔离掉的事件数。
     foreign_events: u64,
-    overflowed: bool,
+    /// 这次的「已结束」是**板端快照说的**，不是这条链路自己断的。
+    ///
+    /// 两者收尾的写法一样，翻篇的条件不同：真的断了不会自己回来；快照说的
+    /// 「上一轮结束了」会被**真的收到一条记录**作废（板子重启、换个 flow 再跑）。
+    ///
+    /// 注意**不能**拿存活令牌翻篇：板端 stdin 收尾之后，发布器还会带着 `ended`
+    /// 继续服务快照一段时间，令牌在那段时间里一直是 `Put`。把令牌当新的一轮，
+    /// 就等于自己抹掉刚写下的「板端已结束」。
+    ended_by_snapshot: bool,
     /// 内容版本号：每次有效输入就加一。面板据此决定要不要重算界面文字，
     /// 否则 60fps 下每帧都要克隆几百行日志。
     generation: u64,
@@ -395,10 +408,12 @@ impl LiveRun {
         Self {
             target: String::new(),
             hostname: None,
+            robot: None,
             dataflow_id: None,
             state: LiveState::Idle,
             started: None,
             last_input: None,
+            alive_at: None,
             nodes: Vec::new(),
             logs: Vec::new(),
             notices: Vec::new(),
@@ -409,7 +424,7 @@ impl LiveRun {
             valid_lines: 0,
             unparsed: 0,
             foreign_events: 0,
-            overflowed: false,
+            ended_by_snapshot: false,
             generation: 0,
         }
     }
@@ -433,6 +448,49 @@ impl LiveRun {
         if !host.trim().is_empty() {
             self.hostname = Some(host.trim().to_string());
         }
+    }
+
+    /// 链路上确实收到了东西，但那条东西属于某一次运行，不属于连接层。
+    ///
+    /// 只更新「现在还听得见」这一件事：**不**增加连接层的行数，也**不**往连接层
+    /// 的节点表里写任何东西。少了这一句，界面上会自相矛盾：某条运行已经列出 3 个
+    /// 节点和一处真实故障，badge 却还写着 `Connecting`，十几秒后又变成
+    /// 「No data for 17s」。
+    ///
+    /// 存活（这一侧还听得见吗）与节点判断（某个节点是不是坏了）是两件事：这里只
+    /// 碰前者。已经结束、已经断开、正在等用户选板的链路不会被它复活。
+    pub fn heard(&mut self, now: Instant) {
+        if matches!(self.state, LiveState::Idle | LiveState::NeedsChoice { .. }) {
+            return;
+        }
+        // 真的断开了就不再复活：断线之后迟到的字节不代表链路回来了。但**快照说的
+        // 结束**是上一轮的事——板子重启后照常发记录，那些记录就该把面板拉回来。
+        if matches!(self.state, LiveState::Disconnected { .. }) && !self.ended_by_snapshot {
+            return;
+        }
+        self.touch(now);
+        self.generation += 1;
+    }
+
+    /// 记下认准的设备名。界面据此写明「看的是哪一台」。
+    pub fn set_robot(&mut self, robot: &str) {
+        if !robot.trim().is_empty() {
+            self.robot = Some(robot.trim().to_string());
+        }
+    }
+
+    /// 认准的设备名（`dviz/<robot>/f072/...` 的第一段）。
+    pub fn robot(&self) -> Option<&str> {
+        self.robot.as_deref()
+    }
+
+    /// 这个端点上有不止一台板：等用户点明。
+    ///
+    /// 不写 `closed`、不产生 `flows`、也不假装已经连着某一台——三条都是会把
+    /// 别台的数据端到这台板名下的口子。
+    pub fn needs_choice(&mut self, sources: Vec<String>) {
+        self.state = LiveState::NeedsChoice { sources };
+        self.generation += 1;
     }
 
     /// 回到未订阅状态（面板改用离线导入时调用）。
@@ -485,9 +543,6 @@ impl LiveRun {
     pub fn node_names(&self) -> Vec<String> {
         self.nodes.iter().map(|node| node.node.clone()).collect()
     }
-    pub fn overflowed(&self) -> bool {
-        self.overflowed
-    }
 
     /// 内容版本号，见 `generation` 字段的说明。
     pub fn generation(&self) -> u64 {
@@ -508,9 +563,6 @@ impl LiveRun {
                 "{} 条事件来自其它 flow · 已隔离，不计入本条流",
                 self.foreign_events
             ));
-        }
-        if self.overflowed {
-            warnings.push("中继缓冲曾溢出 · 部分行已丢弃".into());
         }
         warnings
     }
@@ -623,10 +675,15 @@ impl LiveRun {
 
     /// 面板每帧调用：静默超过 [`STALL_AFTER`] 就降级，不再宣称实时。
     pub fn tick(&mut self, now: Instant) {
-        if matches!(self.state, LiveState::Idle | LiveState::Disconnected { .. }) {
+        if matches!(
+            self.state,
+            LiveState::Idle | LiveState::Disconnected { .. } | LiveState::NeedsChoice { .. }
+        ) {
             return;
         }
-        let Some(reference) = self.last_input.or(self.started) else {
+        // 令牌还在（`alive_at` 新鲜）就不因「没新记录」降级：安静不等于坏了。
+        // 两者都停了才说明这一侧确实听不到了。
+        let Some(reference) = self.last_input.max(self.alive_at).or(self.started) else {
             return;
         };
         let quiet = now.saturating_duration_since(reference);
@@ -639,22 +696,112 @@ impl LiveRun {
         }
     }
 
+    /// 内容版本号前进一步。观察者据此重算文字；内容本身没变时也可以调用
+    /// （例如快照打底之后），宁可多算一帧也不让界面停在旧字上。
+    pub fn touch_generation(&mut self) {
+        self.generation += 1;
+    }
+
     /// 链路断开。已收到的内容保留，状态明确写“不是实时”。
     pub fn disconnect(&mut self, reason: impl Into<String>) {
-        if matches!(self.state, LiveState::Idle) {
+        if matches!(self.state, LiveState::Idle | LiveState::NeedsChoice { .. }) {
             return;
         }
         self.state = LiveState::Disconnected {
             reason: reason.into(),
         };
+        self.ended_by_snapshot = false;
         self.generation += 1;
     }
 
-    /// 缓冲溢出（连错服务、对端不发换行）：清空并留一条提示。
-    pub fn note_overflow(&mut self) {
-        self.overflowed = true;
+    /// 快照说「板端这一轮已经结束」：把连接层也收尾，别继续挂着「连接中」。
+    ///
+    /// 重连时最容易出的错就是这里——快照明明写着 `ended`，面板却还停在
+    /// `Connecting`，用户会一直等一个不会到来的实时流。
+    pub fn seed_end(&mut self, reason: impl Into<String>) {
+        self.disconnect(reason);
+        if matches!(self.state, LiveState::Disconnected { .. }) {
+            self.ended_by_snapshot = true;
+        }
+    }
+
+    /// 用板端快照里的事实打底，再往上叠实时记录。
+    ///
+    /// 只写板端**记下来**的东西：条数、节点、以及 daemon 明说的那次退出。不补
+    /// 时间线、不猜节点在跑、不把「最近没日志」当成失败。恢复出来的这一份必须
+    /// 自己声明不是完整历史——快照只有摘要，日志正文不在里面。
+    pub fn seed(&mut self, seed: &SeedRun, ended: bool, now: Instant) {
+        if self.dataflow_id.is_none() {
+            self.dataflow_id = Some(seed.dataflow_id.clone());
+        }
+        if let Some(first) = seed.first_at.as_deref() {
+            self.first_event_at = Some(first.to_string());
+        }
+        if let Some(last) = seed.last_at.as_deref() {
+            self.last_event_at = Some(last.to_string());
+        }
+        self.valid_lines = self.valid_lines.max(seed.events);
+        self.total_lines = self.total_lines.max(seed.events);
+        for node in &seed.nodes {
+            self.touch_node(&node.node_id, node.exit_code.is_some(), node.exit_code);
+            if let Some(row) = self.nodes.iter_mut().find(|row| row.node == node.node_id) {
+                row.events = node.events.max(1);
+                if let Some(at) = node.at.as_deref() {
+                    row.last_at = at.to_string();
+                }
+            }
+            // 失败记录的原文在快照里，用实时链路同一条规则取 mismatch：只有在
+            // 确实是一句具体断言时才算，纯提到 mismatch 的措辞不算。
+            if node.exit_code.is_some() {
+                if let Some(message) = node.message.as_deref() {
+                    let event = LiveEvent {
+                        dataflow_id: Some(seed.dataflow_id.clone()),
+                        node_id: Some(node.node_id.clone()),
+                        level: "ERROR".to_string(),
+                        target: Some("daemon".to_string()),
+                        timestamp: node.at.clone(),
+                        message: message.to_string(),
+                    };
+                    if self.mismatch.is_none() {
+                        self.mismatch = event
+                            .mismatch_line()
+                            .filter(|line| is_concrete_mismatch(line));
+                    }
+                }
+            }
+        }
+        self.note("从板端快照恢复 · 只有节点摘要，没有日志正文".to_string());
+        if ended {
+            // 板端自己说这次运行结束了。恢复出来的是**结束后的现场**，不能因为
+            // 刚查过一遍就把它重新说成实时。
+            self.disconnect("板端已结束 · 只有快照摘要".to_string());
+        } else {
+            self.touch(now);
+        }
         self.generation += 1;
-        self.note("中继数据超过 1 MiB 仍无换行 · 已丢弃缓冲 · 对端可能不是 live relay".into());
+    }
+
+    /// 把一条不属于任何运行的板端提示记下来（快照里的 `notices`）。
+    pub fn seed_notice(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.note(clip(text, 200));
+        self.generation += 1;
+    }
+
+    /// 板端说「我还在」（liveliness 令牌在），但这一秒没有新记录。
+    ///
+    /// 只记下这件事，不把状态改成 `Streaming`：有发布者不等于有数据，界面不该
+    /// 因为一条心跳就宣称「实时」。它的用处是让 [`tick`](Self::tick) 分清「安静」
+    /// 与「真的没动静了」。
+    pub fn alive(&mut self, now: Instant) {
+        self.alive_at = Some(now);
+        // **不**因为令牌在就翻篇：板端 stdin 收尾之后，发布者还会带着 `ended`
+        // 继续服务快照一段时间，令牌在这段时间里一直是 `Put`。把令牌当成「新
+        // 一轮」，那句「板端已结束」就会被自己抹掉。翻篇只认真正的记录。
+        self.generation += 1;
     }
 
     /// 记录一次有效输入：刷新存活时间，并把 `Connecting`/`Stalled` 拉回 `Streaming`。
@@ -670,6 +817,8 @@ impl LiveRun {
     /// 「它还在动吗」的依据。
     fn touch(&mut self, now: Instant) {
         self.last_input = Some(now);
+        // 有新东西到了，快照里那句「上一轮已结束」就不再是现在的事实。
+        self.ended_by_snapshot = false;
         if !matches!(self.state, LiveState::Streaming) {
             self.state = LiveState::Streaming;
         }
@@ -899,156 +1048,148 @@ pub(crate) fn plain(text: &str) -> String {
     out
 }
 
-/// PC → 板 的只读连接。
-///
-/// `std::net` + 非阻塞读：面板每帧 `poll` 一次，不需要后台线程，也就没有需要
-/// 回收的线程池。写入方向根本没有 open：从建链到关闭只调用 `read`。
-pub struct LiveLink {
-    stream: TcpStream,
-    buffer: Vec<u8>,
-    /// 半行缓冲溢出过一次：对端大概没在发 NDJSON。由调用方取走并记一笔。
-    overflowed: bool,
+/// 板端快照里的一条运行。字段与板端 `zenoh_board.py` 的 `snapshot()` 一一对应，
+/// 名字不许随手改：PC 靠它在新会话里恢复「刚才发生了什么」。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedRun {
+    pub dataflow_id: String,
+    pub first_at: Option<String>,
+    pub last_at: Option<String>,
+    /// 板端为这条运行记下的记录条数。
+    pub events: u64,
+    pub nodes: Vec<SeedNode>,
 }
 
-impl LiveLink {
-    /// 解析 `host:port` / `host`（默认 [`DEFAULT_PORT`]）/ `[::1]:port`。
-    pub fn connect(address: &str) -> io::Result<Self> {
-        let address = Address::parse(address).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("地址需写成 host:port（IPv6 用 [addr]:port）· {}", address.trim()),
-            )
-        })?;
-        let mut last_error = None;
-        for socket in (address.host.as_str(), address.port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&socket, CONNECT_TIMEOUT) {
-                Ok(stream) => {
-                    stream.set_nonblocking(true)?;
-                    // 日志行很小，禁 Nagle 让失败现场立刻到达。
-                    let _ = stream.set_nodelay(true);
-                    return Ok(Self {
-                        stream,
-                        buffer: Vec::new(),
-                        overflowed: false,
-                    });
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{}:{} 无法解析为可用地址", address.host, address.port),
-            )
-        }))
-    }
+/// 板端快照里的一个节点。`exit_code` 有值即「daemon 说过它异常退出」。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedNode {
+    pub node_id: String,
+    pub events: usize,
+    pub exit_code: Option<i32>,
+    /// 失败那条记录的板端时间戳原文。
+    pub at: Option<String>,
+    /// 失败那条记录的正文（daemon 原文，含 `exited with code N`）。
+    pub message: Option<String>,
+}
 
-    pub fn peer(&self) -> Option<String> {
-        self.stream.peer_addr().ok().map(|addr| addr.to_string())
-    }
+/// 一次 `dviz/<robot>/f072/snapshot` 查询解出来的东西。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotSeed {
+    pub host: Option<String>,
+    /// `streaming` / `ended` / `closed`；只用来写说明，不用来推断节点状态。
+    pub state: Option<String>,
+    pub runs: Vec<SeedRun>,
+    pub notices: Vec<String>,
+}
 
-    /// 把目前可读的数据读完并按行交给 `run`。
-    ///
-    /// `Ok(n)` 表示本次读到的字节数（0 表示暂无新数据，不是关闭）；`Err` 表示
-    /// 链路结束，调用方应转成 [`LiveRun::disconnect`]。
-    pub fn read_into(&mut self, run: &mut LiveRun, now: Instant) -> io::Result<usize> {
-        let read = self.read_lines(|line| {
-            run.accept_line(line, now);
-        });
-        if std::mem::take(&mut self.overflowed) {
-            run.note_overflow();
-        }
-        read
-    }
-
-    /// 取走「半行缓冲溢出」这件事，取走后清零。共享订阅的泵线程用它记账。
-    pub fn take_overflow(&mut self) -> bool {
-        std::mem::take(&mut self.overflowed)
-    }
-
-    /// 把目前可读的数据读完，**每一行**原样交给 `sink`。
-    ///
-    /// 共享订阅层要把不同的行交给不同的 flow，所以读取与解释必须能分开：
-    /// 这里只管切行（含半行缓冲、对端关闭时交出尾巴），怎么处理交给调用方。
-    /// `Ok(n)` 是本次读到的字节数（0 表示暂无新数据，不是关闭）；`Err` 表示
-    /// 链路结束，调用方应转成一次断开。
-    pub fn read_lines(&mut self, mut sink: impl FnMut(&str)) -> io::Result<usize> {
-        let mut chunk = [0u8; 8192];
-        let mut total = 0usize;
-        loop {
-            match self.stream.read(&mut chunk) {
-                Ok(0) => {
-                    // 对端关闭：先把缓冲里没换行的尾巴交出去，再报断开。
-                    self.flush_tail(&mut sink);
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "板端中继关闭了连接",
-                    ));
-                }
-                Ok(read) => {
-                    self.buffer.extend_from_slice(&chunk[..read]);
-                    total += read;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => {
-                    self.flush_tail(&mut sink);
-                    return Err(error);
-                }
-            }
-            if total >= MAX_READ_PER_POLL {
-                break;
-            }
-        }
-        self.drain_lines(&mut sink);
-        Ok(total)
-    }
-
-    fn drain_lines(&mut self, sink: &mut impl FnMut(&str)) {
-        let mut start = 0usize;
-        while let Some(offset) = self.buffer[start..].iter().position(|byte| *byte == b'\n') {
-            let end = start + offset;
-            let line = String::from_utf8_lossy(&self.buffer[start..end]).into_owned();
-            sink(&line);
-            start = end + 1;
-        }
-        if start > 0 {
-            self.buffer.drain(0..start);
-        }
-        // 缓冲溢出只说明对端没在发 NDJSON：丢弃并让界面看见，不无限增长。
-        if self.buffer.len() > MAX_BUFFER {
-            self.buffer.clear();
-            self.overflowed = true;
+/// 解析板端快照 JSON。
+///
+/// 手写而不是 `derive(Deserialize)`：快照是外部输入，缺字段、类型不对都不该让
+/// 整个恢复失败——能拿到几条是几条，拿不到的部分界面按「未关联」显示。
+pub fn parse_snapshot(raw: &str) -> Option<SnapshotSeed> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let object = value.as_object()?;
+    let mut seed = SnapshotSeed {
+        host: string_field(object, "host"),
+        state: string_field(object, "state"),
+        ..SnapshotSeed::default()
+    };
+    if let Some(notices) = object.get("notices").and_then(Value::as_array) {
+        for notice in notices.iter().filter_map(Value::as_str) {
+            seed.notices.push(clip(notice, 200));
         }
     }
-
-    fn flush_tail(&mut self, sink: &mut impl FnMut(&str)) {
-        if self.buffer.is_empty() {
-            return;
+    for run in object
+        .get("runs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let Some(run) = run.as_object() else { continue };
+        let Some(dataflow_id) = string_field(run, "dataflow_id") else {
+            continue;
+        };
+        let mut entry = SeedRun {
+            dataflow_id,
+            first_at: string_field(run, "first_at"),
+            last_at: string_field(run, "last_at"),
+            events: run.get("events").and_then(Value::as_u64).unwrap_or(0),
+            nodes: Vec::new(),
+        };
+        for node in run
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let Some(node) = node.as_object() else { continue };
+            let Some(node_id) = string_field(node, "node_id") else {
+                continue;
+            };
+            entry.nodes.push(SeedNode {
+                node_id,
+                events: node
+                    .get("events")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                exit_code: node
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .map(|code| code as i32),
+                at: string_field(node, "failed_at"),
+                message: node.get("message").and_then(Value::as_str).map(plain),
+            });
         }
-        let line = String::from_utf8_lossy(&self.buffer).into_owned();
-        self.buffer.clear();
-        sink(&line);
+        seed.runs.push(entry);
     }
+    Some(seed)
 }
 
 /// 板端地址。只做解析；没有凭据、没有 URL scheme。
+///
+/// 语法：`[<robot>@]<host>[:<port>]`。`robot` 是 Zenoh key 里的设备名
+/// （`dviz/<robot>/f072/...`），同一台 endpoint 上可能不止一台，写出来才不会
+/// 把别台的故障当成这台板的。不写就交给连接层去问「端点上只有一台吗」。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Address {
     pub host: String,
     pub port: u16,
+    pub robot: Option<String>,
 }
 
 impl Address {
-    /// 地址只写主机与端口。带 scheme 的 URL（`tcp://tdpi:7401`）被拒绝，而不是
-    /// 把 `tcp://tdpi` 当成主机名去解析——那只会得到一句难懂的 DNS 错误。
+    /// 地址只写主机与端口（可选设备名）。带 scheme 的 URL（`tcp://tdpi:7447`）被
+    /// 拒绝，而不是把 `tcp://tdpi` 当成主机名去解析——那只会得到一句难懂的 DNS
+    /// 错误。
     pub fn parse(text: &str) -> Option<Self> {
         let parsed = Self::parse_raw(text)?;
         (!parsed.host.contains(['/', ' ', '\t'])).then_some(parsed)
     }
 
+    /// 规范写法。注册表与界面都用它：`tdpi@192.168.1.9:7447`。
+    pub fn canonical(&self) -> String {
+        match &self.robot {
+            Some(robot) => format!("{robot}@{}:{}", self.host, self.port),
+            None => format!("{}:{}", self.host, self.port),
+        }
+    }
+
     fn parse_raw(text: &str) -> Option<Self> {
         let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        // 设备名只允许出现在 `@` 左边，且不能为空：`@host` 是笔误，不是「默认」。
+        let (robot, text) = match text.split_once('@') {
+            Some((robot, rest)) => {
+                let robot = robot.trim();
+                if robot.is_empty() || robot.contains(['/', ' ', '\t']) {
+                    return None;
+                }
+                (Some(robot.to_string()), rest.trim())
+            }
+            None => (None, text),
+        };
         if text.is_empty() {
             return None;
         }
@@ -1061,6 +1202,7 @@ impl Address {
             return Some(Self {
                 host: host.to_string(),
                 port,
+                robot,
             });
         }
         match text.rsplit_once(':') {
@@ -1072,11 +1214,13 @@ impl Address {
                 Some(Self {
                     host: host.to_string(),
                     port: port.parse().ok()?,
+                    robot,
                 })
             }
             _ => Some(Self {
                 host: text.to_string(),
                 port: DEFAULT_PORT,
+                robot,
             }),
         }
     }
@@ -1183,36 +1327,64 @@ mod tests {
     #[test]
     fn address_parsing_is_explicit_and_rejects_ambiguous_ipv6() {
         assert_eq!(
-            Address::parse("tdpi:7401"),
+            Address::parse("tdpi:7447"),
             Some(Address {
                 host: "tdpi".into(),
-                port: 7401
+                port: 7447,
+                robot: None,
             })
         );
         assert_eq!(
             Address::parse("tdpi"),
             Some(Address {
                 host: "tdpi".into(),
-                port: DEFAULT_PORT
+                port: DEFAULT_PORT,
+                robot: None,
             })
         );
         assert_eq!(
-            Address::parse("192.168.1.100:7401"),
+            Address::parse("192.168.1.100:7447"),
             Some(Address {
                 host: "192.168.1.100".into(),
-                port: 7401
+                port: 7447,
+                robot: None,
             })
         );
         assert_eq!(
-            Address::parse("[::1]:7401"),
+            Address::parse("[::1]:7447"),
             Some(Address {
                 host: "::1".into(),
-                port: 7401
+                port: 7447,
+                robot: None,
             })
         );
         assert_eq!(Address::parse("::1"), None, "未加括号的 IPv6 有歧义");
         assert_eq!(Address::parse(""), None);
         assert_eq!(Address::parse("host:notaport"), None);
+    }
+
+    /// 设备名写在 `@` 左边：同一 endpoint 上有多台时必须能点明是哪一台。
+    #[test]
+    fn an_address_can_name_the_board_it_means() {
+        let parsed = Address::parse("f071@192.168.1.9:7447").expect("带设备名");
+        assert_eq!(parsed.robot.as_deref(), Some("f071"));
+        assert_eq!(parsed.host, "192.168.1.9");
+        assert_eq!(parsed.port, 7447);
+        assert_eq!(parsed.canonical(), "f071@192.168.1.9:7447");
+
+        // 只写设备名时端口用默认值：写全了反而不方便。
+        assert_eq!(
+            Address::parse("tdpi@board").map(|address| address.canonical()),
+            Some(format!("tdpi@board:{DEFAULT_PORT}"))
+        );
+        // 笔误要当场拒绝，不要悄悄退化成「默认设备」。
+        assert_eq!(Address::parse("@192.168.1.9:7447"), None, "空的设备名是笔误");
+        assert_eq!(Address::parse("a/b@host:7447"), None, "设备名里不该有斜杠");
+        // 没写设备名时不显示 `@`。
+        assert_eq!(
+            Address::parse("192.168.1.9:7447").map(|address| address.canonical()),
+            Some("192.168.1.9:7447".to_string())
+        );
     }
 
     #[test]
@@ -1450,64 +1622,6 @@ mod tests {
         assert!(run.generation() > start);
     }
 
-    /// 真的走一遍 TCP：本机监听 → 连接 → 分片写入 → 按行消费。
-    ///
-    /// 用真实 socket 而不是打桩，是因为最容易出错的是「半行」「粘包」「EOF 前
-    /// 最后一行的尾巴」这些纯逻辑测不到的地方。
-    #[test]
-    fn link_consumes_ndjson_from_a_real_socket_and_survives_partial_lines() {
-        use std::io::Write;
-        use std::net::TcpListener;
-        use std::thread;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
-        let board = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("accept");
-            // 故意把 payload 拆成两段，并在中间插入 CRLF。
-            let payload = format!(
-                "{}\r\n{}\n{}",
-                hello(),
-                SINK_STDOUT.trim(),
-                DAEMON_ERROR.trim()
-            );
-            let (head, tail) = payload.split_at(payload.len() / 2);
-            socket.write_all(head.as_bytes()).unwrap();
-            socket.flush().unwrap();
-            thread::sleep(Duration::from_millis(30));
-            socket.write_all(tail.as_bytes()).unwrap();
-            socket.flush().unwrap();
-            thread::sleep(Duration::from_millis(30));
-            // 不写换行就关闭：最后一条必须仍然被交付。
-        });
-
-        let mut link = LiveLink::connect(&format!("127.0.0.1:{port}")).expect("connect");
-        let mut run = LiveRun::new();
-        run.begin(&format!("127.0.0.1:{port}"), Instant::now());
-
-        let mut closed = false;
-        for _ in 0..200 {
-            match link.read_into(&mut run, Instant::now()) {
-                Ok(_) => thread::sleep(Duration::from_millis(5)),
-                Err(_) => {
-                    closed = true;
-                    break;
-                }
-            }
-        }
-        board.join().unwrap();
-        assert!(closed, "对端关闭后必须报断开，不能继续宣称实时");
-
-        assert_eq!(run.hostname(), Some("tdpi"), "hello 信封要认得出来");
-        assert_eq!(run.nodes().len(), 1);
-        assert_eq!(run.nodes()[0].health(), LiveHealth::Failed);
-        assert_eq!(run.nodes()[0].exit_code, Some(1));
-        assert_eq!(run.unparsed(), 0, "三行都要解析成功");
-        run.disconnect("测试结束");
-        assert!(!run.state().is_live());
-        assert!(run.has_data(), "断线后已收到的故障仍然可见");
-    }
-
     #[test]
     fn ansi_escapes_never_reach_the_labels() {
         // daemon 的报错正文在 TTY 下会带上颜色与光标控制符。它们不是数据：
@@ -1640,12 +1754,86 @@ mod tests {
         assert!(is_concrete_mismatch("mismatch_on=['correlation_id']"));
     }
 
+    /// 板端快照的形状照 `zenoh_board.py` 的 `snapshot()`；这里核对 PC 侧真的
+    /// 读得出「哪条运行、哪个节点、退出码是多少」。
     #[test]
-    fn connect_to_a_closed_port_fails_instead_of_hanging() {
-        // 端口 1 基本不可能有人监听；关键是它要立刻返回错误而不是卡住界面。
-        match LiveLink::connect("127.0.0.1:1") {
-            Ok(_) => panic!("必须失败"),
-            Err(error) => assert!(!error.to_string().is_empty()),
-        }
+    fn a_board_snapshot_is_read_as_facts_not_as_a_guess() {
+        let raw = r#"{
+            "schema": "dorobot-live-status/2",
+            "host": "tdpi",
+            "state": "ended",
+            "notices": ["upstream ended · stdin EOF"],
+            "runs": [{
+                "dataflow_id": "01a23afa-d8b9-7c44-84be-5ada96f2f2f3",
+                "first_at": "2026-12-03T08:17:27.000Z",
+                "last_at": "2026-12-03T08:17:29.677Z",
+                "events": 58,
+                "nodes": [{
+                    "node_id": "f071_sink",
+                    "events": 30,
+                    "exit_code": 1,
+                    "failed_at": "2026-12-03T08:17:29.677432377Z",
+                    "message": "exited with code 1 with stderr output:\n mismatch on ['correlation_id']"
+                }]
+            }]
+        }"#;
+        let seed = parse_snapshot(raw).expect("板端快照");
+        assert_eq!(seed.host.as_deref(), Some("tdpi"));
+        assert_eq!(seed.state.as_deref(), Some("ended"));
+        assert_eq!(seed.notices.len(), 1);
+        let run = &seed.runs[0];
+        assert_eq!(run.events, 58);
+        assert_eq!(run.nodes[0].node_id, "f071_sink");
+        assert_eq!(run.nodes[0].exit_code, Some(1));
+        assert!(run.nodes[0]
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("correlation_id")));
+    }
+
+    /// 快照是外部输入：缺字段、类型不对都不该让整次恢复失败。
+    #[test]
+    fn a_malformed_snapshot_degrades_instead_of_failing() {
+        assert!(parse_snapshot("not json").is_none());
+        let seed = parse_snapshot(r#"{"runs":[{"nodes":[]},"junk",{"dataflow_id":"f1"}]}"#)
+            .expect("结构还在");
+        assert_eq!(seed.runs.len(), 1, "没有 dataflow_id 的条目跳过，而不是补一个");
+        assert_eq!(seed.runs[0].events, 0);
+        assert!(seed.runs[0].nodes.is_empty());
+    }
+
+    /// 恢复出来的运行必须自己声明「只有摘要」，且不因此宣称节点在跑。
+    #[test]
+    fn a_seeded_run_says_it_is_a_summary_and_does_not_claim_health() {
+        let now = Instant::now();
+        let seed = parse_snapshot(
+            r#"{"host":"tdpi","runs":[{"dataflow_id":"f1","events":58,
+                "nodes":[{"node_id":"f071_echo","events":28},
+                         {"node_id":"f071_sink","events":30,"exit_code":1,
+                          "message":"exited with code 1 with stderr output:\n mismatch on ['correlation_id']"}]}]}"#,
+        )
+        .expect("快照");
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7447", now);
+        run.seed(&seed.runs[0], true, now);
+
+        assert_eq!(run.valid_lines(), 58, "条数是板端记的，不重数");
+        assert!(run.has_data());
+        assert_eq!(run.nodes().len(), 2);
+        // 没有退出记录的那个节点仍然只是 unknown：安静不等于坏了。
+        let echo = &run.nodes()[0];
+        assert_eq!(echo.health(), LiveHealth::Unknown);
+        let sink = &run.nodes()[1];
+        assert_eq!(sink.health(), LiveHealth::Failed);
+        assert_eq!(sink.exit_code, Some(1));
+        assert_eq!(
+            run.mismatch(),
+            Some("mismatch on ['correlation_id']"),
+            "失败正文里的具体断言要取出来，纯措辞不算"
+        );
+        assert!(run
+            .notices()
+            .iter()
+            .any(|notice| notice.contains("快照")));
     }
 }

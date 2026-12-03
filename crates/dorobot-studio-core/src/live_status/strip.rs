@@ -12,6 +12,9 @@
 //!   的东西；节点只是「有事件」时写 `unknown`，不写 `Running`（普通日志行不证明
 //!   节点在运行）。
 //! - **故障就地提示**。它是一行文字，不是弹窗，不抢焦点，也不遮挡主画面。
+//! - **一台上不止一块板时先说清是哪块**。同一 endpoint 上可能挂着好几台发布器，
+//!   底部条必须写明认准的设备名；没认准之前（[`LiveState::NeedsChoice`]）不显示
+//!   任何节点与日志，也不假装已经连着某一台。
 
 use super::hub::FlowSummary;
 use super::run::{LiveHealth, LiveRun, LiveState};
@@ -98,6 +101,11 @@ pub struct StripModel {
     pub picker: Vec<PickerSlot>,
     /// 选择器右端「还有几条没显示」的说明。
     pub picker_overflow: Option<String>,
+    /// 这个地址上挂着、还没被选中的板名（按名字排序）。
+    ///
+    /// 与 `picker` 是两件事：`picker` 选的是**这次地址上的哪条运行**，这里选的是
+    /// **哪块板**。两者不会同时出现——板没定下来时没有任何运行可讲。
+    pub boards: Vec<String>,
     pub nodes: Vec<String>,
     pub nodes_empty: Option<String>,
     pub logs: Vec<String>,
@@ -108,18 +116,45 @@ impl StripModel {
     pub fn build(inputs: StripInputs<'_>) -> Self {
         let badge = badge_text(&inputs.state);
 
+        // 设备名优先：同一地址上可能有好几块板，用户第一眼要知道看的是哪一块。
+        // 没有设备名（旧记录、离线导入）才退回主机名，再退到只写地址。
+        let robot = inputs.run.and_then(LiveRun::robot);
         let device = match inputs.address {
-            Some(address) => match inputs.run.and_then(LiveRun::hostname) {
-                Some(host) => format!("Board {host} · {address}"),
-                // 还没收到 `hello`：只写用户给的地址，不猜主机名。
-                None => format!("Board · {address}"),
-            },
+            Some(address) => {
+                let host = inputs.run.and_then(LiveRun::hostname);
+                match (robot, host) {
+                    (Some(robot), Some(host)) if robot != host => {
+                        format!("Board {robot} · {host} · {address}")
+                    }
+                    (Some(robot), _) => format!("Board {robot} · {address}"),
+                    (None, Some(host)) => format!("Board {host} · {address}"),
+                    // 还没收到 `hello`：只写用户给的地址，不猜主机名。
+                    (None, None) => format!("Board · {address}"),
+                }
+            }
             // 从没连过也要写一句：底部那一条是用户唯一的入口，空着就等于没入口。
             None => "No board connected".to_string(),
         };
 
         let picker = picker_slots(inputs.selection, inputs.flows);
-        let picker_overflow = {
+        // 多块板时先把板名摆出来。不做默认选择：同一地址上另一台的故障若被当成
+        // 这一台的，用户会去查一台本来正常的设备。
+        let (boards, hidden_boards) = match &inputs.state {
+            LiveState::NeedsChoice { sources } => (
+                sources
+                    .iter()
+                    .take(MAX_PICKER_SLOTS)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                sources.len().saturating_sub(MAX_PICKER_SLOTS),
+            ),
+            _ => (Vec::new(), 0),
+        };
+        let picker_overflow = if hidden_boards > 0 {
+            Some(format!(
+                "{hidden_boards} more boards on this address · type the name you want below"
+            ))
+        } else {
             let hidden = inputs.flows.len().saturating_sub(MAX_PICKER_SLOTS);
             (hidden > 0).then(|| {
                 format!("{hidden} more runs on this link · reconnect to reach them from here")
@@ -141,6 +176,11 @@ impl StripModel {
                     // 从未连接：告诉用户在这里就能连，而不是让他去别处找。
                     (None, _) => {
                         "Connect below to watch a board's nodes and logs".to_string()
+                    }
+                    // 多块板还没选：这不是「未关联某次运行」，而是「还不知道看
+                    // 哪块板」。写清楚该干什么，别让用户以为自己漏点了运行。
+                    (Some(_), _) if matches!(&inputs.state, LiveState::NeedsChoice { .. }) => {
+                        "Choose which board to watch".to_string()
                     }
                     (Some(_), Some(hint)) => hint,
                     (Some(_), None) => "Not linked to a run".to_string(),
@@ -198,6 +238,7 @@ impl StripModel {
             note: state_note(&inputs.state),
             picker,
             picker_overflow,
+            boards,
             nodes,
             nodes_empty,
             logs,
@@ -214,6 +255,8 @@ fn badge_text(state: &LiveState) -> String {
         LiveState::Disconnected { .. } => "ENDED".to_string(),
         LiveState::Connecting => "Connecting".to_string(),
         LiveState::Idle => "Not connected".to_string(),
+        // 不是「已结束」：链路根本没开始，只是在等用户点一个是哪块板。
+        LiveState::NeedsChoice { .. } => "Choose board".to_string(),
     }
 }
 
@@ -229,8 +272,28 @@ fn state_note(state: &LiveState) -> Option<String> {
             "No data for {}s · quiet is not the same as broken",
             quiet.as_secs()
         )),
+        LiveState::NeedsChoice { sources } => Some(choice_note(sources)),
         _ => None,
     }
+}
+
+/// 「这个地址上有几块板，得你点一个」。
+///
+/// 把候选名字原样列出来：用户凭这些名字才知道该点哪个。名字超过几个就写「还有
+/// 几个」，避免这条把底部一行撑成一段。
+fn choice_note(sources: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let names: Vec<&str> = sources.iter().take(SHOWN).map(String::as_str).collect();
+    let mut note = format!(
+        "{} boards on this address · {}",
+        sources.len(),
+        names.join(", ")
+    );
+    if sources.len() > SHOWN {
+        note.push_str(&format!(" and {} more", sources.len() - SHOWN));
+    }
+    note.push_str(" · pick one to watch it");
+    note
 }
 
 /// 未选择时的摘要：链路上确实有失败运行时提醒一句，但**不**替用户选中它。
@@ -344,6 +407,61 @@ mod tests {
             Instant::now(),
         );
         run
+    }
+
+    /// 同一地址上挂着两块板：先让用户点明，别默认挑一块。挑错了，用户会照着
+    /// 另一台板的故障去查一台本来正常的设备。
+    #[test]
+    fn two_boards_on_one_address_ask_for_a_choice_instead_of_guessing() {
+        let boards = vec!["f071".to_string(), "tdpi".to_string()];
+        let model = StripModel::build(StripInputs {
+            address: Some("192.168.1.9:7447"),
+            view: StripView::Expanded,
+            selection: None,
+            flows: &[],
+            run: None,
+            state: LiveState::NeedsChoice {
+                sources: boards.clone(),
+            },
+        });
+
+        assert_eq!(model.badge, "Choose board");
+        assert_eq!(model.boards, boards, "两块板的名字都要摆出来");
+        assert_eq!(model.run_label, "Not linked to a run");
+        assert_eq!(model.summary, "Choose which board to watch");
+        assert!(
+            model.note.as_deref().unwrap_or_default().contains("f071")
+                && model.note.as_deref().unwrap_or_default().contains("tdpi"),
+            "说明里要写清有哪几块板：{:?}",
+            model.note
+        );
+        assert!(model.nodes.is_empty(), "还没选板就不得显示任何节点");
+        assert!(model.logs.is_empty(), "还没选板就不得显示任何日志");
+        assert_eq!(model.failure, None, "不得替用户指认某块板的故障");
+        assert!(model.picker.is_empty(), "还没选板时没有运行可选");
+    }
+
+    /// 选好之后，设备名必须出现在第一行：同一地址上有过两块板时，用户要知道
+    /// 现在看的是哪一块。
+    #[test]
+    fn the_devices_name_is_shown_so_the_user_knows_which_board_is_watched() {
+        let mut run = run_with_sink_failure();
+        run.set_robot("f071");
+        let flows = [flow(FAILED, 3, 1)];
+        let model = StripModel::build(StripInputs {
+            address: Some("f071@192.168.1.9:7447"),
+            view: StripView::Collapsed,
+            selection: Some(FAILED),
+            flows: &flows,
+            run: Some(&run),
+            state: LiveState::Streaming,
+        });
+        assert!(
+            model.device.contains("f071"),
+            "设备名要在最显眼的一行里：{:?}",
+            model.device
+        );
+        assert!(model.boards.is_empty(), "已经选定了，就不该再列候选");
     }
 
     #[test]

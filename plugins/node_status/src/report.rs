@@ -236,6 +236,8 @@ pub fn live_badge(run: &LiveRun) -> &'static str {
         LiveState::Streaming => "LIVE · board relay",
         LiveState::Stalled { .. } => "STALLED · not live",
         LiveState::Disconnected { .. } => "DISCONNECTED · not live",
+        // 这既不是「连着」也不是「断了」：这个地址上有好几块板，还没点明看哪块。
+        LiveState::NeedsChoice { .. } => "CHOOSE BOARD · not connected yet",
     }
 }
 
@@ -290,6 +292,11 @@ pub fn live_state_line(run: &LiveRun) -> String {
         ),
         LiveState::Disconnected { reason } => format!(
             "DISCONNECTED · {reason} · everything below was received before the link closed and is not live"
+        ),
+        LiveState::NeedsChoice { sources } => format!(
+            "{} boards answer on {} · choose one to watch it · nothing below belongs to any of them yet",
+            sources.len(),
+            run.target()
         ),
     }
 }

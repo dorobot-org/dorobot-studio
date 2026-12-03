@@ -232,6 +232,20 @@ impl StripSession {
             return;
         };
         self.absorb(fresh);
+        // 多块板还没点明：这不是「断了」，也不是「连着」。把它当成断开会让
+        // 面板写出一句假的结束原因；当成活着又会让它永远停在「连接中」。
+        // 原样留住，由界面把候选列出来。
+        if let Some(sources) = match &state {
+            Some(LiveState::NeedsChoice { sources }) => Some(sources.clone()),
+            _ => None,
+        } {
+            self.last = Some(Snapshot {
+                state: LiveState::NeedsChoice { sources },
+                ..snapshot
+            });
+            self.link = None;
+            return;
+        }
         if alive {
             self.last = Some(Snapshot {
                 state: state.unwrap_or(LiveState::Connecting),
