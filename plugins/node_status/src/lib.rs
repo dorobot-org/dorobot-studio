@@ -3,7 +3,15 @@
 //! 1. **离线导入**：读用户选定的 `dorobot status --export` 目录。来源行写出
 //!    目录与采集时间，徽标写 `OFFLINE`，绝不会被当成实时状态。
 //! 2. **实时订阅**：用户在面板里输入板端中继地址并点 Connect，由 [`live`]
-//!    读取 `dora run --log-format json` 的行流；[`pump`] 负责定时驱动与渲染。
+//!    解析 `dora run --log-format json` 的行流；[`pump`] 用自带定时器读 socket，
+//!    再把内容交给本面板 `sync` 里的 `paint` 写进控件。
+//!
+//!    读与画必须分开：宿主的定时器不会周期 `sync` 本面板，而 widget 自己的
+//!    事件回调正处在控件遍历中间，那时写子控件会静默失败（实测：连接已建立、
+//!    数据已收到，界面却一直停在 OFFLINE）。所以 [`pump::LivePump::poll`] 只读
+//!    不画，`PluginPanel::sync` 经 `render` 调 [`pump::LivePump::paint`] 才落字；
+//!    面板用 `wants_frame` 在真有新内容时向宿主申请这一次 `sync`。
+//!
 //!    只有真正在收数据时徽标才写 `LIVE`，停滞与断开各有明确文字。
 //!
 //! 记录格式见 [`record`]；界面文字由 [`report`] 派生，便于在没有窗口的
@@ -297,7 +305,7 @@ impl NodeStatusPanel {
             .widget(cx, ids!(live_pump))
             .borrow_mut::<LivePump>()
         {
-            pump.shutdown(cx);
+            pump.shutdown();
         }
     }
 
@@ -311,17 +319,29 @@ impl NodeStatusPanel {
             .widget(cx, ids!(live_pump))
             .borrow_mut::<LivePump>()
         {
-            pump.attach(cx, self.root.clone());
+            pump.attach(cx);
         }
     }
 
     fn render(&mut self, cx: &mut Cx) {
         // 配色先同步：即使实时视图接管，`live_state` 等标签也要有正确的前景色。
         self.sync_theme(cx);
-        // 实时视图由 `LivePump` 自己渲染（它的定时器回调里写文字）。这里必须
-        // 让位，否则两处会互相覆盖：例如离线空态会抹掉刚收到的失败卡片。
+        // 实时视图的绘制必须发生在这里：`render` 由 `sync`/动作处理调用，不在
+        // 任何控件的事件遍历中间，子控件可以安全写入。`LivePump` 的定时器
+        // 只读 socket，不画（详见 `pump` 模块顶部）。
         self.ensure_pump(cx);
-        if self.live_owns_view(cx) {
+        let mut live = false;
+        if let Some(mut pump) = self
+            .root
+            .widget(cx, ids!(live_pump))
+            .borrow_mut::<LivePump>()
+        {
+            live = pump.is_active();
+            if live {
+                pump.paint(cx, &self.root);
+            }
+        }
+        if live {
             return;
         }
         self.root
@@ -463,6 +483,18 @@ impl PluginPanel for NodeStatusPanel {
         self.render(cx);
     }
 
+    /// 实时读取时向宿主申请周期 `sync`。
+    ///
+    /// 宿主的播放定时器只对少数面板调用 `sync_plugins`，本面板不在其中；没有
+    /// 这个申请，`LivePump` 的定时器虽然读到了 socket，却没有任何机会把内容
+    /// 写到控件上（实测表现就是连接存在、数据收到、界面一直停在 OFFLINE）。
+    fn wants_frame(&self, cx: &mut Cx) -> bool {
+        self.root
+            .widget(cx, ids!(live_pump))
+            .borrow::<LivePump>()
+            .is_some_and(|pump| pump.wants_paint())
+    }
+
     /// 面板被切走时放弃「等待本面板对话框」的标记。
     ///
     /// 文件夹对话框是异步的（Cocoa 下用户可能切走后才返回结果）。宿主只把
@@ -477,7 +509,7 @@ impl PluginPanel for NodeStatusPanel {
             .widget(cx, ids!(live_pump))
             .borrow_mut::<LivePump>()
         {
-            pump.disconnect(cx);
+            pump.disconnect();
         }
     }
 
@@ -537,8 +569,9 @@ impl PluginPanel for NodeStatusPanel {
                 .widget(cx, ids!(live_pump))
                 .borrow_mut::<LivePump>()
             {
-                pump.connect(cx, &address);
+                pump.connect(&address);
             }
+            self.render(cx);
             return true;
         }
         if self.root.button(cx, ids!(live_stop)).clicked(actions) {
@@ -547,10 +580,11 @@ impl PluginPanel for NodeStatusPanel {
                 .widget(cx, ids!(live_pump))
                 .borrow_mut::<LivePump>()
             {
-                pump.disconnect(cx);
+                pump.disconnect();
             }
             // 断开后仍显示断线前收到的内容，只把状态改成 DISCONNECTED：
             // 这是用户明确要求的「断开不得继续宣称实时」，而不是清屏。
+            self.render(cx);
             return true;
         }
         // 实时视图激活时，日志筛选由 pump 持有（记录只在它那里）。
@@ -561,7 +595,7 @@ impl PluginPanel for NodeStatusPanel {
                     .widget(cx, ids!(live_pump))
                     .borrow_mut::<LivePump>()
                 {
-                    pump.cycle_filter(cx);
+                    pump.cycle_filter();
                 }
                 return true;
             }
@@ -571,7 +605,7 @@ impl PluginPanel for NodeStatusPanel {
                     .widget(cx, ids!(live_pump))
                     .borrow_mut::<LivePump>()
                 {
-                    pump.all_nodes(cx);
+                    pump.all_nodes();
                 }
                 return true;
             }

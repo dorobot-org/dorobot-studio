@@ -914,7 +914,11 @@ impl MatchEvent for App {
         }
         if nexus_finished || screen_before != self.backend.screen() || nexus_record_before != self.nexus_record() {
             self.sync(cx);
-        } else if self.plugins.selected() == Some("hardware_live_mirror") {
+        } else if self.plugins.selected() == Some("hardware_live_mirror")
+            || self.plugins.wants_frame(cx)
+        {
+            // `wants_frame` 让自带后台读取的插件（如 node_status 的实时订阅）
+            // 只在真读到新内容时被 sync 一次，空闲时不额外调用。
             self.sync_plugins(cx);
         } else {
             let nexus_panel = match self.plugins.selected() {
