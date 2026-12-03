@@ -1,18 +1,23 @@
-//! 节点状态与日志面板：展示一次 `dorobot status --export` 离线导出。
+//! 节点状态与日志面板：两条数据来源，互不冒充。
 //!
-//! D-03.5（#67）还没有完整的节点/日志上报契约，因此这里只读用户选定的
-//! 导出目录，不连接 coordinator、不订阅实时流。界面上的每一次读数都来自
-//! 选中的那一次采集，来源行会写出目录与采集时间，避免被当成实时状态。
+//! 1. **离线导入**：读用户选定的 `dorobot status --export` 目录。来源行写出
+//!    目录与采集时间，徽标写 `OFFLINE`，绝不会被当成实时状态。
+//! 2. **实时订阅**：用户在面板里输入板端中继地址并点 Connect，由 [`live`]
+//!    读取 `dora run --log-format json` 的行流；[`pump`] 负责定时驱动与渲染。
+//!    只有真正在收数据时徽标才写 `LIVE`，停滞与断开各有明确文字。
 //!
 //! 记录格式见 [`record`]；界面文字由 [`report`] 派生，便于在没有窗口的
 //! 单元测试里核对「失败的节点和它的日志确实可见」。
 
+pub mod live;
+pub mod pump;
 pub mod record;
 pub mod report;
 
 use dorobot_studio_core::api::Backend;
 use dorobot_studio_core::ui::frame::{self, apply_light, Themed};
 use dorobot_studio_plugin::*;
+use pump::LivePump;
 use record::{ExportRecord, LoadError};
 use std::path::{Path, PathBuf};
 
@@ -58,6 +63,10 @@ impl StudioPlugin for NodeStatusPlugin {
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
+
+    // 定时读板端中继：宿主不会周期调用插件面板的 `sync`，读 socket 与重绘
+    // 必须由这个 widget 自己的 Timer 驱动（见 `pump` 模块的说明）。
+    let LivePumpBase = #(LivePump::register_widget(vm))
 
     // 本面板自带一套成对的明暗配色，不依赖宿主的 `mod.theme.*`：
     // 背景与文字用同一组常量、同一个 `light` 实例取值，因此任何时候都能配对。
@@ -118,6 +127,14 @@ script_mod! {
             browse := mod.widgets.ux.ToolButton{text:"Choose folder…"}
             reload := mod.widgets.ux.ToolButton{text:"Reload"}
         }
+        // 实时订阅：地址必须由用户填，没有自动发现，也没有默认板。
+        live_row := View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}
+            live_addr := TextInput{width:Fill height:32 empty_text:"Board relay host:port (e.g. tdpi:7401)"}
+            live_connect := mod.widgets.ux.ToolButton{text:"Connect"}
+            live_stop := mod.widgets.ux.ToolButton{text:"Disconnect"}
+        }
+        live_state := Caption{}
+        live_pump := LivePumpBase{width:Fill height:1}
         source := Caption{}
         detail := Caption{}
         caption_state := Caption{}
@@ -206,24 +223,59 @@ impl NodeStatusPanel {
         }
     }
 
-    /// 清空所有结果区：目录损坏、切源或尚无输入时都不留上次的内容。
-    fn clear_body(&mut self, cx: &mut Cx) {
-        self.root.label(cx, ids!(failure)).set_text(cx, "");
-        self.root.label(cx, ids!(nodes)).set_text(cx, "");
-        self.root.label(cx, ids!(logs)).set_text(cx, "");
-        self.root.label(cx, ids!(logs_title)).set_text(cx, "Logs");
-        self.root
+/// 清空所有结果区：目录损坏、切源或尚无输入时都不留上次的内容。
+///
+/// 写成自由函数是为了让 [`pump::LivePump`] 复用：定时器回调发生在
+/// `handle_event` 里，那时拿不到 `&mut NodeStatusPanel`。
+pub(crate) fn clear_body(cx: &mut Cx, page: &WidgetRef) {
+        page.label(cx, ids!(failure)).set_text(cx, "");
+        page.label(cx, ids!(nodes)).set_text(cx, "");
+        page.label(cx, ids!(logs)).set_text(cx, "");
+        page.label(cx, ids!(logs_title)).set_text(cx, "Logs");
+        page
             .widget(cx, ids!(failure_card))
             .set_visible(cx, false);
-        self.root
+        page
             .widget(cx, ids!(nodes_card))
             .set_visible(cx, false);
-        self.root
+        page
             .widget(cx, ids!(logs_card))
             .set_visible(cx, false);
-        self.root.widget(cx, ids!(next_node)).set_visible(cx, false);
-        self.root.widget(cx, ids!(all_nodes)).set_visible(cx, false);
-    }
+        page.widget(cx, ids!(next_node)).set_visible(cx, false);
+        page.widget(cx, ids!(all_nodes)).set_visible(cx, false);
+}
+
+/// 把一个记录画进结果区。离线导入与实时订阅共用，保证同一份数据在两处
+/// 读起来完全一致（同样的失败卡片、节点表、日志筛选规则）。
+pub(crate) fn render_record(
+    cx: &mut Cx,
+    page: &WidgetRef,
+    record: &ExportRecord,
+    filter: Option<&str>,
+) {
+    let failed = record.failed_nodes().count();
+    page.widget(cx, ids!(failure_card))
+        .set_visible(cx, failed > 0);
+    page.label(cx, ids!(failure))
+        .set_text(cx, &report::failure_text(record));
+
+    page.widget(cx, ids!(nodes_card)).set_visible(cx, true);
+    page.label(cx, ids!(nodes_title))
+        .set_text(cx, &format!("Nodes · {}", record.nodes.len()));
+    page.label(cx, ids!(nodes)).set_text(cx, &report::node_text(record));
+
+    page.widget(cx, ids!(logs_card)).set_visible(cx, true);
+    page.label(cx, ids!(logs_title))
+        .set_text(cx, &format!("Logs · {}", record.logs.len()));
+    page.label(cx, ids!(logs))
+        .set_text(cx, &report::log_text(record, filter));
+    // 只要记录里有节点就显示 Next node：单节点时点过 All nodes 之后，
+    // 用户还得能回到那个节点的日志视图。
+    page.widget(cx, ids!(next_node))
+        .set_visible(cx, !record.nodes.is_empty());
+    page.widget(cx, ids!(all_nodes))
+        .set_visible(cx, filter.is_some());
+}
 
     /// 把宿主当前的明暗值下发到本面板的每一处配色。
     ///
@@ -259,6 +311,9 @@ impl NodeStatusPanel {
             (ids!(reload), Themed::Both),
             (ids!(next_node), Themed::Both),
             (ids!(all_nodes), Themed::Both),
+            (ids!(live_state), Themed::Text),
+            (ids!(live_connect), Themed::Both),
+            (ids!(live_stop), Themed::Both),
         ];
         apply_light(cx, &self.root, items, light);
     }
@@ -278,8 +333,51 @@ impl NodeStatusPanel {
         };
     }
 
+    /// 实时视图是否正占着结果区。
+    fn live_owns_view(&self, cx: &mut Cx) -> bool {
+        self.root
+            .widget(cx, ids!(live_pump))
+            .borrow::<LivePump>()
+            .is_some_and(|pump| pump.is_active())
+    }
+
+    /// 让出实时视图，交还给离线导入。
+    ///
+    /// 只在用户显式选择离线来源时调用：实时虽已断开，内容仍要留在屏幕上，
+    /// 所以「断开」走 `disconnect`，而不是这个。
+    fn leave_live(&mut self, cx: &mut Cx) {
+        if let Some(mut pump) = self
+            .root
+            .widget(cx, ids!(live_pump))
+            .borrow_mut::<LivePump>()
+        {
+            pump.shutdown(cx);
+        }
+    }
+
+    /// 确保 [`pump::LivePump`] 挂上了本面板的根并启动了定时器。
+    ///
+    /// 必须在有 `Cx` 的地方做：`create` 阶段只有 `ScriptVm`，拿不到 `Timer`。
+    /// 重复调用是幂等的。
+    fn ensure_pump(&mut self, cx: &mut Cx) {
+        if let Some(mut pump) = self
+            .root
+            .widget(cx, ids!(live_pump))
+            .borrow_mut::<LivePump>()
+        {
+            pump.attach(cx, self.root.clone());
+        }
+    }
+
     fn render(&mut self, cx: &mut Cx) {
+        // 配色先同步：即使实时视图接管，`live_state` 等标签也要有正确的前景色。
         self.sync_theme(cx);
+        // 实时视图由 `LivePump` 自己渲染（它的定时器回调里写文字）。这里必须
+        // 让位，否则两处会互相覆盖：例如离线空态会抹掉刚收到的失败卡片。
+        self.ensure_pump(cx);
+        if self.live_owns_view(cx) {
+            return;
+        }
         self.root
             .label(cx, ids!(badge))
             .set_text(cx, report::offline_badge());
@@ -291,7 +389,7 @@ impl NodeStatusPanel {
                     .set_text(cx, "Choose the folder an export wrote (meta.json, nodes.txt, logs.txt).");
                 self.root.label(cx, ids!(caption_state)).set_text(cx, "");
                 self.root.label(cx, ids!(notice)).set_text(cx, "");
-                self.clear_body(cx);
+                clear_body(cx, &self.root);
             }
             (Some(record), None) => {
                 self.root
@@ -307,43 +405,7 @@ impl NodeStatusPanel {
                 let has_notice = !notice.is_empty();
                 self.root.label(cx, ids!(notice)).set_text(cx, &notice);
                 self.root.widget(cx, ids!(notice)).set_visible(cx, has_notice);
-
-                let failed = record.failed_nodes().count();
-                self.root
-                    .widget(cx, ids!(failure_card))
-                    .set_visible(cx, failed > 0);
-                self.root
-                    .label(cx, ids!(failure))
-                    .set_text(cx, &report::failure_text(record));
-
-                self.root
-                    .widget(cx, ids!(nodes_card))
-                    .set_visible(cx, true);
-                self.root
-                    .label(cx, ids!(nodes_title))
-                    .set_text(cx, &format!("Nodes · {}", record.nodes.len()));
-                self.root
-                    .label(cx, ids!(nodes))
-                    .set_text(cx, &report::node_text(record));
-
-                self.root
-                    .widget(cx, ids!(logs_card))
-                    .set_visible(cx, true);
-                self.root
-                    .label(cx, ids!(logs_title))
-                    .set_text(cx, &report::filter_label(self.filter.as_deref()));
-                self.root
-                    .label(cx, ids!(logs))
-                    .set_text(cx, &report::log_text(record, self.filter.as_deref()));
-                // 只要记录里有节点就显示 Next node：单节点时点过 All nodes
-                // 之后，用户还得能回到那个节点的日志视图。
-                let multiple = !record.nodes.is_empty();
-                self.root
-                    .widget(cx, ids!(next_node))
-                    .set_visible(cx, multiple);
-                self.root
-                    .widget(cx, ids!(all_nodes))
-                    .set_visible(cx, self.filter.is_some());
+                render_record(cx, &self.root, record, self.filter.as_deref());
             }
             (None, None) => {
                 self.root.label(cx, ids!(source)).set_text(
@@ -356,7 +418,7 @@ impl NodeStatusPanel {
                 );
                 self.root.label(cx, ids!(caption_state)).set_text(cx, "");
                 self.root.label(cx, ids!(notice)).set_text(cx, "");
-                self.clear_body(cx);
+                clear_body(cx, &self.root);
             }
         }
     }
@@ -406,8 +468,17 @@ impl PluginPanel for NodeStatusPanel {
     /// 文件夹对话框是异步的（Cocoa 下用户可能切走后才返回结果）。宿主只把
     /// action 发给可见面板，若不在这里清掉，这个标记会残留；之后别处发起的
     /// FolderSelected 就会被当成本面板的选择加载。
-    fn on_disable(&mut self, _cx: &mut Cx) {
+    fn on_disable(&mut self, cx: &mut Cx) {
         self.awaiting_pick = false;
+        // 面板不可见时继续读 socket 没有意义：明确断开并保留已收到的内容，
+        // 这样切回来看到的是「已断开 · 不是实时」而不是假装还在收。
+        if let Some(mut pump) = self
+            .root
+            .widget(cx, ids!(live_pump))
+            .borrow_mut::<LivePump>()
+        {
+            pump.disconnect(cx);
+        }
     }
 
     fn handle_actions(
@@ -417,6 +488,7 @@ impl PluginPanel for NodeStatusPanel {
         _backend: &mut dyn Backend,
     ) -> bool {
         if self.root.button(cx, ids!(load_path)).clicked(actions) {
+            self.leave_live(cx);
             let typed = self.root.text_input(cx, ids!(path_input)).text();
             let typed = typed.trim().to_owned();
             if typed.is_empty() {
@@ -430,11 +502,13 @@ impl PluginPanel for NodeStatusPanel {
             return true;
         }
         if self.root.button(cx, ids!(browse)).clicked(actions) {
+            self.leave_live(cx);
             self.awaiting_pick = true;
             cx.open_select_folder_dialog(FileDialog::new().set_id(live_id!(node_status_export)));
             return true;
         }
         if self.root.button(cx, ids!(reload)).clicked(actions) {
+            self.leave_live(cx);
             if self.last_dir.is_some() {
                 self.reload();
             } else {
@@ -454,6 +528,54 @@ impl PluginPanel for NodeStatusPanel {
             }
             return true;
         }
+        // ---- 实时订阅 ----
+        if self.root.button(cx, ids!(live_connect)).clicked(actions) {
+            let address = self.root.text_input(cx, ids!(live_addr)).text();
+            self.ensure_pump(cx);
+            if let Some(mut pump) = self
+                .root
+                .widget(cx, ids!(live_pump))
+                .borrow_mut::<LivePump>()
+            {
+                pump.connect(cx, &address);
+            }
+            return true;
+        }
+        if self.root.button(cx, ids!(live_stop)).clicked(actions) {
+            if let Some(mut pump) = self
+                .root
+                .widget(cx, ids!(live_pump))
+                .borrow_mut::<LivePump>()
+            {
+                pump.disconnect(cx);
+            }
+            // 断开后仍显示断线前收到的内容，只把状态改成 DISCONNECTED：
+            // 这是用户明确要求的「断开不得继续宣称实时」，而不是清屏。
+            return true;
+        }
+        // 实时视图激活时，日志筛选由 pump 持有（记录只在它那里）。
+        if self.live_owns_view(cx) {
+            if self.root.button(cx, ids!(next_node)).clicked(actions) {
+                if let Some(mut pump) = self
+                    .root
+                    .widget(cx, ids!(live_pump))
+                    .borrow_mut::<LivePump>()
+                {
+                    pump.cycle_filter(cx);
+                }
+                return true;
+            }
+            if self.root.button(cx, ids!(all_nodes)).clicked(actions) {
+                if let Some(mut pump) = self
+                    .root
+                    .widget(cx, ids!(live_pump))
+                    .borrow_mut::<LivePump>()
+                {
+                    pump.all_nodes(cx);
+                }
+                return true;
+            }
+        }
         if self.root.button(cx, ids!(next_node)).clicked(actions) {
             self.cycle_filter();
             return true;
@@ -470,6 +592,7 @@ impl PluginPanel for NodeStatusPanel {
             match dialog {
                 FileDialogAction::FolderSelected(path) if self.awaiting_pick => {
                     self.awaiting_pick = false;
+                    self.leave_live(cx);
                     let path = path.clone();
                     self.root
                         .text_input(cx, ids!(path_input))

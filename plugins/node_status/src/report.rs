@@ -3,6 +3,7 @@
 //! 这里是纯函数，面板只负责把结果写到对应控件。这样「来源、离线状态、
 //! 失败节点、可见日志」都能在没有窗口的单元测试里核对。
 
+use crate::live::LiveState;
 use crate::record::{ExportRecord, NodeHealth, MAX_LOG_LINES, MAX_NODE_ROWS};
 
 /// 界面上显示的一行日志：`16:29:27 stdout f071_sink: [sink] ...`
@@ -208,4 +209,85 @@ pub fn filter_label(node: Option<&str>) -> String {
 /// 面板标题旁的离线标记，避免被当成实时状态。
 pub fn offline_badge() -> &'static str {
     "OFFLINE · imported file"
+}
+
+// ---------------------------------------------------------------------------
+// 实时订阅的文字
+//
+// 与离线部分共用同一个 `ExportRecord` 形状，因此节点表、失败卡片、日志区都
+// 复用上面的 `node_text` / `failure_text` / `log_text`。这里只负责「这次读数
+// 从哪来、还新不新鲜」——也就是绝不能被含糊掉的那几句。
+// ---------------------------------------------------------------------------
+
+/// 标题旁的徽标。只有真正在收数据时才写 `LIVE`。
+pub fn live_badge(run: &crate::live::LiveRun) -> &'static str {
+    match run.state() {
+        LiveState::Idle => offline_badge(),
+        LiveState::Connecting => "CONNECTING · no data yet",
+        LiveState::Streaming => "LIVE · board relay",
+        LiveState::Stalled { .. } => "STALLED · not live",
+        LiveState::Disconnected { .. } => "DISCONNECTED · not live",
+    }
+}
+
+/// 来源行：地址、板端主机、flow。
+pub fn live_source_line(run: &crate::live::LiveRun) -> String {
+    let mut parts = vec![format!("Board relay · {}", run.target())];
+    if let Some(host) = run.hostname() {
+        parts.push(format!("host {host}"));
+    }
+    if let Some(flow) = run.dataflow_id() {
+        parts.push(format!("flow {flow}"));
+    }
+    parts.join(" · ")
+}
+
+/// 明细行：收到的区间、行数、以及直接点出 mismatch 的那一行。
+pub fn live_detail_line(run: &crate::live::LiveRun) -> String {
+    let mut parts = Vec::new();
+    match (run.first_event_at(), run.last_event_at()) {
+        (Some(first), Some(last)) if first != last => {
+            parts.push(format!("events {first} → {last}"))
+        }
+        (Some(first), _) => parts.push(format!("events from {first}")),
+        _ => parts.push("no events yet".into()),
+    }
+    parts.push(format!("{} line(s) received", run.total_lines()));
+    if let Some(mismatch) = run.mismatch() {
+        parts.push(format!("mismatch · {mismatch}"));
+    }
+    parts.join(" · ")
+}
+
+/// 链路状态行。**只有** `Streaming` 会出现 `LIVE` 字样；停滞与断开都必须
+/// 明确写出“下面不是实时”。
+pub fn live_state_line(run: &crate::live::LiveRun) -> String {
+    match run.state() {
+        LiveState::Idle => String::new(),
+        LiveState::Connecting => format!(
+            "Connecting to {} · no data received yet · nothing below is live",
+            run.target()
+        ),
+        LiveState::Streaming => {
+            let mut text = format!("LIVE · receiving from {}", run.target());
+            if !run.has_data() {
+                text.push_str(" · connected, waiting for the first event");
+            }
+            text
+        }
+        LiveState::Stalled { quiet } => format!(
+            "STALLED · nothing received for {}s · the relay may have stopped; the readings below are not current",
+            quiet.as_secs()
+        ),
+        LiveState::Disconnected { reason } => format!(
+            "DISCONNECTED · {reason} · everything below was received before the link closed and is not live"
+        ),
+    }
+}
+
+/// 中继提示与读取告警。断开后仍要保留，方便回看为什么断了。
+pub fn live_notice_text(run: &crate::live::LiveRun) -> String {
+    let mut lines: Vec<String> = run.notices().to_vec();
+    lines.extend(run.warnings());
+    lines.join("\n")
 }
