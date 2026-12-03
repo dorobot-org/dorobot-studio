@@ -450,7 +450,9 @@ impl NodeStatusPanel {
     ///    接上去继续收。这只是同一条会话多一个观察者，不开新连接。
     /// 2. 没有活着的会话：把跳转时带过来的内存快照直接放到屏上，**不订阅**，
     ///    并写明「这份读数不是实时」。
-    /// 3. 连快照都没有（跳转前一行数据都没到过）：才按地址建订阅，等它出现。
+    /// 3. 连快照都没有（跳转前一行数据都没到过）：也不去订阅，就在同一屏上
+    ///    写「本次会话没有收到这条运行的数据」。冷启动订阅换来的「连不上」并不
+    ///    比这句话多任何信息，反而会把用户推去找一个已经不在的设备。
     fn take_pending_details(&mut self) {
         let Some(mut request) = live_status::take_details() else {
             return;
@@ -493,12 +495,10 @@ impl NodeStatusPanel {
         self.live_sub = None;
         self.live_polled = None;
         self.live_error = None;
+        // 先把要写进日志的两段抄下来：`memory_only_view` 取走整个请求。
+        let (address, flow) = (request.address.clone(), request.flow.clone());
         self.live_run = memory_only_view(request);
-        ::log::info!(
-            "node_status live · details from memory · {} · {}",
-            request.address,
-            request.flow
-        );
+        ::log::info!("node_status live · details from memory · {address} · {flow}");
     }
 
     /// 这个地址上现在是否还有活着的会话（状态条连着的、别处连着的都算）。
