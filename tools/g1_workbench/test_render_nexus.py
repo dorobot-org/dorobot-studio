@@ -185,7 +185,9 @@ class NativeRenderingTests(unittest.TestCase):
                 renderer.render(snapshot,'overview',orbit,depth=False)
                 last=renderer.render(snapshot,'head',orbit,depth=True)
                 np.testing.assert_array_equal(first.rgb,last.rgb);np.testing.assert_array_equal(first.depth,last.depth)
-                self.assertEqual(renderer.info()['visual_shapes'],45)
+                from nexus_model import optional_visual_mesh_status
+                expected_shapes=45 if optional_visual_mesh_status().get('dex1_d405_mount')=='verified' else 41
+                self.assertEqual(renderer.info()['visual_shapes'],expected_shapes)
             finally:renderer.close()
             self.assertFalse(renderer.process.is_alive());self.assertEqual(renderer.process.exitcode,0)
             renderer.close()

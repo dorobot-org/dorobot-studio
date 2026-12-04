@@ -7,8 +7,7 @@ import unittest
 import zipfile
 import numpy as np
 from assets import ROOT
-from robot_contracts import legacy_model_identity
-MODEL_DIGEST=legacy_model_identity()[1]
+from robot_contracts import LEGACY_REFERENCE_DIGEST as MODEL_DIGEST
 from dataset import Store,atomic_json,task_revision
 from environment_catalog import load_environment,environment_contract,normalize_environment_contract
 from physics_contract import physics_contract

@@ -56,13 +56,78 @@ def mesh_path(filename, asset_root=ASSETS):
     return path
 
 
+def optional_visual_meshes(asset_root=ASSETS):
+    """Visual-only meshes whose external license is unconfirmed; pinned by SHA."""
+    source = Path(asset_root)/'sources/bracket.json'
+    if not source.is_file():
+        return {}
+    record = json.loads(source.read_text(encoding='utf-8'))
+    return {'meshes/'+item['file']: item['sha256'] for item in record.get('meshes', ())}
+
+
+def resolve_mesh_path(filename, asset_root=ASSETS, *, optional=False):
+    pinned = optional_visual_meshes(asset_root).get(filename) if optional else None
+    try:
+        path = mesh_path(filename, asset_root)
+    except ValueError:
+        if pinned is None:
+            raise
+        return None
+    if pinned is not None and hashlib.sha256(path.read_bytes()).hexdigest() != pinned:
+        raise ValueError(f'Optional visual mesh differs from its pinned bytes: {filename}')
+    return path
+
+
+def optional_visual_mesh_status(asset_root=ASSETS):
+    optional = optional_visual_meshes(asset_root)
+    if not optional:
+        return {}
+    present = [resolve_mesh_path(name, asset_root, optional=True) is not None for name in optional]
+    status = 'verified' if all(present) else 'absent' if not any(present) else 'partial'
+    return {'dex1_d405_mount': status}
+
+
+def asset_digest(filename, asset_root=ASSETS):
+    optional = optional_visual_meshes(asset_root)
+    pinned = optional.get(filename)
+    path = resolve_mesh_path(filename, asset_root, optional=pinned is not None)
+    if path is None:
+        return pinned
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def write_scene(directory, base_mode='fixed', *, urdf_path=None, asset_root=ASSETS):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     root = scene_document(base_mode, urdf_path=urdf_path)
+    optional = optional_visual_meshes(asset_root)
+    resolved = set()
+    # Optional visual meshes must never appear in collision geometry.
+    for collision in root.iter('collision'):
+        for mesh in collision.iter('mesh'):
+            name = mesh.attrib['filename']
+            if name in optional:
+                raise ValueError(f'Optional visual mesh cannot be used as a collider: {name}')
+            mesh.set('filename', str(mesh_path(name, asset_root)))
+            resolved.add(mesh)
     # Resolve only in the generated loader input; source URDF remains portable.
+    for link in root.findall('link'):
+        for visual in list(link.findall('visual')):
+            meshes = list(visual.iter('mesh'))
+            removed = False
+            for mesh in meshes:
+                path = resolve_mesh_path(mesh.attrib['filename'], asset_root, optional=True)
+                if path is None:
+                    link.remove(visual)
+                    removed = True
+                    break
+                mesh.set('filename', str(path))
+                resolved.add(mesh)
+            if removed:
+                continue
     for mesh in root.iter('mesh'):
-        mesh.set('filename', str(mesh_path(mesh.attrib['filename'], asset_root)))
+        if mesh not in resolved:
+            mesh.set('filename', str(mesh_path(mesh.attrib['filename'], asset_root)))
     path = directory/f'nexus_{base_mode}.urdf'
     # Parallel worker startup must not observe a half-written shared loader file.
     temporary = None
@@ -128,8 +193,10 @@ def joint_limits():
     return result
 
 
-def model_contract(base_mode='fixed'):
-    root = scene_document(base_mode)
+def model_contract(base_mode='fixed', *, asset_root=ASSETS):
+    asset_root = Path(asset_root)
+    urdf_file = asset_root/'g1_workbench.urdf'
+    root = scene_document(base_mode, urdf_path=urdf_file)
     joints = {j.attrib['name']: j for j in root.findall('joint') if j.attrib['type'] != 'fixed'}
     recipe = {name: controller_recipe(name) for name in sorted(joints)}
     if base_mode == 'fixed':
@@ -138,11 +205,11 @@ def model_contract(base_mode='fixed'):
                 settings['gravity_compensation'] = 'urdf-static-gravity-feedforward.v1'
     # Git may check text assets out with CRLF on Windows and LF on macOS.
     # Only line endings are normalized; geometry and binary meshes are not.
-    urdf_bytes = (ASSETS/'g1_workbench.urdf').read_bytes().replace(b'\r\n', b'\n')
+    urdf_bytes = urdf_file.read_bytes().replace(b'\r\n', b'\n')
     assets = {'urdf': hashlib.sha256(urdf_bytes).hexdigest()}
     for mesh in root.iter('mesh'):
         name = mesh.attrib['filename']
-        assets[name] = hashlib.sha256(mesh_path(name).read_bytes()).hexdigest()
+        assets[name] = asset_digest(name, asset_root)
     contract = dict(schema='dorobot.nexus-g1-model.v1', base_mode=base_mode,
                     urdf_hash_encoding='source-bytes-crlf-to-lf.v1',
                     base_height=BASE_HEIGHT, assets=assets, controller=recipe,

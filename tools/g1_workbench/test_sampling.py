@@ -10,8 +10,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 import numpy as np
 from assets import ROOT
-from robot_contracts import legacy_model_identity
-MODEL_DIGEST=legacy_model_identity()[1]
+from robot_contracts import LEGACY_REFERENCE_DIGEST as MODEL_DIGEST
 from dataset import Store
 from physics_contract import physics_contract
 from scene_profiles import observation_contract

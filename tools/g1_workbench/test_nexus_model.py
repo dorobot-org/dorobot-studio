@@ -8,10 +8,58 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from assets import ASSETS, ROOT
-from nexus_model import model_contract, write_scene
+from nexus_model import (
+    model_contract,
+    optional_visual_mesh_status,
+    optional_visual_meshes,
+    resolve_mesh_path,
+    write_scene,
+)
+from robot_contracts import LEGACY_REFERENCE_DIGEST
 
 
 class ModelTests(unittest.TestCase):
+    def test_optional_legacy_bracket_preserves_identity_and_rejects_tampering(self):
+        import json
+        import shutil
+        import studio_bracket_prepare as bracket
+
+        record = json.loads((ASSETS/'sources/bracket.json').read_text(encoding='utf-8'))
+        self.assertEqual(
+            {item['file']: item['sha256'] for item in record['meshes']},
+            {Path(item['relative']).name: item['sha256'] for item in bracket._FILES},
+        )
+        work = ROOT/'tmp/g1-workbench/nexus-migration/model-tests'
+        work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work) as directory:
+            asset_copy = Path(directory)/'g1_workbench'
+            shutil.copytree(ASSETS, asset_copy, ignore=shutil.ignore_patterns('dex1_d405_mount_*.stl'))
+            self.assertEqual(optional_visual_mesh_status(asset_copy), {'dex1_d405_mount': 'absent'})
+            for name in optional_visual_meshes(asset_copy):
+                self.assertIsNone(resolve_mesh_path(name, asset_copy, optional=True))
+                with self.assertRaisesRegex(ValueError, 'Missing or nonlocal robot mesh'):
+                    resolve_mesh_path(name, asset_copy, optional=False)
+            _, fixed_digest = model_contract('fixed', asset_root=asset_copy)
+            _, floating_digest = model_contract('floating', asset_root=asset_copy)
+            self.assertEqual(fixed_digest, LEGACY_REFERENCE_DIGEST)
+            self.assertTrue(floating_digest.startswith('077cd19d7d8184b1'))
+
+            scene_dir = Path(directory)/'scene'
+            generated = write_scene(scene_dir, 'fixed', urdf_path=asset_copy/'g1_workbench.urdf', asset_root=asset_copy)
+            robot = ET.parse(generated).getroot()
+            mesh_names = [Path(m.attrib['filename']).name for m in robot.iter('mesh')]
+            self.assertFalse(any(name.startswith('dex1_d405_mount_') for name in mesh_names))
+            self.assertGreater(len(mesh_names), 20)
+            self.assertIsNotNone(robot.find("link[@name='left_wrist_camera_bracket']/inertial"))
+            self.assertIsNotNone(robot.find("link[@name='right_wrist_camera_bracket']/inertial"))
+
+            tampered = asset_copy/'meshes/dex1_d405_mount_0.stl'
+            tampered.write_bytes(b'not-the-pinned-bracket-bytes')
+            with self.assertRaisesRegex(ValueError, 'differs from its pinned bytes'):
+                model_contract('fixed', asset_root=asset_copy)
+            with self.assertRaisesRegex(ValueError, 'differs from its pinned bytes'):
+                write_scene(scene_dir, 'fixed', urdf_path=asset_copy/'g1_workbench.urdf', asset_root=asset_copy)
+
     @unittest.skipUnless(os.name=='nt','Windows rename publication semantics')
     def test_stale_existence_checks_never_replace_identical_loader_input(self):
         import nexus_model

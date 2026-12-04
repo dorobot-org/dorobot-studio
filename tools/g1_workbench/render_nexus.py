@@ -189,7 +189,8 @@ class _NexusScene:
     """Worker-only object. Tests may supply a finite primitive calibration scene."""
     def __init__(self, scene, *, _visuals=None, _floor=True):
         import native_sensor as nx
-        from nexus_model import visual_descriptions,mesh_path
+        from assets import ASSETS
+        from nexus_model import visual_descriptions,resolve_mesh_path,optional_visual_mesh_status
         if scene.observation_profile not in SENSOR_PROFILES:
             raise ValueError('Nexus requires an explicit supported Nexus sensor profile; old MuJoCo appearances are not compatible')
         self.nx=nx;self.scene=scene;self.recipe=OBSERVATION_PROFILES[scene.observation_profile]
@@ -216,20 +217,14 @@ class _NexusScene:
         else:visuals=visual_descriptions(**self.urdf_options) if _visuals is None else _visuals
         self.real_robot=_visuals is None and not reference
         self.last_pose_key=None
+        loaded_visuals=0
         for visual in visuals:
             link=visual['link']
-            if link not in self.handles:
-                # Nexus assigns GPU pose slots while iterating colliders;
-                # collider-less bodies have no slot and set_body_pose is a
-                # silent no-op. An unrendered carrier collider supplies a slot.
-                # This private state is NEVER stepped and has no physics role.
-                self.handles[link]=self.state.insert_rigid_body(nx.RigidBodyBuilder.fixed().build(),
-                    nx.ColliderBuilder.ball(.0001).build(),nx.RbdCoupling.NONE)
-                self.segmentation_ids[link]=len(self.handles)
             kind,params=visual['kind'],visual['parameters'];local=visual['pose'].copy()
             if kind=='mesh':
                 filename=params['filename']
-                path=mesh_path(filename,mesh_root) if self.urdf_options else mesh_path(filename)
+                path=resolve_mesh_path(filename,mesh_root if self.urdf_options else ASSETS,optional=not self.urdf_options)
+                if path is None:continue
                 shape=nx.ColliderBuilder.stl(path,
                     tuple(map(float,params.get('scale','1 1 1').split()))).build().shared_shape()
             elif kind=='box':shape=nx.ColliderBuilder.cuboid(*[float(x)/2 for x in params['size'].split()]).build().shared_shape()
@@ -238,8 +233,17 @@ class _NexusScene:
                 shape=nx.ColliderBuilder.cylinder(float(params['length'])/2,float(params['radius'])).build().shared_shape()
                 local[:3,:3]=local[:3,:3]@rotation_from_rpy([math.pi/2,0,0])
             else:raise ValueError(f'Unsupported Nexus visual {kind}')
+            if link not in self.handles:
+                # Nexus assigns GPU pose slots while iterating colliders;
+                # collider-less bodies have no slot and set_body_pose is a
+                # silent no-op. An unrendered carrier collider supplies a slot.
+                # This private state is NEVER stepped and has no physics role.
+                self.handles[link]=self.state.insert_rigid_body(nx.RigidBodyBuilder.fixed().build(),
+                    nx.ColliderBuilder.ball(.0001).build(),nx.RbdCoupling.NONE)
+                self.segmentation_ids[link]=len(self.handles)
             v.insert_sensor_shape(0,self.handles[link],shape,_pose(nx,local),visual['rgba'])
             v.set_body_segmentation_id(0,self.handles[link],self.segmentation_ids[link])
+            loaded_visuals+=1
         environment=scene.environment
         if environment is not None:
             from environment_catalog import environment_contract
@@ -301,7 +305,10 @@ class _NexusScene:
                            camera_projection={name:p.info() for name,p in self.projections.items()},
                            depth_axis='optical +Z',depth_units='meters',depth_background=0,
                            image_origin='top-left',color='RGB uint8',segmentation_ids=self.segmentation_ids,
-                           visual_shapes=len(visuals),overview_resolution=[width,height],sensor_resolution=[scene.width,scene.height])
+                           visual_shapes=loaded_visuals,overview_resolution=[width,height],sensor_resolution=[scene.width,scene.height])
+        if not self.urdf_options and _visuals is None:
+            presentation_assets=optional_visual_mesh_status(ASSETS)
+            if presentation_assets:self.metadata['presentation_assets']=presentation_assets
         if 'projection_clip_space' in self.recipe:
             self.metadata['sensor_projection']=dict(id='dorobot.webgpu-sensor-projection.v2',clip_depth_range='zero-to-one',
                 optical_axes='X right, Y down, Z forward',calibration='unchanged pinhole intrinsics and physical near/far')

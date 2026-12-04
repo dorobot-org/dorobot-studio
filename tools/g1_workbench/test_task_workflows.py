@@ -5,8 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from assets import ROOT
-from robot_contracts import legacy_model_identity
-MODEL_DIGEST=legacy_model_identity()[1]
+from robot_contracts import LEGACY_REFERENCE_DIGEST as MODEL_DIGEST
 from dataset import Store, atomic_json
 from task_workflows import catalogue, default_workflow, normalize_workflow, resolve_workflow, task_semantics
 

@@ -12,8 +12,7 @@ import zipfile
 import numpy as np
 from PIL import Image
 from assets import ROOT
-from robot_contracts import legacy_model_identity
-MODEL_DIGEST=legacy_model_identity()[1]
+from robot_contracts import LEGACY_REFERENCE_DIGEST as MODEL_DIGEST
 from dataset import Store, atomic_json
 from data_releases import DataWorkspace, grouped_splits, resolve_training_snapshot, run as release_worker
 from task_workflows import default_workflow

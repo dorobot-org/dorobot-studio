@@ -296,19 +296,20 @@ def console(ui_backend='auto'):
                                cwd=ROOT, env=env)
 
 
-def assets():
+def assets(*, legacy_bracket=False):
     python = require_python()
     scripts = Path(__file__).parent
     subprocess.run([python, str(scripts/'assets.py')], check=True, env=environment())
     meshes = ROOT/'data/g1_workbench/meshes'
-    if not all((meshes/f'dex1_d405_mount_{i}.stl').is_file() for i in range(2)):
+    if legacy_bracket and not all((meshes/f'dex1_d405_mount_{i}.stl').is_file() for i in range(2)):
         cad = ROOT / ('.venv-assets' if os.name == 'nt' else f'.venv-assets-{sys.platform}')
         cad_python = cad / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
         if not cad_python.exists():
             subprocess.run([sys.executable, '-m', 'venv', str(cad)], check=True, env=environment())
-        subprocess.run([str(cad_python), '-m', 'pip', 'install', 'cadquery-ocp==7.8.1.1.post1'],
+        subprocess.run([str(cad_python), '-m', 'pip', 'install', '-r', str(scripts/'requirements-legacy-bracket.txt')],
                        check=True, env=environment())
-        subprocess.run([str(cad_python), str(scripts/'bracket.py')], check=True, env=environment())
+        subprocess.run([str(cad_python), str(scripts/'studio_bracket_prepare.py'), '--project', str(ROOT)],
+                       check=True, env=environment())
     subprocess.run([python, str(scripts/'assembly.py')], check=True, env=environment())
 
 
@@ -317,6 +318,8 @@ def main():
     parser.add_argument('action', choices=['setup', 'zealot-setup', 'zealot-probe', 'assets', 'start', 'stop', 'status', 'console', 'doctor', 'train-bundle', 'dora-probe', '_console'])
     parser.add_argument('bundle', nargs='?', type=Path)
     parser.add_argument('--training', action='store_true')
+    parser.add_argument('--legacy-bracket', action='store_true',
+                        help='Explicitly prepare the optional legacy G1 Dex1/D405 wrist bracket meshes')
     parser.add_argument('--sources-only', action='store_true', help='Prepare pinned Zealot sources without compiling or running them')
     parser.add_argument('--profile', choices=('zealot-g1-reference25',*PPO_RUNNERS), default='zealot-g1-reference25',
                         help='Explicit native robot profile for zealot-setup or zealot-probe')
@@ -409,7 +412,7 @@ def main():
         if args.output:
             command.extend(['--output', str(args.output.resolve())])
         return subprocess.call(command, cwd=ROOT, env=environment())
-    elif args.action == 'assets': assets()
+    elif args.action == 'assets': assets(legacy_bracket=args.legacy_bracket)
     elif args.action == 'start': start()
     elif args.action == 'stop': stop()
     elif args.action == 'status':

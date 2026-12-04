@@ -78,8 +78,9 @@ def primitive_mesh(kind,parameters):
 class PresentationScene:
     def __init__(self,scene,*,native_factory=None,startup_phase=None):
         started=time.perf_counter()
+        from assets import ASSETS
         from presentation_native import load
-        from nexus_model import visual_descriptions,mesh_path,stl_mesh
+        from nexus_model import visual_descriptions,resolve_mesh_path,optional_visual_mesh_status,stl_mesh
         from environment_runtime import shape_matrix
         from scene_profiles import linear_rgba
         self.scene=scene;self.bindings=[];self.last_pose_key=None;self.last_timing={};self.closed=False
@@ -108,11 +109,11 @@ class PresentationScene:
                 visuals=reference_visuals(scene)
             else:visuals=visual_descriptions(**self.urdf_options)
             for index,visual in enumerate(visuals):
-                link_ids.setdefault(visual['link'],len(link_ids)+1)
                 key=f'robot/{index}';kind=visual['kind'];parameters=visual['parameters'];local=visual['pose'].copy();normals=None
                 if kind=='mesh':
                     filename=parameters['filename']
-                    path=mesh_path(filename,mesh_root) if self.urdf_options else mesh_path(filename)
+                    path=resolve_mesh_path(filename,mesh_root if self.urdf_options else ASSETS,optional=not self.urdf_options)
+                    if path is None:continue
                     vertices,indices=stl_mesh(path,tuple(map(float,parameters.get('scale','1 1 1').split())))
                     mesh=VisualMesh(np.asarray(vertices).tolist(),np.asarray(indices).tolist(),[])
                     normals=stl_normals(vertices,indices)
@@ -120,6 +121,7 @@ class PresentationScene:
                 else:
                     mesh,normals=primitive_mesh(kind,parameters)
                     if kind=='cylinder':local[:3,:3]=local[:3,:3]@rotation_from_rpy([math.pi/2,0,0])
+                link_ids.setdefault(visual['link'],len(link_ids)+1)
                 surface=dict(metallic=.65,roughness=.32,reflectance=.5) if 'finger' in visual['link'] else dict(metallic=0.,roughness=.48,reflectance=.45)
                 self.native.add_mesh(key,mesh.vertices,mesh.triangles,uvs=mesh.uvs or None,normals=normals,
                     rgba=visual['rgba'],segmentation_id=link_ids[visual['link']],**surface)
@@ -170,6 +172,9 @@ class PresentationScene:
                     self.native.set_transform(name,(RENDER_FROM_WORLD@transform).reshape(-1).tolist());self.native.set_visible(name,False);self.grid_keys.append(name)
             if startup_phase:startup_phase('environment_visuals_and_upload',started,count=len(self.bindings))
             self.metadata=dict(profile_info(),native=self.native.info(),lighting=lighting)
+            if not self.urdf_options:
+                presentation_assets=optional_visual_mesh_status(ASSETS)
+                if presentation_assets:self.metadata['presentation_assets']=presentation_assets
         except BaseException:self.close();raise
 
     def render(self,snapshot,camera,view,depth,segmentation=False,*,gpu_slot=None,pose_serial=None):

@@ -8,8 +8,7 @@ import time
 import unittest
 import numpy as np
 from assets import ROOT
-from robot_contracts import legacy_model_identity
-MODEL_DIGEST=legacy_model_identity()[1]
+from robot_contracts import LEGACY_REFERENCE_DIGEST as MODEL_DIGEST
 from policy_session import PolicySession,validate_contract,validate_live_input
 from physics_contract import physics_contract
 from scene_profiles import observation_contract
