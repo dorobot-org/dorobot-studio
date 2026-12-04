@@ -1,11 +1,11 @@
 """Publication/ACL checks use explicitly created, disposable project fixtures."""
+import ctypes
 import json
 from contextlib import nullcontext
 import os
 from pathlib import Path
 import shutil
 import stat
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,13 +17,43 @@ from checkpoints import publish_checkpoint
 
 
 def windows_acl(path):
-    quoted=str(path).replace("'","''")
-    code="$ErrorActionPreference='Stop';$a=Get-Acl -LiteralPath '"+quoted+"';[pscustomobject]@{protected=$a.AreAccessRulesProtected;inherited=@($a.Access|Where-Object {$_.IsInherited}).Count}|ConvertTo-Json"
-    env=os.environ.copy();env.pop('PSModulePath',None)
-    result=json.loads(subprocess.run(['powershell','-NoProfile','-NonInteractive','-Command',code],check=True,capture_output=True,text=True,env=env).stdout)
-    if not isinstance(result.get('protected'),bool) or not isinstance(result.get('inherited'),int):
-        raise RuntimeError(f'Unexpected Get-Acl payload: {result!r}')
-    return result
+    from ctypes import wintypes
+    advapi32=ctypes.WinDLL('advapi32',use_last_error=True)
+    kernel32=ctypes.WinDLL('kernel32',use_last_error=True)
+    class ACL_SIZE_INFORMATION(ctypes.Structure):
+        _fields_=[('AceCount',wintypes.DWORD),('AclBytesInUse',wintypes.DWORD),('AclBytesFree',wintypes.DWORD)]
+    class ACE_HEADER(ctypes.Structure):
+        _fields_=[('AceType',ctypes.c_ubyte),('AceFlags',ctypes.c_ubyte),('AceSize',wintypes.WORD)]
+    advapi32.GetNamedSecurityInfoW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetNamedSecurityInfoW.restype=wintypes.DWORD
+    advapi32.GetSecurityDescriptorControl.argtypes=[ctypes.c_void_p,ctypes.POINTER(wintypes.WORD),ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetSecurityDescriptorControl.restype=wintypes.BOOL
+    advapi32.GetAclInformation.argtypes=[ctypes.c_void_p,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD]
+    advapi32.GetAclInformation.restype=wintypes.BOOL
+    advapi32.GetAce.argtypes=[ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetAce.restype=wintypes.BOOL
+    kernel32.LocalFree.argtypes=[ctypes.c_void_p]
+    kernel32.LocalFree.restype=ctypes.c_void_p
+    dacl=ctypes.c_void_p();sd=ctypes.c_void_p()
+    status=advapi32.GetNamedSecurityInfoW(str(path),1,0x00000004,None,None,ctypes.byref(dacl),None,ctypes.byref(sd))
+    if status!=0:raise ctypes.WinError(status)
+    try:
+        control=wintypes.WORD();revision=wintypes.DWORD()
+        if not advapi32.GetSecurityDescriptorControl(sd,ctypes.byref(control),ctypes.byref(revision)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        inherited=0
+        if dacl.value:
+            info=ACL_SIZE_INFORMATION()
+            if not advapi32.GetAclInformation(dacl,ctypes.byref(info),ctypes.sizeof(info),2):
+                raise ctypes.WinError(ctypes.get_last_error())
+            for index in range(info.AceCount):
+                ace=ctypes.c_void_p()
+                if not advapi32.GetAce(dacl,index,ctypes.byref(ace)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if ctypes.cast(ace,ctypes.POINTER(ACE_HEADER)).contents.AceFlags&0x10:inherited+=1
+        return {'protected':bool(control.value&0x1000),'inherited':inherited}
+    finally:
+        if sd.value:kernel32.LocalFree(sd)
 
 
 class ArtifactStages(unittest.TestCase):
