@@ -3,6 +3,15 @@ name: Robotics Python CPU
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - 'tools/g1_workbench/**'
+      - 'tools/studio_robotics_*.py'
+      - 'data/g1_workbench/**'
+      - 'data/robotics_assets/**'
+      - 'data/robotics_examples/**'
+      - 'data/robot_profiles/**'
+      - 'mise.toml'
+      - '.github/workflows/robotics-python.yml'
   push:
     branches: [main]
   workflow_dispatch:
@@ -61,5 +70,11 @@ jobs:
         run: mise exec python@3.12.16 -- python -S tools/g1_workbench/studio_asset_download.py
       - name: Prepare the official 23-axis G1 geometry from pinned local assets
         run: mise exec python@3.12.16 -- python tools/g1_workbench/prepare_g1_23_assets.py
+      - name: Confirm optional unverified legacy bracket meshes are absent
+        run: >-
+          mise exec python@3.12.16 -- python -c "from pathlib import Path; import sys;
+          present=[p for p in ('data/g1_workbench/meshes/dex1_d405_mount_0.stl','data/g1_workbench/meshes/dex1_d405_mount_1.stl') if Path(p).exists()];
+          print('::error::Optional legacy bracket meshes must stay absent in default CI: '+', '.join(present)) if present else None;
+          sys.exit(bool(present))"
       - name: Discover and run every robotics Python test
         run: mise exec python@3.12.16 -- python -m unittest discover -s tools/g1_workbench -p "test_*.py" -v
