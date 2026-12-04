@@ -267,13 +267,13 @@ def import_local(args):
         native_portable=False),indent=2,ensure_ascii=False))
 
 
-def environment():
+def environment(*,toolchain=False):
     result=os.environ.copy();temporary=PROJECT/'tmp/robotics/environment';temporary.mkdir(parents=True,exist_ok=True)
     result.update(TEMP=str(temporary),TMP=str(temporary),TMPDIR=str(temporary),PIP_CACHE_DIR=str(PROJECT/'.cache/pip'),
                   HF_HOME=str(PROJECT/'.cache/huggingface'),UV_CACHE_DIR=str(PROJECT/'.cache/uv'),PYTHONUNBUFFERED='1')
     # cargo-gpu uses a fixed Known Folder cache on Windows. Isolate setup's
-    # folder inside the project instead of changing another project's junction.
-    if os.name=='nt':
+    # folder inside the project only when building native Rust toolchains.
+    if os.name=='nt' and toolchain:
         if not result.get('MISE_DATA_DIR'):
             resolved=subprocess.check_output(['mise','where','rust'],cwd=PROJECT,text=True).strip()
             result['MISE_DATA_DIR']=str(Path(resolved).parents[2])
@@ -338,7 +338,7 @@ def build_agent():
         raise RuntimeError('Octos runtime Cargo.lock is missing; restore the checked-in locked agent source before building')
     subprocess.run(['mise','exec','--','cargo','build','--locked','--release',
         '--manifest-path',str(AGENT_CRATE/'Cargo.toml'),'--target-dir',str(AGENT_TARGET)],
-        check=True,cwd=PROJECT,env=environment())
+        check=True,cwd=PROJECT,env=environment(toolchain=True))
 
 
 def agent_status():
@@ -456,7 +456,7 @@ def main():
         build_agent();return
     if not PYTHON.is_file():raise RuntimeError('Run mise run robotics:setup first')
     if Path(sys.executable).resolve()!=PYTHON.resolve():
-        subprocess.run([str(PYTHON),str(Path(__file__)),*sys.argv[1:]],check=True,cwd=PROJECT,env=environment());return
+        subprocess.run([str(PYTHON),str(Path(__file__)),*sys.argv[1:]],check=True,cwd=PROJECT,env=environment(toolchain=args.command=='native'));return
     if args.command=='native':
         from native_simulation import ensure_built
         from physics_contract import CONTACT_VARIANT

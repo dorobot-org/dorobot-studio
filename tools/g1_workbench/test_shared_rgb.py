@@ -1,4 +1,5 @@
 """Bounded cross-process RGB transport, independent of a GPU or service."""
+import mmap
 import os
 import pickle
 import multiprocessing
@@ -74,7 +75,9 @@ class SharedRGB(unittest.TestCase):
 
     def test_spawned_resize_detaches_each_frame_and_preserves_depth_and_labels(self):
         renderer=self.renderer();memory=renderer._rgb_memory;name=memory.name
-        self.assertEqual(memory.size,RGB_SHARED_CAPACITY)
+        # macOS rounds POSIX shared-memory segments up to the system page size.
+        self.assertGreaterEqual(memory.size,RGB_SHARED_CAPACITY)
+        self.assertLess(memory.size,RGB_SHARED_CAPACITY+mmap.PAGESIZE)
         frames=[]
         for index,size in enumerate(((8,6),(31,17),(1920,1080),(9,7)),1):
             rgb_depth,labels=renderer.render_channels(None,'overview',OrbitView(viewport_size=size),depth=True,segmentation=True)

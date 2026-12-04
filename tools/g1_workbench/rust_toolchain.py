@@ -84,13 +84,16 @@ def _prepare_gpu_cache(root, env):
         else:
             # Values are literal PowerShell strings, never shell-expanded paths.
             quote = lambda value: "'" + str(value).replace("'", "''") + "'"
-            script = ('New-Item -ItemType Junction -Path ' + quote(cache)
+            script = ("$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path " + quote(cache)
                       + ' -Target ' + quote(target) + ' | Out-Null')
+            ps_env = dict(env)
+            ps_env.pop('PSModulePath', None)
             subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
-                           cwd=root, env=env, check=True)
+                           cwd=root, env=ps_env, check=True)
     elif sys.platform == 'darwin':
         # macOS's fixed cache location is managed by the platform setup workflow.
-        cache = Path.home() / 'Library/Caches/rust-gpu'
+        home = Path(env['HOME']) if env.get('HOME') else Path.home()
+        cache = home / 'Library/Caches/rust-gpu'
         if not os.path.lexists(cache):
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.symlink_to(target, target_is_directory=True)

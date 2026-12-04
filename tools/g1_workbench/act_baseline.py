@@ -35,6 +35,10 @@ def read_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
+def _is_transient_sharing_conflict(error):
+    return os.name == 'nt' and getattr(error,'winerror',None) in (5,32)
+
+
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,7 +52,7 @@ def write_json(path, value):
             os.replace(pending,path)
             break
         except PermissionError as error:
-            if os.name != 'nt' or getattr(error,'winerror',None) not in (5,32) or attempt == 19:
+            if not _is_transient_sharing_conflict(error) or attempt == 19:
                 raise
             time.sleep(min(.01*(attempt+1),.1))
 

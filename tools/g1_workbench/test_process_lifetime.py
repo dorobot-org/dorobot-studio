@@ -38,6 +38,7 @@ if os.name == 'nt':
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     for name, arguments, result in (
         ('CreateJobObjectW', [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
+        ('QueryInformationJobObject', [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
         ('SetInformationJobObject', [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
         ('AssignProcessToJobObject', [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
         ('OpenProcess', [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
@@ -62,6 +63,33 @@ def in_job(process, job=None):
     answer = wintypes.BOOL()
     checked(kernel.IsProcessInJob(process, job, ctypes.byref(answer)))
     return bool(answer.value)
+
+
+def host_allows_job_breakaway():
+    if not in_job(kernel.GetCurrentProcess()):
+        return True
+    limits = ExtendedLimits()
+    returned = wintypes.DWORD()
+    if not kernel.QueryInformationJobObject(None, 9, ctypes.byref(limits), ctypes.sizeof(limits), ctypes.byref(returned)):
+        return False
+    if not (limits.BasicLimitInformation.LimitFlags & (0x0800 | 0x1000)):
+        return False
+    # Nested ancestor Job Objects can still deny CREATE_BREAKAWAY_FROM_JOB with WinError 5.
+    try:
+        probe = subprocess.Popen(
+            [sys._base_executable, '-c', 'pass'],
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=NO_WINDOW | BREAKAWAY,
+        )
+    except PermissionError as error:
+        if getattr(error, 'winerror', None) == 5:
+            return False
+        raise
+    probe.wait(timeout=4)
+    return True
 
 
 def helper(directory, mode):
@@ -95,6 +123,14 @@ def helper(directory, mode):
 
 @unittest.skipUnless(os.name == 'nt', 'Windows Job Object behavior')
 class ProcessLifetime(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not host_allows_job_breakaway():
+            raise unittest.SkipTest(
+                'Host Windows Job Object disallows CREATE_BREAKAWAY_FROM_JOB; '
+                'verify locally with: python -m unittest -v tools/g1_workbench/test_process_lifetime.py'
+            )
+
     def exercise(self, mode, should_survive, flags=0x2800, rejected=False):
         WORK.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix=mode+'-', dir=WORK))

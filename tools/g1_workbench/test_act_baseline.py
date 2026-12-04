@@ -138,7 +138,8 @@ class ACTContractTests(unittest.TestCase):
                     self.assertEqual(json.loads(target.read_text()),{'old':True})
                     raise denied
                 return replacement(source,destination)
-            with patch.object(act.os,'replace',replace),patch.object(act.time,'sleep'):
+            with patch.object(act,'_is_transient_sharing_conflict',lambda e: getattr(e,'winerror',None) in (5,32)), \
+                 patch.object(act.os,'replace',replace),patch.object(act.time,'sleep'):
                 act.write_json(target,{'new':True})
             self.assertEqual(len(calls),2)
             self.assertEqual(json.loads(target.read_text()),{'new':True})
@@ -148,7 +149,8 @@ class ACTContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=act.WORK,prefix='refusal-fixture-') as temporary:
             root = Path(temporary);target = root/'progress.json';target.write_text('{"old":true}')
             denied = PermissionError('Simulated persistent refusal');denied.winerror = 5
-            with patch.object(act.os,'replace',side_effect=denied) as replace,patch.object(act.time,'sleep'):
+            with patch.object(act,'_is_transient_sharing_conflict',lambda e: getattr(e,'winerror',None) in (5,32)), \
+                 patch.object(act.os,'replace',side_effect=denied) as replace,patch.object(act.time,'sleep'):
                 with self.assertRaises(PermissionError):act.write_json(target,{'new':True})
                 self.assertEqual(replace.call_count,20)
             self.assertEqual(json.loads(target.read_text()),{'old':True})
@@ -157,6 +159,16 @@ class ACTContractTests(unittest.TestCase):
                 writer.write(dict(step=1));writer.write(dict(step=2))
                 self.assertEqual(write.call_count,1)
             self.assertTrue(writer.disabled)
+
+    @unittest.skipIf(act.os.name == 'nt','POSIX permission errors are not retried as Windows sharing conflicts')
+    def test_posix_permission_error_is_not_retried(self):
+        act.WORK.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=act.WORK,prefix='posix-refusal-') as temporary:
+            target = Path(temporary)/'progress.json'
+            with patch.object(act.os,'replace',side_effect=PermissionError('POSIX refusal')) as replace,patch.object(act.time,'sleep') as sleep:
+                with self.assertRaises(PermissionError):act.write_json(target,{'new':True})
+            self.assertEqual(replace.call_count,1)
+            sleep.assert_not_called()
 
     def test_checkpoint_directory_is_visible_only_after_complete_save(self):
         act.WORK.mkdir(parents=True,exist_ok=True)

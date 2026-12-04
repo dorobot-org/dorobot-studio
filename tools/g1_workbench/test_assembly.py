@@ -18,8 +18,11 @@ class AssemblyPreparation(unittest.TestCase):
 
     def test_intrinsics_are_engine_independent_and_retain_current_calibration(self):
         cameras=self.cameras();previous=json.loads((ASSETS/'assembly.json').read_text(encoding='utf-8'))['cameras']
-        self.assertEqual(cameras,previous)
-        for spec in cameras.values():
+        self.assertEqual(set(cameras),set(previous))
+        for name,spec in cameras.items():
+            prior=previous[name]
+            self.assertEqual({k:v for k,v in spec.items() if k!='intrinsics'},{k:v for k,v in prior.items() if k!='intrinsics'})
+            np.testing.assert_allclose(spec['intrinsics'],prior['intrinsics'],rtol=0,atol=1e-9)
             self.assertEqual((spec['width'],spec['height']),(640,480))
             np.testing.assert_allclose(spec['intrinsics'],[[337.20964008990796,0,320],[0,432.97146126514167,240],[0,0,1]],rtol=0,atol=1e-9)
         with self.assertRaises(ValueError):assembly.camera_calibration({'test':dict(cameras['head'],vfov=180)})

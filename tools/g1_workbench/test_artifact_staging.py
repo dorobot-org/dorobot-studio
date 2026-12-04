@@ -18,8 +18,12 @@ from checkpoints import publish_checkpoint
 
 def windows_acl(path):
     quoted=str(path).replace("'","''")
-    code="$a=Get-Acl -LiteralPath '"+quoted+"';[pscustomobject]@{protected=$a.AreAccessRulesProtected;inherited=@($a.Access|Where-Object {$_.IsInherited}).Count}|ConvertTo-Json"
-    return json.loads(subprocess.run(['powershell','-NoProfile','-Command',code],check=True,capture_output=True,text=True).stdout)
+    code="$ErrorActionPreference='Stop';$a=Get-Acl -LiteralPath '"+quoted+"';[pscustomobject]@{protected=$a.AreAccessRulesProtected;inherited=@($a.Access|Where-Object {$_.IsInherited}).Count}|ConvertTo-Json"
+    env=os.environ.copy();env.pop('PSModulePath',None)
+    result=json.loads(subprocess.run(['powershell','-NoProfile','-NonInteractive','-Command',code],check=True,capture_output=True,text=True,env=env).stdout)
+    if not isinstance(result.get('protected'),bool) or not isinstance(result.get('inherited'),int):
+        raise RuntimeError(f'Unexpected Get-Acl payload: {result!r}')
+    return result
 
 
 class ArtifactStages(unittest.TestCase):
