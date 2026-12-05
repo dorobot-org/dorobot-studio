@@ -319,6 +319,17 @@ pub trait StudioPlugin {
     fn can_disable(&self, _backend: &dyn Backend) -> Result<(), String> {
         Ok(())
     }
+    /// 是否在侧栏工具箱里给这个插件留一个条目。默认留。
+    ///
+    /// D-091：节点状态的日常入口是宿主底部状态条（D-089），侧栏不再重复一条。
+    /// 这个开关只影响侧栏按钮——插件照旧注册、面板照旧可以创建，否则底部的
+    /// 「详情」就点不进去了（缓存详情与离线历史导入都在那个面板里）。
+    ///
+    /// 放在 trait 上而不是 [`PluginDescriptor`] 里，是因为描述符是公开结构体：
+    /// 给它加字段会让所有既有第三方插件的初始化代码编译失败。
+    fn show_in_toolbox(&self) -> bool {
+        true
+    }
 }
 
 pub trait PluginPanel {
@@ -340,6 +351,14 @@ pub trait PluginPanel {
     fn on_navigation_error(&mut self, _cx: &mut Cx, _message: &str) {}
     fn visible_in(&self, _context: &PanelContext<'_>) -> Option<bool> {
         None
+    }
+    /// 面板是否需要在宿主定时器里被额外 `sync` 一次。
+    ///
+    /// 宿主默认只在用户操作、换屏或少数指定面板上调 `sync`；有自带后台读取
+    /// （例如实时日志订阅）的面板用它申请周期刷新。返回 `false` 时宿主完全不
+    /// 额外调用，因此实现必须便宜，且只在确实有新内容时返回 `true`。
+    fn wants_frame(&self) -> bool {
+        false
     }
 }
 
@@ -468,6 +487,16 @@ impl PluginRegistry {
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
     }
+
+    /// 当前面板是否在等宿主再给它一帧（见 [`PluginPanel::wants_frame`]）。
+    ///
+    /// 只问被选中且可见的面板：隐藏面板不刷，避免后台空转。
+    pub fn wants_frame(&self) -> bool {
+        self.mounted
+            .iter()
+            .find(|panel| panel.visible && Some(panel.descriptor.id) == self.selected.as_deref())
+            .is_some_and(|panel| panel.instance.wants_frame())
+    }
     pub fn follow_navigation(&mut self) {
         self.selected = None;
     }
@@ -561,7 +590,14 @@ impl PluginRegistry {
 
     /// 侧栏仅显示插件；其面板由右侧顶部标签栏呈现。
     pub fn mount_toolbox(&mut self, cx: &mut Cx, container: &WidgetRef) -> Result<(), String> {
-        for descriptor in self.descriptors() {
+        // 先问一遍工厂（只读），再建按钮：`toolbox_buttons` 要可变借用。
+        let wanted: Vec<PluginDescriptor> = self
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.factory.show_in_toolbox())
+            .map(|plugin| plugin.factory.descriptor())
+            .collect();
+        for descriptor in wanted {
             if self
                 .toolbox_buttons
                 .iter()

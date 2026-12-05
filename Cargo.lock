@@ -2025,12 +2025,16 @@ name = "dorobot-flex"
 version = "0.1.0-rc.2"
 dependencies = [
  "dorobot-plugin-aisle",
+ "dorobot-plugin-assembly-lab",
  "dorobot-plugin-collection",
  "dorobot-plugin-control",
  "dorobot-plugin-diagnostics",
  "dorobot-plugin-dviz",
+ "dorobot-plugin-node-status",
  "dorobot-plugin-policy",
+ "dorobot-plugin-robot-manager",
  "dorobot-plugin-slam-nav-console",
+ "dorobot-plugin-training-lab",
  "dorobot-studio-core",
  "dorobot-studio-plugin",
  "dorobot-ux",
@@ -2041,6 +2045,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "urdf-rs",
+ "zenoh",
 ]
 
 [[package]]
@@ -2052,6 +2057,14 @@ dependencies = [
  "dorobot-ux",
  "makepad-urdf-player",
  "serde_json",
+]
+
+[[package]]
+name = "dorobot-plugin-assembly-lab"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-robotics-ui",
+ "dorobot-studio-plugin",
 ]
 
 [[package]]
@@ -2103,12 +2116,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "dorobot-plugin-node-status"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "log",
+ "makepad-widgets",
+ "serde_json",
+]
+
+[[package]]
 name = "dorobot-plugin-policy"
 version = "0.1.0-rc.2"
 dependencies = [
  "dorobot-studio-core",
  "dorobot-studio-plugin",
  "dorobot-ux",
+]
+
+[[package]]
+name = "dorobot-plugin-robot-manager"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-robotics-ui",
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "rfd",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2125,6 +2161,27 @@ dependencies = [
  "ureq",
  "url",
  "zenoh",
+]
+
+[[package]]
+name = "dorobot-plugin-training-lab"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-robotics-ui",
+ "dorobot-studio-plugin",
+]
+
+[[package]]
+name = "dorobot-robotics-ui"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "dorobot-ux",
+ "makepad-widgets",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2145,6 +2202,7 @@ dependencies = [
  "makepad-widgets",
  "parquet",
  "rfd",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",

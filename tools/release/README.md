@@ -1,7 +1,7 @@
 # DoRobot Studio macOS RC
 
 RC.2 is a standalone Apple Silicon application with a Rust runtime. It includes
-Makepad Studio, native Dora 1.0.1, the pinned Nexus GPU engine, Nano URDF/meshes,
+Makepad Studio, native Dora 1.1.0, the pinned Nexus GPU engine, Nano URDF/meshes,
 controller and serial nodes, recording/replay, and dynamically linked FFmpeg.
 The AISLE Nano scene integration is ported to Rust. No Python, uv or Python
 bindings are packaged or launched.
@@ -44,7 +44,7 @@ Use `--check --video` for the JIT check, or edit Rust/Splash and reload normally
 
 Build dependencies are only needed on the builder. Read `runtime/README.md` for
 the pinned Rust shader compiler setup. Fetch Cargo dependencies, including the
-shader workspaces, before an offline build. Install native dora-cli 1.0.1 using
+shader workspaces, before an offline build. Install native dora-cli 1.1.0 using
 a neutral Cargo home and Rust path remapping so private build paths are absent.
 
 Obtain the unmodified FFmpeg 8.0.3 source archive:
