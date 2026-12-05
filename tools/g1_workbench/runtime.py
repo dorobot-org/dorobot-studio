@@ -5,6 +5,7 @@ import copy
 from concurrent.futures import Future, TimeoutError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 import queue
 import socket
@@ -494,6 +495,56 @@ class Runtime:
             if self.observer:self.observer.close(); self.observer=None
             self.agent=None; s.reset(); self.replay=dict(frames=frames,index=0); self.running=True
             return {'message':'Replaying measured joint targets through physics; not live inference'}
+        if op=='replay/seek':
+            if not self.observer and not self.replay:
+                raise ValueError('No active replay or recorded observation to seek')
+            has_time='time' in p; has_index='index' in p
+            if has_time==has_index:
+                raise ValueError('Supply exactly one of time or index to replay/seek')
+            if self.observer:
+                info=self.observer.seek(p['time']) if has_time else self.observer.seek_index(p['index'])
+                self.observer_tick=time.monotonic()
+                if callable(getattr(self,'invalidate_preview',None)):self.invalidate_preview()
+                return {'message':'Replay seek updated','replay':info}
+            frames=self.replay['frames']
+            if has_time:
+                t_val=p['time']
+                if isinstance(t_val,bool) or not isinstance(t_val,(int,float)) or not math.isfinite(t_val):
+                    raise ValueError('Seek time must be a finite number')
+                times=[float(f.get('sim_time',i)) for i,f in enumerate(frames)]
+                idx=0
+                for i,t in enumerate(times):
+                    if t<=float(t_val):idx=i
+                    else:break
+            else:
+                idx_raw=p['index']
+                if isinstance(idx_raw,bool) or not isinstance(idx_raw,int):
+                    raise ValueError('Seek index must be an integer')
+                idx=min(len(frames)-1,max(0,idx_raw))
+            self.replay['index']=idx
+            return {'message':'Replay seek updated','replay':dict(mode='control-replay',index=idx,total=len(frames))}
+        if op=='replay/step':
+            if not self.observer and not self.replay:
+                raise ValueError('No active replay or recorded observation to step')
+            delta=p.get('delta',1)
+            if isinstance(delta,bool) or not isinstance(delta,int):
+                raise ValueError('Step delta must be an integer')
+            self.running=False
+            if self.observer:
+                info=self.observer.step(delta)
+                self.observer_tick=time.monotonic()
+                if callable(getattr(self,'invalidate_preview',None)):self.invalidate_preview()
+                return {'message':'Replay stepped','replay':info}
+            frames=self.replay['frames']
+            idx=min(len(frames)-1,max(0,int(self.replay['index'])+delta))
+            self.replay['index']=idx
+            return {'message':'Replay stepped','replay':dict(mode='control-replay',index=idx,total=len(frames))}
+        if op=='replay/speed':
+            if not self.observer:
+                raise ValueError('Replay speed control requires an active recorded observation')
+            info=self.observer.set_speed(p.get('speed'))
+            self.observer_tick=time.monotonic()
+            return {'message':'Replay speed updated','replay':info}
         if op=='shutdown': self.stop.set(); return {'message':'Stopping runtime and worker'}
         raise ValueError('Unknown operation')
 
