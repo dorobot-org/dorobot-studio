@@ -1,0 +1,9 @@
+# Full CPU unittest discovery. No pretrained models, CAD stack, or CUDA wheels.
+-r requirements-runtime.txt
+PyYAML==6.0.3
+pyarrow==22.0.0
+jsonschema==4.25.1
+gymnasium==1.2.3
+stable-baselines3==2.7.1
+# Install torch==2.9.1 torchvision==0.24.1 from https://download.pytorch.org/whl/cpu
+# on Linux/Windows; the macOS PyPI wheel is CPU-capable without CUDA.

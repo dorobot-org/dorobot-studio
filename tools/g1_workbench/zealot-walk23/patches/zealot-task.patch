@@ -1,0 +1,1083 @@
+--- a/src/biped/biped_env_nexus.rs
++++ b/src/biped/biped_env_nexus.rs
+@@ -632,16 +632,7 @@
+     // names are ignored. When set, the whole robot is auto-shifted vertically
+     // so the lowest sole point spawns 2 mm above the ground (the recorded z of
+     // the real base is unknown — feet-on-floor is the reconstruction).
+-    let init_pose: HashMap<String, f32> = env_var("BIPED_INIT_POSE")
+-        .map(|s| {
+-            s.split(';')
+-                .filter_map(|kv| {
+-                    let (k, v) = kv.split_once('=')?;
+-                    Some((k.trim().to_string(), v.trim().parse().ok()?))
+-                })
+-                .collect()
+-        })
+-        .unwrap_or_default();
++    let init_pose:HashMap<String,f32>=WALK.names.iter().cloned().zip(WALK.q[0]).collect();
+     let mut world: Vec<Pose> = Vec::with_capacity(mjcf.len());
+     for b in mjcf {
+         let w = match b.parent {
+@@ -661,11 +652,8 @@
+     if !init_pose.is_empty() {
+         let mut min_z = f32::INFINITY;
+         for (i, b) in mjcf.iter().enumerate() {
+-            for (a, c, r) in &b.capsules {
+-                for p in [a, c] {
+-                    let z = (world[i] * *p).z - r;
+-                    min_z = min_z.min(z);
+-                }
++            for &[x,y,z,r] in walk23_sole_spheres(&b.name) {
++                min_z=min_z.min((world[i]*Vec3::new(x,y,z)).z-r);
+             }
+         }
+         if min_z.is_finite() {
+@@ -736,141 +724,13 @@
+                 &mut bodies,
+             );
+         } else {
+-            // Foot box. The MJCF sole is a cage of thin capsules; nexus allows
+-            // only ONE collider per body, so we approximate it with a single
+-            // cuboid. CRUCIAL: the cuboid spans the capsule CENTERLINES, and the
+-            // capsule radius is added back ONLY on the sole-thickness axis (the
+-            // one where the centerlines are ~coplanar) — NOT on the two footprint
+-            // axes. A horizontal capsule resting on the floor contacts along the
+-            // line directly beneath its axis, so the real support polygon is the
+-            // centerline rectangle; the old `±r` bounding box inflated the sole
+-            // footprint by ~1.5 cm per side (~+47% area), giving an
+-            // unrealistically large/stable support base the policy braced on
+-            // (stands rock-solid in nexus, falls in ~1.3 s in MuJoCo). Keeping the
+-            // radius on the thickness axis preserves the foot's bottom-surface
+-            // height, so the spawn height / penetration are unchanged.
+-            let mut lo = Vec3::splat(f32::INFINITY);
+-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+-            let mut rmax = 0.0f32;
+-            for (a, c, r) in &b.capsules {
+-                lo = lo.min(a.min(*c));
+-                hi = hi.max(a.max(*c));
+-                rmax = rmax.max(*r);
+-            }
+-            // Add the radius back only on axes whose centerline extent is below
+-            // the radius (i.e. the capsules are essentially coplanar there → the
+-            // sole-thickness direction). Footprint axes keep centerline bounds.
+-            let ext = hi - lo;
+-            let pad = Vec3::new(
+-                if ext.x < rmax { rmax } else { 0.0 },
+-                if ext.y < rmax { rmax } else { 0.0 },
+-                if ext.z < rmax { rmax } else { 0.0 },
+-            );
+-            lo -= pad;
+-            hi += pad;
+-            let he = ((hi - lo) * 0.5).max(Vec3::splat(1e-3));
+-            let mut center = (hi + lo) * 0.5;
+-            if env_var("BIPED_DBG_FOOT").is_ok() {
+-                eprintln!(
+-                    "[dbgf] link {} box lo {:?} hi {:?} center {:?} he {:?}",
+-                    b.name, lo, hi, center, he
+-                );
+-            }
+-            // Foot collider shape. Default CAPSULE (rounded sole): nexus's flat box
+-            // foot caught on its sharp edges at foot-strike, so a dynamic gait
+-            // diverged at the ankles in MuJoCo (whose sole is 6 ROUNDED capsules) —
+-            // the walking sim2sim gap. A capsule rounds the heel/toe so the foot
+-            // ROLLS through strike/push-off like MuJoCo's. Axis = longest footprint
+-            // axis; radius = the foot half-width; the center is shifted on the
+-            // thickness axis so the sole-bottom height is unchanged. BIPED_FOOT_SHAPE=box reverts.
+-            // BIPED_FOOT_SHAPE=convex adds a third option: a convex hull of the
+-            // link's actual mesh geometry, so nexus collides with the real foot
+-            // shape rather than the capsule/box approximation. The hull points are
+-            // already in the link frame, so the collider pose is identity (unlike
+-            // box/capsule, which sit at the computed `center`). NOTE the rounded-
+-            // capsule rationale above: a hull reintroduces sharp foot-strike edges,
+-            // so this is opt-in for fidelity experiments, not the tuned default.
+-            let foot_shape = match dr.foot_shape_id {
+-                1 => "box".to_string(),
+-                2 => "capsule".to_string(),
+-                _ => env_or_override("BIPED_FOOT_SHAPE").unwrap_or_else(|| "capsule".to_string()),
+-            };
+-            let convex_cb = if foot_shape == "convex" && !b.mesh_pts.is_empty() {
+-                ColliderBuilder::convex_hull(&b.mesh_pts)
+-            } else {
+-                None
+-            };
+-            let (cb, cpose) = if let Some(cb) = convex_cb {
+-                (cb, Pose::from_parts(Vec3::ZERO, Rotation::IDENTITY))
+-            } else if foot_shape == "box" {
+-                (
+-                    ColliderBuilder::cuboid(he.x, he.y, he.z),
+-                    Pose::from_parts(center, Rotation::IDENTITY),
+-                )
+-            } else {
+-                let he_arr = [he.x, he.y, he.z];
+-                // Thickness axis = where the radius pad was added (capsules ~coplanar).
+-                let tax = if pad.x > 0.0 {
+-                    0
+-                } else if pad.y > 0.0 {
+-                    1
+-                } else {
+-                    2
+-                };
+-                let foot_axes: Vec<usize> = (0..3).filter(|&a| a != tax).collect();
+-                // long = larger-extent footprint axis (capsule axis); wide = the other.
+-                let (long_ax, wide_ax) = if he_arr[foot_axes[0]] >= he_arr[foot_axes[1]] {
+-                    (foot_axes[0], foot_axes[1])
+-                } else {
+-                    (foot_axes[1], foot_axes[0])
+-                };
+-                let radius = he_arr[wide_ax].max(1e-3);
+-                let half_height = (he_arr[long_ax] - radius).max(1e-3);
+-                // Preserve the sole-bottom height ON THE SOLE SIDE of the
+-                // thickness axis. The sole plane lies on whichever side of the
+-                // link origin the rail centerlines sit (the ankle joint is
+-                // always above the sole), so `down` = sign of the centerline
+-                // plane along `tax`. The capsule's sole-side extreme is
+-                // center ± radius vs the box's center ± he[tax]; shift the
+-                // center so those coincide. Shifting toward the WRONG side
+-                // (the old unconditional `+= radius − he`) leaves the capsule
+-                // 2·(radius − he) too thick under the sole — the G1's
+-                // converter frame has the sole on the +axis side and the robot
+-                // rode ~4 cm above the ground on an invisible fat foot.
+-                let center_tax = match tax {
+-                    0 => center.x,
+-                    1 => center.y,
+-                    _ => center.z,
+-                };
+-                let mut down = if center_tax >= 0.0 { 1.0 } else { -1.0 };
+-                // BIPED_FOOT_FAT=1: replicate the PRE-FIX collider (shift
+-                // toward the wrong side → capsule 2·(radius−he) thicker under
+-                // the sole). A/B knob for comparing against results taken
+-                // before the sole-side fix — e.g. the champagne stand tuning.
+-                if env_or_override("BIPED_FOOT_FAT").as_deref() == Some("1") {
+-                    down = -down;
+-                }
+-                let shift = (radius - he_arr[tax]) * -down;
+-                match tax {
+-                    0 => center.x += shift,
+-                    1 => center.y += shift,
+-                    _ => center.z += shift,
+-                }
+-                let cb = match long_ax {
+-                    0 => ColliderBuilder::capsule_x(half_height, radius),
+-                    1 => ColliderBuilder::capsule_y(half_height, radius),
+-                    _ => ColliderBuilder::capsule_z(half_height, radius),
+-                };
+-                (cb, Pose::from_parts(center, Rotation::IDENTITY))
+-            };
+-            colliders.insert_with_parent(
+-                cb.position(cpose)
+-                    .density(0.0)
+-                    .friction(dr.friction)
+-                    .restitution(dr.restitution),
+-                h,
+-                &mut bodies,
+-            );
++            let sole=walk23_sole_spheres(&b.name);
++            assert_eq!(sole.len(),4);
++            for &[x,y,z,r] in sole {
++                colliders.insert_with_parent(ColliderBuilder::ball(r)
++                    .translation(Vec3::new(x,y,z)).density(0.0)
++                    .friction(dr.friction).restitution(dr.restitution),h,&mut bodies);
++            }
+             foot_handles.push((i, h));
+         }
+     }
+@@ -1049,7 +909,7 @@
+             0.0
+         };
+         if !lock_held {
+-            joint.set_motor_position(JointAxis::AngZ, hold_target, kp * kp_scale, kd * kd_scale);
++            joint.set_motor_position(JointAxis::AngZ, hold_target, 0., 0.);
+             joint.set_motor_max_force(JointAxis::AngZ, effort);
+         }
+         // Enforce the free axis's position limits — OFF by default (set
+@@ -1268,7 +1128,7 @@
+         // actuated ones (the G1 29-DOF body carries 13 extra held joints).
+         dofs_per_batch: 6 + mjcf.iter().filter(|b| b.joint.is_some()).count() as u32,
+         // robot bodies + ground (+ terrain trimesh when BIPED_TERRAIN=1)
+-        colliders_per_batch: (mjcf.len() + 1 + terrain_shape.is_some() as usize) as u32,
++        colliders_per_batch: colliders.len() as u32,
+         torso_link: 0,
+         chest_link: link_of_name("torso_link").unwrap_or(0),
+         foot_links,
+@@ -1283,6 +1143,9 @@
+         held: held_joints,
+     };
+ 
++    assert_eq!(mjcf.len(),24);
++    assert_eq!(colliders.len(),31);
++    assert_eq!(bodies.len(),25);
+     let _ = torso_handle;
+     (
+         EnvScene {
+@@ -1806,6 +1669,11 @@
+     /// Steps taken since construction — used to delay graph capture until the
+     /// dispatch structure (color count / buffers) has stabilised.
+     graph_warmup_steps: u32,
++    torque_trace:bool,
++    walk_batch_audit:bool,
++    walk_reset_poses: Vec<Vec<NexusPose>>,
++    walk_spawn_heading: Vec<Rotation>,
++    walk_motor_window: Vec<WalkMotorWindow>,
+ 
+     // Pre-built spawn templates for reset_env_from (different DR samples).
+     templates: Vec<RbdState>,
+@@ -1959,40 +1827,7 @@
+ /// order. The first 20 mirror `RewardBreakdown`'s live terms; the last four are
+ /// env-side penalties applied after `total()` (leg torque, ankle torque,
+ /// self-collision) plus the termination penalty.
+-pub const REWARD_COMP_NAMES: [&str; NUM_REWARD_COMPS] = [
+-    "track_lin_vel",
+-    "track_ang_vel",
+-    "upright",
+-    "base_height",
+-    "pose",
+-    "bilateral_symmetry",
+-    "action_rate",
+-    "action_rate_hipz_hipx",
+-    "body_ang_vel",
+-    "lin_vel_z",
+-    "dof_pos_limits",
+-    "dof_vel",
+-    "air_time",
+-    "flight",
+-    "single_support",
+-    "foot_slip",
+-    "foot_clearance",
+-    "foot_orientation",
+-    "feet_yaw_mean",
+-    "feet_distance",
+-    "torque_leg",
+-    "torque_ankle",
+-    "self_coll",
+-    "termination",
+-    "power",            // Σ|τ·q̇| mechanical-power (energy / cost-of-transport) penalty
+-    "gait_clock",       // dense periodic swing/stance-matching reward
+-    "stand_planted",    // per-airborne-foot penalty at standing command (balance, don't step)
+-    "feet_yaw_diff",    // WBC feet_yaw_diff_l2: L/R foot yaw splay penalty
+-    "force_rate",       // ground-reaction smoothness: |ΔF| above deadband, squared (slam + tremor)
+-    "action_rate_rate", // action 2nd difference — tremor at the source (engine-agnostic)
+-    "touchdown_vz",     // kinematic slam: descent speed near ground, above allowance
+-    "chest_ang_vel",    // chest-link roll/pitch rate penalty (BIPED_CHEST_ANGVEL_W)
+-];
++pub const REWARD_COMP_NAMES:[&str;32]=["body_pose","body_velocity","leg_pose","root_velocity","root_yaw_rate","foot_support","upright","action_delta","termination","reserved_9","reserved_10","reserved_11","reserved_12","reserved_13","reserved_14","reserved_15","reserved_16","reserved_17","reserved_18","reserved_19","reserved_20","reserved_21","reserved_22","reserved_23","reserved_24","reserved_25","reserved_26","reserved_27","reserved_28","reserved_29","reserved_30","reserved_31"];
+ 
+ /// One window of accumulated reward/termination stats (see `take_reward_log`).
+ pub struct RewardLog {
+@@ -2020,7 +1855,7 @@
+         if env_var("BIPED_FOOT_SHAPE").as_deref() == Ok("convex") {
+             load_mesh_hulls(&mut mjcf, mjcf_xml);
+         }
+-        let robot = RobotSpec::from_env();
++        let robot = walk23_spec(&mjcf);
+         let mut task = VelocityFlatTask::for_robot(robot);
+         // BIPED_DECIMATION: shift physics work between narrow-phase refreshes
+         // (decimation) and solver substeps while KEEPING control_dt=0.02 fixed
+@@ -2175,7 +2010,14 @@
+         // replay possible and provides a stable initialiser. BIPED_FRICTION still
+         // pins its contact μ (the render uses this template, so the knob must reach
+         // it — otherwise friction A/B on the rendered env is a no-op).
+-        template_dr[0] = DrParams::default();
++        for (t,dr) in template_dr.iter_mut().enumerate(){
++            let mut sample=Lcg::new(seed.wrapping_add(t as u64*179));
++            *dr=DrParams::default();
++            dr.spawn_yaw=sample.range(-0.025,0.025);
++            dr.spawn_roll=sample.range(-0.012,0.012);
++            dr.friction=sample.range(0.94,1.06);
++        }
++        if env_var("DOROBOT_23_HELDOUT").as_deref()!=Ok("1"){template_dr[0]=DrParams::default();}
+         if let Some(f) = env_var("BIPED_FRICTION")
+             .ok()
+             .and_then(|s| s.parse::<f32>().ok())
+@@ -2501,7 +2343,10 @@
+         // the GPU 6× per reset, and each slow_read_buffer stalls the WebGPU queue
+         // (tens of seconds/iter on Metal). Reading once here makes resets cheap.
+         let mut template_snapshots: Vec<RbdSnapshot> = Vec::with_capacity(num_templates);
++        let mut walk_reset_poses = Vec::with_capacity(num_templates);
+         for tpl in &templates {
++            // Cache the physical template used by the native reset scatter.
++            walk_reset_poses.push(gpu.slow_read_vec(tpl.body_poses().buffer()).await.expect("template body poses"));
+             template_snapshots.push(tpl.snapshot(&gpu).await);
+         }
+         // Publish the templates to the GPU ONCE. Resets then reference them by
+@@ -2966,6 +2811,11 @@
+             #[cfg(feature = "cuda_backend")]
+             physics_graph: None,
+             graph_warmup_steps: 0,
++            walk_reset_poses,
++            walk_spawn_heading: vec![Rotation::IDENTITY; num_envs],
++            walk_motor_window: vec![WalkMotorWindow::default(); num_envs],
++            walk_batch_audit:env_var("DOROBOT_23_BATCH_AUDIT").as_deref()==Ok("1"),
++            torque_trace:env_var("DOROBOT_23_EFFORT_TRACE").as_deref()==Ok("1"),
+             timings: StepTimings::default(),
+             rlog_comps: [0.0; NUM_REWARD_COMPS],
+             rlog_steps: 0,
+@@ -3940,177 +3790,14 @@
+         }
+         assert_eq!(actions.len(), self.n);
+ 
+-        // (0) Upper-body playback: restage the held-joint targets FIRST, so
+-        // both staging branches below flush them together with the leg
+-        // targets in the one links_static upload.
+-        self.stage_arm_motion();
+-
+-        // (1) Stage every env's motor targets host-side in the mirror, then
+-        // push the whole `links_static` buffer in ONE write_buffer call.
+-        // Replaces `num_envs * NUM_JOINTS` per-step write_buffer calls.
+-        //
+-        // With BIPED_MOTOR_DELAY, the delay itself runs GPU-side (see the
+-        // delay-state upload below); staging is identical to the no-delay path.
+-        let t = Instant::now();
+-        if self.motor_delay.is_none() {
+-            let n = self.n;
+-            for e in 0..n {
+-                let targets = self.task.joint_targets(&actions[e]);
+-                for k in 0..NUM_JOINTS {
+-                    self.targets_row[k * n + e] = targets[k];
+-                }
+-            }
+-            self.timings.stage_motors_ns += t.elapsed().as_nanos() as u64;
+-
+-            let t = Instant::now();
+-            // ORDER MATTERS: the held flush uploads the WHOLE mirror, whose
+-            // actuated entries are deliberately stale (we stopped staging them
+-            // per env — the scatter is the only writer). So flush first, then
+-            // scatter the fresh targets over the top, before any substep runs.
+-            if std::mem::take(&mut self.held_dirty) {
+-                if self.use_held_scatter {
+-                    self.flush_held_targets();
+-                } else {
+-                    self.state
+-                        .multibodies_mut()
+-                        .flush_links_static(&self.gpu)
+-                        .expect("flush held targets");
+-                }
+-            }
+-            self.flush_motor_targets();
+-            self.timings.flush_static_ns += t.elapsed().as_nanos() as u64;
+-        } else {
+-            // GPU-side delay: stage the CURRENT targets for every env (exactly
+-            // the no-delay staging), then upload the per-batch delay state
+-            // [tick=0, k_eff, prev targets] in ONE additional pre-step write.
+-            // The gravity_and_lu kernel swaps in the previous target while its
+-            // per-step tick < k — ZERO mid-decimation host writes (the old
+-            // per-substep restage stalled the stream on a pageable H2D copy,
+-            // ~70 ms/step at 4096 envs).
+-            let n = self.n;
+-            for e in 0..n {
+-                self.delay_now[e] = self.task.joint_targets(&actions[e]);
+-                let tg = self.delay_now[e];
+-                for k in 0..NUM_JOINTS {
+-                    self.targets_row[k * n + e] = tg[k];
+-                }
+-            }
+-            self.timings.stage_motors_ns += t.elapsed().as_nanos() as u64;
+-
+-            let t = Instant::now();
+-            // Flush BEFORE the scatter — see the no-delay branch.
+-            if std::mem::take(&mut self.held_dirty) {
+-                if self.use_held_scatter {
+-                    self.flush_held_targets();
+-                } else {
+-                    self.state
+-                        .multibodies_mut()
+-                        .flush_links_static(&self.gpu)
+-                        .expect("flush held targets");
+-                }
+-            }
+-            self.flush_motor_targets();
+-            let stride = self.state.multibodies_mut().motor_delay_stride() as usize;
+-            if self.delay_state_buf.len() != stride * self.n {
+-                self.delay_state_buf = vec![0.0; stride * self.n];
+-            }
+-            for e in 0..self.n {
+-                let base = e * stride;
+-                self.delay_state_buf[base] = 0.0; // tick
+-                self.delay_state_buf[base + 1] = if self.delay_fresh[e] {
+-                    self.delay_fresh[e] = false;
+-                    0.0 // first post-reset command applies from substep 0
+-                } else {
+-                    self.delay_k[e] as f32
+-                };
+-                for j in 0..NUM_JOINTS {
+-                    let link = self.idx.actuated[j].0 as usize;
+-                    self.delay_state_buf[base + 2 + link] = self.delay_prev_targets[e][j];
+-                }
+-                // Held links: mirror the just-staged playback target into the
+-                // prev slot (prev == current → the delay swap is an identity
+-                // for the upper body; the buffer default of 0.0 would dip the
+-                // elbows toward q=0 for the first k substeps of every step).
+-                if self.arm_motion.is_some() {
+-                    let n_held = self.idx.held.len();
+-                    for (j, h) in self.idx.held.iter().enumerate() {
+-                        self.delay_state_buf[base + 2 + h.link as usize] =
+-                            self.arm_staged[e * n_held + j];
+-                    }
+-                }
+-            }
+-            let buf = std::mem::take(&mut self.delay_state_buf);
+-            self.state
+-                .multibodies_mut()
+-                .write_motor_delay_state(&self.gpu, &buf)
+-                .expect("write motor delay state");
+-            self.delay_state_buf = buf;
+-            self.timings.flush_static_ns += t.elapsed().as_nanos() as u64;
+-        }
+-
+-        // (1b) Push perturbation: roughly every `push_interval` control steps
+-        // (±50% jitter), kick each torso with a random velocity so the policy
+-        // learns robust, engine-agnostic balance recovery (sim-to-real).
+-        // Applied BEFORE the physics advance so the kick propagates this step.
+-        // Off when push_vel=0.
+-        self.global_step += 1;
+-        if self.push_vel > 0.0 && self.global_step >= self.next_push_at {
+-            self.apply_random_pushes().await;
+-            let base = self.push_interval as f32;
+-            self.next_push_at = self.global_step + self.rng[0].range(0.5 * base, 1.5 * base) as u64;
+-        }
+-
+-        // (2) Advance physics at the control decimation. On a CUDA backend the
+-        // `decimation × pipeline.step` dispatch sequence is captured ONCE (after
+-        // warmup) into a CUDA graph and replayed per step — removing the
+-        // ~24 ms/step host re-encode. That re-encode cost GROWS over a run
+-        // (measured 2.3s → 12s/iter by iter 800 on the eager path); graph replay
+-        // holds it FLAT at ~2.3s/iter. The graph records kernel launches, not
+-        // data, so the per-step motor-buffer write (above) and resets are
+-        // honoured on replay. DEFAULT ON; `BIPED_GRAPH=0` forces eager dispatch
+-        // (fallback if a graph-replay driver issue ever surfaces).
+-        let t = Instant::now();
+-        let mut ran_physics = false;
+-        #[cfg(feature = "cuda_backend")]
+-        if self.knobs.graph {
+-            if let Some(g) = self.physics_graph.as_ref() {
+-                g.0.launch().expect("physics graph replay");
+-                ran_physics = true;
+-            } else if self.graph_warmup_steps >= GRAPH_CAPTURE_AT {
+-                let cuda = self.gpu.as_cuda().expect("cuda backend for BIPED_GRAPH");
+-                cuda.begin_capture().expect("begin_capture");
+-                for _ in 0..self.task.decimation {
+-                    let _ = self.pipeline.step(&self.gpu, &mut self.state, None);
+-                }
+-                let g = cuda.end_capture().expect("end_capture");
+-                g.upload().ok();
+-                g.launch().expect("first graph launch"); // capture only records; execute once
+-                self.physics_graph = Some(SyncGraph(g));
+-                ran_physics = true;
+-            }
+-            self.graph_warmup_steps += 1;
+-        }
+-        if !ran_physics {
+-            // PHASE-A substep trace: when BIPED_SUBSTEP_TRACE is set, read env0's
+-            // foot pose + contact load AFTER each pipeline.step. With
+-            // BIPED_SOLVER_ITERS=1 each pipeline.step is one substep → per-substep
+-            // foot trajectory. Forces the non-graph path (this branch) implicitly
+-            // since the trace readback syncs per step.
+-            let trace = self.knobs.substep_trace;
+-            for i in 0..self.task.decimation {
+-                let _ = self.pipeline.step(&self.gpu, &mut self.state, None);
+-                if trace {
+-                    self.trace_foot_substep(self.global_step, i).await;
+-                }
+-            }
+-        }
+-        if self.motor_delay.is_some() {
+-            for e in 0..self.n {
+-                self.delay_prev_targets[e] = self.delay_now[e];
+-            }
+-        }
+-        self.timings.pipeline_step_ns += t.elapsed().as_nanos() as u64;
+-
++        let clipped: Vec<_> = actions.iter().map(walk_action).collect();
++        let actions = clipped.as_slice();
++        self.walk_motor_window.fill(WalkMotorWindow::default());
++        self.global_step+=1;
++        let t=Instant::now();
++        assert_eq!(self.task.decimation,4);
++        for sub in 0..4u32{self.apply_torque_substep(actions,sub).await;}
++        self.timings.pipeline_step_ns+=t.elapsed().as_nanos() as u64;
+         // Explicit `gpu.synchronize()` so the timing buckets cleanly split
+         // "wait for GPU compute to finish" from "transfer bytes back". In
+         // production this sync isn't needed — the next `slow_read_buffer`
+@@ -4162,20 +3849,16 @@
+                 let mbs = self.state.multibodies_mut();
+                 mbs.multibodies_per_batch() as usize
+             };
+-            let buf_len = self
+-                .state
+-                .multibodies_mut()
+-                .contact_sensor_out()
+-                .buffer()
+-                .len();
+-            let mut imp = vec![0.0f32; buf_len];
+-            self.gpu
+-                .slow_read_buffer(
+-                    self.state.multibodies_mut().contact_sensor_out().buffer(),
+-                    &mut imp,
+-                )
+-                .await
+-                .unwrap();
++            let mbs=self.state.multibodies_mut();
++            let stride=mbs.contact_sensor_out().len() as usize;
++            let buffer=mbs.walk_force_32.buffer();
++            let mut samples=vec![0f32;buffer.len()];
++            assert_eq!(samples.len(),32*stride);
++            self.gpu.slow_read_buffer(buffer,&mut samples).await.unwrap();
++            let mut imp=vec![0f32;stride];
++            for subround in samples.chunks_exact(stride){
++                for (sum,value) in imp.iter_mut().zip(subround){*sum+=value;}
++            }
+             // Env e = multibody 0 of batch e; upstream-base buffers are
+             // INTERLEAVED: slot index = (mb_idx·num_batches + batch)·MAX + s
+             // = (0·n + e)·MAX + s with one robot per batch. Slot i = foot i
+@@ -4190,7 +3873,7 @@
+                     self.prev_sensed_force[e] = self.sensed_force[e];
+                 }
+                 for i in 0..NUM_FEET {
+-                    self.sensed_force[e][i] = imp[base + i] * self.sensor_inv_dt;
++                    self.sensed_force[e][i] = imp[base + i] / 0.02;
+                 }
+                 if !self.has_prev_force[e] {
+                     self.prev_sensed_force[e] = self.sensed_force[e];
+@@ -4588,83 +4271,15 @@
+                         (q < lo + SLAM_BAND && v < -slam_vel)
+                             || (q > hi - SLAM_BAND && v > slam_vel)
+                     });
+-                let (power_fault, envelope_fault) = if !in_grace
+-                    && (power_term > 0.0 || env_term > 0.0 || joint_power_term > 0.0)
+-                {
+-                    let q_target = self.task.joint_targets(&actions[e]);
+-                    let mut p = 0.0f32;
+-                    let mut pj_max = 0.0f32;
+-                    let mut env_viol = false;
+-                    for i in 0..NUM_JOINTS {
+-                        let j = &self.task.robot.joints[i];
+-                        let tau = (j.kp * (q_target[i] - state.joint_pos[i])
+-                            - j.kd * state.joint_vel[i])
+-                            .clamp(-j.effort_limit, j.effort_limit);
+-                        let pj = (tau * state.joint_vel[i]).abs();
+-                        p += pj;
+-                        pj_max = pj_max.max(pj);
+-                        if env_term > 0.0 {
+-                            let avail = j.effort_limit
+-                                * (1.0 - state.joint_vel[i].abs() / (env_term * j.vel_limit))
+-                                    .max(0.0);
+-                            // only torque WITH the motion direction is motor
+-                            // work — braking torque comes for free in a DC
+-                            // motor and must not trip the envelope.
+-                            if tau * state.joint_vel[i] > 0.0 && tau.abs() > avail {
+-                                env_viol = true;
+-                            }
+-                        }
+-                    }
+-                    let fault_hit = (power_term > 0.0 && p > power_term)
+-                        || (joint_power_term > 0.0 && pj_max > joint_power_term);
+-                    // BIPED_FAULT_DEBUG: on a power trip, print the offending
+-                    // joint and its tau/qd so post-reset spikes can be
+-                    // localized to a physical subsystem.
+-                    if fault_hit && std::env::var("BIPED_FAULT_DEBUG").is_ok() {
+-                        let mut wi = 0;
+-                        let mut wp = 0.0f32;
+-                        for i in 0..NUM_JOINTS {
+-                            let j = &self.task.robot.joints[i];
+-                            let tau = (j.kp * (q_target[i] - state.joint_pos[i])
+-                                - j.kd * state.joint_vel[i])
+-                                .clamp(-j.effort_limit, j.effort_limit);
+-                            let pj = (tau * state.joint_vel[i]).abs();
+-                            if pj > wp {
+-                                wp = pj;
+-                                wi = i;
+-                            }
+-                        }
+-                        let jn = &self.task.robot.joints[wi].name;
+-                        eprintln!(
+-                            "[fault] env {e} steps {} joint {jn} pj {wp:.0}W qd {:+.1} q {:+.2} tgt {:+.2}",
+-                            self.step_count[e], state.joint_vel[wi], state.joint_pos[wi], q_target[wi]
+-                        );
+-                    }
+-                    (fault_hit, env_viol)
+-                } else {
+-                    (false, false)
+-                };
+-                if std::env::var("BIPED_RESET_DEBUG").is_ok() && self.step_count[e] <= 3 {
+-                    // The fault's OWN power number for every early step (not
+-                    // just trips): P(pj>thr | sc) becomes directly measurable.
+-                    let qt_dbg = self.task.joint_targets(&actions[e]);
+-                    let mut wp = 0.0f32;
+-                    let mut wi = 0usize;
+-                    for i in 0..NUM_JOINTS {
+-                        let j = &self.task.robot.joints[i];
+-                        let tau = (j.kp * (qt_dbg[i] - state.joint_pos[i])
+-                            - j.kd * state.joint_vel[i])
+-                            .clamp(-j.effort_limit, j.effort_limit);
+-                        let pj = (tau * state.joint_vel[i]).abs();
+-                        if pj > wp {
+-                            wp = pj;
+-                            wi = i;
+-                        }
+-                    }
+-                    eprintln!(
+-                        "[post] e {e} sc {} pj {wp:.0} j {wi} kqd {:+.2}",
+-                        self.step_count[e], state.joint_vel[3]
+-                    );
++                // One debounce vote per control tick, any of its four measured motor samples.
++                let measured = self.walk_motor_window[e];
++                let power_fault = !in_grace && measured.power_fault(power_term, joint_power_term);
++                let envelope_fault = !in_grace && measured.envelope_violation;
++                if (power_fault && std::env::var("BIPED_FAULT_DEBUG").is_ok())
++                    || (std::env::var("BIPED_RESET_DEBUG").is_ok() && self.step_count[e]<=3) {
++                    eprintln!("[motor-fault] env {e} step {} total_peak_w={} joint={} peak_w={} qd={} envelope={}",
++                        self.step_count[e], measured.total_w, self.robot.joints[measured.joint_index].name,
++                        measured.joint_w, measured.joint_qd, measured.envelope_violation);
+                 }
+                 // Debounce (BIPED_FAULT_PERSIST): a transient e-stop only
+                 // fires after N consecutive offending steps; one clean step
+@@ -4794,53 +4409,7 @@
+                     comps[22] = -sc_pen;
+                     reward -= sc_pen;
+                 }
+-                // Torque (effort) penalty — reconstruct the applied PD torque per
+-                // joint and penalize Στ². The ANKLE motors are fragile hardware
+-                // (real diamond limit ~11 N·m vs the sim's 44), so the ankle term
+-                // is FULL-STRENGTH AT ALL TIMES (`ankle_torque_w`, not ramped),
+-                // while the leg term ramps with the curriculum (`torque_w`). WBC
+-                // lerobot base weights: -5e-4 legs, -1.5e-3 ankle pitch, -6.5e-3
+-                // ankle roll (coupled, weakest).
+-                if !self.use_gpu_reward
+-                    && (torque_w > 0.0 || ankle_torque_w > 0.0 || power_w > 0.0 || w_knee_torques > 0.0)
+-                {
+-                    let q_target = self.task.joint_targets(&actions[e]);
+-                    let mut leg_pen = 0.0f32;
+-                    let mut ankle_pen = 0.0f32;
+-                    let mut knee_pen = 0.0f32; // unramped, full-strength like the ankle extras
+-                    let mut power = 0.0f32; // Σ|τ·q̇| mechanical power (energy rate)
+-                    for i in 0..NUM_JOINTS {
+-                        let j = &self.task.robot.joints[i];
+-                        let tau = (j.kp * (q_target[i] - state.joint_pos[i])
+-                            - j.kd * state.joint_vel[i])
+-                            .clamp(-j.effort_limit, j.effort_limit);
+-                        let t2 = tau * tau;
+-                        power += (tau * state.joint_vel[i]).abs();
+-                        // AGILE structure: base `torques` on EVERY joint, plus
+-                        // additive ankle / ankle-roll extras (their RewTerms
+-                        // stack). Roll detection covers both naming schemes
+-                        // (G1 `ankle_roll`, lerobot `anklex`).
+-                        leg_pen += w_torques * t2;
+-                        if j.name.contains("ankle") {
+-                            let mut w = w_ankle_torques;
+-                            if j.name.contains("ankle_roll") || j.name.contains("anklex") {
+-                                w += w_ankle_roll_torques;
+-                            }
+-                            ankle_pen += w * t2;
+-                        }
+-                        if j.name.contains("knee") {
+-                            knee_pen += w_knee_torques * t2;
+-                        }
+-                    }
+-                    comps[20] = -(torque_w * leg_pen + knee_pen) * sc_dt;
+-                    comps[21] = -(ankle_torque_w * ankle_pen) * sc_dt;
+-                    comps[24] = -(power_w * power) * sc_dt;
+-                    reward -= (torque_w * leg_pen
+-                        + knee_pen
+-                        + ankle_torque_w * ankle_pen
+-                        + power_w * power)
+-                        * sc_dt;
+-                }
++                // Reference-task components replace the upstream velocity-task reward.
+                 // Chest roll/pitch rate penalty (see `chest_w` above). Same
+                 // finite-diff ω approximation as `read_state_from_poses`.
+                 if chest_w > 0.0 && self.has_prev_pose[e] && !self.use_gpu_reward {
+@@ -6594,6 +6163,13 @@
+             .unwrap_or(1.0);
+         let mut outs = Vec::with_capacity(self.n);
+         for (e, mut c) in computed.into_iter().enumerate() {
++            let (mut tracking,reference_failed)=self.walk_score(e,&poses,&actions[e],&c.critic_obs);
++            c.fell |= reference_failed;
++            if c.fell{tracking[8]=-2.0;}
++            c.comps=tracking;
++            c.reward=c.comps.iter().sum();
++            self.walk_observe(self.step_count[e] as u32,&mut c.obs,&mut c.critic_obs);
++            record_walk_action(&actions[e], &mut c.obs, &mut c.critic_obs);
+             if obs_noise > 0.0 && !c.obs.is_empty() {
+                 let rng = &mut self.rng[e];
+                 // joint_pos_rel [16..28]: ±0.01 rad
+@@ -6902,7 +6478,8 @@
+             let mut ts = Vec::with_capacity(group.len());
+             let mut plans = Vec::with_capacity(group.len());
+             for &e in group {
+-                let (t, offset, vels) = self.reset_prepare(e);
++                let (t, offset, _) = self.reset_prepare(e);
++                let vels=Some(self.walk_initial_vel(t));
+                 ts.push(t);
+                 plans.push((offset, vels));
+             }
+@@ -6962,7 +6539,15 @@
+             }
+             let t2 = Instant::now();
+             for (i, &e) in group.iter().enumerate() {
+-                out.push(self.reset_finish(e, ts[i]).await);
++                let (mut o,mut c)=self.reset_finish(e,ts[i]).await;
++                let tpl = ts[i];
++                assert_eq!(offs[i], NexusVector::ZERO, "fixed flat-floor task expects zero teleport offset");
++                seed_walk_history(e, &self.walk_reset_poses[tpl], &self.idx, &mut self.prev_body_poses,
++                    &mut self.prev_joint_pos, &mut self.has_prev_pose, &mut self.has_prev_joint_pos);
++                self.walk_spawn_heading[e] = Rotation::from_rotation_z(self.template_dr[tpl].spawn_yaw);
++                self.walk_motor_window[e] = WalkMotorWindow::default();
++                self.walk_reset_observe(e,tpl,&mut o,&mut c);
++                out.push((o,c));
+             }
+             if prof {
+                 t_finish += t2.elapsed().as_micros();
+@@ -7621,17 +7206,7 @@
+     pub fn joint_angles_for(&self, e: usize, poses: &[NexusPose]) -> [f32; NUM_JOINTS] {
+         let cpb = self.idx.colliders_per_batch as usize;
+         let base = e * cpb;
+-        let mut q = [0.0f32; NUM_JOINTS];
+-        for k in 0..NUM_JOINTS {
+-            let parent_link = self.idx.actuated_parent_links[k] as usize;
+-            let child_link = self.idx.actuated[k].0 as usize;
+-            let qp = poses[base + parent_link].rotation;
+-            let qc = poses[base + child_link].rotation;
+-            let rest = self.idx.actuated_rest_quat[k];
+-            let rel = rest.conjugate() * qp.conjugate() * qc;
+-            q[k] = 2.0 * rel.z.atan2(rel.w);
+-        }
+-        q
++        walk_joint_angles(&self.idx, &poses[base..base+cpb])
+     }
+ 
+     /// Kinematic tree for the skeleton renderer: `(link names, parent→child
+@@ -8087,3 +7662,20 @@
+         0
+     }
+ }
++
++include!("walk_members.rs");
++
++fn walk23_sole_spheres(name:&str)->&'static [[f32;4]] {
++        match name {
++      "left_ankle_roll_link" => &[[0.029999999999999513, 0.02500000000000003, -0.05000000000000019, 0.005], [0.029999999999999513, -0.025000000000000057, -0.05000000000000019, 0.005], [0.029999999999999513, 0.030000000000000013, 0.12000000000000005, 0.005], [0.029999999999999513, -0.030000000000000054, 0.12000000000000005, 0.005]],
++  "right_ankle_roll_link" => &[[0.029999999999999513, 0.025000000000000057, -0.05000000000000019, 0.005], [0.029999999999999513, -0.02500000000000003, -0.05000000000000019, 0.005], [0.029999999999999513, 0.030000000000000054, 0.12000000000000005, 0.005], [0.029999999999999513, -0.030000000000000013, 0.12000000000000005, 0.005]],
++  _ => &[],
++}}
++
++include!("four_sphere_readback.rs");
++
++include!("torque_members.rs");
++include!("torque_inverse.rs");
++
++include!("walk_contract.rs");
++include!("walk_contract_checks.rs");
+--- a/src/bin/biped_train_gpu.rs
++++ b/src/bin/biped_train_gpu.rs
+@@ -24,6 +24,8 @@
+ mod biped_env;
+ #[path = "../biped/biped_env_nexus.rs"]
+ mod biped_env_nexus;
++#[path = "../biped/checkpoint_contract.rs"]
++mod checkpoint_contract;
+ #[cfg(feature = "cutile")]
+ #[path = "../biped/cublas.rs"]
+ mod cublas;
+@@ -214,15 +216,8 @@
+     if o.len() > 50 {
+         m[50] = -o[50]; // edge_sin
+     }
+-    // Upper-body block (53..66 target pos, 66..79 target vel): L/R held joints
+-    // swap with the leg sign convention; both sub-blocks mirror identically.
+-    if o.len() > 66 {
+-        for (base, _) in [(53usize, "pos"), (66usize, "vel")] {
+-            for i in 0..13 {
+-                m[base + i] = HSIGN[i] * o[base + HMIRROR[i]];
+-            }
+-        }
+-    }
++    for start in [53,65]{m[start..start+12].copy_from_slice(&jmirror(&o[start..start+12]));}
++    m[77]=o[78];m[78]=o[77];
+     m
+ }
+ // Upper-body (held-joint) mirror, staging order for the G1 29-DOF:
+@@ -232,26 +227,7 @@
+ // Same sign convention as the legs: pitch keeps sign, roll/yaw negate; the
+ // waist joints are their own mirror image. The order is ASSERTED against
+ // env.held_joint_names() at startup — a reordered MJCF fails loudly there.
+-const HMIRROR: [usize; 13] = [0, 1, 2, 8, 9, 10, 11, 12, 3, 4, 5, 6, 7];
+-const HSIGN: [f32; 13] = [
+-    -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+-];
+-const HELD_NAMES: [&str; 13] = [
+-    "waist_yaw_joint",
+-    "waist_roll_joint",
+-    "waist_pitch_joint",
+-    "left_shoulder_pitch_joint",
+-    "left_shoulder_roll_joint",
+-    "left_shoulder_yaw_joint",
+-    "left_elbow_joint",
+-    "left_wrist_roll_joint",
+-    "right_shoulder_pitch_joint",
+-    "right_shoulder_roll_joint",
+-    "right_shoulder_yaw_joint",
+-    "right_elbow_joint",
+-    "right_wrist_roll_joint",
+-];
+-
++const HELD_NAMES:[&str;11]=["waist_yaw_joint","left_shoulder_pitch_joint","left_shoulder_roll_joint","left_shoulder_yaw_joint","left_elbow_joint","left_wrist_roll_joint","right_shoulder_pitch_joint","right_shoulder_roll_joint","right_shoulder_yaw_joint","right_elbow_joint","right_wrist_roll_joint"];
+ // With BIPED_OBS_HISTORY the actor obs is H stacked 45-frames — the mirror is
+ // block-diagonal (each frame mirrors independently). H=1 = the plain frame.
+ fn mirror_obs(o: &[f32]) -> Vec<f32> {
+@@ -754,9 +730,14 @@
+         .nth(2)
+         .and_then(|s| s.parse().ok())
+         .unwrap_or(2048);
++    if std::env::args().nth(1).as_deref()==Some("cpu-contract") {
++        println!("{}", check_pilot_optimizer());
++        return;
++    }
++    assert!(n==256 && (1..=500).contains(&iters), "frozen 23-axis PPO budget");
+     let ckpt = std::env::args()
+         .nth(3)
+-        .unwrap_or_else(|| "/tmp/biped_policy_gpu.safetensors".to_string());
++        .expect("unique fresh checkpoint destination required");
+     // Optional application ownership only; original CLI behaviour is unchanged.
+     let parent_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+     if std::env::var("DOROBOT_TRAIN_PARENT_PIPE").as_deref() == Ok("1") {
+@@ -773,40 +754,19 @@
+             .is_some_and(|p| std::path::Path::new(&p).is_file());
+     let requested_seed = std::env::var("DOROBOT_TRAIN_SEED").ok()
+         .map(|s| s.parse::<u64>().expect("valid training seed"));
++    biped_env_nexus::assert_walk_profile();
++    assert_eq!(requested_seed,Some(231129));
+     let xml = std::fs::read_to_string(default_mjcf_path()).expect("read mjcf");
+ 
+     pollster::block_on(async {
+         println!("building {n} GPU nexus envs...");
+         let mut env = BipedNexusBatchEnv::new(&xml, n, 32, requested_seed.unwrap_or(0xC0FFEE)).await;
++        assert_eq!(env.obs_dim(),79,"reference task requires BIPED_OBS_HISTORY=1");
+         let (od, cd) = (env.obs_dim(), env.critic_obs_dim());
+         let mut rng = Lcg::new(requested_seed.unwrap_or(7));
+-        let resumed = !ckpt.is_empty() && std::path::Path::new(&ckpt).exists();
+-        let mut ac = if resumed {
+-            println!("resuming from {ckpt}...");
+-            let ac = ActorCritic::load(&ckpt).expect("load checkpoint");
+-            // BIPED_OBS_HISTORY changes the actor input dim — a stale checkpoint
+-            // must fail loudly here, not as a silent normalizer truncation.
+-            assert_eq!(
+-                ac.actor.dims[0], od,
+-                "checkpoint actor input dim {} != env obs dim {} — \
+-                 BIPED_OBS_HISTORY mismatch? delete {ckpt} or match the setting",
+-                ac.actor.dims[0], od
+-            );
+-            assert_eq!(
+-                ac.critic.dims[0], cd,
+-                "checkpoint critic input dim {} != env critic obs dim {} — delete {ckpt}",
+-                ac.critic.dims[0], cd
+-            );
+-            ac
+-        } else {
+-            ActorCritic::new(
+-                &[od, 256, 256, 128, NUM_JOINTS],
+-                &[cd, 512, 256, 128, 1],
+-                1.0,
+-                1e-3,
+-                &mut rng,
+-            )
+-        };
++        assert!(!std::path::Path::new(&ckpt).exists(),"fresh pilot only; new checkpoint destination required");
++        let resumed=false;
++        let mut ac=ActorCritic::new(&[od,256,256,128,NUM_JOINTS], &[cd,512,256,128,1], WALK_INIT_STD, LR, &mut rng);
+         // Symmetry method 4 — NET (BIPED_MIRROR_NET): project the actor+critic
+         // weights onto the equivariant subspace so the policy is symmetric BY
+         // CONSTRUCTION. Done here (before the GPU nets are built from `ac`) so the
+@@ -845,7 +805,8 @@
+         // policy to date trained this way. The LOSS method below is the cheaper
+         // alternative (no batch doubling) but has never been trained — flip
+         // only with a policy-quality comparison, not a benchmark.
+-        let mirror_aug = std::env::var("BIPED_MIRROR_AUG").map_or(true, |v| v != "0");
++        let mirror_aug = false;
++        assert!(!mirror_net && std::env::var("BIPED_MIRROR_AUG").map_or(true, |v| v=="0"));
+         if mirror_aug {
+             println!("mirror augmentation ENABLED (symmetric policy, batch doubled)");
+         }
+@@ -881,7 +842,7 @@
+         // are both built on device from the retained raw observations, so
+         // storing them otherwise clones several hundred MB per iteration that
+         // nothing reads (and `mirror_sample` clones them a second time).
+-        let keep_obs = std::env::var("BIPED_VERIFY_STAGE").is_ok();
++        let keep_obs = true; // full-batch on-policy KL includes the next normalizer
+         if !keep_obs {
+             println!("per-sample host obs NOT stored (device batch build)");
+         }
+@@ -1172,7 +1133,8 @@
+         let mut pn_obs = zealot_rl::ppo::PendingNorm::default();
+         let mut pn_cobs = zealot_rl::ppo::PendingNorm::default();
+ 
+-        let (mut gc, mut gcc) = env.initial_obs().await;
++        assert!(norm_freeze && !gpu_obs_dev && mirror_loss==0.0);
++        let (mut gc, mut gcc) = env.walk_reset_all().await;
+         // Velocity-command curriculum: STAND-BEFORE-WALK. Hold the command at 0
+         // (cscale=0 → all commands standing) for the first `stand_frac` of training
+         // so the policy first learns to BALANCE, then ramp the command 0→1 over
+@@ -1233,6 +1195,7 @@
+         let mut completed_iterations = 0usize;
+         for it in 0..iters {
+             if cancelled() { break; }
++            assert!(mirror_loss==0.0 && !mirror_aug && !mirror_net);
+             let t_iter = Instant::now();
+             let frac = it as f32 / iters as f32;
+             let cscale = if terrain_on {
+@@ -1338,7 +1301,10 @@
+                     for k in 0..NUM_JOINTS {
+                         a[k] = mean[k] + ac.log_std[k].exp() * rng.gauss();
+                     }
++                    assert!(a.iter().chain(mean.iter()).all(|x| x.is_finite()) && values[e].is_finite(),
++                        "nonfinite policy rollout");
+                     let lp = ac.logp(&a, &mean[..]);
++                    assert!(lp.is_finite(),"nonfinite action log probability");
+                     acts.push(to_action(&a));
+                     samp[e].push(Sample {
+                         obs: if keep_obs { gc[e].clone() } else { Vec::new() },
+@@ -1363,6 +1329,7 @@
+                 }
+                 let t_ph = Instant::now();
+                 for e in 0..n {
++                    assert!(outs[e].reward.is_finite() && outs[e].obs.iter().chain(&outs[e].critic_obs).all(|x|x.is_finite()),"nonfinite environment transition");
+                     total_reward += outs[e].reward;
+                     if outs[e].fell {
+                         falls += 1;
+@@ -1500,6 +1467,7 @@
+             samp.par_iter_mut().enumerate().for_each(|(e, se)| {
+                 let lv = boot_vals[e];
+                 let (adv, retn) = gae(&rs[e], &vs[e], &ds[e], lv, GAMMA, LAM);
++                assert!(adv.iter().chain(&retn).all(|x|x.is_finite()),"nonfinite GAE target");
+                 for t in 0..T {
+                     se[t].adv = adv[t];
+                     se[t].ret = retn[t];
+@@ -1906,6 +1874,7 @@
+                 }
+                 kl0 /= mb as f32;
+                 println!("[klprobe] pre-update kl = {kl0:.6} (must be ~0)");
++                assert!(kl0.is_finite() && kl0.abs()<1e-4,"rollout/staging mismatch before PPO update");
+             }
+             for _epoch in 0..EPOCHS {
+                 gstep += n_mb as u64;
+@@ -2234,6 +2203,7 @@
+                 }
+                 kl /= mb as f32;
+                 kl_s += t_kl.elapsed().as_secs_f64();
++                assert!(kl.is_finite(),"nonfinite native minibatch KL");
+                 last_kl = kl;
+                 if kl_probe {
+                     println!("[klprobe] epoch {_epoch} cumulative kl = {kl:.6} (lr {lr:.2e})");
+@@ -2273,6 +2243,7 @@
+             const LOG_STD_MIN: f32 = -1.6; // std 0.20
+             const LOG_STD_MAX: f32 = 0.0; // std 1.0
+             let mut clamped = false;
++            assert!(ac.log_std.iter().all(|v|v.is_finite()),"nonfinite log std before clamp");
+             for (i, v) in ac.log_std.iter_mut().enumerate() {
+                 let lo = LOG_STD_MIN.max(std_min_lstd[i]);
+                 let c = v.clamp(lo, LOG_STD_MAX);
+@@ -2296,6 +2267,31 @@
+                 c_net.write_w(&bk, &ac.critic);
+             }
+             gpu.sync_weights(&bk, &ac);
++            // Actual next policy vs rollout: all states, post-update weights and clipped std,
++            // next observation normalizer. Final-layer means are recomputed after the last Adam step.
++            assert!(ac.actor.w.iter().chain(&ac.actor.b).chain(&ac.critic.w).chain(&ac.critic.b)
++                .flat_map(|v|v.iter()).chain(&ac.log_std).all(|v|v.is_finite()), "nonfinite optimizer parameters");
++            let full_input = stage_rows(&bk, od, total, Some(&ac.obs_norm.affine()), st, |i| &batch[i].obs);
++            let mut kl_sum=0.0f64;
++            for block in 0..n_mb {
++                let mut cur=EncCursor::new(&bk);
++                {
++                    let mut pass=cur.pass("walk23_full_kl");
++                    cont.launch(&bk,&mut sh,&mut pass,&mut a_net.a[0],
++                        full_input.columns((block*mb) as u32,mb as u32),None).unwrap();
++                }
++                a_net.forward(&bk,&g,&op,&act,&mut sh,&mut cur,ct,&o1m).unwrap();
++                cur.flush();
++                let means = bk.slow_read_vec(a_net.a[la+1].buffer()).await.expect("full PPO KL means");
++                for (col,s) in batch[block*mb..(block+1)*mb].iter().enumerate() {
++                    for k in 0..ad_ {
++                        kl_sum+=walk_kl_component(s.mean_old[k],means[k*mb+col],log_std_old[k],ac.log_std[k]);
++                    }
++                }
++            }
++            let full_iteration_kl=kl_sum/(total as f64);
++            assert!(full_iteration_kl.is_finite() && full_iteration_kl<=0.20,
++                "walk23 full-batch KL hard stop: {full_iteration_kl}");
+             let upd_s = t_upd.elapsed().as_secs_f64();
+ 
+             if it % 10 == 0 || it == iters - 1 {
+@@ -2384,16 +2380,12 @@
+                 }
+             }
+             if !ckpt.is_empty() && (it % 50 == 0 || it == iters - 1) {
+-                let _ = ac.save(&ckpt);
+-            }
+-            // Periodic ARCHIVE snapshots (`<ckpt>.iterN`, every 500 iters):
+-            // unlike the overwritten latest/best files these keep the whole
+-            // training trajectory on disk (~1.4 MB each), so any stage can be
+-            // re-rendered / recovered / diffed after the fact — the original
+-            // degraded run's iter-4000 peak was unrecoverable precisely
+-            // because only the (overwritten) latest existed.
+-            if !ckpt.is_empty() && it > 0 && it % 500 == 0 {
+-                let _ = ac.save(&format!("{ckpt}.iter{it}"));
++                checkpoint_contract::save_walk_checkpoint(&ac,&ckpt).expect("private checkpoint");
++            }
++            let completed = it + 1;
++            if completed % 100 == 0 {
++                checkpoint_contract::save_walk_checkpoint(&ac, &format!("{ckpt}.iter{completed}"))
++                    .expect("archive completed update");
+             }
+             // Best-checkpoint: EMA-smooth the mean step reward (α=0.02, ~50-iter
+             // window) so we save on a sustained improvement, not a noisy spike;
+@@ -2407,7 +2399,7 @@
+             };
+             if !ckpt.is_empty() && it >= 200 && rew_ema > best_ema {
+                 best_ema = rew_ema;
+-                if ac.save(&format!("{ckpt}.best")).is_ok() {
++                if checkpoint_contract::save_walk_checkpoint(&ac,&format!("{ckpt}.best")).is_ok() {
+                     println!("[best] new peak reward-EMA {rew_ema:.4} @iter {it} → {ckpt}.best");
+                 }
+             }
+@@ -2431,13 +2423,14 @@
+                 println!("DOROBOT_ZEALOT_TRAIN {}", serde_json::json!({
+                     "iteration":completed_iterations,"total":iters,"num_envs":n,
+                     "environment_steps":completed_iterations*n*T,"optimizer_step":gstep,
+-                    "mean_reward":mean_step_rew,"falls":falls
++                    "mean_reward":mean_step_rew,"falls":falls,"full_iteration_kl":full_iteration_kl,
++                    "native_lr_controller_minibatch_kl":last_kl
+                 }));
+                 std::io::stdout().flush().expect("flush training progress");
+             }
+         }
+         if !ckpt.is_empty() {
+-            ac.save(&ckpt).expect("save");
++            checkpoint_contract::save_walk_checkpoint(&ac,&ckpt).expect("save");
+             let ts = TrainState {
+                 actor: a_net.read_moments(&bk).await,
+                 critic: c_net.read_moments(&bk).await,
+@@ -2458,3 +2451,5 @@
+         }
+     });
+ }
++
++include!("../biped/pilot_optimizer.rs");
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -76,7 +76,7 @@
+ vortx = { version = "0.3", optional = true }
+ zealot-gpu-obs = { path = "zealot-gpu-obs", optional = true }
+ khal = { version = "0.2", features = ["derive", "webgpu"], optional = true }
+-nexus3d = { path = "../nexus/crates/nexus3d", features = ["rbd"], optional = true }
++nexus3d = { path = "../walk23-nexus/crates/nexus3d", features = ["rbd"], optional = true }
+ rapier3d = { version = "0.34", optional = true }
+ roxmltree = { version = "0.20", optional = true }
+ rayon = { version = "1", optional = true }
+@@ -130,7 +130,7 @@
+ required-features = ["gpu", "biped_gpu"]
+ 
+ [[bin]]
+-name = "biped_train_gpu"
++name = "dorobot_walk23_train"
+ path = "src/bin/biped_train_gpu.rs"
+ required-features = ["gpu", "biped_gpu"]
+ 
