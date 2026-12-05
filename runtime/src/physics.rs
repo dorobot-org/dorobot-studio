@@ -245,13 +245,7 @@ impl Simulation {
                 color: spec.color,
             });
         }
-        let options = rapier3d_urdf::UrdfLoaderOptions {
-            make_roots_fixed: so101,
-            mesh_converter: Some(MeshConverter::ConvexHull),
-            squeeze_empty_fixed_links: false,
-            ..Default::default()
-        };
-        let (robot, urdf) = rapier3d_urdf::UrdfRobot::from_file(path, options, None)?;
+        let (robot, urdf) = rapier3d_urdf::UrdfRobot::from_file(path, urdf_options(so101), None)?;
         let world = state.rbd_world_mut(0);
         let handles = robot.insert_using_multibody_joints(
             &mut world.bodies,
@@ -819,6 +813,17 @@ impl Simulation {
     }
 }
 
+/// Every collision mesh becomes one convex hull, so a concave part needs several collision
+/// meshes (the SO-101 jaws: `tools/split_so101_jaw_colliders.py`).
+fn urdf_options(make_roots_fixed: bool) -> rapier3d_urdf::UrdfLoaderOptions {
+    rapier3d_urdf::UrdfLoaderOptions {
+        make_roots_fixed,
+        mesh_converter: Some(MeshConverter::ConvexHull),
+        squeeze_empty_fixed_links: false,
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod contact_tests {
     use super::*;
@@ -833,5 +838,48 @@ mod contact_tests {
         separated.contact.points_a[0].dist = 0.1;
         assert_eq!(active_pairs(&[c, separated, c], 2, 8), vec![[8, 2, 7]]);
         assert!(active_pairs(&[c], 0, 8).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod so101_collider_tests {
+    use super::*;
+
+    /// One hull of the whole wrist_roll_follower mesh joined the fixed jaw to the wrist and
+    /// filled the gap between the jaws with a wedge that pushed a held cube out.
+    #[test]
+    fn so101_gap_between_the_jaws_is_free_of_the_fixed_side() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/so101/so101_new_calib.urdf");
+        let (robot, urdf) =
+            rapier3d_urdf::UrdfRobot::from_file(&path, urdf_options(true), None).unwrap();
+        let link = |name: &str| {
+            robot
+                .links
+                .iter()
+                .find(|l| urdf.links[l.urdf_link_index].name == name)
+                .unwrap()
+        };
+        let tcp = *link("gripper_frame_link").body.position();
+        let gripper = link("gripper_link");
+        assert_eq!(
+            gripper.colliders.len(),
+            3,
+            "servo, fixed jaw and wrist body"
+        );
+        // The fixed jaw's inner face is the gripper frame's x = 0, from the tip 6 mm past z = 0
+        // to the servo 62 mm behind it; the moving jaw closes from -x.
+        for x in [-0.004, -0.008, -0.012] {
+            for step in 0..=10 {
+                let z = -0.005 - 0.0045 * step as f32;
+                let point = tcp.transform_point(Vec3::new(x, 0.0, z));
+                for c in &gripper.colliders {
+                    let pose = *gripper.body.position() * *c.collider.position();
+                    assert!(
+                        !c.collider.shape().contains_point(&pose, point),
+                        "a gripper_link collider reaches ({x}, 0, {z}) in the gripper frame"
+                    );
+                }
+            }
+        }
     }
 }
