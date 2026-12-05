@@ -41,8 +41,8 @@ def sha256_file(path: Path) -> str:
 
 
 def build_atc_command(
-    onnx_path: Path,
-    output_prefix: Path,
+    onnx_path: str | Path,
+    output_prefix: str | Path,
     soc_version: str,
     io_bindings: list[dict[str, Any]],
     precision_mode: str = "allow_fp32_to_fp16",
@@ -271,14 +271,22 @@ def _export_in_process(
     img_h, img_w = (int(cam_bindings[0]["shape"][2]), int(cam_bindings[0]["shape"][3])) if cam_bindings else (480, 640)
 
     atc_commands: dict[str, str] = {}
-    atc_lines = ["#!/usr/bin/env bash", "set -euo pipefail", ""]
+    atc_lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"',
+        "",
+    ]
     for soc in soc_versions:
-        out_prefix = out_root / f"{resolved_model_id}_{soc.lower()}"
-        cmd = build_atc_command(onnx_path, out_prefix, soc, io_bindings)
+        rel_onnx = f'"${{SCRIPT_DIR}}/{onnx_path.name}"'
+        rel_out = f'"${{SCRIPT_DIR}}/{resolved_model_id}_{soc.lower()}"'
+        cmd = build_atc_command(rel_onnx, rel_out, soc, io_bindings)
         atc_commands[soc] = cmd
         atc_lines.extend([f"# Target SoC: {soc}", cmd, ""])
     atc_script_path = out_root / f"{resolved_model_id}_atc_convert.sh"
-    atc_script_path.write_text("\n".join(atc_lines), encoding="utf-8")
+    atc_script_path.write_text("\n".join(atc_lines), encoding="utf-8", newline="\n")
+    if os.name != "nt":
+        os.chmod(atc_script_path, 0o755)
 
     manifest = {
         "manifest_status": "studio_pc_onnx_verified" if parity["passed"] else "studio_pc_onnx_failed",
@@ -292,9 +300,9 @@ def _export_in_process(
         "target_soc": soc_versions[0],
         "supported_socs": list(soc_versions),
         "quantization": "FP16",
-        "weights_path": str(onnx_path),
+        "weights_path": onnx_path.name,
         "weights_sha256": onnx_sha,
-        "robot_profile": str(profile_path),
+        "robot_profile": profile_path.name,
         "required_cameras": profile_dict["required_cameras"],
         "required_capabilities": ["bimanual_manipulation"],
         "image_size": [img_h, img_w],
@@ -324,7 +332,11 @@ def _export_in_process(
         },
     }
     manifest_path = out_root / f"{resolved_model_id}.onnx_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
 
     summary = {
         "schema": "dorobot.studio-edge-export.v1",
@@ -346,8 +358,35 @@ def _export_in_process(
         ],
     }
     report_path = out_root / f"{resolved_model_id}.export_report.json"
-    report_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    report_path.write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     return summary
+
+
+def _find_uv_executable() -> str | None:
+    """Locate `uv` across PATH and common macOS/Linux/mise user install directories."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin" / "uv",
+        home / ".cargo" / "bin" / "uv",
+        Path("/opt/homebrew/bin/uv"),
+        Path("/usr/local/bin/uv"),
+    ]
+    mise_root = home / ".local" / "share" / "mise" / "installs" / "uv"
+    if mise_root.is_dir():
+        for match in sorted(mise_root.rglob("uv"), reverse=True):
+            if match.is_file() and os.access(match, os.X_OK):
+                candidates.append(match)
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def export_studio_policy_to_edge_onnx(
@@ -372,22 +411,30 @@ def export_studio_policy_to_edge_onnx(
             ckpt, dest, model_id=model_id, opset=opset, soc_versions=soc_versions, atol=atol
         )
 
-    uv = shutil.which("uv")
+    uv = _find_uv_executable()
     if not uv:
         raise RuntimeError(
             "Edge ONNX export requires onnx and onnxruntime (or `uv` available on PATH for isolated overlay)"
         )
     env = os.environ.copy()
-    purelib = sysconfig.get_paths().get("purelib", "")
+    paths_map = sysconfig.get_paths()
+    site_dirs: list[str] = []
+    for key in ("platlib", "purelib"):
+        val = paths_map.get(key, "")
+        if val and val not in site_dirs:
+            site_dirs.append(val)
     existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (purelib, existing_pp) if p)
+    if existing_pp:
+        site_dirs.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(site_dirs)
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
     soc_arg = "both" if len(soc_versions) > 1 else soc_versions[0]
     cmd = [
         uv,
         "run",
         "--no-project",
         "--python",
-        "3.12",
+        py_ver,
         "--with",
         "onnx",
         "--with",
