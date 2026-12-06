@@ -1,0 +1,22 @@
+{
+  "schema": "dorobot.zealot-stack.v1",
+  "reference": "GOSIM2026 integration lock; not the original v30 training build",
+  "features": ["gpu", "biped_gpu"],
+  "binaries": ["biped_drive", "biped_train_gpu", "dorobot_g1_worker"],
+  "generated": [{"source":"zealot_worker.rs","directory":"zealot","destination":"src/bin/dorobot_g1_worker.rs"}],
+  "patches": [
+    {"directory":"khal-unified","file":"zealot-patches/gpu-adapter-info.patch"},
+    {"directory":"zealot","file":"zealot-patches/eval-command-reset.patch"},
+    {"directory":"zealot","file":"zealot-patches/json-adapter-dependency.patch"},
+    {"directory":"zealot","file":"zealot-patches/training-lifecycle.patch"}
+  ],
+  "repos": [
+    {"directory":"cutile-rs","url":"https://github.com/NVlabs/cutile-rs.git","commit":"de6c5cd2790bb424ede1b459021ca6e2aa18ff31"},
+    {"directory":"khal-unified","url":"https://github.com/haixuanTao/khal.git","commit":"1afd85c30716d5d217c104831fcf30fed7a69502"},
+    {"directory":"naga-fixed","url":"https://github.com/haixuanTao/naga-fixed.git","commit":"a8be6406f539d95a9d1e4b1854d405e9d3e048fa"},
+    {"directory":"nexus","url":"https://github.com/haixuanTao/nexus.git","commit":"a84c8d5834c4a63af91e6f3ad33dd1c6e6fc85fa"},
+    {"directory":"parry","url":"https://github.com/haixuanTao/parry.git","commit":"8436f7c21875f8225bc1af4c84190aeefa1ae672"},
+    {"directory":"vortx-unified","url":"https://github.com/haixuanTao/vortx.git","commit":"a8efbac6e1748814742a98449735fe21e63856a1"},
+    {"directory":"zealot","url":"https://github.com/haixuanTao/zealot.git","commit":"cddb7be7164839a6d100a7bda18d203adbef92bf"}
+  ]
+}
