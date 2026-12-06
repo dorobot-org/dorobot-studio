@@ -1,6 +1,7 @@
 //! Compile-time SDK plugin. Robot descriptions are separate from learned policy models.
 mod panel;
 mod preview;
+mod sim_runner;
 mod style;
 use dorobot_studio_plugin::*;
 pub use panel::RobotManagerPanel;
