@@ -29,6 +29,8 @@ def create_playback(frames,camera_calibration,*,job_id,episode):
 
 
 class RecordedPlayback:
+    playback_speed = 1.0
+
     def __init__(self, frames, camera_calibration, *, job_id, episode, renderer_factory=create_renderer):
         if not isinstance(frames,list) or not frames:
             raise ValueError('Observation requires a non-empty recorded trajectory')
@@ -66,7 +68,8 @@ class RecordedPlayback:
         self.index=0; self.play_time=self.times[0]; self.playback_speed=1.0; self.job_id=job_id; self.episode=episode
 
     def advance(self,dt):
-        self.play_time=min(self.times[-1],self.play_time+max(0.,float(dt))*self.playback_speed)
+        speed=float(getattr(self,'playback_speed',1.0))
+        self.play_time=min(self.times[-1],self.play_time+max(0.,float(dt))*speed)
         self.index=max(0,bisect_right(self.times,self.play_time)-1)
         return self.index==len(self.frames)-1
 
@@ -109,7 +112,8 @@ class RecordedPlayback:
         return dict(mode='recorded-state',job_id=self.job_id,episode=self.episode,
                     index=self.index,total=len(self.frames),play_time=self.play_time,
                     start_time=self.times[0],end_time=self.times[-1],
-                    duration=self.times[-1]-self.times[0],playback_speed=self.playback_speed)
+                    duration=self.times[-1]-self.times[0],
+                    playback_speed=float(getattr(self,'playback_speed',1.0)))
 
     def visual_revision(self):
         frame=self.frames[self.index]
