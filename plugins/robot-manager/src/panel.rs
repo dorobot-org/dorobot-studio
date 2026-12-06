@@ -1,4 +1,8 @@
-use crate::{preview::PreviewLoader, style};
+use crate::{
+    preview::PreviewLoader,
+    sim_runner::{SimOutcome, SimRunner},
+    style,
+};
 use dorobot_studio_core::api::robotics::robot_assets::robot_view::{
     RobotView, RobotViewWidgetRefExt,
 };
@@ -83,6 +87,11 @@ pub struct RobotManagerPanel {
     details_expanded: bool,
     metadata_expanded: bool,
     import_options_expanded: bool,
+    sim_runner: SimRunner,
+    sim_outcome: Option<SimOutcome>,
+    sim_playing: bool,
+    sim_play_started: Option<Instant>,
+    sim_frame_idx: usize,
 }
 fn unique(prefix: &str) -> String {
     format!(
@@ -186,6 +195,11 @@ impl RobotManagerPanel {
             details_expanded: false,
             metadata_expanded: false,
             import_options_expanded: false,
+            sim_runner: SimRunner::default(),
+            sim_outcome: None,
+            sim_playing: false,
+            sim_play_started: None,
+            sim_frame_idx: 0,
         }
     }
     fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
@@ -498,6 +512,84 @@ impl RobotManagerPanel {
                     self.action(
                         cx,
                         &parent,
+                        "rm_run_sim",
+                        if self.sim_runner.is_running() {
+                            "物理仿真运行中…"
+                        } else {
+                            "导入物理仿真验证 (F-06.1)"
+                        },
+                        if self.sim_runner.is_running() {
+                            "Running physics sim…"
+                        } else {
+                            "Run Physics Sim (F-06.1)"
+                        },
+                    );
+                    if let Some(outcome) = self
+                        .sim_outcome
+                        .as_ref()
+                        .filter(|o| o.asset_key == asset.meta.reference.key())
+                        .cloned()
+                    {
+                        self.action(
+                            cx,
+                            &parent,
+                            "rm_replay_sim",
+                            "回放 3D 物理同步",
+                            "Replay 3D Physics Sync",
+                        );
+                        let status_tag = if outcome.passed { "PASS" } else { "FAIL" };
+                        let lidar_tag = if outcome.lidar_enabled {
+                            self.tr("IMU / 里程计 / 36线LiDAR / 关节编码器", "IMU / Odom / 36-beam LiDAR / Encoders")
+                        } else {
+                            self.tr("IMU / 末端FK位姿 / 关节编码器 / 接触", "IMU / EE FK Pose / Encoders / Contact")
+                        };
+                        let disp_line = if outcome.sim_class == "mobile_chassis" {
+                            format!(
+                                "{}: {:.3} m · {}: {:.3} m",
+                                self.tr("底盘位移", "Base disp"),
+                                outcome.base_xy_displacement_m,
+                                self.tr("末端位移", "EE disp"),
+                                outcome.ee_max_displacement_m,
+                            )
+                        } else {
+                            format!(
+                                "{}: {:.3} m · {}: {:.3} rad",
+                                self.tr("末端位移", "EE disp"),
+                                outcome.ee_max_displacement_m,
+                                self.tr("关节运动幅度", "Joint excursion"),
+                                outcome.max_joint_excursion_rad,
+                            )
+                        };
+                        let artifact_hint = [outcome.report_path.as_str(), outcome.profile_path.as_str()]
+                            .into_iter()
+                            .filter_map(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
+                            .collect::<Vec<_>>()
+                            .join(" / ");
+                        let report_card = format!(
+                            "[F-06.1 {} · {}]\n{}: {}\n{}: {:.2}s ({} steps, {} DoF)\n{}\n{}: {:.4} rad\n{}: {}\n{}: {} frames\n{}: {}",
+                            status_tag,
+                            outcome.engine,
+                            self.tr("规划控制", "Planner"),
+                            outcome.planner_backend,
+                            self.tr("物理仿真", "Sim"),
+                            outcome.sim_seconds,
+                            outcome.steps,
+                            outcome.joint_count,
+                            disp_line,
+                            self.tr("跟踪 RMSE", "Track RMSE"),
+                            outcome.tracking_rmse_final_rad,
+                            self.tr("传感器", "Sensors"),
+                            lidar_tag,
+                            self.tr("3D 同步轨迹", "3D sync trace"),
+                            outcome.frames.len(),
+                            self.tr("仿真产物", "Artifacts"),
+                            artifact_hint,
+                        );
+                        self.body(cx, &parent, &report_card);
+                    }
+                    self.action(
+                        cx,
+                        &parent,
                         "rm_new_version",
                         "导入新版本",
                         "Import new version",
@@ -781,10 +873,63 @@ impl RobotManagerPanel {
         self.remember();
         self.selected = Some(r);
         self.selected_device = None;
+        self.sim_playing = false;
+        self.sim_play_started = None;
+        self.sim_frame_idx = 0;
         self.mode = Mode::Browse;
         self.preview_key.clear();
         self.refresh_preview(cx, s);
         self.build(cx, s);
+    }
+    fn apply_sim_frame(&mut self, cx: &mut Cx, frame_idx: usize) {
+        let Some(outcome) = &self.sim_outcome else {
+            return;
+        };
+        if !self.preview_loaded || outcome.frames.is_empty() {
+            return;
+        }
+        let idx = frame_idx.min(outcome.frames.len() - 1);
+        let frame = &outcome.frames[idx];
+        let origin = &outcome.frames[0].base_pos;
+        let viewport = self.root.widget(cx, ids!(rm_viewport));
+        if let Some(mut view) = viewport.borrow_mut::<RobotView>() {
+            let names = view.movable_joint_names();
+            let angles: Vec<f32> = names
+                .iter()
+                .map(|n| frame.joints.get(n).copied().unwrap_or(0.0))
+                .collect();
+            view.set_joint_angles(cx, &angles);
+            if outcome.base_mode == "floating" {
+                let rel_pos = [
+                    frame.base_pos[0] - origin[0],
+                    frame.base_pos[1] - origin[1],
+                    frame.base_pos[2] - origin[2],
+                ];
+                view.set_base_pose(cx, rel_pos, frame.base_quat_xyzw);
+            }
+        }
+        let extra = if let Some(lidar_min) = frame.lidar_min_m {
+            format!(
+                "Odom=({:.2},{:.2})m · LiDAR min={:.2}m · IMU wz={:.2}",
+                frame.base_pos[0], frame.base_pos[1], lidar_min, frame.imu_wz
+            )
+        } else {
+            format!(
+                "EE=({:.2},{:.2},{:.2})m · IMU wz={:.2}",
+                frame.ee_pos[0], frame.ee_pos[1], frame.ee_pos[2], frame.imu_wz
+            )
+        };
+        let label = format!(
+            "F-06.1 {} 3D同步 · t={:.2}s · {}/{} · {}",
+            outcome.engine,
+            frame.time_s,
+            idx + 1,
+            outcome.frames.len(),
+            extra,
+        );
+        self.root
+            .label(cx, ids!(rm_preview_state))
+            .set_text(cx, &label);
     }
     fn refresh_preview(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
         if self.mode == Mode::Import {
@@ -824,35 +969,7 @@ impl RobotManagerPanel {
                 .to_string(),
         );
         self.loader.clear();
-        let status = |c: &robot_assets::Compatibility| {
-            if c.available {
-                self.tr("已检查", "Checked").to_string()
-            } else {
-                format!(
-                    "{}: {}",
-                    self.tr("未就绪", "Not ready"),
-                    c.missing
-                        .iter()
-                        .map(|m| diagnostic(m, self.language))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )
-            }
-        };
-        self.root.label(cx, ids!(rm_capabilities)).set_text(
-            cx,
-            &format!(
-                "{}: {}\n{}: {}\n{}: {}\n{}: {}",
-                self.tr("导入", "Import"),
-                status(&asset.import),
-                self.tr("完整预览", "Complete preview"),
-                status(&asset.preview),
-                self.tr("仿真", "Simulation"),
-                status(&asset.simulation),
-                self.tr("训练", "Training"),
-                status(&asset.training)
-            ),
-        );
+        self.update_capabilities_label(cx, asset);
         let text = if asset.preview.available {
             self.loader.request(s.data_root.clone(), asset.clone());
             self.tr("后台加载真实模型…", "Loading geometry in background…")
@@ -872,6 +989,51 @@ impl RobotManagerPanel {
         self.root
             .label(cx, ids!(rm_empty_message))
             .set_text(cx, &text);
+    }
+    fn update_capabilities_label(&self, cx: &mut Cx, asset: &RobotAsset) {
+        let status = |c: &robot_assets::Compatibility| {
+            if c.available {
+                self.tr("已检查", "Checked").to_string()
+            } else {
+                format!(
+                    "{}: {}",
+                    self.tr("未就绪", "Not ready"),
+                    c.missing
+                        .iter()
+                        .map(|m| diagnostic(m, self.language))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            }
+        };
+        let sim_status = if let Some(outcome) = self
+            .sim_outcome
+            .as_ref()
+            .filter(|o| o.asset_key == asset.meta.reference.key() && o.passed)
+        {
+            format!(
+                "{} (F-06.1 {}, {})",
+                self.tr("已验证闭环", "Verified"),
+                outcome.engine,
+                outcome.planner_backend
+            )
+        } else {
+            status(&asset.simulation)
+        };
+        self.root.label(cx, ids!(rm_capabilities)).set_text(
+            cx,
+            &format!(
+                "{}: {}\n{}: {}\n{}: {}\n{}: {}",
+                self.tr("导入", "Import"),
+                status(&asset.import),
+                self.tr("完整预览", "Complete preview"),
+                status(&asset.preview),
+                self.tr("仿真", "Simulation"),
+                sim_status,
+                self.tr("训练", "Training"),
+                status(&asset.training)
+            ),
+        );
     }
     fn hide_preview(&mut self, cx: &mut Cx, message: String) {
         self.preview_loaded = false;
@@ -1265,6 +1427,62 @@ impl PluginPanel for RobotManagerPanel {
                 self.hide_preview(cx, text);
             }
         }
+        if let Some(sim_result) = self.sim_runner.take_ready() {
+            match sim_result {
+                Ok(outcome) => {
+                    let msg = if outcome.passed {
+                        format!(
+                            "{}: {} ({}, {} steps, {} 3D同步帧)",
+                            self.tr("F-06.1 物理仿真闭环通过", "F-06.1 Physics Sim PASS"),
+                            outcome.robot_name,
+                            outcome.engine,
+                            outcome.steps,
+                            outcome.frames.len(),
+                        )
+                    } else {
+                        format!(
+                            "{}: {}",
+                            self.tr("F-06.1 物理仿真未达标", "F-06.1 Physics Sim FAIL"),
+                            outcome.robot_name
+                        )
+                    };
+                    self.sim_outcome = Some(outcome);
+                    self.sim_playing = true;
+                    self.sim_play_started = Some(Instant::now());
+                    self.sim_frame_idx = 0;
+                    self.build(cx, s);
+                    if let Some(asset) = self
+                        .selected
+                        .as_ref()
+                        .and_then(|r| s.resources.robot_assets.get(&r.key()))
+                    {
+                        self.update_capabilities_label(cx, asset);
+                    }
+                    self.apply_sim_frame(cx, 0);
+                    self.notice(cx, &msg);
+                }
+                Err(e) => {
+                    self.build(cx, s);
+                    self.notice(cx, &diagnostic(&e, self.language));
+                }
+            }
+        }
+        if self.sim_playing && self.preview_loaded {
+            if let (Some(started), Some(total)) = (
+                self.sim_play_started,
+                self.sim_outcome.as_ref().map(|o| o.frames.len()),
+            ) {
+                let target_idx = (started.elapsed().as_secs_f64() * 12.0) as usize;
+                let clamped = target_idx.min(total.saturating_sub(1));
+                if clamped != self.sim_frame_idx || target_idx == 0 {
+                    self.sim_frame_idx = clamped;
+                    self.apply_sim_frame(cx, clamped);
+                }
+                if target_idx >= total {
+                    self.sim_playing = false;
+                }
+            }
+        }
         if let Some(dialog) = &self.dialog {
             if let Ok((target, path)) = dialog.try_recv() {
                 if let Some(path) = path {
@@ -1371,6 +1589,49 @@ impl PluginPanel for RobotManagerPanel {
         }
         if self.clicked(cx, ids!(rm_configure_mode), a) {
             self.switch(cx, &s, Mode::Configure);
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_run_sim), a) {
+            if let Some(asset) = self
+                .selected
+                .as_ref()
+                .and_then(|r| s.resources.robot_assets.get(&r.key()))
+                .cloned()
+            {
+                if !asset.preview.available {
+                    let msg = self
+                        .tr(
+                            "请先确保 URDF 与网格资产完整可预览后再运行物理仿真。",
+                            "Ensure URDF and mesh assets are valid before running physics simulation.",
+                        )
+                        .to_string();
+                    self.notice(cx, &msg);
+                } else {
+                    match self.sim_runner.start(s.data_root.clone(), asset) {
+                        Ok(()) => {
+                            self.sim_playing = false;
+                            self.build(cx, &s);
+                            let msg = self
+                                .tr(
+                                    "正在启动 Nexus 3D 物理仿真、控制规划与传感器验证 (F-06.1)…",
+                                    "Running Nexus 3D physics, control & sensor verification (F-06.1)…",
+                                )
+                                .to_string();
+                            self.notice(cx, &msg);
+                        }
+                        Err(e) => self.notice(cx, &diagnostic(&e, self.language)),
+                    }
+                }
+            }
+            return true;
+        }
+        if self.clicked(cx, ids!(rm_replay_sim), a) {
+            if self.sim_outcome.is_some() && self.preview_loaded {
+                self.sim_playing = true;
+                self.sim_play_started = Some(Instant::now());
+                self.sim_frame_idx = 0;
+                self.apply_sim_frame(cx, 0);
+            }
             return true;
         }
         if self.clicked(cx, ids!(rm_new_version), a) {
