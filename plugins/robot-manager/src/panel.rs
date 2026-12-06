@@ -543,7 +543,9 @@ impl RobotManagerPanel {
                         } else {
                             self.tr("IMU / 末端FK位姿 / 关节编码器 / 接触", "IMU / EE FK Pose / Encoders / Contact")
                         };
-                        let disp_line = if outcome.sim_class == "mobile_chassis" {
+                        let disp_line = if outcome.sim_class == "mobile_chassis"
+                            || outcome.sim_class == "quadruped"
+                        {
                             format!(
                                 "{}: {:.3} m · {}: {:.3} m",
                                 self.tr("底盘位移", "Base disp"),

@@ -33,6 +33,45 @@ class CustomRobotSimTest(unittest.TestCase):
         self.assertGreaterEqual(len(nano["arm_joints"]), 12)
         self.assertGreaterEqual(nano["mesh_count"], 30)
 
+        so100 = inspect_imported_urdf(ROOT / "data" / "so100" / "so100.urdf", category="auto")
+        self.assertEqual(so100["sim_class"], "robotic_arm")
+        self.assertEqual(len(so100["joints"]), 6)
+
+    def test_auto_classifies_humanoid_and_quadruped_urdfs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td)
+            quad = pkg / "quad.urdf"
+            quad_joints = "\n".join(
+                f'<link name="{leg}_{part}"/>'
+                f'<joint name="{leg}_{part}_joint" type="revolute">'
+                f'<parent link="torso"/><child link="{leg}_{part}"/>'
+                f'<limit lower="-1.5" upper="1.5" effort="40" velocity="5"/></joint>'
+                for leg in ("FL", "FR", "HL", "HR")
+                for part in ("HipX", "HipY", "Knee")
+            )
+            quad.write_text(f'<robot name="qdog"><link name="torso"/>{quad_joints}</robot>', encoding="utf-8")
+            q_meta = inspect_imported_urdf(quad, package_root=pkg, category="auto")
+            self.assertEqual(q_meta["sim_class"], "quadruped")
+
+            hum = pkg / "hum.urdf"
+            hum_joints = "\n".join(
+                f'<link name="{jn}_link"/>'
+                f'<joint name="{jn}" type="revolute">'
+                f'<parent link="pelvis"/><child link="{jn}_link"/>'
+                f'<limit lower="-1.5" upper="1.5" effort="60" velocity="5"/></joint>'
+                for jn in (
+                    "left_hip_pitch_joint",
+                    "left_knee_joint",
+                    "right_hip_pitch_joint",
+                    "right_knee_joint",
+                    "left_shoulder_pitch_joint",
+                    "left_elbow_joint",
+                )
+            )
+            hum.write_text(f'<robot name="hbot"><link name="pelvis"/>{hum_joints}</robot>', encoding="utf-8")
+            h_meta = inspect_imported_urdf(hum, package_root=pkg, category="auto")
+            self.assertEqual(h_meta["sim_class"], "humanoid")
+
     def test_rejects_mesh_path_escape_outside_package_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             pkg = Path(td) / "robot_pkg"

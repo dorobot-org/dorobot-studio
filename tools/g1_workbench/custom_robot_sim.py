@@ -160,9 +160,20 @@ def inspect_imported_urdf(
     if not joints:
         raise ValueError(f"URDF {urdf.name} declares zero movable joints")
 
-    # Classify model class (mobile_chassis vs robotic_arm)
+    # Classify model class (robotic_arm / mobile_chassis / humanoid / quadruped)
     cat_norm = category.strip().lower()
-    if cat_norm in ("wheeled", "mobile_manipulator", "quadruped", "humanoid"):
+    all_jnames_lower = [j["name"].lower() for j in joints]
+    has_quad_legs = sum(
+        1 for n in all_jnames_lower if any(n.startswith(p) for p in ("fl_", "fr_", "hl_", "hr_", "rl_", "rr_"))
+    ) >= 8
+    has_biped_hips = any("hip" in n for n in all_jnames_lower) and any("knee" in n for n in all_jnames_lower)
+    has_arms_named = any(tok in n for n in all_jnames_lower for tok in ("shoulder", "elbow", "wrist"))
+
+    if cat_norm == "quadruped" or (cat_norm == "auto" and not wheel_joints and has_quad_legs):
+        sim_class = "quadruped"
+    elif cat_norm == "humanoid" or (cat_norm == "auto" and not wheel_joints and has_biped_hips and has_arms_named):
+        sim_class = "humanoid"
+    elif cat_norm in ("wheeled", "mobile_manipulator") or (cat_norm == "auto" and bool(wheel_joints)):
         sim_class = "mobile_chassis"
     elif cat_norm in ("fixed_arm", "dual_arm", "gripper"):
         sim_class = "robotic_arm"
@@ -200,12 +211,25 @@ def inspect_imported_urdf(
             seen_links.add(nxt)
             queue.append((nxt, depth + 1))
 
+    inferred_cat = (
+        cat_norm
+        if cat_norm != "auto"
+        else (
+            "quadruped"
+            if sim_class == "quadruped"
+            else (
+                "humanoid"
+                if sim_class == "humanoid"
+                else ("mobile_manipulator" if (wheel_joints and arm_joints) else ("wheeled" if wheel_joints else "fixed_arm"))
+            )
+        )
+    )
     return {
         "robot_name": robot_name,
         "urdf_path": str(urdf),
         "urdf_sha256": _sha256_file(urdf),
         "package_root": str(pkg_root),
-        "category": cat_norm if cat_norm != "auto" else ("mobile_manipulator" if (wheel_joints and arm_joints) else ("wheeled" if wheel_joints else "fixed_arm")),
+        "category": inferred_cat,
         "sim_class": sim_class,
         "root_link": root_link,
         "ee_link": ee_link,
@@ -302,9 +326,18 @@ def _wxyz_to_xyzw(q: list[float]) -> list[float]:
 
 def _build_dorobot_profile(meta: dict[str, Any]) -> dict[str, Any]:
     joints = meta["joints"]
-    is_mobile = meta["sim_class"] == "mobile_chassis"
+    sim_class = meta["sim_class"]
+    is_mobile = sim_class == "mobile_chassis"
     has_arms = bool(meta["arm_joints"])
-    if is_mobile and has_arms:
+    if sim_class == "quadruped":
+        control_mode = "quadruped_gait_velocity"
+        topic = f"{meta['robot_name']}/cmd_vel"
+        caps = ["high_level_navigation", "quadruped_locomotion", "vlm_scene_understanding"]
+    elif sim_class == "humanoid":
+        control_mode = "whole_body_joint_position"
+        topic = f"{meta['robot_name']}/whole_body_commands"
+        caps = ["bimanual_manipulation", "whole_body_kinematics", "vlm_scene_understanding"]
+    elif is_mobile and has_arms:
         control_mode = "composite_wheeled_dual_arm"
         topic = f"{meta['robot_name']}/composite_cmd"
         caps = ["high_level_navigation", "bimanual_manipulation", "vlm_scene_understanding"]
@@ -364,36 +397,71 @@ def run_custom_robot_simulation(
     )
     sim_class = meta["sim_class"]
     is_mobile = sim_class == "mobile_chassis"
-    base_mode = "floating" if is_mobile else "fixed"
-    base_height = 0.08 if is_mobile else 0.02
+    is_quadruped = sim_class == "quadruped"
+    is_humanoid = sim_class == "humanoid"
+    is_floating = is_mobile or is_quadruped
+    base_mode = "floating" if is_floating else "fixed"
+    if is_quadruped:
+        base_height = 0.42
+    elif is_humanoid:
+        base_height = 1.15
+    elif is_mobile:
+        base_height = 0.08
+    else:
+        base_height = 0.02
     resolved_backend = backend or os.environ.get("G1_NEXUS_BACKEND") or ("metal" if sys.platform == "darwin" else "webgpu")
 
     joints = meta["joints"]
     joint_names = [j["name"] for j in joints]
-    controller = []
+
+    # Compute morphology-appropriate nominal standing/home joint pose
+    home_list: list[float] = []
     for j in joints:
+        jn = j["name"].lower()
+        lo, hi = float(j["lower"]), float(j["upper"])
+        if is_quadruped:
+            if "hipy" in jn or "thigh" in jn:
+                nom = float(np.clip(-0.82, lo + 0.05, hi - 0.05))
+            elif "knee" in jn or "calf" in jn:
+                nom = float(np.clip(1.62, lo + 0.05, hi - 0.05))
+            else:
+                nom = float(np.clip(0.0, lo + 0.02, hi - 0.02))
+        else:
+            nom = float(j["home"])
+        home_list.append(nom)
+
+    controller = []
+    for j, nom in zip(joints, home_list, strict=True):
         is_w = j["is_wheel"]
+        if is_w:
+            kp, kd = 28.0, 3.5
+        elif is_quadruped or is_humanoid:
+            kp = max(65.0, min(180.0, float(j["effort"]) * 1.6))
+            kd = max(5.0, round(kp * 0.085, 2))
+        else:
+            kp = 50.0 if j["type"] == "revolute" else 80.0
+            kd = 4.0
         controller.append(
             {
                 "name": j["name"],
-                "kp": 28.0 if is_w else (50.0 if j["type"] == "revolute" else 80.0),
-                "kd": 3.5 if is_w else 4.0,
+                "kp": kp,
+                "kd": kd,
                 "effort": j["effort"],
-                "armature": 0.005,
-                "damping": 0.4,
-                "home": j["home"],
+                "armature": 0.008 if (is_quadruped or is_humanoid) else 0.005,
+                "damping": 0.5 if (is_quadruped or is_humanoid) else 0.4,
+                "home": nom,
                 "lower": j["lower"],
                 "upper": j["upper"],
             }
         )
 
-    # Plan control references for either Mobile Chassis Navigation or Robotic Arm Motion Planning
+    # Plan control references for Mobile Chassis / Quadruped / Humanoid / Robotic Arm
     n_steps = max(20, int(round(duration_s / control_dt)))
-    home_vec = np.asarray([j["home"] for j in joints], dtype=np.float64)
+    home_vec = np.asarray(home_list, dtype=np.float64)
 
-    # Precompute smooth arm waypoints within actual URDF joint limits
+    # Precompute smooth arm / humanoid waypoints within actual URDF joint limits
     arm_waypoints: list[np.ndarray] = [home_vec.copy()]
-    if not is_mobile:
+    if sim_class == "robotic_arm":
         # Smooth motion-planning poses (reach -> sweep -> elevated grasp + settle dwell)
         for phase_scale in (0.42, -0.32, 0.30, 0.30):
             wp = home_vec.copy()
@@ -406,6 +474,32 @@ def run_custom_robot_simulation(
                 else:
                     target = mid + sign * phase_scale * 0.45 * min(span, 2.2)
                 wp[idx] = float(np.clip(target, j["lower"] + 0.02 * span, j["upper"] - 0.02 * span))
+            arm_waypoints.append(wp)
+    elif is_humanoid:
+        # Coordinated upper-body arm wave + waist/head turn + subtle leg flex (strictly within limits)
+        for phase_scale in (0.55, -0.35, 0.45, 0.45):
+            wp = home_vec.copy()
+            for idx, j in enumerate(joints):
+                jn = j["name"].lower()
+                lo, hi = float(j["lower"]), float(j["upper"])
+                span = max(hi - lo, 1e-4)
+                is_right = "right" in jn
+                if any(tok in jn for tok in ("shoulder_pitch", "elbow")):
+                    delta = (-0.55 if "shoulder_pitch" in jn else 0.45) * phase_scale
+                    target = home_vec[idx] + delta
+                elif "shoulder_roll" in jn:
+                    target = home_vec[idx] + ((-0.35 if is_right else 0.35) * abs(phase_scale))
+                elif any(tok in jn for tok in ("waist_yaw", "head_yaw", "wrist")):
+                    target = home_vec[idx] + (0.28 * phase_scale * (-1.0 if is_right else 1.0))
+                elif "knee" in jn:
+                    target = home_vec[idx] + 0.18 * abs(phase_scale)
+                elif "hip_pitch" in jn:
+                    target = home_vec[idx] - 0.10 * abs(phase_scale)
+                elif "ankle_pitch" in jn:
+                    target = home_vec[idx] - 0.08 * abs(phase_scale)
+                else:
+                    target = home_vec[idx]
+                wp[idx] = float(np.clip(target, lo + 0.02 * span, hi - 0.02 * span))
             arm_waypoints.append(wp)
 
     wheel_angle_state = home_vec.copy()
@@ -453,7 +547,6 @@ def run_custom_robot_simulation(
             sim_idx_map = [sim_joint_names.index(n) for n in joint_names]
             ee_idx = link_names.index(meta["ee_link"]) if meta["ee_link"] in link_names else (len(link_names) - 1)
             root_idx = link_names.index(meta["root_link"]) if meta["root_link"] in link_names else 0
-            has_foot_links = any("foot" in lk.lower() for lk in link_names)
 
             with telemetry_path.open("w", encoding="utf-8", newline="\n") as tfh:
                 for step_i in range(n_steps):
@@ -501,8 +594,31 @@ def run_custom_robot_simulation(
                             target_vec[idx] = float(
                                 np.clip(j["home"] + sign * amp * s_wave, j["lower"] + 0.01 * span, j["upper"] - 0.01 * span)
                             )
+                    elif is_quadruped:
+                        # Quadruped standing crouch-stand + diagonal trot weight shift on real ground contact
+                        cmd_vel = {"vx": 0.15 if t_sim >= 0.35 else 0.0, "vy": 0.0, "wz": 0.08 if t_sim >= 0.8 else 0.0}
+                        cmd_vel_history.append(cmd_vel)
+                        target_vec = home_vec.copy()
+                        if t_sim >= 0.30:
+                            phase = 2.0 * math.pi * (t_sim - 0.30) / 0.85
+                            crouch = 0.24 * math.sin(phase)
+                            trot = 0.14 * math.sin(2.0 * phase)
+                            for idx, j in enumerate(joints):
+                                jn = j["name"].lower()
+                                lo, hi = float(j["lower"]), float(j["upper"])
+                                span = max(hi - lo, 1e-4)
+                                diag = 1.0 if (jn.startswith("fl_") or jn.startswith("hr_") or jn.startswith("rr_")) else -1.0
+                                if "hipy" in jn or "thigh" in jn:
+                                    val = home_vec[idx] - crouch + diag * 0.5 * trot
+                                elif "knee" in jn or "calf" in jn:
+                                    val = home_vec[idx] + 1.5 * crouch - diag * 0.8 * trot
+                                elif "hipx" in jn:
+                                    val = home_vec[idx] + 0.05 * math.sin(phase)
+                                else:
+                                    val = home_vec[idx]
+                                target_vec[idx] = float(np.clip(val, lo + 0.02 * span, hi - 0.02 * span))
                     else:
-                        # Robotic Arm Motion Planner: smooth quintic minimum-jerk multi-segment spline
+                        # Robotic Arm / Humanoid Motion Planner: smooth quintic minimum-jerk multi-segment spline
                         n_seg = len(arm_waypoints) - 1
                         u = (step_i / max(1, n_steps - 1)) * n_seg
                         seg_idx = min(n_seg - 1, int(u))
@@ -529,7 +645,7 @@ def run_custom_robot_simulation(
                     ee_pos = [float(x) for x in link_pos[ee_idx]]
                     ee_quat = _wxyz_to_xyzw(link_quat[ee_idx])
 
-                    imu_idx = root_idx if is_mobile else ee_idx
+                    imu_idx = root_idx if is_floating else ee_idx
                     lin_vel = np.asarray(link_linv[imu_idx], dtype=np.float64)
                     ang_vel = np.asarray(link_angv[imu_idx], dtype=np.float64)
                     lin_acc = (lin_vel - prev_lin_vel) / control_dt + np.array([0.0, 0.0, 9.81])
@@ -551,24 +667,19 @@ def run_custom_robot_simulation(
                         "linear_acceleration_mps2": [round(float(x), 4) for x in lin_acc],
                         "angular_velocity_rps": [round(float(x), 4) for x in ang_vel],
                     }
-                    lidar = _simulate_2d_lidar(b_pos, yaw) if is_mobile else None
+                    lidar = _simulate_2d_lidar(b_pos, yaw) if is_floating else None
                     imu_samples.append(imu)
                     if lidar is not None:
                         lidar_samples.append(lidar)
 
                     if step_i % 10 == 0 or step_i == n_steps - 1:
-                        if has_foot_links:
-                            c_info = sim.request("contacts", timeout=15)
-                            c_list = c_info.get("contacts", []) if isinstance(c_info, dict) else []
-                            contact_counts.append(len(c_list))
-                        else:
-                            ground_links = sum(1 for lp in link_pos if float(lp[2]) <= 0.08)
-                            contact_counts.append(ground_links)
+                        ground_links = sum(1 for lp in link_pos if float(lp[2]) <= 0.08)
+                        contact_counts.append(ground_links)
 
                     row = {
                         "step": step_i,
                         "time_s": round(float(snap.get("time", t_sim)), 4),
-                        "control_cmd_vel": cmd_vel if is_mobile else None,
+                        "control_cmd_vel": cmd_vel if is_floating else None,
                         "joint_targets": [round(float(x), 5) for x in target_vec],
                         "joint_positions": [round(float(x), 5) for x in q_meas],
                         "joint_velocities": [round(float(x), 5) for x in qd_meas],
@@ -613,8 +724,15 @@ def run_custom_robot_simulation(
         len(viewport_frames) >= 10
         and max_joint_excursion > 0.05
         and (base_path_len > 0.01 or ee_disp > 0.03)
-        and (is_mobile or final_rmse < 0.25)
+        and (is_floating or final_rmse < 0.25)
     )
+
+    planner_map = {
+        "mobile_chassis": "ChassisNavigationPlanner(cmd_vel->wheel_ik)",
+        "quadruped": "QuadrupedGaitPlanner(stance_crouch_trot)",
+        "humanoid": "HumanoidWholeBodyPlanner(standing_arm_leg_sync)",
+        "robotic_arm": "ArmTrajectoryPlanner(quintic_min_jerk)",
+    }
 
     profile = _build_dorobot_profile(meta)
     profile_path = dest / "robot_profile.json"
@@ -639,7 +757,7 @@ def run_custom_robot_simulation(
         "sim_class": sim_class,
         "base_mode": base_mode,
         "engine": f"nexus-{resolved_backend}",
-        "planner_backend": "ChassisNavigationPlanner(cmd_vel->wheel_ik)" if is_mobile else "ArmTrajectoryPlanner(quintic_min_jerk)",
+        "planner_backend": planner_map.get(sim_class, "ArmTrajectoryPlanner(quintic_min_jerk)"),
         "urdf_path": meta["urdf_path"],
         "urdf_sha256": meta["urdf_sha256"],
         "links_count": len(meta["links"]),
@@ -658,8 +776,8 @@ def run_custom_robot_simulation(
             "base_xy_displacement_m": round(base_disp, 5),
             "base_xy_path_length_m": round(base_path_len, 5),
             "ee_max_displacement_m": round(ee_disp, 5),
-            "nav_waypoints_planned": len(nav_waypoints) if is_mobile else 0,
-            "arm_waypoints_planned": len(arm_waypoints) if not is_mobile else 0,
+            "nav_waypoints_planned": len(nav_waypoints) if is_floating else 0,
+            "arm_waypoints_planned": len(arm_waypoints) if not is_floating else 0,
             "max_contacts_observed": max(contact_counts) if contact_counts else 0,
         },
         "sensors_verified": {
@@ -667,7 +785,7 @@ def run_custom_robot_simulation(
             "imu_6axis": {"samples": len(imu_samples), "last": imu_samples[-1]},
             "base_odometry": {"samples": len(base_positions), "start": [round(x, 4) for x in base_positions[0]], "end": [round(x, 4) for x in base_positions[-1]]},
             "ee_fk_pose": {"link": meta["ee_link"], "start": [round(x, 4) for x in ee_positions[0]], "end": [round(x, 4) for x in ee_positions[-1]]},
-            "lidar_2d": {"enabled": is_mobile, "samples": len(lidar_samples), "last": lidar_samples[-1] if lidar_samples else None},
+            "lidar_2d": {"enabled": is_floating, "samples": len(lidar_samples), "last": lidar_samples[-1] if lidar_samples else None},
             "camera_links": meta["camera_links"],
             "declared_urdf_sensors": meta["declared_sensors"],
         },
