@@ -149,7 +149,7 @@ def _derive_profile_and_bindings(
             elif "gripper" in name or unit == "m":
                 lowers.append(round(float(grip_lo) - grip_margin_m, 6))
                 uppers.append(round(float(grip_hi) + grip_margin_m, 6))
-                deltas.append(0.03)
+                deltas.append(0.09)
             else:
                 lowers.append(-3.1416)
                 uppers.append(3.1416)
@@ -453,7 +453,7 @@ def _export_in_process(
     opset: int = 14,
     soc_versions: tuple[str, ...] = SUPPORTED_SOCS,
     atol: float = 1e-3,
-    prompt_text: str = "Put the woodblock in the target zone.",
+    prompt_text: str | None = None,
 ) -> dict[str, Any]:
     import onnxruntime as ort
 
@@ -485,18 +485,25 @@ def _export_in_process(
     except ImportError:
         from lerobot.policies.pretrained import PreTrainedConfig  # type: ignore[no-redef]
 
-    contract_path = ckpt / "act-contract.json"
-    contract = json.loads(contract_path.read_text(encoding="utf-8")) if contract_path.is_file() else None
+    contract = None
+    for cname in ("act-contract.json", "policy-contract.json", "g1-contract.json"):
+        cpath = ckpt / cname
+        if cpath.is_file():
+            contract = json.loads(cpath.read_text(encoding="utf-8"))
+            break
     dataset_stats = _load_checkpoint_stats(ckpt)
 
     profile_dict, io_bindings = _derive_profile_and_bindings(ckpt, cfg_json, contract, dataset_stats)
     profile_path = out_root / f"{profile_dict['robot_type']}.profile.json"
     profile_path.write_text(json.dumps(profile_dict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
+    raw_type = str(cfg_json.get("type", "act")).lower()
+    policy_cls = get_policy_class(raw_type)
     policy_cfg = PreTrainedConfig.from_pretrained(str(ckpt))
     policy_cfg.device = "cpu"
+    if hasattr(policy_cfg, "pretrained_backbone_weights"):
+        policy_cfg.pretrained_backbone_weights = None
     policy_type = str(policy_cfg.type).lower()
-    policy_cls = get_policy_class(policy_cfg.type)
     policy = policy_cls.from_pretrained(str(ckpt), config=policy_cfg).to("cpu")
     policy.eval()
 
@@ -613,7 +620,12 @@ def _export_in_process(
             tok = AutoTokenizer.from_pretrained(vlm_name, local_files_only=True)
         except OSError:
             tok = AutoTokenizer.from_pretrained(vlm_name)
-        txt = prompt_text if prompt_text.endswith("\n") else (prompt_text + "\n")
+        resolved_prompt = (
+            prompt_text
+            or ((contract or {}).get("task") or {}).get("instruction")
+            or "Put the woodblock in the target zone."
+        )
+        txt = resolved_prompt if resolved_prompt.endswith("\n") else (resolved_prompt + "\n")
         encoded = tok(
             [txt],
             padding="max_length",
@@ -654,11 +666,19 @@ def _export_in_process(
                 for ik in self.img_keys:
                     im = raw[ik]
                     if self.resize_target is not None and (
-                        im.shape[2] != self.resize_target[0] or im.shape[3] != self.resize_target[1]
+                        im.shape[2] != self.resize_target[1] or im.shape[3] != self.resize_target[0]
                     ):
+                        tw, th = int(self.resize_target[0]), int(self.resize_target[1])
+                        cur_h, cur_w = int(im.shape[2]), int(im.shape[3])
+                        ratio = max(cur_w / tw, cur_h / th)
+                        rh, rw = int(cur_h / ratio), int(cur_w / ratio)
                         im = torch.nn.functional.interpolate(
-                            im, size=self.resize_target, mode="bilinear", align_corners=False
+                            im, size=(rh, rw), mode="bilinear", align_corners=False
                         )
+                        pad_h = max(0, th - rh)
+                        pad_w = max(0, tw - rw)
+                        if pad_h > 0 or pad_w > 0:
+                            im = torch.nn.functional.pad(im, (pad_w, 0, pad_h, 0), value=0.0)
                     im = im * 2.0 - 1.0
                     images.append(im)
                     img_masks.append(torch.ones((im.shape[0],), dtype=torch.bool, device=im.device))

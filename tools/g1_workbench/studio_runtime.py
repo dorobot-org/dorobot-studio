@@ -84,7 +84,7 @@ def published_model_metadata(path, provenance, step):
     Recognition is not a load/quality assessment. Native RL provenance remains
     unchanged; this function never opens weights or allocates a model.
     """
-    from studio_models import SCHEMA,LEGACY_SCHEMA
+    from studio_models import SCHEMA,LEGACY_SCHEMA,POLICY_SCHEMA
     if provenance is not None and not isinstance(provenance,dict):
         raise ValueError('Published model provenance must be a JSON object')
     result=copy.deepcopy(provenance or {})
@@ -103,7 +103,25 @@ def published_model_metadata(path, provenance, step):
         value=json.loads(data.decode('utf-8'))
         if not isinstance(value,dict):raise ValueError('Model metadata must be a JSON object: '+name)
         return value
-    manifest=read_metadata('act-contract.json');config=read_metadata('config.json')
+    policy_manifest=read_metadata('policy-contract.json')
+    manifest=read_metadata('act-contract.json')
+    config=read_metadata('config.json')
+    if manifest is None and policy_manifest is not None and config is not None:
+        if policy_manifest.get('schema')!=POLICY_SCHEMA:
+            raise ValueError('Unsupported multi-policy manifest schema')
+        provider=str(policy_manifest.get('provider') or config.get('type') or 'policy').lower()
+        recipe=policy_manifest.get('training_recipe') or {}
+        chunk=int(recipe.get('chunk_size') or config.get('horizon') or config.get('action_chunk_size') or 1)
+        horizon=int(recipe.get('n_action_steps') or config.get('n_action_steps') or chunk)
+        if 'training_step' in policy_manifest and isinstance(policy_manifest['training_step'], int):
+            step=policy_manifest['training_step']
+        execution=result.get('execution',{})
+        if not isinstance(execution,dict):execution={}
+        result['training_summary']=copy.deepcopy(provenance or {})
+        result.update(provider=provider,diagnostic_only=bool(policy_manifest.get('diagnostic_only',False)),
+            sampling_scope=copy.deepcopy(policy_manifest.get('sampling_scope',dict(kind='full-release',episode_ids=[]))),
+            execution=dict(execution,chunk_size=chunk,source_n_action_steps=horizon))
+        return result,step
     configured_act=config is not None and config.get('type')=='act'
     if manifest is None and not configured_act and not declared_act:return result,step
     if manifest is None or config is None:raise ValueError('ACT publication requires act-contract.json and config.json')
@@ -315,7 +333,7 @@ class StudioRuntime(Runtime):
             source=payload['source_task'];actual=self.sim.state()
             require_robot_match(actual,source)
             validate_contract(payload['checkpoint'],self.sim.digest,source)
-            self.policy=clocked_session_type()(payload['checkpoint'],self.sim.digest,payload.get('device','cpu'),expected_task=source)
+            self.policy=clocked_session_type()(payload['checkpoint'],self.sim.digest,payload.get('device','cpu'),expected_task=source,n_action_steps=payload.get('n_action_steps'))
             self.task_id=payload['task']['id'];self.policy_instruction=source['instruction'];self.error=None
             return dict(message='SmolVLA loading in the original isolated policy worker; world retained')
         if operation=='studio/task/bind':
@@ -825,18 +843,18 @@ class Owner:
             raise ValueError('Pinned RL workers cannot execute custom scene geometry; explicitly load the flat preset version')
         if operation=='load_model':
             model=resource(resources,'models',request['model'])
-            from studio_models import identify
+            from studio_models import identify, VISUAL_POLICY_PROVIDERS
             provider,manifest=identify(model['path'])
-            if provider=='act':
+            if provider in VISUAL_POLICY_PROVIDERS:
                 task=resource(resources,'tasks',request.get('task'))
                 native=self.bind_task(context,task,model_manifest=manifest)
                 runtime.request('studio/act/load',dict(checkpoint=model['path'],task=native,
                     device=parameters.get('device','cpu'),parameters=parameters))
                 def ready():
                     policy=self.snapshot().get('policy') or {}
-                    if policy.get('status')=='failed':raise RuntimeError(policy.get('error','ACT loading failed'))
+                    if policy.get('status')=='failed':raise RuntimeError(policy.get('error',f'{provider} loading failed'))
                     return policy if policy.get('status')=='ready' else None
-                resident=self.wait(ready,message='Loading official LeRobot ACT policy')
+                resident=self.wait(ready,message=f'Loading official LeRobot {provider.upper()} policy')
             else:
                 # The original module registry and adapters retain their own
                 # preparation, contract and controller admission checks.
@@ -846,7 +864,7 @@ class Owner:
                 elif provider=='smolvla':
                     task=resource(resources,'tasks',request.get('task'))
                     native=self.bind_task(context,task,model_manifest=manifest)
-                    runtime.request('studio/smolvla/load',dict(checkpoint=model['path'],task=native,source_task=manifest['task'],device=parameters.get('device','cpu')))
+                    runtime.request('studio/smolvla/load',dict(checkpoint=model['path'],task=native,source_task=manifest['task'],device=parameters.get('device','cpu'),n_action_steps=parameters.get('n_action_steps')))
                 else:
                     module='studio-model-'+hashlib.sha256(ref_key(model['meta']['reference']).encode()).hexdigest()[:20]
                     package,reused=native_model_package(runtime,model,module)
@@ -951,7 +969,10 @@ class Owner:
                     initialization='explicit-reset-each-episode' if reset else 'current-world',
                     source_task=self.task.get('studio_model_source_task'),effective_task=self.task,
                     execution=runtime.policy.execution,teacher_fallback=False,simulation_only=True)
-                return success,evidence,'Model trials completed with measured per-episode outcomes'
+                passed=sum(1 for value in measured if value is True)
+                summary=(f'Measured {passed}/{len(trials)} episodes passed ({rate*100:.0f}%)' if assessed and trials
+                    else 'Model trials completed with measured per-episode outcomes')
+                return success,evidence,summary
             runtime.request('workflow/model/run',{})
             def done():
                 state=self.snapshot();session=state.get('module_session') or {}
@@ -1204,7 +1225,8 @@ class Owner:
                 raise
             result=dict(result,input_receipt=input_receipt)
             self.publish_model(context,result['checkpoint'],dataset['contract'],step=result['training_step'],provenance=result)
-            return None,result,'Official ACT training completed; quality remains unassessed'
+            provider_label=str(training_parameters.get('provider','act')).upper()
+            return None,result,f'Official {provider_label} training completed; quality remains unassessed'
         raise ValueError('Unknown dataset operation')
 
     def control(self,command):
