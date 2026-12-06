@@ -207,6 +207,8 @@ enum Command {
     Native(&'static str),
     PrepareFixedExample,
     PrepareTaskInitialState,
+    CalibratePhysics,
+    ExportEdgeOnnx,
     Template(&'static str),
     DevicePreset(ExampleProfile),
     Example(ExampleProfile),
@@ -1990,6 +1992,12 @@ impl RoboticsPanel {
                     "G1 flat walking RL device template",
                     false,
                 ),
+                (
+                    Command::CalibratePhysics,
+                    "物理参数校准 (F-06.3)",
+                    "Calibrate physics (F-06.3)",
+                    false,
+                ),
                 (Command::New, "新建设备模板", "New device template", false),
             ],
             Section::Scene => vec![
@@ -2206,6 +2214,12 @@ impl RoboticsPanel {
                     Command::Job(JobOperation::UnloadModel),
                     "卸载模型资源",
                     "Unload model resources",
+                    false,
+                ),
+                (
+                    Command::ExportEdgeOnnx,
+                    "导出端侧 ONNX (P-01)",
+                    "Export edge ONNX (P-01)",
                     false,
                 ),
                 (Command::Save, "导入模型记录", "Import model record", false),
@@ -4865,7 +4879,20 @@ impl RoboticsPanel {
         Command::Capture("start")if self.input("episodes").parse::<u64>().ok().is_none_or(|episodes|episodes<1)=>Some(self.tr("采集片段目标必须为正整数。","Capture episode target must be a positive integer.").into()),
         Command::Capture(action)=>self.job_reason(s,JobOperation::Collect).or_else(||{let active=s.jobs.values().any(|j|j.request.operation==JobOperation::Collect&&!j.phase.terminal()&&j.request.task==self.selected(Kind::Task));if *action=="start"&&active{Some(self.tr("当前任务已有活动采集；请使用片段控制。","This task already has an active capture session. Use episode controls.").into())}else if *action!="start"&&!active{Some(self.tr("没有当前任务的活动采集会话。","No active capture session for this task.").into())}else{None}}),
         Command::Skill(action)=>if matches!(*action,"enable"|"disable"){self.skill_activation_reason(s,*action=="enable")}else if *action=="pause"{self.native_reason(s,"pause").or_else(||if s.jobs.values().any(|job|job.request.skill==self.selected(Kind::Skill)&&!job.phase.terminal()){None}else{Some(self.tr("当前能力没有活动调用。","This skill has no active invocation.").into())})}else{self.job_reason(s,match *action{"load"=>JobOperation::LoadSkill,"unload"=>JobOperation::UnloadSkill,_=>JobOperation::InvokeSkill})},
-        Command::Native(action)=>self.native_reason(s,action),Command::ValidateAgent|Command::CompileCondition=>self.job_reason(s,JobOperation::ValidateAgent),Command::ValidateOrchestration=>self.job_reason(s,JobOperation::ValidateOrchestration),
+        Command::Native(action)=>self.native_reason(s,action),
+        Command::CalibratePhysics => if !s.data_root.is_absolute() {
+            Some(self.tr("请先配置工作区数据目录。", "Configure a robotics data root first.").into())
+        } else {
+            None
+        },
+        Command::ExportEdgeOnnx => if let Err(reason) = self.required(Kind::Model) {
+            Some(reason)
+        } else if !s.data_root.is_absolute() {
+            Some(self.tr("请先配置工作区数据目录。", "Configure a robotics data root first.").into())
+        } else {
+            None
+        },
+        Command::ValidateAgent|Command::CompileCondition=>self.job_reason(s,JobOperation::ValidateAgent),Command::ValidateOrchestration=>self.job_reason(s,JobOperation::ValidateOrchestration),
         Command::AdoptCondition=>if self.selected_job.as_ref().and_then(|id|s.jobs.get(id)).is_some_and(|j|j.phase==JobPhase::Completed&&j.evidence.get("condition_draft").is_some()){None}else{Some(self.tr("请在历史中选中条件转换报告。","Select a condition-conversion report in history.").into())},_=>None,
     }
     }
@@ -5598,6 +5625,73 @@ impl RoboticsPanel {
             Command::PrepareTaskInitialState => {
                 self.submit_job(backend, &s, self.task_initial_state_request());
                 self.notice=self.tr("任务首例准备已提交；仅初始化，实测残差见报告。", "Task first-example preparation submitted; initialization only. See measured residuals in the report.").into();
+                return Ok(());
+            }
+            Command::CalibratePhysics => {
+                let device_id = self
+                    .selected(Kind::Device)
+                    .map(|r| r.id)
+                    .unwrap_or_else(|| "dora_max".into());
+                let robot = if device_id.to_lowercase().contains("g1") {
+                    "g1_23dof"
+                } else {
+                    "dora_max"
+                };
+                self.submit_job(
+                    backend,
+                    &s,
+                    JobRequest {
+                        operation: JobOperation::NativeOperation,
+                        task: self.selected(Kind::Task),
+                        scene: self.selected(Kind::Scene),
+                        model: None,
+                        dataset: None,
+                        skill: None,
+                        orchestration: None,
+                        agent: None,
+                        robot_id: Some(device_id),
+                        parameters: json!({
+                            "operation": "calibrate_physics",
+                            "robot": robot
+                        }),
+                    },
+                );
+                self.notice = self
+                    .tr(
+                        "物理参数校准任务已提交；完成后将在报告中展示底盘/机械臂误差降幅与档案路径。",
+                        "Physics calibration submitted; see job report for chassis/arm RMSE reduction and artifact paths.",
+                    )
+                    .into();
+                return Ok(());
+            }
+            Command::ExportEdgeOnnx => {
+                let model = self.required(Kind::Model)?;
+                self.submit_job(
+                    backend,
+                    &s,
+                    JobRequest {
+                        operation: JobOperation::NativeOperation,
+                        task: self.selected(Kind::Task),
+                        scene: self.selected(Kind::Scene),
+                        model: Some(model),
+                        dataset: self.selected(Kind::Dataset),
+                        skill: None,
+                        orchestration: None,
+                        agent: None,
+                        robot_id: self.selected(Kind::Device).map(|r| r.id),
+                        parameters: json!({
+                            "operation": "export_edge_onnx",
+                            "opset": 14,
+                            "soc_version": "both"
+                        }),
+                    },
+                );
+                self.notice = self
+                    .tr(
+                        "端侧 ONNX 导出任务已提交；将生成静态 ONNX、ORT 精度比对与 Ascend 310B1/310P3 ATC 脚本。",
+                        "Edge ONNX export submitted; generating static ONNX, ORT parity report and Ascend 310B1/310P3 ATC scripts.",
+                    )
+                    .into();
                 return Ok(());
             }
             Command::Skill(action) => return self.control_skill(cx, backend, &s, action),

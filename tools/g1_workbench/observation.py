@@ -29,6 +29,8 @@ def create_playback(frames,camera_calibration,*,job_id,episode):
 
 
 class RecordedPlayback:
+    playback_speed = 1.0
+
     def __init__(self, frames, camera_calibration, *, job_id, episode, renderer_factory=create_renderer):
         if not isinstance(frames,list) or not frames:
             raise ValueError('Observation requires a non-empty recorded trajectory')
@@ -63,12 +65,42 @@ class RecordedPlayback:
         if environment['id']!='flat':
             view=environment['overview'];self.camera.lookat=np.asarray(view['lookat'],dtype=float)
             for key in ('distance','azimuth','elevation'):setattr(self.camera,key,float(view[key]))
-        self.index=0; self.play_time=self.times[0]; self.job_id=job_id; self.episode=episode
+        self.index=0; self.play_time=self.times[0]; self.playback_speed=1.0; self.job_id=job_id; self.episode=episode
 
     def advance(self,dt):
-        self.play_time=min(self.times[-1],self.play_time+max(0.,dt))
+        speed=float(getattr(self,'playback_speed',1.0))
+        self.play_time=min(self.times[-1],self.play_time+max(0.,float(dt))*speed)
         self.index=max(0,bisect_right(self.times,self.play_time)-1)
         return self.index==len(self.frames)-1
+
+    def seek(self,sim_time):
+        if isinstance(sim_time,bool) or not isinstance(sim_time,(int,float)) or not math.isfinite(sim_time):
+            raise ValueError('Seek time must be a finite number')
+        clamped=min(self.times[-1],max(self.times[0],float(sim_time)))
+        self.play_time=clamped
+        self.index=max(0,bisect_right(self.times,clamped)-1)
+        return self.info()
+
+    def seek_index(self,index):
+        if isinstance(index,bool) or not isinstance(index,int):
+            raise ValueError('Seek index must be an integer')
+        self.index=min(len(self.frames)-1,max(0,index))
+        self.play_time=self.times[self.index]
+        return self.info()
+
+    def step(self,delta=1):
+        if isinstance(delta,bool) or not isinstance(delta,int):
+            raise ValueError('Step delta must be an integer')
+        return self.seek_index(self.index+delta)
+
+    def set_speed(self,speed):
+        if isinstance(speed,bool) or not isinstance(speed,(int,float)) or not math.isfinite(speed):
+            raise ValueError('Playback speed must be a finite number')
+        value=float(speed)
+        if not 0.1<=value<=8.0:
+            raise ValueError('Playback speed must be within [0.1, 8.0]')
+        self.playback_speed=value
+        return self.info()
 
     def state(self):
         value=dict(self.frames[self.index])
@@ -78,7 +110,10 @@ class RecordedPlayback:
 
     def info(self):
         return dict(mode='recorded-state',job_id=self.job_id,episode=self.episode,
-                    index=self.index,total=len(self.frames),duration=self.times[-1]-self.times[0])
+                    index=self.index,total=len(self.frames),play_time=self.play_time,
+                    start_time=self.times[0],end_time=self.times[-1],
+                    duration=self.times[-1]-self.times[0],
+                    playback_speed=float(getattr(self,'playback_speed',1.0)))
 
     def visual_revision(self):
         frame=self.frames[self.index]

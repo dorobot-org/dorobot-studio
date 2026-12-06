@@ -139,5 +139,18 @@ class PublicModelDownload(unittest.TestCase):
         code="import sys;sys.path.insert(0,sys.argv[1]);from studio_model_download import model_status;assert model_status(sys.argv[2])['distribution']['provider']=='huggingface'"
         subprocess.run([sys.executable,'-S','-c',code,str(ROOT/'tools/g1_workbench'),str(self.root)],check=True,capture_output=True,text=True,timeout=20)
 
+    def test_hf_endpoint_mirror_override_and_https_enforcement(self):
+        seen=[]
+        def mirror_open(request,*,timeout):
+            seen.append(request.full_url)
+            return Response(self.payload,url=request.full_url,length=len(self.payload))
+        with patch.dict('os.environ',{'HF_ENDPOINT':'https://hf-mirror.com/'}):
+            result=download_models(self.root,opener=mirror_open)
+            self.assertTrue(result['ready'])
+        self.assertEqual(seen,['https://hf-mirror.com/public-owner/studio-examples/resolve/'+'a'*40+'/fixture-model/policy.safetensors'])
+        with patch.dict('os.environ',{'HF_ENDPOINT':'http://insecure-mirror.invalid'}):
+            with self.assertRaisesRegex(ValueError,'HTTPS'):
+                download_models(self.root,opener=Mock())
+
 
 if __name__=='__main__':unittest.main()
