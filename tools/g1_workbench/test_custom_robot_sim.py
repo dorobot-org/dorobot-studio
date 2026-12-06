@@ -14,9 +14,13 @@ sys.path.insert(0, str(ROOT / "tools" / "g1_workbench"))
 from custom_robot_sim import (  # noqa: E402
     SCHEMA_REPORT,
     SCHEMA_TRACE,
+    _build_dorobot_profile,
+    _simulate_2d_lidar,
+    _wxyz_to_xyzw,
     inspect_imported_urdf,
     run_custom_robot_simulation,
 )
+from native_simulation import current as native_sim_current  # noqa: E402
 
 
 class CustomRobotSimTest(unittest.TestCase):
@@ -88,6 +92,18 @@ class CustomRobotSimTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inspect_imported_urdf(bad_urdf, package_root=pkg)
 
+    def test_quaternion_conversion_lidar_and_profiles_cpu(self) -> None:
+        self.assertEqual(_wxyz_to_xyzw([1.0, 0.0, 0.0, 0.0]), [0.0, 0.0, 0.0, 1.0])
+        self.assertEqual(_wxyz_to_xyzw([0.9, 0.1, 0.2, 0.3]), [0.1, 0.2, 0.3, 0.9])
+        scan = _simulate_2d_lidar([0.0, 0.0, 0.1], yaw=0.0, num_beams=36, room_half=3.0)
+        self.assertEqual(scan["num_beams"], 36)
+        self.assertAlmostEqual(scan["min_range_m"], 3.0, places=2)
+        so101 = inspect_imported_urdf(ROOT / "data" / "so101" / "so101_new_calib.urdf", category="fixed_arm")
+        prof = _build_dorobot_profile(so101)
+        self.assertEqual(prof["profile_status"], "sim_verified_hardware_unverified")
+        self.assertEqual(prof["action_dim"], 6)
+
+    @unittest.skipUnless(native_sim_current(), "Requires compiled native Nexus simulation runtime binary")
     def test_real_nexus_closed_loop_both_arm_and_mobile_chassis(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
