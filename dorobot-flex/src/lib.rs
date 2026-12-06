@@ -1,6 +1,7 @@
 //! Studio 宿主与共享服务的兼容入口。
 pub use dorobot_studio_core::*;
 pub mod plugins;
+pub mod workflow_guide;
 pub mod ui {
     pub use dorobot_plugin_collection::screen as record;
     pub use dorobot_plugin_control::screen as hardware;
