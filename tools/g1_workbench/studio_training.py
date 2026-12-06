@@ -393,14 +393,16 @@ def terminal_receipt(path,exit_code,*,required=True):
 
 
 def run_training(bundle,output,parameters,progress,cancel):
-    provider=parameters.get('provider','act')
+    provider=str(parameters.get('provider','act')).lower()
     if provider=='smolvla':return run_original_training(bundle,output,parameters,progress,cancel)
-    if provider!='act':raise ValueError('Unknown training provider; choose act or smolvla')
+    if provider not in ('act','diffusion','vqbet','hil_serl'):
+        raise ValueError('Unknown training provider; choose act, diffusion, vqbet, hil_serl, or smolvla')
     output=Path(output)
     output.mkdir(parents=True,exist_ok=False)
     write_json(output/'config.json',dict(bundle=str(bundle),output=str(output),parameters=parameters))
+    script=Path(__file__) if provider=='act' else Path(__file__).with_name('studio_multi_policy.py')
     with (output/'worker.log').open('w',encoding='utf-8') as log:
-        process=subprocess.Popen([sys.executable,str(Path(__file__)),str(output/'config.json')],stdout=log,stderr=subprocess.STDOUT)
+        process=subprocess.Popen([sys.executable,str(script),str(output/'config.json')],stdout=log,stderr=subprocess.STDOUT)
         try:
             observer=ProgressObserver(output,progress)
             while process.poll() is None:
@@ -432,7 +434,7 @@ def run_original_training(bundle,output,parameters,progress,cancel):
     output=Path(output);output.parent.mkdir(parents=True,exist_ok=True)
     if output.exists():raise ValueError('Training output is immutable; choose a new job')
     command=[sys.executable,str(Path(__file__).with_name('train_bundle.py')),str(bundle),'--output',str(output),'--device',parameters.get('device','auto')]
-    for key in ('steps','batch_size','microbatch_size','checkpoint','resume_mode'):
+    for key in ('steps','batch_size','microbatch_size','checkpoint','resume_mode','machine_telemetry_interval_seconds'):
         if parameters.get(key) is not None:command.extend(['--'+key.replace('_','-'),str(parameters[key])])
     with output.with_suffix('.log').open('w',encoding='utf-8') as log:
         process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT)

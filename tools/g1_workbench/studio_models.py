@@ -12,6 +12,8 @@ import traceback
 
 SCHEMA = 'dorobot.studio-act.v1'
 LEGACY_SCHEMA = 'dorobot.g1-act-baseline.v1'
+POLICY_SCHEMA = 'dorobot.studio-policy.v1'
+VISUAL_POLICY_PROVIDERS = ('act', 'diffusion', 'vqbet', 'hil_serl')
 
 
 def clocked_session_type():
@@ -33,30 +35,46 @@ def read(path):
 
 def contract(path):
     path = Path(path)
-    manifest = read(path/'act-contract.json')
+    if (path/'act-contract.json').is_file():
+        manifest = read(path/'act-contract.json')
+    elif (path/'policy-contract.json').is_file():
+        manifest = read(path/'policy-contract.json')
+    else:
+        raise FileNotFoundError(f'Missing act-contract.json or policy-contract.json in {path}')
     config = read(path/'config.json')
-    if manifest.get('schema') not in (SCHEMA, LEGACY_SCHEMA) or config.get('type') != 'act':
-        raise ValueError('Unsupported ACT provider manifest')
+    cfg_type = str(config.get('type', '')).lower()
+    if manifest.get('schema') in (SCHEMA, LEGACY_SCHEMA):
+        if cfg_type != 'act':
+            raise ValueError('Unsupported ACT provider manifest')
+    elif manifest.get('schema') == POLICY_SCHEMA:
+        if cfg_type not in ('act', 'diffusion', 'vqbet', 'gaussian_actor'):
+            raise ValueError(f'Unsupported multi-policy provider type: {cfg_type!r}')
+    else:
+        raise ValueError('Unsupported ACT/policy provider manifest')
     if manifest.get('language_conditioned') is not False:
-        raise ValueError('ACT must declare language_conditioned=false')
+        raise ValueError('Visual/state policy must declare language_conditioned=false')
     actions = manifest.get('action_names')
     robot = manifest.get('robot_contract', {})
     if not actions or actions != robot.get('action_names') or len(set(actions)) != len(actions):
-        raise ValueError('ACT output schema differs from its frozen robot action order')
+        raise ValueError('Policy output schema differs from its frozen robot action order')
     state = config['input_features']['observation.state']['shape']
     output = config['output_features']['action']['shape']
     if len(state) != 1 or state[0] < 1 or output != [len(actions)]:
-        raise ValueError('ACT input/output dimensions are invalid')
+        raise ValueError('Policy input/output dimensions are invalid')
     cameras = manifest.get('cameras', [])
     mapping = manifest.get('input_cameras') or {name:f'observation.images.camera{i+1}' for i,name in enumerate(cameras)}
     if set(mapping) != set(cameras) or len(set(mapping.values())) != len(cameras):
-        raise ValueError('ACT camera input mapping is invalid')
+        raise ValueError('Policy camera input mapping is invalid')
     for feature in mapping.values():
         shape = config['input_features'][feature]['shape']
         if len(shape) != 3 or shape[0] != 3 or min(shape) < 1:
-            raise ValueError('ACT camera feature requires CHW RGB')
-    if config['n_action_steps'] > config['chunk_size'] or config['n_action_steps'] < 1:
-        raise ValueError('ACT execution horizon exceeds its saved action chunk')
+            raise ValueError('Policy camera feature requires CHW RGB')
+    if cfg_type == 'act':
+        if config['n_action_steps'] > config['chunk_size'] or config['n_action_steps'] < 1:
+            raise ValueError('ACT execution horizon exceeds its saved action chunk')
+    elif cfg_type == 'diffusion':
+        if config['n_action_steps'] > config['horizon'] or config['n_action_steps'] < 1:
+            raise ValueError('Diffusion execution horizon exceeds its saved horizon')
     return manifest, config, mapping
 
 
@@ -95,19 +113,61 @@ def validate(path, model_digest, expected_task, parameters):
 
 
 def act_worker(pipe, checkpoint, model_digest, device, expected_task=None, *, parameters=None):
-    """Spawn target for the existing bounded PolicySession transport."""
+    """Spawn target for the existing bounded PolicySession transport (ACT / Diffusion / VQ-BET / HIL-SERL)."""
     parameters = parameters or {}
     try:
-        pipe.send(dict(kind='progress', phase='validating ACT provider contracts'))
+        pipe.send(dict(kind='progress', phase='validating policy provider contracts'))
         manifest, config, cameras = validate(checkpoint,model_digest,expected_task,parameters)
         import numpy as np
         import torch
+        torch.set_num_threads(int(parameters.get('threads',4)))
+        cfg_type = str(config.get('type', 'act')).lower()
+        from policy_session import validate_live_input
+        if cfg_type != 'act':
+            from studio_multi_policy import MultiPolicyRunner
+            runner = MultiPolicyRunner(Path(checkpoint), device, n_action_steps=parameters.get('n_action_steps'))
+            runner.reset()
+            all_scene_cams = list(manifest.get('robot_contract', {}).get('camera_channels') or ['head', 'left_wrist', 'right_wrist'])
+            execution = dict(
+                provider=f'lerobot-{runner.provider}',
+                language_conditioned=False,
+                device=device,
+                source_n_action_steps=runner.source_n_action_steps,
+                n_action_steps=runner.n_action_steps,
+                chunk_size=runner.chunk_size,
+                action_queue_capacity=runner.n_action_steps,
+                input_state_dimension=config['input_features']['observation.state']['shape'][0],
+                action_dimension=len(manifest['action_names']),
+                diagnostic_only=manifest.get('diagnostic_only', False),
+                sampling_scope=manifest.get('sampling_scope'),
+                teacher_fallback=False,
+            )
+            pipe.send(dict(kind='ready', policy_kind='vla', execution=execution, task=manifest['task'],
+                           action_dimension=len(manifest['action_names'])))
+            while True:
+                message = pipe.recv()
+                if message is None:
+                    break
+                if message['kind'] == 'reset':
+                    runner.reset()
+                    pipe.send(dict(kind='reset', generation=message['generation']))
+                    continue
+                value = message['value']
+                validate_live_input(value, manifest, 'vla')
+                state = np.asarray(value['state'], dtype=np.float32)
+                if state.shape != tuple(config['input_features']['observation.state']['shape']) or not np.isfinite(state).all():
+                    raise ValueError('Policy state input schema mismatch')
+                images_by_cam = dict(zip(all_scene_cams, value['images']))
+                action = runner.select_action(state, images_by_cam)
+                if action.shape != (len(manifest['action_names']),) or not np.isfinite(action).all():
+                    raise ValueError('Policy output schema mismatch')
+                pipe.send(dict(kind='action', action=action.tolist(), sequence=value['sequence'], generation=message['generation']))
+            return
         from lerobot.configs import PreTrainedConfig
         from lerobot.policies.act.configuration_act import ACTConfig
         from lerobot.policies.act.modeling_act import ACTPolicy
         from lerobot.policies.act.processor_act import make_act_pre_post_processors
         from safetensors.torch import load_model
-        torch.set_num_threads(int(parameters.get('threads',4)))
         saved = PreTrainedConfig.from_pretrained(checkpoint)
         if not isinstance(saved, ACTConfig):raise ValueError('Expected official LeRobot ACT config')
         saved.device = device
@@ -130,7 +190,6 @@ def act_worker(pipe, checkpoint, model_digest, device, expected_task=None, *, pa
             sampling_scope=manifest.get('sampling_scope'),teacher_fallback=False)
         pipe.send(dict(kind='ready',policy_kind='vla',execution=execution,task=manifest['task'],
                        action_dimension=len(manifest['action_names'])))
-        from policy_session import validate_live_input
         while True:
             message = pipe.recv()
             if message is None:break
@@ -166,6 +225,10 @@ def identify(path):
     if (path/'act-contract.json').is_file():
         manifest,_,_=contract(path)
         return 'act',manifest
+    if (path/'policy-contract.json').is_file():
+        manifest,_,_=contract(path)
+        provider = str(manifest.get('provider') or manifest.get('policy') or 'diffusion').lower()
+        return provider,manifest
     if (path/'g1-contract.json').is_file():return 'smolvla',read(path/'g1-contract.json')
     for candidate in (path.with_suffix('.json'),path/'model.json'):
         if candidate.is_file():return 'native',read(candidate)

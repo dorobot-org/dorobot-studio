@@ -198,6 +198,8 @@ fn model_metadata(path: &std::path::Path) -> Result<Option<Value>, String> {
 /// Metadata inspection runs on the service thread and never reads model weights.
 /// Recognition does not establish runtime compatibility, readiness or quality.
 fn imported_model_metadata(mut model: ModelRecord) -> Result<ModelRecord, String> {
+    let policy_manifest = model_metadata(&model.path.join("policy-contract.json"))?;
+    let smolvla_manifest = model_metadata(&model.path.join("g1-contract.json"))?;
     let manifest = model_metadata(&model.path.join("act-contract.json"))?;
     let config = model_metadata(&model.path.join("config.json"))?;
     let mut provenance = match &model.provenance {
@@ -205,6 +207,75 @@ fn imported_model_metadata(mut model: ModelRecord) -> Result<ModelRecord, String
         Value::Null => serde_json::Map::new(),
         _ => return Err("Imported model provenance must be a JSON object".into()),
     };
+    if manifest.is_none() {
+        if let (Some(pm), Some(cfg)) = (&policy_manifest, &config) {
+            if pm.get("schema").and_then(Value::as_str) == Some("dorobot.studio-policy.v1") {
+                let provider = pm
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .or_else(|| cfg.get("type").and_then(Value::as_str))
+                    .unwrap_or("policy")
+                    .to_ascii_lowercase();
+                let recipe = pm.get("training_recipe");
+                let chunk = recipe
+                    .and_then(|r| r.get("chunk_size"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| cfg.get("horizon").and_then(Value::as_u64))
+                    .or_else(|| cfg.get("action_chunk_size").and_then(Value::as_u64))
+                    .unwrap_or(1);
+                let horizon = recipe
+                    .and_then(|r| r.get("n_action_steps"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| cfg.get("n_action_steps").and_then(Value::as_u64))
+                    .unwrap_or(chunk);
+                if let Some(step) = pm.get("training_step").and_then(Value::as_u64) {
+                    model.training_step = Some(step);
+                }
+                let mut execution = match provenance.get("execution") {
+                    Some(Value::Object(value)) => value.clone(),
+                    _ => serde_json::Map::new(),
+                };
+                execution.insert("chunk_size".into(), Value::Number(chunk.into()));
+                execution.insert("source_n_action_steps".into(), Value::Number(horizon.into()));
+                provenance.insert("provider".into(), Value::String(provider));
+                provenance.insert(
+                    "diagnostic_only".into(),
+                    Value::Bool(pm.get("diagnostic_only").and_then(Value::as_bool).unwrap_or(false)),
+                );
+                provenance.insert("execution".into(), Value::Object(execution));
+                model.provenance = Value::Object(provenance);
+                return Ok(model);
+            }
+        }
+        if let Some(sm) = &smolvla_manifest {
+            if sm.get("schema").and_then(Value::as_str) == Some("dorobot.g1-smolvla.v1") {
+                let chunk = config
+                    .as_ref()
+                    .and_then(|c| c.get("chunk_size"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10);
+                let horizon = config
+                    .as_ref()
+                    .and_then(|c| c.get("n_action_steps"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(chunk);
+                if let Some(step) = sm.get("training_step").and_then(Value::as_u64) {
+                    model.training_step = Some(step);
+                }
+                let mut execution = match provenance.get("execution") {
+                    Some(Value::Object(value)) => value.clone(),
+                    _ => serde_json::Map::new(),
+                };
+                execution.insert("chunk_size".into(), Value::Number(chunk.into()));
+                execution.insert("source_n_action_steps".into(), Value::Number(horizon.into()));
+                provenance.insert("provider".into(), Value::String("smolvla".into()));
+                provenance.insert("diagnostic_only".into(), Value::Bool(false));
+                provenance.insert("execution".into(), Value::Object(execution));
+                model.provenance = Value::Object(provenance);
+                return Ok(model);
+            }
+        }
+    }
     let configured_act = config
         .as_ref()
         .and_then(|v| v.get("type"))
@@ -3038,5 +3109,73 @@ mod tests {
         assert!(persist(&config, &RoboticsSnapshot::default())
             .unwrap_err()
             .contains("absolute robotics data root"));
+    }
+    #[test]
+    fn imported_model_metadata_recognizes_multi_policy_and_smolvla_contracts() {
+        let root = std::env::temp_dir().join(format!(
+            "dorobot-multi-policy-meta-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (provider, chunk, horizon) in [("diffusion", 16u64, 8u64), ("vqbet", 10, 10), ("hil_serl", 1, 1)] {
+            let dir = root.join(provider);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("policy-contract.json"),
+                serde_json::json!({
+                    "schema": "dorobot.studio-policy.v1",
+                    "provider": provider,
+                    "training_step": 2500,
+                    "diagnostic_only": false,
+                    "training_recipe": {"chunk_size": chunk, "n_action_steps": horizon}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("config.json"),
+                serde_json::json!({"type": provider}).to_string(),
+            )
+            .unwrap();
+            let rec = ModelRecord {
+                meta: meta(provider),
+                path: dir,
+                contract: contract(),
+                source_job: None,
+                training_step: None,
+                provenance: Value::Null,
+            };
+            let parsed = imported_model_metadata(rec).unwrap();
+            assert_eq!(parsed.provenance["provider"], provider);
+            assert_eq!(parsed.provenance["execution"]["chunk_size"], chunk);
+            assert_eq!(parsed.provenance["execution"]["source_n_action_steps"], horizon);
+            assert_eq!(parsed.training_step, Some(2500));
+        }
+        let vla_dir = root.join("smolvla");
+        std::fs::create_dir_all(&vla_dir).unwrap();
+        std::fs::write(
+            vla_dir.join("g1-contract.json"),
+            serde_json::json!({"schema": "dorobot.g1-smolvla.v1", "training_step": 1500}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            vla_dir.join("config.json"),
+            serde_json::json!({"type": "smolvla", "chunk_size": 10, "n_action_steps": 10}).to_string(),
+        )
+        .unwrap();
+        let vla_rec = ModelRecord {
+            meta: meta("smolvla"),
+            path: vla_dir,
+            contract: contract(),
+            source_job: None,
+            training_step: None,
+            provenance: Value::Null,
+        };
+        let parsed_vla = imported_model_metadata(vla_rec).unwrap();
+        assert_eq!(parsed_vla.provenance["provider"], "smolvla");
+        assert_eq!(parsed_vla.provenance["execution"]["chunk_size"], 10);
+        assert_eq!(parsed_vla.provenance["execution"]["source_n_action_steps"], 10);
+        assert_eq!(parsed_vla.training_step, Some(1500));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

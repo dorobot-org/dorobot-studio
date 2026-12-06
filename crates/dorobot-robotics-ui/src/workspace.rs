@@ -614,6 +614,7 @@ pub struct RoboticsPanel {
     pending_selection: Option<(Kind, ResourceRef, Value)>,
     reset_before_test: bool,
     capture_method: &'static str,
+    policy_provider: &'static str,
     full_resume_source: Option<(ResourceRef, PathBuf)>,
     rl_source: Option<(ModelRecord, Value)>,
     fixed_example_mode: bool,
@@ -811,6 +812,7 @@ impl RoboticsPanel {
             pending_selection: None,
             reset_before_test: false,
             capture_method: "agent",
+            policy_provider: "act",
             full_resume_source: None,
             rl_source: None,
             fixed_example_mode: false,
@@ -1377,7 +1379,7 @@ impl RoboticsPanel {
             let label = match section {
                 Section::Task => self.tr("任务", "Task setup"),
                 Section::Capture => self.tr("采集", "Capture"),
-                Section::Train => "ACT",
+                Section::Train => self.tr("策略 / ACT", "Policy / ACT"),
                 Section::Rl => "RL",
                 Section::Data => self.tr("数据", "Data"),
                 Section::Models => self.tr("模型 / 测试", "Models / test"),
@@ -2140,8 +2142,20 @@ impl RoboticsPanel {
             Section::Train => vec![
                 (
                     Command::Job(JobOperation::TrainAct),
-                    "开始 ACT 训练",
-                    "Start ACT training",
+                    match self.policy_provider {
+                        "diffusion" => "开始 Diffusion 训练",
+                        "vqbet" => "开始 VQ-BET 训练",
+                        "hil_serl" => "开始 HIL-SERL 训练",
+                        "smolvla" => "开始 SmolVLA 训练",
+                        _ => "开始 ACT 训练",
+                    },
+                    match self.policy_provider {
+                        "diffusion" => "Start Diffusion training",
+                        "vqbet" => "Start VQ-BET training",
+                        "hil_serl" => "Start HIL-SERL training",
+                        "smolvla" => "Start SmolVLA training",
+                        _ => "Start ACT training",
+                    },
                     true,
                 ),
                 (Command::EditTask, "编辑任务", "Edit task", false),
@@ -2511,6 +2525,48 @@ impl RoboticsPanel {
             Self::label(cx, &diagnostic, "robotics_diagnostic_notice", "", true);
         }
         if self.section == Section::Train {
+            Self::label(
+                cx,
+                &parent,
+                "robotics_policy_provider_label",
+                self.tr("策略模型架构", "Policy architecture"),
+                false,
+            );
+            let provider_pick = cx.with_vm(|vm| {
+                let value = script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Pick{width:Fill}});
+                WidgetRef::script_from_value(vm, value)
+            });
+            provider_pick.as_drop_down().set_labels(
+                cx,
+                if self.en {
+                    vec![
+                        "ACT (Action Chunking Transformer)".into(),
+                        "Diffusion Policy (DDIM UNet)".into(),
+                        "VQ-BET (RVQ + minGPT)".into(),
+                        "HIL-SERL (GaussianActor)".into(),
+                        "SmolVLA (500M Multimodal VLA)".into(),
+                    ]
+                } else {
+                    vec![
+                        "ACT（Action Chunking Transformer）".into(),
+                        "Diffusion Policy（扩散策略 DDIM）".into(),
+                        "VQ-BET（量化行为 Transformer）".into(),
+                        "HIL-SERL（GaussianActor 策略）".into(),
+                        "SmolVLA（500M 多模态 VLA）".into(),
+                    ]
+                },
+            );
+            provider_pick.as_drop_down().set_selected_item(
+                cx,
+                match self.policy_provider {
+                    "diffusion" => 1,
+                    "vqbet" => 2,
+                    "hil_serl" => 3,
+                    "smolvla" => 4,
+                    _ => 0,
+                },
+            );
+            Self::append(cx, &parent, "robotics_policy_provider", provider_pick);
             let resume=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* CheckBox{width:Fill height:30 draw_text+:{text_style:mod.widgets.robotics.Text{font_size:12.0}}}});WidgetRef::script_from_value(vm,value)});
             resume
                 .as_check_box()
@@ -3702,11 +3758,14 @@ impl RoboticsPanel {
         }
         if operation == JobOperation::TrainAct {
             let values = parameters.as_object_mut().unwrap();
+            values.insert("provider".into(), json!(self.policy_provider));
             values.remove("checkpoint");
             values.remove("resume_mode");
-            if let Some((_, path)) = &self.full_resume_source {
-                values.insert("checkpoint".into(), json!(path));
-                values.insert("resume_mode".into(), json!("full"));
+            if self.policy_provider == "act" {
+                if let Some((_, path)) = &self.full_resume_source {
+                    values.insert("checkpoint".into(), json!(path));
+                    values.insert("resume_mode".into(), json!("full"));
+                }
             }
         }
         if self.lab == Lab::Training && operation == JobOperation::TestModel {
@@ -3953,7 +4012,10 @@ impl RoboticsPanel {
             return None;
         }
         let act = self.model_metadata(s).is_some_and(|metadata| {
-            matches!(metadata.provider.as_deref(), Some("act" | "lerobot-act"))
+            matches!(
+                metadata.provider.as_deref(),
+                Some("act" | "lerobot-act" | "diffusion" | "vqbet" | "hil_serl" | "smolvla")
+            )
         }) || self
             .selected(Kind::Task)
             .and_then(|reference| s.resources.tasks.get(&reference.key()))
@@ -4874,7 +4936,7 @@ impl RoboticsPanel {
         Command::PrepareFixedExample=>self.prepare_fixed_example_reason(s),
         Command::PrepareTaskInitialState=>self.task_initial_state_reason(s),
         Command::Skill("remove")=>self.skill_removal_reason(s),
-        Command::SetExecutionHorizon(steps)=>if self.model_metadata(s).is_some_and(|metadata|metadata.provider.as_deref()==Some("act")&&metadata.chunk_size.is_some_and(|chunk|*steps>=1&&*steps<=chunk)){None}else{Some(self.tr("来源元数据未确认 ACT chunk_size，无法设置此执行步数。","Source metadata does not confirm an ACT chunk_size that permits this horizon.").into())},
+        Command::SetExecutionHorizon(steps)=>if self.model_metadata(s).is_some_and(|metadata|matches!(metadata.provider.as_deref(),Some("act"|"lerobot-act"|"diffusion"|"vqbet"|"smolvla"))&&metadata.chunk_size.is_some_and(|chunk|*steps>=1&&*steps<=chunk)){None}else{Some(self.tr("来源元数据未确认策略 chunk_size，无法设置此执行步数。","Source metadata does not confirm a policy chunk_size that permits this horizon.").into())},
         Command::Job(op)=>self.job_reason(s,*op),Command::LoadScene=>self.job_reason(s,JobOperation::LoadScene),
         Command::Capture("start")if self.input("episodes").parse::<u64>().ok().is_none_or(|episodes|episodes<1)=>Some(self.tr("采集片段目标必须为正整数。","Capture episode target must be a positive integer.").into()),
         Command::Capture(action)=>self.job_reason(s,JobOperation::Collect).or_else(||{let active=s.jobs.values().any(|j|j.request.operation==JobOperation::Collect&&!j.phase.terminal()&&j.request.task==self.selected(Kind::Task));if *action=="start"&&active{Some(self.tr("当前任务已有活动采集；请使用片段控制。","This task already has an active capture session. Use episode controls.").into())}else if *action!="start"&&!active{Some(self.tr("没有当前任务的活动采集会话。","No active capture session for this task.").into())}else{None}}),
@@ -7521,6 +7583,29 @@ impl PluginPanel for RoboticsPanel {
                 .get(index)
                 .copied()
                 .unwrap_or("agent");
+            return true;
+        }
+        if let Some(index) = self
+            .root
+            .drop_down(cx, ids!(robotics_policy_provider))
+            .selected(actions)
+        {
+            self.remember();
+            self.policy_provider = ["act", "diffusion", "vqbet", "hil_serl", "smolvla"]
+                .get(index)
+                .copied()
+                .unwrap_or("act");
+            self.build(cx, &s);
+            let (steps, batch, micro) = match self.policy_provider {
+                "diffusion" => ("3000", "16", "16"),
+                "vqbet" => ("2500", "16", "16"),
+                "hil_serl" => ("6000", "32", "32"),
+                "smolvla" => ("1500", "4", "4"),
+                _ => ("1000", "4", "1"),
+            };
+            self.set_field(cx, "steps", steps);
+            self.set_field(cx, "batch_size", batch);
+            self.set_field(cx, "microbatch_size", micro);
             return true;
         }
         if let Some(index) = self

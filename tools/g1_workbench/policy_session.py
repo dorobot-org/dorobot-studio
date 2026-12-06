@@ -132,7 +132,7 @@ def validate_live_input(value,manifest,kind,*,expected_scene=None):
                         or not np.isfinite(rotation).all() or abs(np.linalg.norm(rotation)-1)>.001):raise ValueError('Invalid Hand-E measured end effector: '+side)
 
 
-def worker(pipe, checkpoint, digest, device, expected_task=None,expected_scene=None,_adapter_launch_claims=None):
+def worker(pipe, checkpoint, digest, device, expected_task=None,expected_scene=None,_adapter_launch_claims=None,n_action_steps=None):
     try:
         pipe.send({'kind':'progress','phase':'validating checkpoint'})
         path=Path(checkpoint); kind,manifest=validate_contract(path,digest,expected_task,expected_scene=expected_scene)
@@ -155,9 +155,11 @@ def worker(pipe, checkpoint, digest, device, expected_task=None,expected_scene=N
             stats=json.loads((path/'dataset-stats.json').read_text(encoding='utf-8'))
             validate_statistics(stats,len(resolve_robot_contract(manifest)['action_names']))
             stats={key:{name:torch.tensor(value,dtype=torch.float32) for name,value in fields.items()} for key,fields in stats.items()}
-            policy=setup_policy(device,path)
+            policy=setup_policy(device,path,n_action_steps=n_action_steps)
+            if hasattr(policy,'model') and hasattr(policy.model,'sample_noise'):
+                policy.model.sample_noise=lambda shape,dev:torch.zeros(shape,dtype=torch.float32,device=dev)
             pre,post=make_smolvla_pre_post_processors(policy.config,stats)
-            policy.reset(); execution=policy.g1_execution
+            policy.reset(); execution=dict(policy.g1_execution,provider='smolvla',chunk_size=int(policy.config.chunk_size),n_action_steps=int(policy.config.n_action_steps))
         else:
             from stable_baselines3 import PPO
             policy=PPO.load(path,device='cpu'); execution={'device':'cpu','precision':'float32'}
@@ -204,7 +206,7 @@ def worker(pipe, checkpoint, digest, device, expected_task=None,expected_scene=N
 
 
 class PolicySession:
-    def __init__(self,checkpoint,digest,device,expected_task=None,*,loading_timeout=300,inference_timeout=60,_worker_target=None,expected_scene=None,_adapter_qualification=None):
+    def __init__(self,checkpoint,digest,device,expected_task=None,*,loading_timeout=300,inference_timeout=60,_worker_target=None,expected_scene=None,_adapter_qualification=None,n_action_steps=None):
         expected_scene=json.loads(json.dumps(expected_scene,allow_nan=False)) if expected_scene is not None else None
         adapter_launch_claims=None
         if is_hand_e(expected_task or {}):
@@ -228,8 +230,8 @@ class PolicySession:
         self._requests=queue.Queue(maxsize=1); self._events=queue.SimpleQueue(); self._stop=threading.Event()
         context=mp.get_context('spawn'); self.pipe,child=context.Pipe()
         args=(child,checkpoint,digest,device,expected_task)
-        if expected_scene is not None:args+= (expected_scene,)
-        if adapter_launch_claims is not None:args+=(adapter_launch_claims,)
+        if expected_scene is not None or adapter_launch_claims is not None or n_action_steps is not None:
+            args+=(expected_scene,adapter_launch_claims,n_action_steps)
         self.process=context.Process(target=_worker_target or worker,args=args,daemon=True)
         try:self.process.start()
         except Exception:
