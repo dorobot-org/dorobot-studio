@@ -8,6 +8,7 @@ use dorobot_flex::api::{files::FileBackend, mock::MockBackend, Backend, Intent, 
 use dorobot_flex::api::nexus::{NexusIntent, NexusKind};
 use dorobot_flex::playback_controls::PlaybackAction;
 use dorobot_flex::preferences;
+use dorobot_flex::workflow_guide::{self, WorkflowTarget, WorkflowTrack};
 use dorobot_flex::i18n::{self, Language, Localizer};
 use dorobot_flex::ui::flex_layout::FlexPanelsWidgetRefExt;
 use dorobot_flex::ui::{
@@ -150,6 +151,85 @@ script_mod! {
             text_style: mod.widgets.ux.TEXT_META{}
             get_color: fn() { return mix(#xE6E6EC, #x1C1C1E, self.light) }
         }}
+    // ---- 顶栏双流程引导条（SIM 仿真闭环 / REAL 实机与 20T 端侧闭环，ST-21 / ST-17）----
+    let FlowModeBtn = mod.widgets.ux.ToolButton{
+        height: 28 min_height: 28
+        padding: Inset{left: 10. right: 10. top: 0. bottom: 0.}
+        draw_text +: {
+            text_style: mod.widgets.ux.TEXT_NAV{}
+            get_color: fn() {
+                let idle = mix(#xC8CDD6, #x343842, self.light)
+                return mix(idle, #xFFFFFF, self.on)
+            }
+        }
+        draw_bg +: {
+            accent: instance(0.0)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
+                let idle = mix(#x232730, #xFFFFFF, self.light)
+                let hov = mix(#x2D3340, #xF1F4F8, self.light)
+                let sim_on = mix(#x0A84FF, #x0066D6, self.light)
+                let real_on = mix(#x239A54, #x157F42, self.light)
+                let active_col = mix(sim_on, real_on, self.accent)
+                let base = mix(mix(idle, hov, self.hover), active_col, self.on)
+                let edge_idle = mix(#x3D4350, #xCED6E0, self.light)
+                let edge = mix(edge_idle, active_col, self.on)
+                let focus_col = mix(#x64B5FF, #x34C769, self.accent)
+                sdf.fill_keep(base)
+                sdf.stroke(mix(edge, focus_col, self.focus), 1.0)
+                return sdf.result
+            }
+        }
+    }
+    let FlowStepBtn = mod.widgets.ux.ToolButton{
+        height: 28 min_height: 28
+        padding: Inset{left: 10. right: 10. top: 0. bottom: 0.}
+        draw_text +: {
+            accent: instance(0.0)
+            text_style: mod.widgets.ux.TEXT_BODY{}
+            get_color: fn() {
+                let idle = mix(#xCDD2DC, #x333842, self.light)
+                let sim_hi = mix(#x8CC8FF, #x004999, self.light)
+                let real_hi = mix(#x7CE8A5, #x0E5D30, self.light)
+                let hi = mix(sim_hi, real_hi, self.accent)
+                return mix(idle, hi, max(self.on, self.hover * 0.5))
+            }
+        }
+        draw_bg +: {
+            accent: instance(0.0)
+            done: instance(0.0)
+            pixel: fn() {
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
+                let idle = mix(#x22262E, #xFFFFFF, self.light)
+                let sim_on = mix(#x193757, #xD7E9FF, self.light)
+                let real_on = mix(#x163E2A, #xD2F2DF, self.light)
+                let active_fill = mix(sim_on, real_on, self.accent)
+                let sim_done = mix(#x1C2B3C, #xEEF5FF, self.light)
+                let real_done = mix(#x1A2E24, #xECF9F1, self.light)
+                let done_fill = mix(sim_done, real_done, self.accent)
+                let base = mix(mix(idle, done_fill, self.done), active_fill, max(self.on, self.hover * 0.45))
+                let edge_idle = mix(#x373C48, #xD4DBE5, self.light)
+                let sim_edge = mix(#x4DA3FF, #x0066D6, self.light)
+                let real_edge = mix(#x34C769, #x157F42, self.light)
+                let active_edge = mix(sim_edge, real_edge, self.accent)
+                let edge = mix(edge_idle, active_edge, max(self.on, self.done * 0.35))
+                let focus_col = mix(#x64B5FF, #x28A75B, self.accent)
+                sdf.fill_keep(base)
+                sdf.stroke(mix(edge, focus_col, self.focus), mix(1.0, 1.5, self.on))
+                return sdf.result
+            }
+        }
+    }
+    let FlowArrow = Label{
+        width: Fit height: Fit padding: 0.0 text: "→"
+        draw_text +: {
+            light: instance(0.0)
+            text_style: mod.widgets.ux.TEXT_META{}
+            get_color: fn() { return mix(#x737B8C, #x8B94A6, self.light) }
+        }
+    }
     startup() do #(App::script_component(vm)){
         ui: Root{
 
@@ -195,6 +275,77 @@ script_mod! {
                             status := Label{width: Fill height: Fit padding: 0.0 max_lines: 1 text_overflow: Ellipsis text: ""
                                 draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}} }
                             help_toggle := mod.widgets.ux.QuietButton{text: "Help"}
+                        }
+                        flow_bar := View{
+                            width: Fill height: 40 flow: Right align: Align{y: 0.5}
+                            padding: Inset{left: 12. right: 12. top: 4. bottom: 4.} spacing: 6.0
+                            show_bg: true
+                            draw_bg +: {
+                                light: instance(0.0)
+                                mode: instance(0.0)
+                                pixel: fn() {
+                                    let sim_bg = mix(#x17202B, #xEEF5FD, self.light)
+                                    let real_bg = mix(#x15231D, #xECF7F1, self.light)
+                                    let bg = mix(sim_bg, real_bg, self.mode)
+                                    let sim_line = mix(#x283C52, #xC9DEF6, self.light)
+                                    let real_line = mix(#x244636, #xBCE2CC, self.light)
+                                    let line = mix(sim_line, real_line, self.mode)
+                                    let t = step(self.rect_size.y - 1.0, self.pos.y * self.rect_size.y)
+                                    return mix(bg, line, t)
+                                }
+                            }
+                            flow_mode_sim := FlowModeBtn{text: "SIM Loop" draw_bg +: {accent: 0.0}}
+                            flow_mode_real := FlowModeBtn{text: "REAL / 20T" draw_bg +: {accent: 1.0}}
+                            flow_divider := View{
+                                width: 1 height: 20 margin: Inset{left: 4. right: 4.}
+                                show_bg: true
+                                draw_bg +: {
+                                    light: instance(0.0)
+                                    pixel: fn() { return mix(#x3B414E, #xCBD3DF, self.light) }
+                                }
+                            }
+                            flow_step_0 := FlowStepBtn{text: "1. Robot URDF"}
+                            flow_arrow_0 := FlowArrow{}
+                            flow_step_1 := FlowStepBtn{text: "2. Sim Train"}
+                            flow_arrow_1 := FlowArrow{}
+                            flow_step_2 := FlowStepBtn{text: "3. Policy Eval"}
+                            flow_arrow_2 := FlowArrow{}
+                            flow_step_3 := FlowStepBtn{text: "4. 3D Replay"}
+                            Filler{}
+                            flow_badge := View{
+                                width: Fit height: 26 align: Align{y: 0.5}
+                                padding: Inset{left: 9. right: 9. top: 0. bottom: 0.}
+                                show_bg: true
+                                draw_bg +: {
+                                    light: instance(0.0)
+                                    mode: instance(0.0)
+                                    pixel: fn() {
+                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 12.0)
+                                        let sim_fill = mix(#x19314B, #xDCEBFF, self.light)
+                                        let real_fill = mix(#x3A2A14, #xFFF3DC, self.light)
+                                        let sim_edge = mix(#x34689E, #x97C3F8, self.light)
+                                        let real_edge = mix(#xA8741F, #xE2B157, self.light)
+                                        sdf.fill_keep(mix(sim_fill, real_fill, self.mode))
+                                        sdf.stroke(mix(sim_edge, real_edge, self.mode), 1.0)
+                                        return sdf.result
+                                    }
+                                }
+                                flow_badge_text := Label{
+                                    width: Fit padding: 0.0 max_lines: 1 text_overflow: Ellipsis
+                                    text: "SIM Source · Not hardware-qualified"
+                                    draw_text +: {
+                                        light: instance(0.0)
+                                        mode: instance(0.0)
+                                        text_style: mod.widgets.ux.TEXT_CHIP{}
+                                        get_color: fn() {
+                                            let sim_c = mix(#x8CC8FF, #x084B9C, self.light)
+                                            let real_c = mix(#xFFC66D, #x8A4E00, self.light)
+                                            return mix(sim_c, real_c, self.mode)
+                                        }
+                                    }
+                                }
+                            }
                         }
                         workspace_tabs := View{
                             width: Fill height: 42 flow: Right padding: Inset{left: 6. right: 12. bottom: 4.}
@@ -498,6 +649,12 @@ pub struct App {
     /// 会停在旧语言上，直到下一次数据变化才跟上。
     #[rust]
     strip_lang: Option<Language>,
+    /// 当前激活的工作流轨道（仿真闭环 vs 实机 / 20T 端侧闭环）。
+    #[rust(WorkflowTrack::Sim)]
+    flow_track: WorkflowTrack,
+    /// 上一次渲染双流程引导条的文字快照；仅在轨道/步骤/语言变化时重设按钮文案。
+    #[rust]
+    flow_drawn: Option<(WorkflowTrack, Option<usize>, Language)>,
 }
 
 impl App {
@@ -512,6 +669,119 @@ impl App {
         } else if let Err(error) = self.plugins.select(panel.id) {
             ::log::warn!("{error}");
         }
+    }
+    fn activate_workflow_target(&mut self, target: WorkflowTarget) {
+        match target {
+            WorkflowTarget::Panel(id) => {
+                self.open_panel(PanelDescriptor {
+                    id,
+                    title: "",
+                    legacy_screen: None,
+                });
+            }
+            WorkflowTarget::Screen { screen, simulation } => {
+                self.external_stream = false;
+                self.backend.dispatch(Intent::SelectSimulation(simulation));
+                self.navigate(screen);
+            }
+        }
+    }
+    fn sync_flow_bar(&mut self, cx: &mut Cx) {
+        let mut bar = self.ui.widget(cx, ids!(flow_bar));
+        if bar.is_empty() {
+            return;
+        }
+        let (track, active_step) = workflow_guide::resolve(
+            self.flow_track,
+            self.plugins.selected(),
+            self.backend.screen(),
+            self.backend.workflow().simulation,
+        );
+        self.flow_track = track;
+
+        let light = frame::light_mode();
+        let mode = track.accent();
+        let sim_on = if track == WorkflowTrack::Sim { 1.0 } else { 0.0 };
+        let real_on = if track == WorkflowTrack::Real { 1.0 } else { 0.0 };
+
+        script_apply_eval!(cx, bar, {
+            draw_bg +: { light: #(light) mode: #(mode) }
+        });
+        let mut divider = self.ui.widget(cx, ids!(flow_bar.flow_divider));
+        if !divider.is_empty() {
+            script_apply_eval!(cx, divider, { draw_bg +: { light: #(light) } });
+        }
+        for path in [
+            ids!(flow_bar.flow_arrow_0) as &[LiveId],
+            ids!(flow_bar.flow_arrow_1),
+            ids!(flow_bar.flow_arrow_2),
+        ] {
+            let mut arrow = self.ui.widget(cx, path);
+            if !arrow.is_empty() {
+                script_apply_eval!(cx, arrow, { draw_text +: { light: #(light) } });
+            }
+        }
+        for (path, on, accent) in [
+            (ids!(flow_bar.flow_mode_sim) as &[LiveId], sim_on, 0.0_f64),
+            (ids!(flow_bar.flow_mode_real), real_on, 1.0_f64),
+        ] {
+            let mut btn = self.ui.widget(cx, path);
+            if !btn.is_empty() {
+                script_apply_eval!(cx, btn, {
+                    draw_bg +: { light: #(light) on: #(on) accent: #(accent) }
+                    draw_text +: { light: #(light) on: #(on) }
+                });
+            }
+        }
+        let step_paths: [&[LiveId]; workflow_guide::STEP_COUNT] = [
+            ids!(flow_bar.flow_step_0),
+            ids!(flow_bar.flow_step_1),
+            ids!(flow_bar.flow_step_2),
+            ids!(flow_bar.flow_step_3),
+        ];
+        for (idx, path) in step_paths.iter().enumerate() {
+            let on = if active_step == Some(idx) { 1.0 } else { 0.0 };
+            let done = if active_step.is_some_and(|a| idx < a) { 1.0 } else { 0.0 };
+            let mut btn = self.ui.widget(cx, path);
+            if !btn.is_empty() {
+                script_apply_eval!(cx, btn, {
+                    draw_bg +: { light: #(light) on: #(on) accent: #(mode) done: #(done) }
+                    draw_text +: { light: #(light) on: #(on) accent: #(mode) }
+                });
+            }
+        }
+        let mut badge = self.ui.widget(cx, ids!(flow_bar.flow_badge));
+        if !badge.is_empty() {
+            script_apply_eval!(cx, badge, {
+                draw_bg +: { light: #(light) mode: #(mode) }
+            });
+        }
+        let mut badge_text = self.ui.widget(cx, ids!(flow_bar.flow_badge.flow_badge_text));
+        if !badge_text.is_empty() {
+            script_apply_eval!(cx, badge_text, {
+                draw_text +: { light: #(light) mode: #(mode) }
+            });
+        }
+
+        let key = (track, active_step, self.language);
+        if self.flow_drawn == Some(key) {
+            return;
+        }
+        self.flow_drawn = Some(key);
+
+        self.ui
+            .button(cx, ids!(flow_bar.flow_mode_sim))
+            .set_text(cx, WorkflowTrack::Sim.mode_label(self.language));
+        self.ui
+            .button(cx, ids!(flow_bar.flow_mode_real))
+            .set_text(cx, WorkflowTrack::Real.mode_label(self.language));
+        for (spec, path) in track.steps().iter().zip(step_paths.iter()) {
+            self.ui.button(cx, path).set_text(cx, spec.label(self.language));
+        }
+        let badge_label = track.source_badge(active_step, self.language);
+        self.ui
+            .label(cx, ids!(flow_bar.flow_badge.flow_badge_text))
+            .set_text(cx, &badge_label);
     }
     fn sync_workspace_navigation(&mut self, cx: &mut Cx) {
         if self.plugins.selected().is_none() && !self.plugins.screen_available(self.backend.screen()) {
@@ -634,6 +904,8 @@ impl App {
         }
         // This SDK panel consumes PanelContext.language itself, including dynamic user names.
         protect("robot_manager");
+        // Dual-workflow bar manages its own bilingual labels and active-step provenance badge.
+        protect("flow_bar");
         self.localizer.apply(cx, &self.ui, self.language, &protected);
     }
 
@@ -1071,6 +1343,7 @@ impl App {
             },
         );
         self.sync_workspace_navigation(cx);
+        self.sync_flow_bar(cx);
         frame::theme_chrome(cx, &self.ui, light);
         frame::apply_light(
             cx,
@@ -1217,6 +1490,7 @@ mod navigation_tests {
             // 否则 `--tests` 构建缺字段，而 `--bin` 构建照样通过。
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
+            flow_track: WorkflowTrack::Sim, flow_drawn: None,
         }
     }
 
@@ -1254,6 +1528,72 @@ mod navigation_tests {
         });
         app.sync_workspace_navigation(&mut cx);
         assert_eq!(app.backend.screen(), Screen::Play);
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    #[test]
+    fn dual_workflow_bar_syncs_sim_and_real_without_vm_errors() {
+        let backend = Box::new(MockBackend::new());
+        let plugins = dorobot_flex::plugins::builtin_plugins();
+        let mut app = App {
+            ui: WidgetRef::default(), language: Language::Chinese, localizer: Localizer::default(),
+            backend, plugins, started: false, rig_editing: false, external_stream: false,
+            workflow_help: false, workflow_more: false, playback_timer: Timer::default(),
+            last_tick: None, last_refresh: None, hub_upload: None, folder_request: None,
+            monitor_open: false, sidebar_width: 196.0, resizing_sidebar: false, data_screen: Screen::Library,
+            strip: StripSession::new(), strip_view: StripView::Collapsed,
+            strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
+            flow_track: WorkflowTrack::Sim, flow_drawn: None,
+        };
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                View{
+                    flow_bar := View{
+                        show_bg: true
+                        draw_bg +: { light: instance(0.0) mode: instance(0.0) }
+                        flow_mode_sim := mod.widgets.ux.ToolButton{ draw_bg +: { accent: instance(0.0) } }
+                        flow_mode_real := mod.widgets.ux.ToolButton{ draw_bg +: { accent: instance(1.0) } }
+                        flow_divider := View{ show_bg: true draw_bg +: { light: instance(0.0) } }
+                        flow_step_0 := mod.widgets.ux.ToolButton{ draw_bg +: { accent: instance(0.0) done: instance(0.0) } draw_text +: { accent: instance(0.0) } }
+                        flow_arrow_0 := Label{ draw_text +: { light: instance(0.0) } }
+                        flow_step_1 := mod.widgets.ux.ToolButton{ draw_bg +: { accent: instance(0.0) done: instance(0.0) } draw_text +: { accent: instance(0.0) } }
+                        flow_arrow_1 := Label{ draw_text +: { light: instance(0.0) } }
+                        flow_step_2 := mod.widgets.ux.ToolButton{ draw_bg +: { accent: instance(0.0) done: instance(0.0) } draw_text +: { accent: instance(0.0) } }
+                        flow_arrow_2 := Label{ draw_text +: { light: instance(0.0) } }
+                        flow_step_3 := mod.widgets.ux.ToolButton{ draw_bg +: { accent: instance(0.0) done: instance(0.0) } draw_text +: { accent: instance(0.0) } }
+                        flow_badge := View{
+                            show_bg: true
+                            draw_bg +: { light: instance(0.0) mode: instance(0.0) }
+                            flow_badge_text := Label{ draw_text +: { light: instance(0.0) mode: instance(0.0) } }
+                        }
+                    }
+                }
+            });
+            app.ui = WidgetRef::script_from_value(vm, value);
+        });
+
+        // Switch to REAL Step 1 (Rig Setup) and verify simulation=false + Chinese REAL badge.
+        app.flow_track = WorkflowTrack::Real;
+        app.activate_workflow_target(WorkflowTrack::Real.steps()[0].target);
+        app.sync_flow_bar(&mut cx);
+        assert_eq!(app.flow_track, WorkflowTrack::Real);
+        assert_eq!(app.backend.screen(), Screen::Hardware);
+        assert!(!app.backend.workflow().simulation);
+        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("REAL 实机/20T [1/4]"));
+
+        // Switch to SIM Step 2 (Training Lab) in English and verify SIM badge.
+        app.language = Language::English;
+        app.flow_track = WorkflowTrack::Sim;
+        app.activate_workflow_target(WorkflowTrack::Sim.steps()[1].target);
+        app.sync_flow_bar(&mut cx);
+        assert_eq!(app.flow_track, WorkflowTrack::Sim);
+        assert_eq!(app.plugins.selected(), Some("robotics_training_lab"));
+        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("SIM Source [2/4]"));
+
         cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
     }
 }
@@ -1493,6 +1833,15 @@ impl MatchEvent for App {
                         "main_window.body.workspace.page_header.status",
                         "main_window.body.workspace.page_header.page_title",
                         "main_window.body.workspace.page_header",
+                        "flow_bar",
+                        "flow_bar.flow_mode_sim",
+                        "flow_bar.flow_mode_real",
+                        "flow_bar.flow_step_0",
+                        "flow_bar.flow_step_1",
+                        "flow_bar.flow_step_2",
+                        "flow_bar.flow_step_3",
+                        "flow_bar.flow_badge",
+                        "flow_bar.flow_badge.flow_badge_text",
                         "page_play.toolbar",
                         "page_play.timeline",
                         "page_play.timeline.tl_head",
@@ -1788,6 +2137,39 @@ impl MatchEvent for App {
             self.open_panel(panel);
             dirty = true;
         }
+        // ---- 顶栏双流程引导条（SIM 仿真闭环 / REAL 实机与 20T 端侧闭环）----
+        if self.ui.button(cx, ids!(flow_bar.flow_mode_sim)).clicked(actions) {
+            self.flow_track = WorkflowTrack::Sim;
+            self.external_stream = false;
+            self.backend.dispatch(Intent::SelectSimulation(true));
+            self.activate_workflow_target(WorkflowTrack::Sim.steps()[0].target);
+            dirty = true;
+        }
+        if self.ui.button(cx, ids!(flow_bar.flow_mode_real)).clicked(actions) {
+            self.flow_track = WorkflowTrack::Real;
+            self.external_stream = false;
+            self.backend.dispatch(Intent::SelectSimulation(false));
+            self.activate_workflow_target(WorkflowTrack::Real.steps()[0].target);
+            dirty = true;
+        }
+        for (index, path) in [
+            ids!(flow_bar.flow_step_0) as &[LiveId],
+            ids!(flow_bar.flow_step_1),
+            ids!(flow_bar.flow_step_2),
+            ids!(flow_bar.flow_step_3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.ui.button(cx, path).clicked(actions) {
+                let track = self.flow_track;
+                if track == WorkflowTrack::Real {
+                    self.backend.dispatch(Intent::SelectSimulation(false));
+                }
+                self.activate_workflow_target(track.steps()[index].target);
+                dirty = true;
+            }
+        }
         // ---- 底部状态条（D-089）----
         //
         // 四个动作都在业务页上直接可做：展开/收起、连一条新链路、断开、跳到
@@ -1907,6 +2289,9 @@ impl MatchEvent for App {
             if matches!(intent, Intent::Navigate(_)) { self.plugins.follow_navigation(); }
             if matches!(intent, Intent::StartSimulation | Intent::SelectSimulation(_) | Intent::SelectNanoBase(_)) {
                 self.external_stream = false;
+            }
+            if let Intent::SelectSimulation(sim) = intent {
+                self.flow_track = if sim { WorkflowTrack::Sim } else { WorkflowTrack::Real };
             }
             self.backend.dispatch(intent); dirty = true;
         } }
