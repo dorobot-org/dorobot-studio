@@ -991,8 +991,6 @@ class MultiPolicyRunner:
             self.policy.reset()
 
     def _prepare_obs(self, state: np.ndarray, images_by_cam: dict[str, np.ndarray]) -> dict[str, Any]:
-        from PIL import Image
-
         norm_fn = _norm_mean_std if self.norm_mode == "MEAN_STD" else _norm_min_max
         st_norm = norm_fn(state.astype(np.float32), self.stats["observation.state"])
         obs: dict[str, Any] = {

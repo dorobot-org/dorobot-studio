@@ -3168,3 +3168,44 @@ fn unavailable_runtime_and_missing_receipts_never_pass_execution_gate() {
         .is_some());
     assert!(validation_receipt(&snapshot, &panel.request(JobOperation::TestAgent)).is_none());
 }
+#[test]
+fn multi_policy_operation_titles_and_badges_match_all_five_architectures() {
+    let cases = [
+        ("act", "ACT", "ACT 训练", "ACT training"),
+        ("diffusion", "Diffusion", "Diffusion 训练", "Diffusion training"),
+        ("vqbet", "VQ-BET", "VQ-BET 训练", "VQ-BET training"),
+        ("hil_serl", "HIL-SERL", "HIL-SERL 训练", "HIL-SERL training"),
+        ("smolvla", "SmolVLA", "SmolVLA 训练", "SmolVLA training"),
+    ];
+    for (provider, badge, zh, en) in cases {
+        assert_eq!(policy_provider_badge(Some(provider)), Some(badge));
+        let req = JobRequest {
+            operation: JobOperation::TrainAct,
+            scene: None,
+            task: None,
+            dataset: None,
+            model: None,
+            skill: None,
+            agent: None,
+            orchestration: None,
+            robot_id: None,
+            parameters: json!({"provider": provider}),
+        };
+        assert_eq!(submitted_operation_title(&req, false), zh);
+        assert_eq!(submitted_operation_title(&req, true), en);
+    }
+    let fallback = JobRequest {
+        operation: JobOperation::TrainAct,
+        scene: None,
+        task: None,
+        dataset: None,
+        model: None,
+        skill: None,
+        agent: None,
+        orchestration: None,
+        robot_id: None,
+        parameters: json!({}),
+    };
+    assert_eq!(submitted_operation_title(&fallback, false), "策略训练");
+    assert_eq!(submitted_operation_title(&fallback, true), "Policy training");
+}
