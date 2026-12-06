@@ -2,6 +2,8 @@
 import os
 from assets import ROOT
 os.environ.setdefault('HF_HOME',str(ROOT/'.cache/huggingface'))
+if os.environ.get('DOROBOT_DISABLE_HF_MIRROR','').strip().lower() not in {'1','true','yes'}:
+    os.environ.setdefault('HF_ENDPOINT','https://hf-mirror.com')
 from huggingface_hub import snapshot_download
 
 BASE_REV='5e8d12a6e2975b0e5e5fce7c8caf47c371d257b6'

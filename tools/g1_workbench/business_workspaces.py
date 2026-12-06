@@ -32,7 +32,7 @@ def guard_command(role,op,payload):
     if role=='showcase':
         if op not in ('view','scene/load'):raise ValueError('The example scene is for rendering only; choose RL or Manipulation for this operation')
     elif role=='rl':
-        allowed=op in ('view','scene/load','home','pause','run','job/cancel','replay')
+        allowed=op in ('view','scene/load','home','pause','run','job/cancel','replay','replay/seek','replay/step','replay/speed')
         allowed=allowed or op.startswith(('module/','workflow/model/'))
         allowed=allowed or op in ('workflow/batch/create','workflow/batch/control','workflow/report/observe','job/start')
         if not allowed:raise ValueError('This operation belongs to Manipulation, not the flat-ground RL workspace')

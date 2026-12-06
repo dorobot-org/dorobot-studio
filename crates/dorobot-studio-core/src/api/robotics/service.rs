@@ -932,16 +932,23 @@ fn execution_ready(state: &RoboticsSnapshot, request: &JobRequest) -> Result<(),
             }
         }
     }
-    if matches!(
-        request.operation,
-        Collect
-            | LoadSkill
-            | InvokeSkill
-            | RunModel
-            | TestAgent
-            | RunOrchestration
-            | NativeOperation
-    ) {
+    let offline_native_op = request.operation == NativeOperation
+        && matches!(
+            request.parameters.get("operation").and_then(Value::as_str),
+            Some("calibrate_physics" | "export_edge_onnx")
+        );
+    if !offline_native_op
+        && matches!(
+            request.operation,
+            Collect
+                | LoadSkill
+                | InvokeSkill
+                | RunModel
+                | TestAgent
+                | RunOrchestration
+                | NativeOperation
+        )
+    {
         let loaded = state
             .loaded_scene
             .as_ref()

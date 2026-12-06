@@ -761,6 +761,61 @@ class Owner:
             return None,{},'Model worker unloaded'
         if operation in ('validate_dataset','clean_dataset','publish_dataset','train_act'):
             return self.dataset_operation(context)
+        if operation=='native_operation' and parameters.get('operation')=='calibrate_physics':
+            from physics_calibration import (
+                DEFAULT_PROFILES_DIR,
+                PhysicsCalibrationProfile,
+                build_demo_reference_traces,
+                calibrate_profile,
+            )
+            robot_hint=str(parameters.get('robot') or '').strip().lower()
+            if not robot_hint:
+                robot_hint='g1_23dof' if 'g1' in str(request.get('robot_id') or '').lower() else 'dora_max'
+            robot_key='g1_23dof' if 'g1' in robot_hint else 'dora_max'
+            self.emit(context,'progress',progress=0.15,message=f'Loading nominal physics profile ({robot_key})')
+            nominal=PhysicsCalibrationProfile.load_json(DEFAULT_PROFILES_DIR/f'{robot_key}_nominal.json',verify_sha256=True)
+            chassis_trace,arm_traces=build_demo_reference_traces(nominal)
+            self.emit(context,'progress',progress=0.5,message=f'Running bounded LM chassis & arm calibration ({robot_key})')
+            calibrated,report=calibrate_profile(
+                nominal,
+                chassis_trace=chassis_trace,
+                arm_traces=arm_traces,
+                new_version=f'{nominal.profile_version}-simcal.1',
+                evidence_class='SIM_CALIBRATED',
+                parameter_source='sim_calibrated',
+                source_uri=f'studio://{robot_key}/{context["job_id"]}',
+            )
+            out_dir=self.root/'calibrations'/identifier(context['job_id'])
+            bundle=report.save_bundle(out_dir,calibrated)
+            evidence=dict(
+                report.to_dict(),
+                bundle={k:str(v) for k,v in bundle.items()},
+                nexus_controller_joints=len(calibrated.to_nexus_controller_overrides()),
+            )
+            reductions=', '.join(f"{m.channel}: -{m.rmse_reduction_pct:.1f}%" for m in report.channel_metrics)
+            return report.passed,evidence,f'Physics calibration ({robot_key}) finished: {reductions}'
+        if operation=='native_operation' and parameters.get('operation')=='export_edge_onnx':
+            from studio_edge_export import SUPPORTED_SOCS,export_studio_policy_to_edge_onnx
+            model=resource(resources,'models',request.get('model'))
+            ckpt=Path(model['path'])
+            opset=int(parameters.get('opset',14))
+            soc_arg=str(parameters.get('soc_version','both'))
+            socs=SUPPORTED_SOCS if soc_arg=='both' else (soc_arg,)
+            self.emit(context,'progress',progress=0.2,message=f'Exporting {ckpt.name} to static ONNX (opset {opset})')
+            out_dir=self.root/'edge-exports'/identifier(context['job_id'])
+            summary=export_studio_policy_to_edge_onnx(
+                ckpt,
+                out_dir,
+                model_id=str(model['meta']['reference']['id']).replace('-','_'),
+                opset=opset,
+                soc_versions=socs,
+            )
+            parity=summary.get('parity') or {}
+            msg=(
+                f"Edge ONNX export ({summary['model_id']}, opset {opset}) "
+                f"parity max_abs_err={parity.get('max_abs_err')} -> {out_dir}"
+            )
+            return bool(summary.get('passed')),summary,msg
         if (operation=='native_operation' and parameters.get('operation')=='prepare_task_initial_state'
                 and (self.runtime is None or self.scene_ref!=request.get('scene'))):
             raise ValueError('Load the exact task scene before explicit task preparation')
