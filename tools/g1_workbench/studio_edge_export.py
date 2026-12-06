@@ -182,6 +182,9 @@ def _export_in_process(
     atol: float = 1e-3,
 ) -> dict[str, Any]:
     import onnxruntime as ort
+    if os.environ.get("DOROBOT_DISABLE_HF_MIRROR", "").strip().lower() not in {"1", "true", "yes"}:
+        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
     import torch
     from lerobot.policies.factory import get_policy_class
 

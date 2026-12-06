@@ -152,10 +152,12 @@ def download_models(project,*,only=None,opener=None):
     if 'missing' in states and distribution['status']!='configured':
         raise ValueError('HF model publication is in progress: repo_id/revision are not configured; no download was started')
     downloaded=[];reused=[]
+    endpoint=(os.environ.get('HF_ENDPOINT') or 'https://huggingface.co').strip().rstrip('/')
+    _https(endpoint)
     for item,state in zip(files,states):
         if state=='verified':reused.append(item['relative']);continue
         name=f"{item['model_id']}/{item['name']}"
         encoded='/'.join(quote(part,safe='') for part in _relative(name).parts)
-        url=f"https://huggingface.co/{distribution['repo_id']}/resolve/{distribution['revision']}/{encoded}"
+        url=f"{endpoint}/{distribution['repo_id']}/resolve/{distribution['revision']}/{encoded}"
         _download(root,item,url,opener or _open);downloaded.append(item['relative'])
     return dict(**model_status(root,only=only),downloaded=downloaded,reused=reused)
