@@ -751,7 +751,7 @@ impl RoboticsPanel {
                                     robotics_reset_view := mod.widgets.robotics.Action{text:"重置视角 R"}
                                     robotics_load_scene := mod.widgets.robotics.Action{text:"加载所选场景" enabled:false}
                                 }
-                                robotics_view_heading := mod.widgets.robotics.Caption{width:240 max_lines:1 text:"未加载场景"}
+                                robotics_view_heading := mod.widgets.robotics.Caption{width:300 max_lines:2 text:"未加载场景"}
                             }
                         }
                         View{width:Fill height:Fill flow:Overlay padding:8 align:Align{x:0.0 y:1.0}
@@ -6669,8 +6669,8 @@ impl RoboticsPanel {
                 .get(&r.key())
                 .and_then(|m| policy_provider_badge(m.provenance["provider"].as_str()));
             match badge {
-                Some(arch) => format!(" · {}: {} ({arch})", self.tr("模型", "Model"), r.id),
-                None => format!(" · {}: {}", self.tr("模型", "Model"), r.id),
+                Some(arch) => format!("\n{}: {} ({arch})", self.tr("模型", "Model"), r.id),
+                None => format!("\n{}: {}", self.tr("模型", "Model"), r.id),
             }
         }).unwrap_or_default();
         let heading = if let Some(frame) = frame {
@@ -7045,7 +7045,7 @@ impl RoboticsPanel {
         let caption_width = (width - 32.).clamp(1., 420.);
         let mut caption = self.root.widget(cx, ids!(robotics_frame_caption));
         script_apply_eval!(cx,caption,{width:#(caption_width)});
-        let heading_width = (width - 32.).clamp(1., 240.);
+        let heading_width = (width - 32.).clamp(1., 300.);
         let mut heading = self.root.widget(cx, ids!(robotics_view_heading));
         script_apply_eval!(cx,heading,{width:#(heading_width)});
         let tools_width = (width - 16.).clamp(1., 320.);
