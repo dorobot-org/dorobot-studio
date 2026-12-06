@@ -230,9 +230,12 @@ class PolicySession:
         self._requests=queue.Queue(maxsize=1); self._events=queue.SimpleQueue(); self._stop=threading.Event()
         context=mp.get_context('spawn'); self.pipe,child=context.Pipe()
         args=(child,checkpoint,digest,device,expected_task)
-        if expected_scene is not None or adapter_launch_claims is not None or n_action_steps is not None:
-            args+=(expected_scene,adapter_launch_claims,n_action_steps)
-        self.process=context.Process(target=_worker_target or worker,args=args,daemon=True)
+        if expected_scene is not None or adapter_launch_claims is not None:
+            args+=(expected_scene,adapter_launch_claims)
+        proc_kwargs={'target': _worker_target or worker, 'args': args, 'daemon': True}
+        if n_action_steps is not None:
+            proc_kwargs['kwargs'] = {'n_action_steps': n_action_steps}
+        self.process=context.Process(**proc_kwargs)
         try:self.process.start()
         except Exception:
             self.pipe.close(); child.close(); raise

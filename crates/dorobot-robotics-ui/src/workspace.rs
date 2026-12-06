@@ -70,8 +70,8 @@ impl Section {
             (Self::Capture, true) => "Arm capture",
             (Self::Data, false) => "数据",
             (Self::Data, true) => "Data",
-            (Self::Train, false) => "ACT 训练",
-            (Self::Train, true) => "ACT training",
+            (Self::Train, false) => "策略训练",
+            (Self::Train, true) => "Policy training",
             (Self::Models, false) => "模型 / 测试 / 运行",
             (Self::Models, true) => "Models / test / run",
             (Self::Task, false) => "任务",
@@ -236,13 +236,35 @@ struct TrackedSubmission {
     cancel_requested: bool,
 }
 
-fn submitted_operation_title(operation: JobOperation, en: bool) -> String {
-    let (zh, english) = match operation {
+fn policy_provider_badge(provider: Option<&str>) -> Option<&'static str> {
+    match provider.map(|p| p.trim().to_ascii_lowercase()).as_deref() {
+        Some("act" | "lerobot-act") => Some("ACT"),
+        Some("diffusion") => Some("Diffusion"),
+        Some("vqbet") => Some("VQ-BET"),
+        Some("hil_serl") => Some("HIL-SERL"),
+        Some("smolvla") => Some("SmolVLA"),
+        Some("native" | "rl" | "ppo") => Some("RL"),
+        _ => None,
+    }
+}
+
+fn submitted_operation_title(request: &JobRequest, en: bool) -> String {
+    if request.operation == JobOperation::TrainAct {
+        if let Some(badge) = policy_provider_badge(request.parameters["provider"].as_str()) {
+            return if en {
+                format!("{badge} training")
+            } else {
+                format!("{badge} 训练")
+            };
+        }
+        return if en { "Policy training" } else { "策略训练" }.into();
+    }
+    let (zh, english) = match request.operation {
         JobOperation::LoadModel => ("加载模型", "Load model"),
         JobOperation::UnloadModel => ("卸载模型", "Unload model"),
         JobOperation::LoadScene => ("加载场景", "Load scene"),
         JobOperation::Collect => ("采集", "Capture"),
-        JobOperation::TrainAct => ("ACT训练", "ACT training"),
+        JobOperation::TrainAct => ("策略训练", "Policy training"),
         JobOperation::TrainRl => ("RL训练", "RL training"),
         JobOperation::RunModel => ("运行模型", "Run model"),
         JobOperation::TestModel => ("测试模型", "Test model"),
@@ -251,7 +273,7 @@ fn submitted_operation_title(operation: JobOperation, en: bool) -> String {
         JobOperation::InvokeSkill => ("调用能力", "Invoke skill"),
         JobOperation::TestAgent => ("Agent测试", "Agent test"),
         JobOperation::RunOrchestration => ("执行编排", "Run sequence"),
-        _ => return format!("{operation:?}"),
+        _ => return format!("{:?}", request.operation),
     };
     if en { english } else { zh }.into()
 }
@@ -345,7 +367,7 @@ fn submitted_job_feedback(job: &JobRecord, s: &RoboticsSnapshot, en: bool) -> (S
     (
         format!(
             "{} · {} · {}\n{}",
-            submitted_operation_title(job.request.operation, en),
+            submitted_operation_title(&job.request, en),
             status,
             short_id(&job.id),
             job.message
@@ -963,7 +985,7 @@ impl RoboticsPanel {
                     (
                         format!(
                             "{} · {}\n{}",
-                            submitted_operation_title(job.request.operation, self.en),
+                            submitted_operation_title(&job.request, self.en),
                             if self.en {
                                 "Cancellation requested · awaiting runtime terminal confirmation"
                             } else {
@@ -981,7 +1003,7 @@ impl RoboticsPanel {
                 (
                     format!(
                         "{} · {}",
-                        submitted_operation_title(submission.request.operation, self.en),
+                        submitted_operation_title(&submission.request, self.en),
                         if self.en {
                             "Awaiting a matching job receipt; outcome unconfirmed"
                         } else {
@@ -1379,7 +1401,7 @@ impl RoboticsPanel {
             let label = match section {
                 Section::Task => self.tr("任务", "Task setup"),
                 Section::Capture => self.tr("采集", "Capture"),
-                Section::Train => self.tr("策略 / ACT", "Policy / ACT"),
+                Section::Train => self.tr("策略训练", "Policy"),
                 Section::Rl => "RL",
                 Section::Data => self.tr("数据", "Data"),
                 Section::Models => self.tr("模型 / 测试", "Models / test"),
@@ -2999,7 +3021,7 @@ impl RoboticsPanel {
         Section::Skill=>self.tr("配置 / 资源 / 调用分开；启用不加载，加载不执行。原生动作依赖实际场景和设备，不要求虚构模型。","Configuration / resources / invocation are separate. Enable, load and invoke are explicit. Native operations use real scene/device resources."),
         Section::Agent=>self.tr("仅实际就绪且兼容的工具可调用。无工具时允许文本或等待；LLM 文字与受理回执都不证明成功。","Only ready, compatible tools are callable. With no tools: text or idle. LLM text and acceptance receipts are not success evidence."),
         Section::Orchestration=>self.tr("输入输出绑定须校验；导航占位仅模拟，不能作为实际到位证据。单项报告不能替代完整编排结果。","Validate typed bindings. Navigation stubs are simulation-only, never arrival evidence. Single-task reports do not prove orchestration success."),
-        Section::Models=>self.tr("验收取所选任务版本。运行模型仅单次当前世界；ACT 多回合测试只在训练页明确勾选每回合初始化后执行。诊断模型仍限单一来源回合；不沿用旧基准结论。","Acceptance uses the selected task version. Run model executes once in the current world. Multi-episode ACT testing requires explicit per-episode initialization in Training. Diagnostic models remain single-source-episode only; no inherited benchmark claim."),
+        Section::Models=>self.tr("验收取所选任务版本。运行模型仅单次当前世界；策略多回合测试只在训练页明确勾选每回合初始化后执行。诊断模型仍限单一来源回合；不沿用旧基准结论。","Acceptance uses the selected task version. Run model executes once in the current world. Multi-episode policy testing requires explicit per-episode initialization in Training. Diagnostic models remain single-source-episode only; no inherited benchmark claim."),
         _=>self.tr("输入固定版本；后台作业在切页后继续。进度、设备与结果由服务快照确认。","Inputs are pinned versions. Jobs continue when hidden. Service snapshots confirm progress, device and results."),
     }
     }
@@ -4021,7 +4043,7 @@ impl RoboticsPanel {
             .and_then(|reference| s.resources.tasks.get(&reference.key()))
             .is_some_and(|task| task.contract.base_mode == BaseMode::Fixed);
         if act && (self.lab != Lab::Training || !self.reset_before_test) {
-            return Some(self.tr("ACT 多回合测试须在训练页明确勾选“每回合初始化”；装配不隐式复位。","Multi-episode ACT testing requires explicit per-episode initialization in Training; Assembly does not reset implicitly.").into());
+            return Some(self.tr("策略多回合测试须在训练页明确勾选“每回合初始化”；装配不隐式复位。","Multi-episode policy testing requires explicit per-episode initialization in Training; Assembly does not reset implicitly.").into());
         }
         None
     }
@@ -6640,13 +6662,24 @@ impl RoboticsPanel {
                 .robotics_viewport(cx, ids!(robotics_overview))
                 .release(cx);
         }
+        let loaded_model_tag = s.loaded_models.first().map(|r| {
+            let badge = s
+                .resources
+                .models
+                .get(&r.key())
+                .and_then(|m| policy_provider_badge(m.provenance["provider"].as_str()));
+            match badge {
+                Some(arch) => format!(" · {}: {} ({arch})", self.tr("模型", "Model"), r.id),
+                None => format!(" · {}: {}", self.tr("模型", "Model"), r.id),
+            }
+        }).unwrap_or_default();
         let heading = if let Some(frame) = frame {
             if asset_preview(frame) {
                 self.tr("模型预览 · 未运行", "Model preview · not running")
                     .to_owned()
             } else {
                 format!(
-                    "{} · {:.2} sim s",
+                    "{} · {:.2} sim s{loaded_model_tag}",
                     self.tr("当前观测", "Current observation"),
                     frame.simulated_s
                 )

@@ -969,7 +969,10 @@ class Owner:
                     initialization='explicit-reset-each-episode' if reset else 'current-world',
                     source_task=self.task.get('studio_model_source_task'),effective_task=self.task,
                     execution=runtime.policy.execution,teacher_fallback=False,simulation_only=True)
-                return success,evidence,'Model trials completed with measured per-episode outcomes'
+                passed=sum(1 for value in measured if value is True)
+                summary=(f'Measured {passed}/{len(trials)} episodes passed ({rate*100:.0f}%)' if assessed and trials
+                    else 'Model trials completed with measured per-episode outcomes')
+                return success,evidence,summary
             runtime.request('workflow/model/run',{})
             def done():
                 state=self.snapshot();session=state.get('module_session') or {}
