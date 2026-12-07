@@ -481,6 +481,15 @@ downloads and uploads require the appropriate account access. Keep tokens out
 of rig profiles, datasets and screenshots. Authenticated upload was not part
 of RC.2's acceptance run.
 
+All Hub downloads and uploads default to official `https://huggingface.co`. If
+you prefer a read-only HTTPS mirror (for example, `HF_ENDPOINT=https://hf-mirror.com`
+in mainland China), set `HF_ENDPOINT` explicitly before launching. Studio
+automatically disables Hugging Face credentials (`token=False` and
+`HF_HUB_DISABLE_IMPLICIT_TOKEN=1`) on non-official endpoints so tokens are never
+sent to third-party mirrors; private datasets and Hub uploads require official
+`https://huggingface.co` (or an explicitly trusted endpoint in
+`DOROBOT_HF_TRUSTED_ENDPOINTS`).
+
 ## 13. Connect an external live stream
 
 1. Start a compatible producer separately and obtain its local socket path.

@@ -445,6 +445,53 @@ def _export_smolvlm_vision_in_process(
     return summary
 
 
+def _resolve_smolvlm_source(
+    vlm_name: str,
+    *,
+    default_vlm_repo: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+) -> tuple[str, str | None]:
+    """Return `(source, pinned_revision)` safely handling stale cross-machine local paths."""
+    from prepare_vla import VLM_REV
+
+    raw = str(vlm_name or "").strip()
+    if raw and Path(raw).is_dir():
+        return str(Path(raw).resolve()), None
+    # Treat paths with drive letters, leading slashes/dots, backslashes, or >1 slash as stale local paths.
+    looks_like_local = (
+        not raw
+        or "\\" in raw
+        or ":" in raw
+        or raw.startswith(("/", ".", "~"))
+        or raw.count("/") != 1
+    )
+    if looks_like_local:
+        return default_vlm_repo, VLM_REV
+    if raw == default_vlm_repo:
+        return raw, VLM_REV
+    return raw, None
+
+
+def _load_smolvla_tokenizer(
+    vlm_name: str,
+    *,
+    default_vlm_repo: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+) -> tuple[Any, str, str | None]:
+    """Load SmolVLA tokenizer offline-first with pinned revision and unconditional token=False."""
+    from prepare_vla import guard_non_official_hf_token, resolve_hf_endpoint
+    from transformers import AutoTokenizer
+
+    guard_non_official_hf_token(resolve_hf_endpoint())
+    source, revision = _resolve_smolvlm_source(vlm_name, default_vlm_repo=default_vlm_repo)
+    kwargs: dict[str, Any] = {"token": False}
+    if revision is not None:
+        kwargs["revision"] = revision
+    try:
+        tok = AutoTokenizer.from_pretrained(source, local_files_only=True, **kwargs)
+    except (OSError, ValueError):
+        tok = AutoTokenizer.from_pretrained(source, **kwargs)
+    return tok, source, revision
+
+
 def _export_in_process(
     checkpoint_dir: Path,
     out_dir: Path,
@@ -456,9 +503,9 @@ def _export_in_process(
     prompt_text: str | None = None,
 ) -> dict[str, Any]:
     import onnxruntime as ort
+    from prepare_vla import guard_non_official_hf_token, resolve_hf_endpoint
 
-    if os.environ.get("DOROBOT_DISABLE_HF_MIRROR", "").strip().lower() not in {"1", "true", "yes"}:
-        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    guard_non_official_hf_token(resolve_hf_endpoint())
 
     ckpt = checkpoint_dir.resolve()
     out_root = out_dir.resolve()
@@ -504,6 +551,9 @@ def _export_in_process(
     if hasattr(policy_cfg, "pretrained_backbone_weights"):
         policy_cfg.pretrained_backbone_weights = None
     policy_type = str(policy_cfg.type).lower()
+    if policy_type == "smolvla" and getattr(policy_cfg, "vlm_model_name", None):
+        resolved_vlm_src, _ = _resolve_smolvlm_source(str(policy_cfg.vlm_model_name))
+        policy_cfg.vlm_model_name = resolved_vlm_src
     policy = policy_cls.from_pretrained(str(ckpt), config=policy_cfg).to("cpu")
     policy.eval()
 
@@ -513,6 +563,7 @@ def _export_in_process(
     action_dim = int(profile_dict["action_dim"])
 
     effective_atol = float(max(atol, 1e-2) if policy_type == "smolvla" else atol)
+    baked_prompt_info: dict[str, Any] | None = None
     wrapper: torch.nn.Module
 
     if policy_type == "diffusion":
@@ -572,8 +623,6 @@ def _export_in_process(
 
         wrapper = _StaticGaussianActorWrapper(policy, input_names)
     elif policy_type == "smolvla":
-        from transformers import AutoTokenizer
-
         policy = policy.float()
         vlm_model = policy.model.vlm_with_expert.get_vlm_model()
         vlm_model.vision_model.config._attn_implementation = "eager"
@@ -615,16 +664,23 @@ def _export_in_process(
 
         policy.model.vlm_with_expert.embed_image = _onnx_safe_embed_image
 
-        vlm_name = str(cfg_json.get("vlm_model_name", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"))
-        try:
-            tok = AutoTokenizer.from_pretrained(vlm_name, local_files_only=True)
-        except OSError:
-            tok = AutoTokenizer.from_pretrained(vlm_name)
+        default_vlm_repo = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+        vlm_name = str(cfg_json.get("vlm_model_name", default_vlm_repo))
+        tok, tok_source, tok_revision = _load_smolvla_tokenizer(vlm_name, default_vlm_repo=default_vlm_repo)
         resolved_prompt = (
             prompt_text
             or ((contract or {}).get("task") or {}).get("instruction")
             or "Put the woodblock in the target zone."
         )
+        baked_prompt_info = {
+            "baked_prompt_text": resolved_prompt,
+            "tokenizer_source": tok_source,
+            "tokenizer_revision": tok_revision,
+            "static_prompt_limitation": (
+                "Static SmolVLA ONNX bakes tokenized prompt_text into constant graph buffers; "
+                "re-export to change instruction."
+            ),
+        }
         txt = resolved_prompt if resolved_prompt.endswith("\n") else (resolved_prompt + "\n")
         encoded = tok(
             [txt],
@@ -880,6 +936,16 @@ def _export_in_process(
             "dora-rs": "1.1.0",
             "onnx_opset": str(opset),
             "source_studio_checkpoint": str(ckpt),
+            **(
+                {
+                    "baked_prompt_text": str(baked_prompt_info["baked_prompt_text"]),
+                    "tokenizer_source": str(baked_prompt_info["tokenizer_source"]),
+                    "tokenizer_revision": str(baked_prompt_info["tokenizer_revision"] or ""),
+                    "static_prompt_limitation": str(baked_prompt_info["static_prompt_limitation"]),
+                }
+                if baked_prompt_info
+                else {}
+            ),
         },
     }
     manifest_path = out_root / f"{resolved_model_id}.onnx_manifest.json"
@@ -905,6 +971,7 @@ def _export_in_process(
         "atc_commands": atc_commands,
         "parity": parity,
         "passed": bool(parity["passed"]),
+        **({"baked_prompt": baked_prompt_info} if baked_prompt_info else {}),
         "what_is_not_proven": [
             "PC_REAL ONNX export & ONNXRuntime parity do NOT prove Ascend 310B1/310P3 NPU .om conversion or board FPS (WAIT_DEVICE)."
         ],
