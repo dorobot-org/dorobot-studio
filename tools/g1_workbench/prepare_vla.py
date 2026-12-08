@@ -43,6 +43,7 @@ def resolve_hf_endpoint():
 def guard_non_official_hf_token(endpoint=None):
     active = endpoint or resolve_hf_endpoint()
     if not _is_official_hf_endpoint(active):
+        # Disabling implicit tokens applies process-wide for the remainder of the process.
         os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
         hf_constants = sys.modules.get('huggingface_hub.constants')
         if hf_constants is not None and hasattr(hf_constants, 'HF_HUB_DISABLE_IMPLICIT_TOKEN'):

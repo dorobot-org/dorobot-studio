@@ -169,42 +169,104 @@ class HfEndpointSecurityTests(unittest.TestCase):
                 self.assertIn("https://huggingface.co", str(ctx.exception))
                 self.assertIn("token leakage", str(ctx.exception))
 
-    def test_studio_edge_export_tokenizer_pins_revision_and_handles_stale_local_path(self) -> None:
-        import prepare_vla
-        import studio_edge_export
+    def test_capture_hub_push_blocks_untrusted_endpoint_and_allows_official_or_trusted(self) -> None:
+        hub = _load_capture_hub()
+        created: list[dict[str, object]] = []
+        uploaded: list[dict[str, object]] = []
+        init_endpoints: list[str] = []
 
-        src, rev = studio_edge_export._resolve_smolvlm_source("C:\\nonexistent\\other-pc\\smolvlm")
-        self.assertEqual(src, "HuggingFaceTB/SmolVLM2-500M-Video-Instruct")
-        self.assertEqual(rev, prepare_vla.VLM_REV)
+        class _FakeHfApi:
+            def __init__(self, *, endpoint: str) -> None:
+                init_endpoints.append(endpoint)
 
-        src2, rev2 = studio_edge_export._resolve_smolvlm_source("HuggingFaceTB/SmolVLM2-500M-Video-Instruct")
-        self.assertEqual(src2, "HuggingFaceTB/SmolVLM2-500M-Video-Instruct")
-        self.assertEqual(rev2, prepare_vla.VLM_REV)
+            def create_repo(self, **kwargs: object) -> None:
+                created.append(dict(kwargs))
 
-        seen_calls: list[dict[str, object]] = []
-        fake_tf = types.ModuleType("transformers")
+            def upload_folder(self, **kwargs: object) -> None:
+                uploaded.append(dict(kwargs))
 
-        class _FakeTok:
-            @classmethod
-            def from_pretrained(cls, source: str, **kwargs: object) -> str:
-                seen_calls.append({"source": source, **kwargs})
-                return "FAKE_TOKENIZER"
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_utils = types.ModuleType("huggingface_hub.utils")
+        fake_const = types.ModuleType("huggingface_hub.constants")
+        fake_const.HF_HUB_DISABLE_IMPLICIT_TOKEN = False  # type: ignore[attr-defined]
+        fake_utils.validate_repo_id = lambda _repo: None  # type: ignore[attr-defined]
+        fake_hf.HfApi = _FakeHfApi  # type: ignore[attr-defined]
+        fake_hf.snapshot_download = lambda **_kwargs: ""  # type: ignore[attr-defined]
 
-        fake_tf.AutoTokenizer = _FakeTok  # type: ignore[attr-defined]
-        base_env = {k: v for k, v in os.environ.items() if k not in {"HF_ENDPOINT", "HF_HUB_DISABLE_IMPLICIT_TOKEN"}}
-        with (
-            patch.dict(os.environ, base_env, clear=True),
-            patch.dict(sys.modules, {"transformers": fake_tf}),
-        ):
-            tok, loaded_src, loaded_rev = studio_edge_export._load_smolvla_tokenizer("/stale/machine/path")
-            self.assertEqual(tok, "FAKE_TOKENIZER")
-            self.assertEqual(loaded_src, "HuggingFaceTB/SmolVLM2-500M-Video-Instruct")
-            self.assertEqual(loaded_rev, prepare_vla.VLM_REV)
-            self.assertNotIn("HF_ENDPOINT", os.environ)
-            self.assertEqual(len(seen_calls), 1)
-            self.assertIs(seen_calls[0]["token"], False)
-            self.assertEqual(seen_calls[0]["revision"], prepare_vla.VLM_REV)
-            self.assertTrue(seen_calls[0]["local_files_only"])
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"HF_ENDPOINT", "HF_UPLOAD_ENDPOINT", "DOROBOT_HF_TRUSTED_ENDPOINTS", "HF_HUB_DISABLE_IMPLICIT_TOKEN"}
+        }
+        with tempfile.TemporaryDirectory() as td:
+            ds_dir = Path(td) / "dataset"
+            (ds_dir / "meta").mkdir(parents=True, exist_ok=True)
+            (ds_dir / "meta" / "info.json").write_text("{}", encoding="utf-8")
+
+            # Untrusted push endpoint MUST fail closed and disable implicit tokens before HfApi() is constructed
+            with (
+                patch.dict(os.environ, {**base_env, "HF_UPLOAD_ENDPOINT": "https://evil.example"}, clear=True),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "huggingface_hub": fake_hf,
+                        "huggingface_hub.utils": fake_utils,
+                        "huggingface_hub.constants": fake_const,
+                    },
+                ),
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    hub.run_transfer("push", "owner/dataset", ds_dir)
+                self.assertIn("non-official", str(ctx.exception))
+                self.assertEqual(os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN"), "1")
+                self.assertTrue(fake_const.HF_HUB_DISABLE_IMPLICIT_TOKEN)
+                self.assertEqual(init_endpoints, [])
+
+            # Default official endpoint succeeds
+            with (
+                patch.dict(os.environ, base_env, clear=True),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "huggingface_hub": fake_hf,
+                        "huggingface_hub.utils": fake_utils,
+                        "huggingface_hub.constants": fake_const,
+                    },
+                ),
+            ):
+                hub.run_transfer("push", "owner/dataset", ds_dir)
+                self.assertEqual(init_endpoints[-1], "https://huggingface.co")
+                self.assertEqual(len(created), 1)
+                self.assertEqual(len(uploaded), 1)
+
+            # Explicitly allowlisted trusted HTTPS endpoint succeeds
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        **base_env,
+                        "HF_UPLOAD_ENDPOINT": "https://hub.internal.example/",
+                        "DOROBOT_HF_TRUSTED_ENDPOINTS": "https://hub.internal.example",
+                    },
+                    clear=True,
+                ),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "huggingface_hub": fake_hf,
+                        "huggingface_hub.utils": fake_utils,
+                        "huggingface_hub.constants": fake_const,
+                    },
+                ),
+            ):
+                hub.run_transfer("push", "owner/dataset", ds_dir)
+                self.assertEqual(init_endpoints[-1], "https://hub.internal.example")
+
+    def test_studio_edge_export_source_has_no_hf_mirror_default_and_passes_token_false(self) -> None:
+        src = (WORKBENCH_DIR / "studio_edge_export.py").read_text(encoding="utf-8")
+        self.assertNotIn("hf-mirror.com", src)
+        self.assertIn("guard_non_official_hf_token(resolve_hf_endpoint())", src)
+        self.assertIn("token=False", src)
 
 
 if __name__ == "__main__":

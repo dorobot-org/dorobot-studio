@@ -52,6 +52,7 @@ def resolve_push_endpoint() -> str:
 
 
 def _disable_implicit_hf_token() -> None:
+    # Setting HF_HUB_DISABLE_IMPLICIT_TOKEN applies process-wide for the remainder of the process.
     os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     hf_constants = sys.modules.get("huggingface_hub.constants")
     if hf_constants is not None and hasattr(hf_constants, "HF_HUB_DISABLE_IMPLICIT_TOKEN"):
@@ -67,6 +68,13 @@ def run_transfer(mode: str, repo: str, path: Path) -> None:
     else:
         endpoint = resolve_push_endpoint()
         official = is_official_hf_endpoint(endpoint)
+        if not official:
+            _disable_implicit_hf_token()
+            raise ValueError(
+                f"Refusing to push dataset to non-official HF_UPLOAD_ENDPOINT ({endpoint!r}): "
+                "write tokens are only sent to https://huggingface.co or endpoints explicitly listed in "
+                "DOROBOT_HF_TRUSTED_ENDPOINTS."
+            )
 
     from huggingface_hub import HfApi, snapshot_download
     from huggingface_hub.utils import validate_repo_id
