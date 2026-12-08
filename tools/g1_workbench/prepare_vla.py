@@ -41,7 +41,10 @@ def resolve_hf_endpoint():
 
 
 def guard_non_official_hf_token(endpoint=None):
-    active = endpoint or resolve_hf_endpoint()
+    if endpoint is not None:
+        active = endpoint
+    else:
+        active = os.environ.get('HF_ENDPOINT', '').strip() or OFFICIAL_HF_ENDPOINT
     if not _is_official_hf_endpoint(active):
         # Disabling implicit tokens applies process-wide for the remainder of the process.
         os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
@@ -53,7 +56,14 @@ def guard_non_official_hf_token(endpoint=None):
 
 def prepare(include_base=True, local_files_only=False):
     # Resolve endpoint at call time without mutating process-wide HF_ENDPOINT.
-    endpoint = guard_non_official_hf_token(resolve_hf_endpoint())
+    guard_non_official_hf_token()
+    if local_files_only:
+        try:
+            endpoint = resolve_hf_endpoint()
+        except ValueError:
+            endpoint = OFFICIAL_HF_ENDPOINT
+    else:
+        endpoint = resolve_hf_endpoint()
     cache_dir = str(_hf_cache_dir())
     from huggingface_hub import snapshot_download
 

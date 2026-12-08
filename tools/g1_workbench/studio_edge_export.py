@@ -456,9 +456,9 @@ def _export_in_process(
     prompt_text: str | None = None,
 ) -> dict[str, Any]:
     import onnxruntime as ort
-    from prepare_vla import guard_non_official_hf_token, resolve_hf_endpoint
+    from prepare_vla import guard_non_official_hf_token
 
-    guard_non_official_hf_token(resolve_hf_endpoint())
+    guard_non_official_hf_token()
 
     ckpt = checkpoint_dir.resolve()
     out_root = out_dir.resolve()

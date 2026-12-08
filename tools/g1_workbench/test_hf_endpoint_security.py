@@ -265,8 +265,40 @@ class HfEndpointSecurityTests(unittest.TestCase):
     def test_studio_edge_export_source_has_no_hf_mirror_default_and_passes_token_false(self) -> None:
         src = (WORKBENCH_DIR / "studio_edge_export.py").read_text(encoding="utf-8")
         self.assertNotIn("hf-mirror.com", src)
-        self.assertIn("guard_non_official_hf_token(resolve_hf_endpoint())", src)
+        self.assertIn("guard_non_official_hf_token()", src)
         self.assertIn("token=False", src)
+
+    def test_lan_http_hf_endpoint_allows_local_prepare_but_blocks_remote_prepare(self) -> None:
+        import prepare_vla
+
+        calls: list[dict[str, object]] = []
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_const = types.ModuleType("huggingface_hub.constants")
+        fake_const.HF_HUB_DISABLE_IMPLICIT_TOKEN = False  # type: ignore[attr-defined]
+        fake_hf.snapshot_download = lambda repo_id, **kwargs: (calls.append({"repo_id": repo_id, **kwargs}) or f"/local/{repo_id}")  # type: ignore[attr-defined]
+
+        lan_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"HF_ENDPOINT", "HF_HUB_DISABLE_IMPLICIT_TOKEN"}
+        }
+        lan_env["HF_ENDPOINT"] = "http://192.168.1.50:8080"
+        with (
+            patch.dict(os.environ, lan_env, clear=True),
+            patch.dict(sys.modules, {"huggingface_hub": fake_hf, "huggingface_hub.constants": fake_const}),
+        ):
+            prepare_vla.guard_non_official_hf_token()
+            self.assertEqual(os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN"), "1")
+            self.assertTrue(fake_const.HF_HUB_DISABLE_IMPLICIT_TOKEN)
+
+            _, vlm = prepare_vla.prepare(include_base=False, local_files_only=True)
+            self.assertEqual(vlm, "/local/HuggingFaceTB/SmolVLM2-500M-Video-Instruct")
+            self.assertIs(calls[-1]["token"], False)
+
+            with self.assertRaises(ValueError):
+                prepare_vla.prepare(include_base=False, local_files_only=False)
+            with self.assertRaises(ValueError):
+                prepare_vla.resolve_hf_endpoint()
 
 
 if __name__ == "__main__":
