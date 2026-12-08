@@ -456,9 +456,9 @@ def _export_in_process(
     prompt_text: str | None = None,
 ) -> dict[str, Any]:
     import onnxruntime as ort
+    from prepare_vla import guard_non_official_hf_token
 
-    if os.environ.get("DOROBOT_DISABLE_HF_MIRROR", "").strip().lower() not in {"1", "true", "yes"}:
-        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    guard_non_official_hf_token()
 
     ckpt = checkpoint_dir.resolve()
     out_root = out_dir.resolve()
@@ -617,9 +617,9 @@ def _export_in_process(
 
         vlm_name = str(cfg_json.get("vlm_model_name", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"))
         try:
-            tok = AutoTokenizer.from_pretrained(vlm_name, local_files_only=True)
+            tok = AutoTokenizer.from_pretrained(vlm_name, local_files_only=True, token=False)
         except OSError:
-            tok = AutoTokenizer.from_pretrained(vlm_name)
+            tok = AutoTokenizer.from_pretrained(vlm_name, token=False)
         resolved_prompt = (
             prompt_text
             or ((contract or {}).get("task") or {}).get("instruction")
