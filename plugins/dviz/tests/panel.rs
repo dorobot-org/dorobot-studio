@@ -1373,8 +1373,12 @@ fn nav_panel_tools_follow_the_robot_and_send_with_the_token() {
         "the token in $HOME was not read"
     );
     let status = matched_publisher(&peer, format!("{prefix}/tracer/nav/status"));
-    // Publishes the robot's state and syncs once the session has it.
+    // Publishes the robot's state and syncs once the session has this message.
+    // Matching the fields alone is not enough: when the previous status had the
+    // same values, an old (possibly stale) status would pass, so also wait for
+    // a newer arrival time.
     let robot_is = |cx: &mut Cx, panel: &mut DvizNavPanel, armed: bool, estop: bool| {
+        let before = session.snapshot().nav.status_at;
         let state = json!({"loc_ok": true, "loc_reason": "", "armed": armed, "estop": estop,
                            "gate_reason": "", "cmd_goal_enabled": true});
         status
@@ -1382,11 +1386,13 @@ fn nav_panel_tools_follow_the_robot_and_send_with_the_token() {
             .wait()
             .unwrap();
         assert!(
-            wait_until(SETTLE, || session
-                .snapshot()
-                .nav
-                .status
-                .is_some_and(|s| s.armed == armed && s.estop == estop)),
+            wait_until(SETTLE, || {
+                let nav = session.snapshot().nav;
+                nav.status_at > before
+                    && nav
+                        .status
+                        .is_some_and(|s| s.armed == armed && s.estop == estop)
+            }),
             "the status never arrived"
         );
         sync(cx, panel);
