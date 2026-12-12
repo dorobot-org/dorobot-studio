@@ -2191,6 +2191,7 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-schema",
+ "chrono",
  "dorobot-types",
  "dorobot-ux",
  "env_logger",
@@ -2208,9 +2209,11 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 1.0.69",
+ "tungstenite",
  "urdf-rs",
  "ureq",
  "url",
+ "uuid",
  "zenoh",
 ]
 
@@ -7551,9 +7554,12 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.8.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 1.0.69",
  "utf-8",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
