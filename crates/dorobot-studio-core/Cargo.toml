@@ -27,6 +27,8 @@ arrow-schema = "56"
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = "0.10"
+ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
+url = "2"
 tempfile = "3"
 urdf-rs = "0.9"
 roxmltree = "0.20"
