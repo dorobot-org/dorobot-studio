@@ -222,17 +222,20 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     });
     registry.mount_toolbox(&mut cx, &container).unwrap();
     let children = container.borrow::<View>().unwrap().children.clone();
-    assert_eq!(children.len(), 10, "侧栏应按插件分组，不逐个展开面板");
-    assert_eq!(children[0].1.text(), "Robot control");
-    assert_eq!(children[1].1.text(), "Data collection");
-    assert_eq!(children[2].1.text(), "Training & inference");
-    assert_eq!(children[3].1.text(), "AISLE Studio");
-    assert_eq!(children[4].1.text(), "Dviz");
-    assert_eq!(children[5].1.text(), "SLAM Nav");
-    assert_eq!(children[6].1.text(), "Run diagnostics");
-    assert_eq!(children[7].1.text(), "Training");
-    assert_eq!(children[8].1.text(), "Assembly");
-    assert_eq!(children[9].1.text(), "Robots");
+    let labels: Vec<_> = children.iter().map(|(_, child)| child.text()).collect();
+    assert_eq!(labels, [
+        "Robot control",
+        "Data collection",
+        "任务编排 / Orchestration",
+        "Training & inference",
+        "AISLE Studio",
+        "Dviz",
+        "SLAM Nav",
+        "Run diagnostics",
+        "Training",
+        "Assembly",
+        "Robots",
+    ]);
 }
 
 /// D-091：侧栏少一格，能力不能少。

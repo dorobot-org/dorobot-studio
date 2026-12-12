@@ -86,6 +86,9 @@ pub fn build_reviewer_url(base_url: &str, dataset_id: &str) -> String {
     let Some(mut url) = cloud_origin(base_url) else {
         return String::new();
     };
+    if url.set_scheme("http").is_err() || url.set_port(Some(8080)).is_err() {
+        return String::new();
+    }
     url.query_pairs_mut()
         .append_pair("tab", "review")
         .append_pair("dataset_id", dataset_id);
@@ -231,6 +234,10 @@ mod tests {
                 "a&b=?"
             ),
             "http://cloud:8080/?tab=review&dataset_id=a%26b%3D%3F"
+        );
+        assert_eq!(
+            build_reviewer_url("https://cloud:9443/api", "ctask_42"),
+            "http://cloud:8080/?tab=review&dataset_id=ctask_42"
         );
         assert!(build_reviewer_url("javascript:alert(1)", "dataset").is_empty());
     }

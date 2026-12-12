@@ -2031,6 +2031,7 @@ dependencies = [
  "dorobot-plugin-diagnostics",
  "dorobot-plugin-dviz",
  "dorobot-plugin-node-status",
+ "dorobot-plugin-orchestration",
  "dorobot-plugin-policy",
  "dorobot-plugin-robot-manager",
  "dorobot-plugin-slam-nav-console",
@@ -2124,6 +2125,19 @@ dependencies = [
  "log",
  "makepad-widgets",
  "serde_json",
+]
+
+[[package]]
+name = "dorobot-plugin-orchestration"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "makepad-widgets",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zenoh",
 ]
 
 [[package]]

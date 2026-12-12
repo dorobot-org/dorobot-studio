@@ -2,7 +2,7 @@
 
 use crate::collection_task_client::AtomicStep;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 pub fn recorder_command_topic(device_id: &str) -> String {
     format!("dorobot/{device_id}/recorder/cmd")
@@ -116,9 +116,9 @@ pub struct PreviewFrame {
     pub jpeg: Vec<u8>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PreviewRingBuffer {
-    frames: VecDeque<PreviewFrame>,
+    frames: VecDeque<Arc<PreviewFrame>>,
     bytes: usize,
     max_frames: usize,
     max_bytes: usize,
@@ -151,11 +151,11 @@ impl PreviewRingBuffer {
             }
         }
         self.bytes += bytes;
-        self.frames.push_back(frame);
+        self.frames.push_back(Arc::new(frame));
     }
 
     pub fn get(&self, index: usize) -> Option<&PreviewFrame> {
-        self.frames.get(index)
+        self.frames.get(index).map(Arc::as_ref)
     }
 
     pub fn len(&self) -> usize {
@@ -200,6 +200,7 @@ pub enum GuidedError {
     MissingEpisodeId,
 }
 
+#[derive(Clone)]
 pub struct GuidedCollectionSession {
     task_id: String,
     dataset_id: String,
@@ -235,8 +236,14 @@ impl GuidedCollectionSession {
         self.steps.get(self.next_step)
     }
 
-    pub fn marked_steps(&self) -> usize {
+    pub fn active_step(&self) -> Option<&AtomicStep> {
         self.next_step
+            .checked_sub(1)
+            .and_then(|index| self.steps.get(index))
+    }
+
+    pub fn marked_steps(&self) -> usize {
+        self.next_step.saturating_sub(1)
     }
 
     pub fn preview(&self) -> &PreviewRingBuffer {
@@ -262,7 +269,8 @@ impl GuidedCollectionSession {
             return Err(GuidedError::MissingEpisodeId);
         }
         self.preview.clear();
-        self.next_step = 0;
+        // The recorder starts the episode in the first atomic step.
+        self.next_step = usize::from(!self.steps.is_empty());
         self.episode_uuid = episode_uuid.into();
         self.state = GuidedState::Recording;
         Ok(RecorderCmd::StartEpisode {
@@ -403,7 +411,11 @@ mod tests {
 
     #[test]
     fn upload_requires_stop_and_matching_review_ack() {
-        let mut session = GuidedCollectionSession::new("ctask_1", "ctask_1", vec![step()]);
+        let next = AtomicStep {
+            step_index: 1,
+            ..step()
+        };
+        let mut session = GuidedCollectionSession::new("ctask_1", "ctask_1", vec![step(), next]);
         assert!(session.mark_step(4).is_err());
         assert!(session.upload("http://cloud:8080").is_err());
         session.start("ep-1", false).unwrap();
@@ -411,7 +423,7 @@ mod tests {
         assert!(matches!(
             session.mark_step(4).unwrap(),
             RecorderCmd::MarkStep {
-                step_index: 0,
+                step_index: 1,
                 ts_ns: 4,
                 ..
             }
