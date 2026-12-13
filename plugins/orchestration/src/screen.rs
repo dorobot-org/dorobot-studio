@@ -16,6 +16,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const RECORDER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -75,6 +77,7 @@ script_mod! {
             release := Action{text:"Release Control"}
             estop := ButtonDanger{text:"E-Stop"}
         }
+        release_warning := Detail{text:"Release Control puts the robot into damped mode." visible:false}
         control_status := Detail{}
         Row{
             tracking_lamp := Lamp{}
@@ -92,7 +95,9 @@ script_mod! {
             mark := Action{text:"Mark Step"}
             stop := Action{text:"Stop Recording"}
             retry := Action{text:"Retry Recorder Command"}
+            abandon := Action{text:"Abandon Wait"}
         }
+        recorder_timeout := Detail{visible:false}
         recorder_status := Detail{}
         Section{text:"Episode Preview"}
         Row{
@@ -314,9 +319,14 @@ pub struct OrchestrationPanel {
     recorder: Option<RecorderLink>,
     sending: Option<Receiver<Result<(), String>>>,
     pending_episode: Option<PendingEpisode>,
+    abandoned_start: Option<PendingEpisode>,
+    upload_observed_at: Option<Instant>,
+    upload_wait_abandoned: bool,
     control: Option<ControlLink>,
     control_busy: bool,
     command_sent_at: Option<Instant>,
+    last_recorder_status_at: Option<Instant>,
+    telemetry_stop: Option<Receiver<Result<(), String>>>,
     browser: Option<Receiver<Result<(), String>>>,
 }
 
@@ -340,9 +350,14 @@ impl OrchestrationPanel {
             recorder: None,
             sending: None,
             pending_episode: None,
+            abandoned_start: None,
+            upload_observed_at: None,
+            upload_wait_abandoned: false,
             control: None,
             control_busy: false,
             command_sent_at: None,
+            last_recorder_status_at: None,
+            telemetry_stop: None,
             browser: None,
         }
     }
@@ -469,14 +484,20 @@ impl OrchestrationPanel {
             endpoint = "ws://localhost:9000".into();
         }
         let token = self.read(cx, ids!(gateway_token));
-        let mut robot_id = self.read(cx, ids!(robot_id));
-        if robot_id.is_empty() {
-            robot_id.clone_from(&link.device_id);
-        }
+        let robot_id = self.robot_id(cx, link);
         let client = ArpWsClient::new(&endpoint, &token, &robot_id, link.session())
             .map_err(|e| e.to_string())?;
         self.control = Some(ControlLink::start(client)?);
         self.control_request(ControlAction::Connect)
+    }
+
+    fn robot_id(&self, cx: &mut Cx, link: &RecorderLink) -> String {
+        let configured = self.read(cx, ids!(robot_id));
+        if configured.is_empty() {
+            link.device_id.clone()
+        } else {
+            configured
+        }
     }
 
     fn control_request(&mut self, action: ControlAction) -> Result<(), String> {
@@ -489,19 +510,36 @@ impl OrchestrationPanel {
         Ok(())
     }
 
-    fn emergency_stop(&mut self) -> Result<(), String> {
+    fn emergency_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
         self.model.latch_stop();
-        let control = self
-            .control
-            .as_ref()
-            .ok_or("G1 stop is unconfirmed. Connect the G1 gateway or use the robot's E-stop");
-        let result = control.map(|control| {
+        if self.model.arp != ArpState::Disconnected {
+            self.model.arp = ArpState::Estopped;
+        }
+        let result = if let Some(control) = &self.control {
             control.stop();
             self.control_busy = true;
             self.control_status = "E-stop requested. Waiting for G1 confirmation…".into();
-        });
+            Ok(())
+        } else if let Some(link) = &self.recorder {
+            link.emergency_stop(self.robot_id(cx, link)).map(|pending| {
+                self.telemetry_stop = Some(pending);
+                self.control_status = "Sending E-stop over Zenoh…".into();
+            })
+        } else {
+            Err("G1 stop is unconfirmed. Connect telemetry or use the robot's E-stop".into())
+        };
         let recorder = self.stop_episode_if_active();
-        result.map_err(str::to_string).and(recorder)
+        result.and(recorder)
+    }
+
+    fn can_disconnect(&self) -> bool {
+        self.model.arp == ArpState::Estopped
+            || (!self.model.has_unfinished_episode()
+                && self.sending.is_none()
+                && self.pending_episode.is_none()
+                && !self.control_busy
+                && matches!(self.model.arp, ArpState::Connected | ArpState::Disconnected))
+            || (self.model.arp == ArpState::Disconnected && self.model.estopped)
     }
 
     fn can_start(&self, now: Instant) -> bool {
@@ -522,8 +560,9 @@ impl OrchestrationPanel {
             .filter(|link| link.device_id == self.model.device_id)
             .ok_or("Connect telemetry for the claimed device first")?;
         self.sending = Some(link.publish(pending.command.clone())?);
+        self.abandoned_start = None;
         self.pending_episode = Some(pending);
-        self.command_sent_at = None;
+        self.command_sent_at = Some(now);
         self.message = "Sending recorder command…".into();
         Ok(())
     }
@@ -538,7 +577,7 @@ impl OrchestrationPanel {
             .ok_or("No recorder command to retry")?;
         let link = self.recorder.as_ref().ok_or("Connect telemetry first")?;
         self.sending = Some(link.publish(pending.command.clone())?);
-        self.command_sent_at = None;
+        self.command_sent_at = Some(now);
         self.message = "Retrying the recorder command…".into();
         Ok(())
     }
@@ -552,9 +591,47 @@ impl OrchestrationPanel {
                         RecorderCmd::StopEpisode { .. } | RecorderCmd::DiscardEpisode { .. }
                     )
             })
-            && self
-                .command_sent_at
-                .is_some_and(|sent| now.saturating_duration_since(sent) >= Duration::from_secs(8))
+            && self.recorder_timeout(now).is_some()
+    }
+
+    fn recorder_timeout(&self, now: Instant) -> Option<String> {
+        let sent = self.command_sent_at.or(self.upload_observed_at)?;
+        if now.saturating_duration_since(sent) < RECORDER_ACK_TIMEOUT {
+            return None;
+        }
+        let last_seen = self.last_recorder_status_at.map_or_else(
+            || "No recorder status received yet.".into(),
+            |seen| {
+                format!(
+                    "Last recorder status {} s ago.",
+                    now.saturating_duration_since(seen).as_secs()
+                )
+            },
+        );
+        Some(format!(
+            "The recorder has not acknowledged the request. {last_seen}"
+        ))
+    }
+
+    fn abandon_recorder_wait(&mut self) {
+        if let Some(start) = self
+            .pending_episode
+            .take()
+            .filter(|pending| matches!(pending.command, RecorderCmd::StartEpisode { .. }))
+        {
+            self.abandoned_start = Some(start);
+        }
+        if let Some(session) = self.model.session.as_mut() {
+            if session.state() == GuidedState::Uploading {
+                session.abandon_upload_wait();
+                self.upload_wait_abandoned = true;
+            }
+        }
+        self.upload_observed_at = None;
+        self.sending = None;
+        self.command_sent_at = None;
+        self.preview_dirty = true;
+        self.message = "Stopped waiting. A command already sent may still take effect.".into();
     }
 
     fn can_stop_recording(&self) -> bool {
@@ -579,7 +656,7 @@ impl OrchestrationPanel {
         let command = session.stop().map_err(|error| error.to_string())?;
         self.sending = Some(link.publish_after(command.clone(), self.sending.take())?);
         self.pending_episode = Some(PendingEpisode { session, command });
-        self.command_sent_at = None;
+        self.command_sent_at = Some(Instant::now());
         self.message = "Stopping recorder…".into();
         Ok(())
     }
@@ -598,6 +675,7 @@ impl OrchestrationPanel {
                 .ok_or("Enter the XR source ID or wait for tracking telemetry")?;
         }
         self.sending = Some(link.publish(RecorderCmd::CalibrateXr { source_id })?);
+        self.command_sent_at = Some(now);
         Ok(())
     }
 
@@ -666,6 +744,8 @@ impl OrchestrationPanel {
                 self.preview_dirty = true;
                 self.cloud_status = format!("Task {} is assigned to {device}", task.task_id);
                 self.model.load_task(task, url, device);
+                self.abandoned_start = None;
+                self.upload_wait_abandoned = false;
             }
             Ok(CloudResponse::Progress(task)) => {
                 if let Some(current) = &mut self.model.task {
@@ -681,22 +761,28 @@ impl OrchestrationPanel {
         }
     }
 
-    fn poll_arp(&mut self, now: Instant) {
-        let Some(control) = &self.control else { return };
+    fn poll_arp(&mut self, now: Instant) -> bool {
+        let Some(control) = &self.control else {
+            return false;
+        };
+        let mut newly_estopped = false;
         for _ in 0..8 {
             match control.updates.try_recv() {
                 Ok(update) => {
                     if update.generation != control.generation() {
                         continue;
                     }
-                    self.control_busy = false;
+                    self.control_busy = update.stopping;
+                    newly_estopped |= update.state == ArpState::Estopped && !self.model.estopped;
                     self.model.arp = update.state;
                     if update.state == ArpState::Estopped {
                         self.model.latch_stop();
                     }
                     self.control_status = match update.result {
                         Ok(()) => {
-                            if matches!(update.action, Some(ControlAction::Reset)) {
+                            if matches!(update.action, Some(ControlAction::Reset))
+                                && update.state == ArpState::LeaseHeld
+                            {
                                 self.model.estopped = false;
                                 let seconds = self
                                     .model
@@ -711,9 +797,11 @@ impl OrchestrationPanel {
                             }
                             format!("G1 · {}", arp_label(update.state))
                         }
-                        Err(error) if update.state == ArpState::Estopped => format!(
+                        Err(error) if update.state == ArpState::Estopped && !update.stopping => {
+                            format!(
                             "E-stop confirmation incomplete. Check the robot and gateway. {error}"
-                        ),
+                        )
+                        }
                         Err(error) => error,
                     };
                 }
@@ -728,11 +816,18 @@ impl OrchestrationPanel {
                 }
             }
         }
+        newly_estopped
     }
 
     fn poll_io(&mut self, cx: &mut Cx, now: Instant) {
         self.poll_cloud(cx);
-        self.poll_arp(now);
+        let newly_estopped = self.poll_arp(now);
+        if let Some(result) = poll(&mut self.telemetry_stop) {
+            self.control_status = result.map_or_else(
+                |error| format!("Could not send the G1 E-stop. {error}"),
+                |()| "E-stop sent over Zenoh. Confirm the robot is stopped.".into(),
+            );
+        }
         if let Some(result) = poll(&mut self.opening_link) {
             match result {
                 Ok(link) => {
@@ -745,10 +840,10 @@ impl OrchestrationPanel {
         if let Some(result) = poll(&mut self.sending) {
             match result {
                 Ok(()) if self.pending_episode.is_some() => {
-                    self.command_sent_at = Some(now);
                     self.message = "Waiting for recorder confirmation…".into();
                 }
                 Ok(()) => {
+                    self.command_sent_at = None;
                     self.message =
                         "Calibration requested. Watch the XR status for confirmation".into()
                 }
@@ -785,24 +880,22 @@ impl OrchestrationPanel {
             }
         }
         if tracking_estopped {
-            if let Err(error) = self.emergency_stop() {
+            if let Err(error) = self.emergency_stop(cx) {
                 self.message = error;
             }
-        } else if self.model.arp == ArpState::Estopped && self.can_stop_recording() {
+        } else if newly_estopped {
             if let Err(error) = self.stop_episode_if_active() {
                 self.message = error;
             }
         }
-        if self.sending.is_none() {
-            let statuses = self
-                .recorder
-                .as_ref()
-                .into_iter()
-                .flat_map(RecorderLink::statuses)
-                .collect::<Vec<_>>();
-            for status in statuses {
-                self.apply_recorder_status(status, now);
-            }
+        let statuses = self
+            .recorder
+            .as_ref()
+            .into_iter()
+            .flat_map(RecorderLink::statuses)
+            .collect::<Vec<_>>();
+        for status in statuses {
+            self.apply_recorder_status(status, now);
         }
 
         if self.model.state() != before {
@@ -820,25 +913,53 @@ impl OrchestrationPanel {
     }
 
     fn apply_recorder_status(&mut self, status: RecorderStatus, now: Instant) {
+        self.last_recorder_status_at = Some(now);
         if let Some(pending) = &self.pending_episode {
             if pending.confirmed_by(&status) {
                 if let Some(pending) = self.pending_episode.take() {
+                    if matches!(pending.command, RecorderCmd::StartEpisode { .. }) {
+                        self.upload_wait_abandoned = false;
+                    }
                     self.model.commit(pending, now);
                 }
+                self.sending = None;
                 self.command_sent_at = None;
                 self.message.clear();
                 self.preview_dirty = true;
             } else if pending.matches_episode(&status) {
                 if let Some(error) = &status.error {
                     self.pending_episode = None;
+                    self.sending = None;
                     self.command_sent_at = None;
                     self.message = format!("Recorder rejected the request. {error}");
                 } else if status.state == RecorderState::Uploading {
                     self.message = "Uploading from the robot…".into();
+                    // Keep the committed review state available if upload never finishes.
+                    return;
                 }
             }
+        } else if self
+            .abandoned_start
+            .as_ref()
+            .is_some_and(|start| start.confirmed_by(&status))
+        {
+            if let Some(start) = self.abandoned_start.take() {
+                self.model.commit(start, now);
+                self.upload_wait_abandoned = false;
+                self.message =
+                    "The recorder started the episode after the wait was abandoned.".into();
+            }
         }
+        if self.upload_wait_abandoned && status.state == RecorderState::Uploading {
+            return;
+        }
+        let before = self.model.state();
         self.model.recorder_status(status);
+        if self.model.state() == GuidedState::Uploading {
+            self.upload_observed_at.get_or_insert(now);
+        } else if before == GuidedState::Uploading {
+            self.upload_observed_at = None;
+        }
     }
 
     fn render_preview(&mut self, cx: &mut Cx) {
@@ -1059,6 +1180,17 @@ impl OrchestrationPanel {
         let ready = linked_task && self.sending.is_none() && self.pending_episode.is_none();
         let local_control = !self.control_busy;
         let estopped = self.model.estopped;
+        let can_release = local_control
+            && self.control.is_some()
+            && !matches!(self.model.arp, ArpState::Disconnected | ArpState::Connected)
+            && !matches!(state, GuidedState::Recording | GuidedState::Stopping);
+        self.root
+            .label(cx, ids!(release_warning))
+            .set_visible(cx, can_release);
+        let timeout = self.recorder_timeout(now);
+        let timeout_banner = self.root.label(cx, ids!(recorder_timeout));
+        timeout_banner.set_visible(cx, timeout.is_some());
+        timeout_banner.set_text(cx, timeout.as_deref().unwrap_or_default());
         let can_reset = local_control
             && matches!(
                 self.model.arp,
@@ -1074,13 +1206,7 @@ impl OrchestrationPanel {
                     && self.pending_episode.is_none(),
             ),
             (ids!(link), !link && self.opening_link.is_none()),
-            (
-                ids!(unlink),
-                link && !self.model.has_unfinished_episode()
-                    && self.sending.is_none()
-                    && local_control
-                    && matches!(self.model.arp, ArpState::Connected | ArpState::Disconnected),
-            ),
+            (ids!(unlink), link && self.can_disconnect()),
             (
                 ids!(arp_connect),
                 link && local_control && self.model.arp == ArpState::Disconnected,
@@ -1104,14 +1230,8 @@ impl OrchestrationPanel {
                         .reset_until
                         .is_some_and(|deadline| now >= deadline),
             ),
-            (
-                ids!(release),
-                local_control
-                    && self.control.is_some()
-                    && !matches!(self.model.arp, ArpState::Disconnected | ArpState::Connected)
-                    && !matches!(state, GuidedState::Recording | GuidedState::Stopping),
-            ),
-            (ids!(estop), self.control.is_some()),
+            (ids!(release), can_release),
+            (ids!(estop), self.control.is_some() || link),
             (
                 ids!(calibrate),
                 link && self.sending.is_none()
@@ -1138,6 +1258,10 @@ impl OrchestrationPanel {
             (ids!(stop), linked_task && self.can_stop_recording()),
             (ids!(retry), linked_task && self.can_retry(now)),
             (
+                ids!(abandon),
+                self.command_sent_at.is_some() || self.upload_observed_at.is_some(),
+            ),
+            (
                 ids!(upload),
                 ready && !estopped && state == GuidedState::ReviewReady,
             ),
@@ -1163,7 +1287,7 @@ impl OrchestrationPanel {
     ) -> Option<Result<(), String>> {
         let clicked = |cx: &mut Cx, path| self.root.button(cx, path).clicked(actions);
         if clicked(cx, ids!(estop)) {
-            return Some(self.emergency_stop());
+            return Some(self.emergency_stop(cx));
         }
         if let Some(selected) = self.root.drop_down(cx, ids!(task_picker)).selected(actions) {
             self.selected = selected;
@@ -1195,8 +1319,15 @@ impl OrchestrationPanel {
         } else if clicked(cx, ids!(link)) {
             self.connect_telemetry(cx)
         } else if clicked(cx, ids!(unlink)) {
+            if !self.can_disconnect() {
+                return Some(Err(
+                    "Finish the current G1 or recorder operation before disconnecting".into(),
+                ));
+            }
             self.control = None;
             self.recorder = None;
+            self.control_busy = false;
+            self.last_recorder_status_at = None;
             self.model.arp = ArpState::Disconnected;
             self.model.tracking = None;
             self.control_status.clear();
@@ -1222,6 +1353,9 @@ impl OrchestrationPanel {
             self.open_reviewer()
         } else if clicked(cx, ids!(retry)) {
             self.retry_recorder_command(now)
+        } else if clicked(cx, ids!(abandon)) {
+            self.abandon_recorder_wait();
+            Ok(())
         } else if clicked(cx, ids!(stop)) {
             self.stop_episode_if_active()
         } else {
@@ -1278,19 +1412,19 @@ impl PluginPanel for OrchestrationPanel {
         }
     }
 
-    fn on_disable(&mut self, _cx: &mut Cx) {
-        if matches!(
-            self.model.arp,
-            ArpState::LeaseHeld | ArpState::TeleopEnabled
-        ) || self.control_busy
-        {
-            if let Some(control) = &self.control {
-                control.release();
-            }
-            self.model.reset_until = None;
+    fn on_shutdown(&mut self) {
+        let _ = self.stop_episode_if_active();
+        if let Some(control) = self.control.take() {
+            control.shutdown();
         }
-        if let Err(error) = self.stop_episode_if_active() {
-            self.message = error;
+        if self
+            .pending_episode
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.command, RecorderCmd::StopEpisode { .. }))
+        {
+            if let Some(sending) = self.sending.take() {
+                let _ = sending.recv_timeout(RECORDER_ACK_TIMEOUT);
+            }
         }
     }
 }
@@ -1322,6 +1456,157 @@ fn state_label(state: GuidedState) -> &'static str {
 mod tests {
     use super::*;
     use dorobot_studio_core::collection_task_client::AtomicStep;
+
+    fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut panel = cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            script_mod(vm);
+            OrchestrationPanel::new(vm)
+        });
+        panel.model = loaded(now);
+        (cx, panel)
+    }
+
+    #[test]
+    fn hiding_the_panel_leaves_armed_controls_and_the_episode_untouched() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.model.reset_until = Some(now);
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        panel.model.commit(start, now);
+        panel.on_disable(&mut cx);
+        assert_eq!(panel.model.arp, ArpState::TeleopEnabled);
+        assert_eq!(panel.model.reset_until, Some(now));
+        assert_eq!(panel.model.state(), GuidedState::Recording);
+        assert!(panel.message.is_empty());
+    }
+
+    #[test]
+    fn recorder_timeout_and_abandon_restore_the_last_committed_state() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.pending_episode = Some(
+            panel
+                .model
+                .prepare(EpisodeAction::Start(false), now)
+                .unwrap(),
+        );
+        panel.command_sent_at = Some(now);
+        let later = now + Duration::from_secs(5);
+        assert!(panel.recorder_timeout(now).is_none());
+        assert!(panel.recorder_timeout(later).is_some());
+        panel.abandon_recorder_wait();
+        assert!(panel.pending_episode.is_none());
+        assert!(panel.recorder_timeout(later).is_none());
+        assert_eq!(panel.model.state(), GuidedState::Idle);
+    }
+
+    #[test]
+    fn unrelated_recorder_status_updates_last_seen_without_acknowledging_a_command() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.pending_episode = Some(
+            panel
+                .model
+                .prepare(EpisodeAction::Start(false), now)
+                .unwrap(),
+        );
+        let status = serde_json::from_value(serde_json::json!({
+            "state":"IDLE", "episode_uuid":"older", "frame_count":0,
+            "current_step_index":-1, "max_skew_ms":0.0, "dropped_frames":0
+        }))
+        .unwrap();
+        panel.apply_recorder_status(status, now);
+        assert_eq!(panel.last_recorder_status_at, Some(now));
+        assert!(panel.pending_episode.is_some());
+        assert_eq!(panel.model.state(), GuidedState::Idle);
+    }
+
+    #[test]
+    fn late_start_ack_after_abandon_makes_the_recording_stoppable() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let status = episode_status(RecorderState::Recording, episode_uuid);
+        panel.pending_episode = Some(start);
+        panel.abandon_recorder_wait();
+        assert_eq!(panel.model.state(), GuidedState::Idle);
+        panel.apply_recorder_status(status, now);
+        assert!(panel.can_stop_recording());
+    }
+
+    #[test]
+    fn stalled_late_upload_can_be_abandoned_and_still_accepts_completion() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        let session = panel.model.session.as_mut().unwrap();
+        session.start("episode", false).unwrap();
+        session.stop().unwrap();
+        panel.apply_recorder_status(episode_status(RecorderState::ReviewReady, "episode"), now);
+        panel.apply_recorder_status(episode_status(RecorderState::Uploading, "episode"), now);
+        assert_eq!(panel.model.state(), GuidedState::Uploading);
+        let later = now + Duration::from_secs(5);
+        assert!(panel.recorder_timeout(later).is_some());
+        panel.abandon_recorder_wait();
+        panel.apply_recorder_status(episode_status(RecorderState::Uploading, "episode"), later);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        panel.apply_recorder_status(episode_status(RecorderState::Uploaded, "episode"), later);
+        assert_eq!(panel.model.state(), GuidedState::Uploaded);
+        assert!(panel.recorder_timeout(later).is_none());
+    }
+
+    #[test]
+    fn estopped_control_allows_disconnect_even_with_an_unfinished_episode() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        panel.model.commit(start, now);
+        assert!(!panel.can_disconnect());
+        panel.model.arp = ArpState::Estopped;
+        assert!(panel.can_disconnect());
+    }
+
+    #[test]
+    fn emergency_stop_publishes_on_telemetry_without_a_gateway_client() {
+        use zenoh::Wait;
+
+        let (mut cx, mut panel) = panel_fixture(Instant::now());
+        panel.model.arp = ArpState::Disconnected;
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let requests = session
+            .declare_subscriber("robot/g1-lab-01/cmd/request")
+            .wait()
+            .unwrap();
+        panel.recorder = Some(RecorderLink::from_session(session, "g1-lab-01".into()).unwrap());
+        panel.emergency_stop(&mut cx).unwrap();
+        let request = requests
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&request.payload().to_bytes()).unwrap();
+        assert_eq!(envelope["verb"], "robot.estop");
+        assert_eq!(envelope["auth"], serde_json::json!({}));
+        assert!(panel.model.estopped);
+    }
 
     fn loaded(now: Instant) -> ScreenModel {
         let task = CollectionTask {
@@ -1373,8 +1658,12 @@ mod tests {
     }
 
     fn review(model: &mut ScreenModel, uuid: &str) {
-        model.recorder_status(RecorderStatus {
-            state: RecorderState::ReviewReady,
+        model.recorder_status(episode_status(RecorderState::ReviewReady, uuid));
+    }
+
+    fn episode_status(state: RecorderState, uuid: &str) -> RecorderStatus {
+        RecorderStatus {
+            state,
             episode_uuid: uuid.into(),
             frame_count: 7,
             current_step_index: 1,
@@ -1383,7 +1672,7 @@ mod tests {
             record_id: None,
             dataset_id: None,
             error: None,
-        });
+        }
     }
 
     #[test]

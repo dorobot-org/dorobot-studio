@@ -324,6 +324,12 @@ impl GuidedCollectionSession {
         })
     }
 
+    pub fn abandon_upload_wait(&mut self) {
+        if self.state == GuidedState::Uploading {
+            self.state = GuidedState::ReviewReady;
+        }
+    }
+
     pub fn apply_status(&mut self, status: &RecorderStatus) -> bool {
         if self.episode_uuid.is_empty() || self.episode_uuid != status.episode_uuid {
             return false;
@@ -334,9 +340,13 @@ impl GuidedCollectionSession {
             (Local::Recording, Remote::Recording) | (Local::Stopping, Remote::Recording) => {
                 self.state
             }
-            (Local::Stopping | Local::ReviewReady, Remote::ReviewReady) => Local::ReviewReady,
-            (Local::Uploading, Remote::Uploading) => Local::Uploading,
-            (Local::Uploading | Local::Uploaded, Remote::Uploaded) => Local::Uploaded,
+            (Local::Recording | Local::Stopping | Local::ReviewReady, Remote::ReviewReady) => {
+                Local::ReviewReady
+            }
+            (Local::ReviewReady | Local::Uploading, Remote::Uploading) => Local::Uploading,
+            (Local::ReviewReady | Local::Uploading | Local::Uploaded, Remote::Uploaded) => {
+                Local::Uploaded
+            }
             (Local::Uploading, Remote::Error) => Local::ReviewReady,
             (
                 Local::Recording | Local::Stopping | Local::ReviewReady | Local::Error,
@@ -437,6 +447,23 @@ mod tests {
         assert!(session.discard().is_err());
         assert!(session.apply_status(&status(RecorderState::Error, "ep-1")));
         assert!(session.upload("http://cloud:8080").is_ok());
+    }
+
+    #[test]
+    fn review_follows_late_upload_status_without_a_local_upload_request() {
+        for first_status in [RecorderState::Uploading, RecorderState::Uploaded] {
+            let mut session = GuidedCollectionSession::new("t", "d", vec![step()]);
+            session.start("episode", false).unwrap();
+            session.stop().unwrap();
+            assert!(session.apply_status(&status(RecorderState::ReviewReady, "episode")));
+            assert!(!session.apply_status(&status(first_status, "different")));
+            assert!(session.apply_status(&status(first_status, "episode")));
+            if first_status == RecorderState::Uploading {
+                assert_eq!(session.state(), GuidedState::Uploading);
+                assert!(session.apply_status(&status(RecorderState::Uploaded, "episode")));
+            }
+            assert_eq!(session.state(), GuidedState::Uploaded);
+        }
     }
 
     #[test]

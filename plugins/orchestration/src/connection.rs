@@ -1,6 +1,7 @@
 use dorobot_studio_core::{
     arp_backend::{
-        ArpMotionFence, ArpRemoteBackend, ArpRemoteControl, ArpState, ArpWsClient, TeleopMode,
+        send_emergency_stop, ArpMotionFence, ArpRemoteBackend, ArpRemoteControl, ArpState,
+        ArpWsClient, TeleopMode,
     },
     guided_session::{
         preview_topic, recorder_command_topic, recorder_status_topic, tracking_status_topic,
@@ -85,6 +86,10 @@ impl RecorderLink {
         let session = zenoh::open(config).wait().map_err(|_| {
             "Could not connect to recorder telemetry. Check the Zenoh endpoint and network"
         })?;
+        Self::from_session(session, device_id)
+    }
+
+    pub(crate) fn from_session(session: zenoh::Session, device_id: String) -> Result<Self, String> {
         let declare = |key: String, depth| {
             session
                 .declare_subscriber(key)
@@ -103,6 +108,13 @@ impl RecorderLink {
 
     pub fn session(&self) -> zenoh::Session {
         self.session.clone()
+    }
+
+    pub fn emergency_stop(&self, robot_id: String) -> Result<Receiver<Result<(), String>>, String> {
+        let session = self.session();
+        background("G1 stop", move || {
+            send_emergency_stop(&session, &robot_id).map_err(|error| error.to_string())
+        })
     }
 
     pub fn publish(&self, command: RecorderCmd) -> Result<Receiver<Result<(), String>>, String> {
@@ -209,22 +221,22 @@ pub struct ControlUpdate {
     pub action: Option<ControlAction>,
     pub generation: u64,
     pub state: ArpState,
+    pub stopping: bool,
     pub result: Result<(), String>,
 }
 
 pub struct ControlLink {
-    // Keep the sender alive until the panel is dropped. The worker releases
-    // the lease when the channel closes.
     requests: SyncSender<(ControlAction, u64)>,
     fence: ArpMotionFence,
     priority_stop: SyncSender<()>,
     estop: Arc<AtomicBool>,
-    release: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    worker: thread::JoinHandle<()>,
     pub updates: Receiver<ControlUpdate>,
 }
 
 impl ControlLink {
-    pub fn start(client: ArpWsClient) -> Result<Self, String> {
+    pub fn start(mut client: ArpWsClient) -> Result<Self, String> {
         let (requests, commands) = mpsc::sync_channel(1);
         let (updates, events) = mpsc::channel();
         let (priority_stop, urgent) = mpsc::sync_channel(1);
@@ -240,35 +252,55 @@ impl ControlLink {
             })
             .map_err(|error| format!("Could not start the G1 stop worker ({error})"))?;
         let estop = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let shutdown_requested = Arc::clone(&shutting_down);
         let stop_requested = Arc::clone(&estop);
-        let release_requested = Arc::clone(&release);
-        thread::Builder::new()
+        let heartbeat_stop = Arc::clone(&estop);
+        let heartbeat_updates = updates.clone();
+        let heartbeat_priority_stop = priority_stop.clone();
+        let heartbeat_fence = fence.clone();
+        client.on_heartbeat_failure(move |generation, error| {
+            if let Some(generation) = heartbeat_fence.stop_if_current(generation) {
+                let _ = heartbeat_updates.send(ControlUpdate {
+                    action: None,
+                    generation,
+                    state: ArpState::Estopped,
+                    stopping: true,
+                    result: Err(format!("G1 heartbeat failed. {error}")),
+                });
+                heartbeat_stop.store(true, Ordering::Release);
+                let _ = heartbeat_priority_stop.try_send(());
+            }
+        });
+        let worker = thread::Builder::new()
             .name("orchestration-arp".into())
             .spawn(move || {
                 let mut arp = ArpRemoteBackend::new(client);
-                let mut is_disconnected = false;
                 loop {
                     let mut generation = worker_fence.generation();
                     let action = if stop_requested.swap(false, Ordering::AcqRel) {
                         generation = worker_fence.generation();
                         let _ = commands.try_recv();
                         Some(ControlAction::Estop)
-                    } else if release_requested.swap(false, Ordering::AcqRel) {
-                        generation = worker_fence.generation();
-                        let _ = commands.try_recv();
-                        Some(ControlAction::Release)
                     } else {
                         match commands.recv_timeout(Duration::from_millis(25)) {
                             Ok((action, requested)) if requested == generation => Some(action),
                             Ok(_) => continue,
                             Err(mpsc::RecvTimeoutError::Timeout) => None,
                             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                is_disconnected = true;
-                                Some(ControlAction::Release)
+                                if shutdown_requested.load(Ordering::Acquire) {
+                                    let _ = arp.release_lease();
+                                }
+                                break;
                             }
                         }
                     };
+                    if shutdown_requested.load(Ordering::Acquire)
+                        && !matches!(action, Some(ControlAction::Estop))
+                    {
+                        let _ = arp.release_lease();
+                        break;
+                    }
                     arp.set_motion_generation(generation);
                     let result = match action {
                         Some(ControlAction::Connect) => arp.connect(),
@@ -285,14 +317,11 @@ impl ControlLink {
                                 action,
                                 generation,
                                 state: arp.state(),
+                                stopping: false,
                                 result: result.map_err(|error| error.to_string()),
                             })
                             .is_err()
                     {
-                        let _ = arp.release_lease();
-                        break;
-                    }
-                    if is_disconnected {
                         break;
                     }
                 }
@@ -303,7 +332,8 @@ impl ControlLink {
             fence,
             priority_stop,
             estop,
-            release,
+            shutting_down,
+            worker,
             updates: events,
         })
     }
@@ -324,8 +354,9 @@ impl ControlLink {
         let _ = self.priority_stop.try_send(());
     }
 
-    pub fn release(&self) {
-        self.fence.stop();
-        self.release.store(true, Ordering::Release);
+    pub fn shutdown(self) {
+        self.shutting_down.store(true, Ordering::Release);
+        drop(self.requests);
+        let _ = self.worker.join();
     }
 }
