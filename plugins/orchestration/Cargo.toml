@@ -1,0 +1,14 @@
+[package]
+name = "dorobot-plugin-orchestration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dorobot-studio-core = { path = "../../crates/dorobot-studio-core", default-features = false }
+dorobot-studio-plugin = { path = "../../crates/dorobot-studio-plugin" }
+makepad-widgets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4"] }
+zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tcp"] }

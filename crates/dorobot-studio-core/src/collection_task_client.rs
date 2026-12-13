@@ -1,0 +1,318 @@
+//! Desktop REST client for guided collection tasks.
+
+use serde::{Deserialize, Serialize};
+use std::{io::Read, time::Duration};
+use url::Url;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AtomicStep {
+    pub step_index: u32,
+    pub label: String,
+    pub display: String,
+    pub expected_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectionTask {
+    pub task_id: String,
+    pub dataset_id: String,
+    pub project: String,
+    pub scene: String,
+    pub robot_type: String,
+    pub device_id: Option<String>,
+    pub dataflow_template: String,
+    pub target_episodes: u32,
+    pub completed_episodes: u32,
+    pub abnormal_ratio: f64,
+    pub initial_state_desc: String,
+    pub reset_countdown_sec: u32,
+    pub camera_names: Vec<String>,
+    pub atomic_steps: Vec<AtomicStep>,
+    pub assignee: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaskList {
+    pub items: Vec<CollectionTask>,
+    pub total: usize,
+}
+
+#[derive(Default, Serialize)]
+pub struct TaskFilters<'a> {
+    pub project: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub assignee: Option<&'a str>,
+    pub device_id: Option<&'a str>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CloudTaskError {
+    #[error("Enter a valid HTTP or HTTPS Cloud URL")]
+    InvalidUrl,
+    #[error("Enter a Cloud Bearer token")]
+    InvalidToken,
+    #[error(
+        "Cloud returned HTTP {0}. Check the token permissions, task assignment and Cloud address"
+    )]
+    Http(u16),
+    #[error("Cannot reach Cloud. Check the Cloud address and network connection")]
+    Unreachable,
+    #[error("Cloud returned an invalid collection task response")]
+    InvalidResponse,
+}
+
+pub struct CloudTaskClient {
+    base_url: Url,
+    token: String,
+    agent: ureq::Agent,
+}
+
+fn cloud_origin(input: &str) -> Option<Url> {
+    let mut url = Url::parse(input.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    url.set_path("/");
+    Some(url)
+}
+
+/// Build the Cloud review tab URL using only the origin and the dataset ID.
+pub fn build_reviewer_url(base_url: &str, dataset_id: &str) -> String {
+    let Some(mut url) = cloud_origin(base_url) else {
+        return String::new();
+    };
+    url.query_pairs_mut()
+        .append_pair("tab", "review")
+        .append_pair("dataset_id", dataset_id);
+    url.into()
+}
+
+impl CloudTaskClient {
+    pub fn new(base_url: &str, token: &str) -> Result<Self, CloudTaskError> {
+        let base_url = cloud_origin(base_url).ok_or(CloudTaskError::InvalidUrl)?;
+        let token = token.trim();
+        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(CloudTaskError::InvalidToken);
+        }
+        Ok(Self {
+            base_url,
+            token: token.into(),
+            agent: ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout(Duration::from_secs(5))
+                .build(),
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        self.base_url.as_str()
+    }
+
+    pub fn list(&self, filters: &TaskFilters<'_>) -> Result<TaskList, CloudTaskError> {
+        let mut url = self.task_url(None);
+        for (name, value) in [
+            ("project", filters.project),
+            ("status", filters.status),
+            ("assignee", filters.assignee),
+            ("device_id", filters.device_id),
+        ] {
+            if let Some(value) = value {
+                url.query_pairs_mut().append_pair(name, value);
+            }
+        }
+        self.get_url(&url)
+    }
+
+    pub fn get(&self, task_id: &str) -> Result<CollectionTask, CloudTaskError> {
+        self.get_url(&self.task_url(Some(task_id)))
+    }
+
+    pub fn claim(
+        &self,
+        task_id: &str,
+        device_id: &str,
+        assignee: Option<&str>,
+    ) -> Result<CollectionTask, CloudTaskError> {
+        let mut url = self.task_url(Some(task_id));
+        url.path_segments_mut().expect("HTTP origin").push("claim");
+        let mut body = serde_json::json!({ "device_id": device_id });
+        if let Some(assignee) = assignee {
+            body["assignee"] = serde_json::Value::String(assignee.into());
+        }
+        self.decode(
+            self.agent
+                .post(url.as_str())
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string()),
+        )
+    }
+
+    fn task_url(&self, task_id: Option<&str>) -> Url {
+        let mut url = self.base_url.clone();
+        url.set_path("/api/v1/collection-tasks");
+        if let Some(task_id) = task_id {
+            url.path_segments_mut().expect("HTTP origin").push(task_id);
+        }
+        url
+    }
+
+    fn get_url<T: serde::de::DeserializeOwned>(&self, url: &Url) -> Result<T, CloudTaskError> {
+        self.decode(
+            self.agent
+                .get(url.as_str())
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .call(),
+        )
+    }
+
+    fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        response: Result<ureq::Response, ureq::Error>,
+    ) -> Result<T, CloudTaskError> {
+        const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+        let response = match response {
+            Ok(response) if response.status() == 200 => response,
+            Ok(response) => return Err(CloudTaskError::Http(response.status())),
+            Err(ureq::Error::Status(status, _)) => return Err(CloudTaskError::Http(status)),
+            Err(ureq::Error::Transport(_)) => return Err(CloudTaskError::Unreachable),
+        };
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| CloudTaskError::InvalidResponse)?;
+        if body.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(CloudTaskError::InvalidResponse);
+        }
+        serde_json::from_slice(&body).map_err(|_| CloudTaskError::InvalidResponse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    const TASK: &str = r#"{"task_id":"ctask_42","dataset_id":"ctask_42","project":"robotics",
+        "scene":"shelf","robot_type":"unitree_g1_23dof_dex1","device_id":"g1-lab-01",
+        "dataflow_template":"g1_xr_teleop_record.yml","target_episodes":20,"completed_episodes":2,
+        "abnormal_ratio":0.1,"initial_state_desc":"Stand by the table","reset_countdown_sec":5,
+        "camera_names":["head_rgb","left_wrist_rgb","right_wrist_rgb"],"atomic_steps":[
+        {"step_index":0,"label":"approach","display":"Approach object","expected_sec":3.0}],
+        "assignee":"operator","status":"ASSIGNED"}"#;
+
+    #[test]
+    fn task_uses_frozen_fields() {
+        let task: CollectionTask = serde_json::from_str(TASK).unwrap();
+        assert_eq!(task.atomic_steps[0].expected_sec, 3.0);
+        assert_eq!(
+            serde_json::to_value(task).unwrap(),
+            serde_json::from_str::<serde_json::Value>(TASK).unwrap()
+        );
+    }
+
+    #[test]
+    fn reviewer_uses_root_and_encodes_dataset_without_credentials() {
+        assert_eq!(
+            build_reviewer_url(
+                "http://user:secret@cloud:8080/api?token=secret#secret",
+                "a&b=?"
+            ),
+            "http://cloud:8080/?tab=review&dataset_id=a%26b%3D%3F"
+        );
+        assert_eq!(
+            build_reviewer_url(
+                "https://user:secret@cloud:9443/api?token=secret#secret",
+                "ctask_42"
+            ),
+            "https://cloud:9443/?tab=review&dataset_id=ctask_42"
+        );
+        assert_eq!(
+            build_reviewer_url("https://cloud/api", "ctask_42"),
+            "https://cloud/?tab=review&dataset_id=ctask_42"
+        );
+        assert!(build_reviewer_url("javascript:alert(1)", "dataset").is_empty());
+    }
+
+    #[test]
+    fn list_and_claim_use_frozen_paths_and_bearer_header() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for (expected, reply) in [
+                (
+                    "GET /api/v1/collection-tasks?project=robotics&device_id=g1-lab-01 HTTP/1.1",
+                    format!(r#"{{"items":[{TASK}],"total":1}}"#),
+                ),
+                (
+                    "POST /api/v1/collection-tasks/ctask_42/claim HTTP/1.1",
+                    TASK.to_string(),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), expected);
+                let mut auth = false;
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    if name.eq_ignore_ascii_case("authorization") {
+                        auth = value.trim() == "Bearer sample-token";
+                    }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                assert!(auth);
+                if expected.starts_with("POST") {
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                        json!({"device_id":"g1-lab-01"})
+                    );
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).unwrap();
+            }
+        });
+        let client = CloudTaskClient::new(&base, "sample-token").unwrap();
+        let tasks = client
+            .list(&TaskFilters {
+                project: Some("robotics"),
+                device_id: Some("g1-lab-01"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tasks.total, 1);
+        assert_eq!(
+            client
+                .claim(&tasks.items[0].task_id, "g1-lab-01", None)
+                .unwrap()
+                .dataset_id,
+            "ctask_42"
+        );
+        server.join().unwrap();
+    }
+}

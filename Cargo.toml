@@ -11,6 +11,7 @@ members = [
     "crates/dorobot-studio-core",
     "crates/dorobot-studio-plugin",
     "plugins/collection",
+    "plugins/orchestration",
     "plugins/control",
     "plugins/dviz",
     "plugins/slam_nav_console",

@@ -2031,6 +2031,7 @@ dependencies = [
  "dorobot-plugin-diagnostics",
  "dorobot-plugin-dviz",
  "dorobot-plugin-node-status",
+ "dorobot-plugin-orchestration",
  "dorobot-plugin-policy",
  "dorobot-plugin-robot-manager",
  "dorobot-plugin-slam-nav-console",
@@ -2127,6 +2128,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dorobot-plugin-orchestration"
+version = "0.1.0-rc.2"
+dependencies = [
+ "dorobot-studio-core",
+ "dorobot-studio-plugin",
+ "makepad-widgets",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zenoh",
+]
+
+[[package]]
 name = "dorobot-plugin-policy"
 version = "0.1.0-rc.2"
 dependencies = [
@@ -2191,6 +2205,7 @@ dependencies = [
  "anyhow",
  "arrow-array",
  "arrow-schema",
+ "chrono",
  "dorobot-types",
  "dorobot-ux",
  "env_logger",
@@ -2208,7 +2223,11 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 1.0.69",
+ "tungstenite",
  "urdf-rs",
+ "ureq",
+ "url",
+ "uuid",
  "zenoh",
 ]
 
@@ -7549,9 +7568,12 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.8.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 1.0.69",
  "utf-8",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

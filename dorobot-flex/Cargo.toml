@@ -9,6 +9,7 @@ description = "DoRobot Studio plugin workbench"
 dorobot-studio-core = { path = "../crates/dorobot-studio-core", default-features = false }
 dorobot-studio-plugin = { path = "../crates/dorobot-studio-plugin" }
 dorobot-plugin-collection = { path = "../plugins/collection" }
+dorobot-plugin-orchestration = { path = "../plugins/orchestration" }
 dorobot-plugin-aisle = { path = "../plugins/aisle" }
 dorobot-plugin-training-lab = { path = "../plugins/training-lab" }
 dorobot-plugin-assembly-lab = { path = "../plugins/assembly-lab" }

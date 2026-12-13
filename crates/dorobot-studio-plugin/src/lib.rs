@@ -343,6 +343,8 @@ pub trait PluginPanel {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, backend: &mut dyn Backend)
         -> bool;
     fn on_disable(&mut self, _cx: &mut Cx) {}
+    /// Clean up resources owned by this mounted panel when Studio exits.
+    fn on_shutdown(&mut self) {}
     /// Optional cross-panel navigation, consumed after the current action pass.
     /// The registry still validates ownership and plugin enablement.
     fn take_navigation(&mut self) -> Option<String> {
@@ -391,7 +393,10 @@ pub struct PluginRegistry {
 }
 
 impl PluginRegistry {
-    pub fn shutdown(&self) {
+    pub fn shutdown(&mut self) {
+        for panel in &mut self.mounted {
+            panel.instance.on_shutdown();
+        }
         for plugin in &self.plugins {
             plugin.factory.on_shutdown();
         }

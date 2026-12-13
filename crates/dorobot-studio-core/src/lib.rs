@@ -13,6 +13,9 @@ pub use makepad_app_shell;
 pub use makepad_widgets;
 
 pub mod api;
+pub mod arp_backend;
+pub mod collection_task_client;
+pub mod guided_session;
 pub mod data;
 pub mod i18n;
 pub mod live_status;
