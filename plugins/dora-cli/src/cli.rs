@@ -360,7 +360,7 @@ impl DoraCli {
         #[cfg(unix)]
         command.process_group(0);
         arm_parent_death_signal(&mut command);
-        let mut child = command.spawn().map_err(|source| CliError::Spawn {
+        let mut child = spawn_retrying_etxtbsy(&mut command).map_err(|source| CliError::Spawn {
             program: self.program.clone(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             source,
@@ -790,7 +790,7 @@ impl StreamSession {
         #[cfg(unix)]
         command.process_group(0);
         arm_parent_death_signal(&mut command);
-        let mut child = command.spawn().map_err(|source| CliError::Spawn {
+        let mut child = spawn_retrying_etxtbsy(&mut command).map_err(|source| CliError::Spawn {
             program: cli.program.clone(),
             args: args.to_vec(),
             source,
@@ -1476,18 +1476,41 @@ impl CliWorker {
     }
 }
 
+/// Retry `Command::spawn()` briefly on Linux `ETXTBSY` (errno 26) caused by
+/// concurrent threads holding inherited write FDs across `fork`/`exec`.
+fn spawn_retrying_etxtbsy(command: &mut Command) -> io::Result<Child> {
+    let mut attempt = 0u32;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.raw_os_error() == Some(26) && attempt < 10 => {
+                attempt += 1;
+                thread::sleep(Duration::from_millis(2u64 << attempt.min(5)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 // -------------------------------------------------------------------- tests --
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
     fn fake_cli_named(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let tmp_path = dir.join(format!(".{name}.tmp"));
+        {
+            let mut file = fs::File::create(&tmp_path).unwrap();
+            file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).unwrap();
+            file.sync_all().unwrap();
+            file.set_permissions(fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::rename(&tmp_path, &path).unwrap();
         path
     }
 
@@ -1888,7 +1911,7 @@ arm/out               Float32
             .stderr(Stdio::piped());
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = command.spawn().unwrap();
+        let mut child = spawn_retrying_etxtbsy(&mut command).unwrap();
         wait_until(
             || first_pid.exists() && second_pid.exists(),
             Duration::from_secs(5),
