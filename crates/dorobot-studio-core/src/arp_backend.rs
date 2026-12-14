@@ -1,4 +1,4 @@
-//! Studio's ARP control lease and the G1 vendor commands bound to that lease.
+//! Studio's ARP control lease and the robot vendor commands bound to that lease.
 
 use chrono::{SecondsFormat, Utc};
 use serde::Deserialize;
@@ -181,7 +181,7 @@ pub enum ArpError {
     InvalidResponse,
     #[error("Robot heartbeat timed out")]
     HeartbeatLost,
-    #[error("The robot deadman tripped and the robot entered damped mode")]
+    #[error("The robot deadman tripped and the robot stopped")]
     DeadmanTripped,
     #[error("The robot rejected the request ({0}). Check gateway permissions and robot state")]
     Rejected(String),
@@ -501,7 +501,7 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         self.vendor_active = false;
         self.transport.stop_vendor_heartbeat();
         // This verb is an unconditional override and disables streaming on the
-        // node. Send it first so a stalled gateway cannot delay the G1 stop.
+        // node. Send it first so a stalled gateway cannot delay the robot stop.
         let robot = self
             .transport
             .vendor("robot.estop", json!({}), session_id.as_deref());
@@ -536,12 +536,14 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         } else {
             Ok(())
         };
+        // Stop and join the heartbeat first: a beat the robot accepts after release_control
+        // re-arms its deadman, which then latches an E-stop once the beats stop.
+        self.transport.stop_vendor_heartbeat();
         let vendor = if self.vendor_active || self.teleop_may_be_enabled {
             self.vendor_with_lease("robot.release_control", json!({}))
         } else {
             Ok(())
         };
-        self.transport.stop_vendor_heartbeat();
         let gateway = self
             .transport
             .execution("release_session", json!({"session_id":session_id}))
@@ -667,7 +669,7 @@ impl Drop for VendorHeartbeat {
 }
 
 /// ARP execution WebSocket for lease and stop RPCs, plus the SDK's vendor
-/// envelope on the G1 Zenoh bridge. The execution v1 schema has no vendor op.
+/// envelope on the robot's Zenoh bridge. The execution v1 schema has no vendor op.
 pub struct ArpWsClient {
     endpoint: Url,
     token: String,
@@ -811,7 +813,7 @@ fn valid_robot_id(robot_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Publish an unconditional G1 E-stop over telemetry without a gateway session.
+/// Publish an unconditional robot E-stop (`robot.estop`) over telemetry without a gateway session.
 pub fn send_emergency_stop(zenoh: &zenoh::Session, robot_id: &str) -> Result<(), ArpError> {
     if !valid_robot_id(robot_id) {
         return Err(ArpError::Configuration);
@@ -1087,7 +1089,7 @@ impl ArpTransport for ArpWsClient {
         let worker_cancelled = cancelled.clone();
         let worker_failed = failed.clone();
         let worker = thread::Builder::new()
-            .name("g1-heartbeat".into())
+            .name("robot-heartbeat".into())
             .spawn(move || {
                 let result = run_vendor_heartbeat(
                     &replies,
@@ -1148,6 +1150,8 @@ mod tests {
         advert: Option<Value>,
         advert_error: Option<ArpError>,
         capability_requests: usize,
+        /// `calls.len()` at each `stop_vendor_heartbeat`, i.e. the call it preceded.
+        heartbeat_stops: Vec<usize>,
     }
 
     type MockArpBackend = ArpRemoteBackend<MockArpTransport>;
@@ -1213,7 +1217,9 @@ mod tests {
             Ok(())
         }
 
-        fn stop_vendor_heartbeat(&mut self) {}
+        fn stop_vendor_heartbeat(&mut self) {
+            self.heartbeat_stops.push(self.calls.len());
+        }
 
         fn vendor_heartbeat_failed(&self) -> bool {
             false
@@ -1558,6 +1564,37 @@ mod tests {
                 "robot.release_control",
                 "release_session"
             ]
+        );
+    }
+
+    #[test]
+    fn release_stops_the_vendor_heartbeat_before_release_control() {
+        // A beat the robot accepts after release_control re-arms its deadman, which then latches.
+        let mut backend = MockArpBackend::default();
+        backend.connect().unwrap();
+        backend.open_and_claim_lease().unwrap();
+        backend.enable_teleop(TeleopMode::ArmSdk).unwrap();
+        backend.release_lease().unwrap();
+        let transport = &backend.transport;
+        let release_control = transport
+            .calls
+            .iter()
+            .position(|(op, _)| op == "robot.release_control")
+            .unwrap();
+        assert!(
+            transport.heartbeat_stops.contains(&release_control),
+            "heartbeat stopped before calls {:?} of {:?}",
+            transport.heartbeat_stops,
+            transport.calls
+        );
+    }
+
+    #[test]
+    fn deadman_message_is_robot_neutral() {
+        let message = ArpError::DeadmanTripped.to_string();
+        assert!(
+            message.contains("deadman") && !message.contains("damped"),
+            "{message}"
         );
     }
 
