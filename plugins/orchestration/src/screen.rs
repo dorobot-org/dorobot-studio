@@ -121,6 +121,16 @@ script_mod! {
     }
 }
 
+/// What a VR gesture does in the current state (spec 7.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GestureCommand {
+    Start,
+    Stop,
+    StopThenDiscard,
+    Upload,
+    Discard,
+}
+
 #[derive(Default)]
 struct ScreenModel {
     task: Option<CollectionTask>,
@@ -406,6 +416,9 @@ pub struct OrchestrationPanel {
     recorder: Option<RecorderLink>,
     sending: Option<Receiver<Result<(), String>>>,
     pending_episode: Option<PendingEpisode>,
+    /// Episode UUID whose Skip gesture is waiting for its REVIEW_READY before the Discard.
+    discard_after_review: Option<String>,
+    abnormal_checked: bool,
     abandoned_start: Option<PendingEpisode>,
     upload_observed_at: Option<Instant>,
     upload_wait_abandoned: bool,
@@ -438,6 +451,8 @@ impl OrchestrationPanel {
             recorder: None,
             sending: None,
             pending_episode: None,
+            discard_after_review: None,
+            abnormal_checked: false,
             abandoned_start: None,
             upload_observed_at: None,
             upload_wait_abandoned: false,
@@ -647,6 +662,79 @@ impl OrchestrationPanel {
                 && !self.control_busy
                 && matches!(self.model.arp, ArpState::Connected | ArpState::Disconnected))
             || (self.model.arp == ArpState::Disconnected && self.model.estopped)
+    }
+
+    /// Map a VR gesture to a recorder action (spec 7.6). Only `RECORD_TOGGLE` and
+    /// `SKIP_EPISODE` count, and nothing is accepted while a command is unconfirmed.
+    fn gesture_command(&self, gesture: &str, now: Instant) -> Option<GestureCommand> {
+        if self.sending.is_some() || self.pending_episode.is_some() {
+            return None;
+        }
+        let toggle = match gesture {
+            "RECORD_TOGGLE" => true,
+            "SKIP_EPISODE" => false,
+            _ => return None,
+        };
+        match (self.model.state(), toggle) {
+            (GuidedState::Idle | GuidedState::Uploaded, true) => {
+                self.can_start(now).then_some(GestureCommand::Start)
+            }
+            (GuidedState::Recording, true) => Some(GestureCommand::Stop),
+            (GuidedState::Recording, false) => Some(GestureCommand::StopThenDiscard),
+            (GuidedState::ReviewReady, true) => Some(GestureCommand::Upload),
+            (GuidedState::ReviewReady | GuidedState::Error, false) => Some(GestureCommand::Discard),
+            _ => None,
+        }
+    }
+
+    fn apply_gesture(&mut self, gesture: &str, now: Instant) -> Result<(), String> {
+        let Some(command) = self.gesture_command(gesture, now) else {
+            return Ok(());
+        };
+        match command {
+            GestureCommand::Start => {
+                self.send_episode(EpisodeAction::Start(self.abnormal_checked), now)
+            }
+            GestureCommand::Stop => self.send_episode(EpisodeAction::Stop, now),
+            GestureCommand::StopThenDiscard => {
+                let uuid = self
+                    .model
+                    .session
+                    .as_ref()
+                    .map(|session| session.episode_uuid().to_owned());
+                self.send_episode(EpisodeAction::Stop, now)?;
+                self.discard_after_review = uuid;
+                Ok(())
+            }
+            GestureCommand::Upload => self.send_episode(EpisodeAction::Upload, now),
+            GestureCommand::Discard => self.send_episode(EpisodeAction::Discard, now),
+        }
+    }
+
+    /// Send the Discard owed to a Skip once its own episode reaches REVIEW_READY, exactly once.
+    fn settle_skipped_episode(&mut self, now: Instant) {
+        let Some(uuid) = self.discard_after_review.as_deref() else {
+            return;
+        };
+        if self.sending.is_some() || self.pending_episode.is_some() {
+            return;
+        }
+        let Some(session) = self.model.session.as_ref() else {
+            self.discard_after_review = None;
+            return;
+        };
+        match (session.state(), session.episode_uuid() == uuid) {
+            // The Stop is still in flight, or has been recorded but not yet reviewed.
+            (GuidedState::Stopping, true) => {}
+            (GuidedState::ReviewReady, true) => {
+                self.discard_after_review = None;
+                if let Err(error) = self.send_episode(EpisodeAction::Discard, now) {
+                    self.message = error;
+                }
+            }
+            // Stop never took effect, the episode errored (manual Discard remains), or moved on.
+            _ => self.discard_after_review = None,
+        }
     }
 
     fn can_start(&self, now: Instant) -> bool {
@@ -1014,6 +1102,19 @@ impl OrchestrationPanel {
             .collect::<Vec<_>>();
         for status in statuses {
             self.apply_recorder_status(status, now);
+        }
+        self.settle_skipped_episode(now);
+        self.abnormal_checked = self.root.check_box(cx, ids!(abnormal)).active(cx);
+        let gestures = self
+            .recorder
+            .as_ref()
+            .into_iter()
+            .flat_map(RecorderLink::gestures)
+            .collect::<Vec<_>>();
+        for gesture in gestures {
+            if let Err(error) = self.apply_gesture(&gesture.gesture, now) {
+                self.message = error;
+            }
         }
 
         if self.model.state() != before {
@@ -2185,5 +2286,199 @@ mod tests {
             .button(&cx, ids!(start))
             .borrow()
             .is_some_and(|start| start.enabled()));
+    }
+
+    fn panel_in(state: GuidedState, now: Instant) -> (Cx, OrchestrationPanel, String) {
+        let (cx, mut panel) = panel_fixture(now);
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        if state == GuidedState::Idle {
+            return (cx, panel, uuid);
+        }
+        panel.model.commit(start, now);
+        let stop = |model: &mut ScreenModel| {
+            let stop = model.prepare(EpisodeAction::Stop, now).unwrap();
+            model.commit(stop, now);
+        };
+        match state {
+            GuidedState::Recording => {}
+            GuidedState::Stopping => stop(&mut panel.model),
+            GuidedState::ReviewReady | GuidedState::Uploading | GuidedState::Uploaded => {
+                stop(&mut panel.model);
+                review(&mut panel.model, &uuid);
+                if state != GuidedState::ReviewReady {
+                    let upload = panel.model.prepare(EpisodeAction::Upload, now).unwrap();
+                    panel.model.commit(upload, now);
+                }
+                if state == GuidedState::Uploaded {
+                    panel
+                        .model
+                        .recorder_status(episode_status(RecorderState::Uploaded, &uuid));
+                }
+            }
+            GuidedState::Error => panel
+                .model
+                .recorder_status(episode_status(RecorderState::Error, &uuid)),
+            GuidedState::Idle => unreachable!(),
+        }
+        assert_eq!(panel.model.state(), state);
+        (cx, panel, uuid)
+    }
+
+    #[test]
+    fn gesture_table_matches_spec() {
+        use GestureCommand::*;
+        use GuidedState as S;
+        let now = Instant::now();
+        let rows = [
+            (S::Idle, Some(Start), None),
+            (S::Uploaded, Some(Start), None),
+            (S::Recording, Some(Stop), Some(StopThenDiscard)),
+            (S::ReviewReady, Some(Upload), Some(Discard)),
+            (S::Stopping, None, None),
+            (S::Uploading, None, None),
+            (S::Error, None, Some(Discard)),
+        ];
+        for (state, toggle, skip) in rows {
+            let (_cx, panel, _) = panel_in(state, now);
+            assert_eq!(
+                panel.gesture_command("RECORD_TOGGLE", now),
+                toggle,
+                "{state:?}"
+            );
+            assert_eq!(
+                panel.gesture_command("SKIP_EPISODE", now),
+                skip,
+                "{state:?}"
+            );
+            assert_eq!(panel.gesture_command("SOMETHING_ELSE", now), None);
+        }
+        // Idle only starts when the capture page could start by button.
+        let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
+        panel.model.tracking = None;
+        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
+        let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
+        panel.model.capabilities = Some(generic_caps());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
+    }
+
+    #[test]
+    fn gestures_ignored_while_a_command_is_pending() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.pending_episode = Some(
+            panel
+                .model
+                .prepare(EpisodeAction::Start(false), now)
+                .unwrap(),
+        );
+        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
+        assert_eq!(panel.gesture_command("SKIP_EPISODE", now), None);
+        assert!(panel.apply_gesture("RECORD_TOGGLE", now).is_ok());
+        assert!(panel.sending.is_none());
+    }
+
+    fn panel_with_commands(
+        panel: &mut OrchestrationPanel,
+    ) -> zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>> {
+        use zenoh::Wait;
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let commands = session
+            .declare_subscriber(recorder_command_topic("g1-lab-01"))
+            .wait()
+            .unwrap();
+        panel.recorder = Some(RecorderLink::from_session(session, "g1-lab-01".into()).unwrap());
+        commands
+    }
+
+    fn next_command(
+        commands: &zenoh::pubsub::Subscriber<
+            zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>,
+        >,
+    ) -> Option<serde_json::Value> {
+        let sample = commands.recv_timeout(Duration::from_millis(400)).ok()??;
+        serde_json::from_slice(&sample.payload().to_bytes()).ok()
+    }
+
+    #[test]
+    fn skip_discards_only_its_own_episode_once() {
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let commands = panel_with_commands(&mut panel);
+
+        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        assert_eq!(panel.discard_after_review.as_deref(), Some(uuid.as_str()));
+        let stop = next_command(&commands).unwrap();
+        assert_eq!(stop["cmd"], "stop_episode");
+        assert_eq!(stop["episode_uuid"], uuid.as_str());
+
+        // Another episode's REVIEW_READY is not ours: no discard, flag stays.
+        panel.apply_recorder_status(episode_status(RecorderState::ReviewReady, "ep-b"), now);
+        panel.poll_io(&mut cx, now);
+        assert!(next_command(&commands).is_none());
+        assert_eq!(panel.discard_after_review.as_deref(), Some(uuid.as_str()));
+
+        // Our own REVIEW_READY triggers exactly one discard and clears the flag.
+        panel.apply_recorder_status(episode_status(RecorderState::ReviewReady, &uuid), now);
+        panel.poll_io(&mut cx, now);
+        let discard = next_command(&commands).unwrap();
+        assert_eq!(discard["cmd"], "discard_episode");
+        assert_eq!(discard["episode_uuid"], uuid.as_str());
+        assert_eq!(panel.discard_after_review, None);
+        panel.poll_io(&mut cx, now);
+        assert!(next_command(&commands).is_none());
+    }
+
+    #[test]
+    fn skipped_episode_that_errors_is_not_auto_discarded() {
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let commands = panel_with_commands(&mut panel);
+        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        assert_eq!(next_command(&commands).unwrap()["cmd"], "stop_episode");
+        panel.apply_recorder_status(episode_status(RecorderState::Error, &uuid), now);
+        panel.poll_io(&mut cx, now);
+        assert_eq!(panel.model.state(), GuidedState::Error);
+        assert_eq!(panel.discard_after_review, None);
+        assert!(next_command(&commands).is_none());
+        assert_eq!(
+            panel.gesture_command("SKIP_EPISODE", now),
+            Some(GestureCommand::Discard)
+        );
+    }
+
+    #[test]
+    fn skip_in_error_discards() {
+        let now = Instant::now();
+        let (_cx, mut panel, uuid) = panel_in(GuidedState::Error, now);
+        let commands = panel_with_commands(&mut panel);
+        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        let discard = next_command(&commands).unwrap();
+        assert_eq!(discard["cmd"], "discard_episode");
+        assert_eq!(discard["episode_uuid"], uuid.as_str());
+        assert!(panel.pending_episode.is_some());
+    }
+
+    #[test]
+    fn record_toggle_starts_with_the_abnormal_checkbox_value() {
+        let now = Instant::now();
+        let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
+        let commands = panel_with_commands(&mut panel);
+        panel.abnormal_checked = true;
+        panel.apply_gesture("RECORD_TOGGLE", now).unwrap();
+        let start = next_command(&commands).unwrap();
+        assert_eq!(start["cmd"], "start_episode");
+        assert_eq!(start["abnormal"], true);
     }
 }

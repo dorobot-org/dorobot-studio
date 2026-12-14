@@ -5,7 +5,8 @@ use dorobot_studio_core::{
     },
     guided_session::{
         preview_topic, recorder_command_topic, recorder_status_topic, tracking_status_topic,
-        PreviewFrame, RecorderCmd, RecorderStatus, TrackingStatus,
+        xr_gesture_topic, PreviewFrame, RecorderCmd, RecorderStatus, TrackingStatus,
+        XrGestureEvent,
     },
     robot_state::{parse_robot_state, robot_state_topic, RobotStateMsg},
 };
@@ -65,6 +66,7 @@ pub struct RecorderLink {
     status: Subscription,
     tracking: Subscription,
     preview: Subscription,
+    gesture: Subscription,
     robot: Option<Subscription>,
 }
 
@@ -107,6 +109,7 @@ impl RecorderLink {
             status: declare(recorder_status_topic(&device_id), 32)?,
             tracking: declare(tracking_status_topic(&device_id), 1)?,
             preview: declare(preview_topic(&device_id, "*"), 64)?,
+            gesture: declare(xr_gesture_topic(&device_id), 16)?,
             robot: None,
             session,
             device_id,
@@ -160,6 +163,12 @@ impl RecorderLink {
 
     pub fn tracking(&self) -> Option<TrackingStatus> {
         read_json(&self.tracking.try_recv().ok().flatten()?, 4096)
+    }
+
+    pub fn gestures(&self) -> impl Iterator<Item = XrGestureEvent> + '_ {
+        std::iter::from_fn(|| self.gesture.try_recv().ok().flatten())
+            .take(16)
+            .filter_map(|sample| read_json(&sample, 4096))
     }
 
     /// Follow the robot gate's `robot.state` stream, replacing any earlier robot.

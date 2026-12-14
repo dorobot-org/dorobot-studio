@@ -20,6 +20,18 @@ pub fn joint_state_topic(device_id: &str) -> String {
     format!("dorobot/{device_id}/telemetry/joint_state")
 }
 
+pub fn xr_gesture_topic(device_id: &str) -> String {
+    format!("dorobot/{device_id}/telemetry/xr_gesture")
+}
+
+/// A VR gesture forwarded verbatim from xr_teleop; only the name and target kind matter here.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct XrGestureEvent {
+    pub gesture: String,
+    #[serde(default)]
+    pub target_type: String,
+}
+
 pub fn preview_topic(device_id: &str, camera: &str) -> String {
     format!("dorobot/{device_id}/telemetry/preview/{camera}")
 }
@@ -232,6 +244,10 @@ impl GuidedCollectionSession {
         self.state
     }
 
+    pub fn episode_uuid(&self) -> &str {
+        &self.episode_uuid
+    }
+
     pub fn next_step(&self) -> Option<&AtomicStep> {
         self.steps.get(self.next_step)
     }
@@ -395,6 +411,21 @@ mod tests {
             dataset_id: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn xr_gesture_events_ignore_unknown_fields() {
+        assert_eq!(xr_gesture_topic("g1"), "dorobot/g1/telemetry/xr_gesture");
+        let event: XrGestureEvent = serde_json::from_value(json!({
+            "gesture": "RECORD_TOGGLE", "target_type": "recorder", "target_payload": {},
+            "source_id": "mock", "confidence": 0.9, "capture_monotonic_ns": 5
+        }))
+        .unwrap();
+        assert_eq!(event.gesture, "RECORD_TOGGLE");
+        assert_eq!(event.target_type, "recorder");
+        let bare: XrGestureEvent =
+            serde_json::from_value(json!({"gesture": "SKIP_EPISODE"})).unwrap();
+        assert_eq!(bare.target_type, "");
     }
 
     #[test]
