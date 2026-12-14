@@ -265,35 +265,6 @@ impl CloudTaskClient {
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn local_task_validates_ids_steps_and_cameras() {
-        let cams = || vec!["head_rgb".to_string()];
-        let steps = vec!["reach".to_string(), "grasp".to_string()];
-        let ok = CollectionTask::local("lt1.a-b_c", "dev-1", "generic", cams(), &steps).unwrap();
-        assert_eq!(ok.dataset_id, "lt1.a-b_c");
-        assert_eq!((ok.project.as_str(), ok.scene.as_str()), ("local", "local"));
-        assert_eq!(ok.status, "LOCAL");
-        assert_eq!(ok.target_episodes, 0);
-        assert_eq!(ok.reset_countdown_sec, 5);
-        assert_eq!(ok.assignee, None);
-        assert_eq!(ok.device_id.as_deref(), Some("dev-1"));
-        assert_eq!(ok.atomic_steps[1].step_index, 1);
-        assert_eq!(ok.atomic_steps[1].display, "grasp");
-        assert_eq!(ok.atomic_steps[1].expected_sec, 5.0);
-        for bad in ["bad id!", "", ".x", "-x", "_x", &"a".repeat(129)] {
-            assert!(
-                CollectionTask::local(bad, "dev", "g", cams(), &steps).is_err(),
-                "{bad}"
-            );
-            assert!(
-                CollectionTask::local("t", bad, "g", cams(), &steps).is_err(),
-                "{bad}"
-            );
-        }
-        assert!(CollectionTask::local(&"a".repeat(128), "dev", "g", cams(), &steps).is_ok());
-        assert!(CollectionTask::local("t", "dev", "g", cams(), &[]).is_err());
-        assert!(CollectionTask::local("t", "dev", "g", Vec::new(), &steps).is_err());
-    }
     use super::*;
     use serde_json::json;
     use std::{
@@ -411,5 +382,35 @@ mod tests {
             "ctask_42"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn local_task_validates_ids_steps_and_cameras() {
+        let cams = || vec!["head_rgb".to_string()];
+        let steps = vec!["reach".to_string(), "grasp".to_string()];
+        let ok = CollectionTask::local("lt1.a-b_c", "dev-1", "generic", cams(), &steps).unwrap();
+        assert_eq!(ok.dataset_id, "lt1.a-b_c");
+        assert_eq!((ok.project.as_str(), ok.scene.as_str()), ("local", "local"));
+        assert_eq!(ok.status, "LOCAL");
+        assert_eq!(ok.target_episodes, 0);
+        assert_eq!(ok.reset_countdown_sec, 5);
+        assert_eq!(ok.assignee, None);
+        assert_eq!(ok.device_id.as_deref(), Some("dev-1"));
+        assert_eq!(ok.atomic_steps[1].step_index, 1);
+        assert_eq!(ok.atomic_steps[1].display, "grasp");
+        assert_eq!(ok.atomic_steps[1].expected_sec, 5.0);
+        for bad in ["bad id!", "", ".x", "-x", "_x", &"a".repeat(129)] {
+            assert!(
+                CollectionTask::local(bad, "dev", "g", cams(), &steps).is_err(),
+                "{bad}"
+            );
+            assert!(
+                CollectionTask::local("t", bad, "g", cams(), &steps).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(CollectionTask::local(&"a".repeat(128), "dev", "g", cams(), &steps).is_ok());
+        assert!(CollectionTask::local("t", "dev", "g", cams(), &[]).is_err());
+        assert!(CollectionTask::local("t", "dev", "g", Vec::new(), &steps).is_err());
     }
 }

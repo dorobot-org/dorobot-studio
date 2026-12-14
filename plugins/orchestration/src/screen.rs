@@ -1306,6 +1306,11 @@ impl OrchestrationPanel {
             }
         }
 
+        self.on_state_change(cx, before);
+    }
+
+    /// Reacts to a guided-state transition; local tasks have no Cloud progress to refresh.
+    fn on_state_change(&mut self, cx: &mut Cx, before: GuidedState) {
         if self.model.state() != before {
             self.preview_dirty = true;
             if self.model.state() == GuidedState::ReviewReady {
@@ -2267,6 +2272,86 @@ mod tests {
             panic!()
         };
         assert_eq!(cloud_url, "");
+    }
+
+    /// Fixture panel holding a task (local or Cloud) with the model in `ReviewReady`
+    /// after an upload was requested, ready to observe the Uploaded transition.
+    fn uploading_panel(local: bool) -> (Cx, OrchestrationPanel, Instant) {
+        let now = Instant::now();
+        let (cx, mut panel) = panel_fixture(now);
+        let task = panel.model.task.clone().unwrap();
+        if local {
+            panel.model.load_local_task(task, "dev-1".into());
+        } else {
+            panel
+                .model
+                .load_task(task, "http://localhost:1".into(), "dev-1".into());
+        }
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        panel.model.commit(start, now);
+        let stop = panel.model.prepare(EpisodeAction::Stop, now).unwrap();
+        panel.model.commit(stop, now);
+        review(&mut panel.model, &uuid);
+        let upload = panel.model.prepare(EpisodeAction::Upload, now).unwrap();
+        panel.model.commit(upload, now);
+        panel
+            .model
+            .recorder_status(episode_status(RecorderState::Uploaded, &uuid));
+        assert_eq!(panel.model.state(), GuidedState::Uploaded);
+        (cx, panel, now)
+    }
+
+    #[test]
+    fn uploaded_refreshes_cloud_progress_only_for_cloud_tasks() {
+        let (mut cx, mut panel, _) = uploading_panel(true);
+        panel.on_state_change(&mut cx, GuidedState::Uploading);
+        assert!(panel.cloud.is_none(), "a local task must not query Cloud");
+
+        let (mut cx, mut panel, _) = uploading_panel(false);
+        panel.on_state_change(&mut cx, GuidedState::Uploading);
+        assert!(panel.cloud.is_some(), "a Cloud task refreshes its progress");
+    }
+
+    #[test]
+    fn loading_a_cloud_task_leaves_local_mode() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let task = panel.model.task.clone().unwrap();
+        panel.model.load_local_task(task.clone(), "dev-1".into());
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.button(&mut cx, ids!(upload)).text(), "Save");
+        assert!(!panel
+            .root
+            .button(&mut cx, ids!(review))
+            .borrow()
+            .unwrap()
+            .enabled());
+
+        panel
+            .model
+            .load_task(task, "http://localhost:1".into(), "dev-1".into());
+        assert!(!panel.model.local);
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.button(&mut cx, ids!(upload)).text(),
+            "Keep & Upload"
+        );
+        assert!(panel
+            .root
+            .button(&mut cx, ids!(review))
+            .borrow()
+            .unwrap()
+            .enabled());
+        // Cloud progress refresh is available again.
+        panel.refresh_progress(&mut cx).unwrap();
+        assert!(panel.cloud.is_some());
     }
 
     #[test]
