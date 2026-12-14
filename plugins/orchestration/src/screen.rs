@@ -1,4 +1,6 @@
-use crate::connection::{background, poll, ControlAction, ControlLink, RecorderLink};
+use crate::connection::{
+    background, poll, ControlAction, ControlLink, ControlUpdate, RecorderLink,
+};
 use crate::live_preview::{LiveThumbnails, THUMB_SLOTS};
 use crate::live_view::{LiveView, LiveViewConfig, LiveViewStatus};
 use dorobot_studio_core::{
@@ -21,6 +23,8 @@ use uuid::Uuid;
 
 const RECORDER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const ROBOT_STATE_FRESH: Duration = Duration::from_secs(2);
+// A gesture that waited longer (e.g. while another page was shown) is dropped, not applied late.
+const GESTURE_MAX_AGE: Duration = Duration::from_secs(1);
 // Ignore an ESTOPPED sent before a Reset or rearm that only arrives after it.
 const GATE_STATE_SETTLE: Duration = Duration::from_secs(1);
 const GATE_LATCH_MESSAGE: &str = "The robot gate latched an E-stop (lease, deadman or VR stop). \
@@ -264,7 +268,7 @@ impl ScreenModel {
                         SafetyState::Active | SafetyState::Clamped
                     )
             })
-            && (!self.follow_gate() || self.following(now))
+            && self.robot_state_refusal(now).is_none()
     }
 
     /// The task's cameras; without a task, the robot's.
@@ -334,6 +338,28 @@ impl ScreenModel {
         })
     }
 
+    /// Why the gate's `robot.state` refuses a Start, if it does. A fresh APPROACH or ESTOPPED
+    /// refuses any robot; a robot reporting the phase must also be following.
+    fn robot_state_refusal(&self, now: Instant) -> Option<&'static str> {
+        let refusal = match self.fresh_robot(now) {
+            Some(robot) if robot.gate_state == GateState::Estopped => {
+                "The robot gate reports an E-stop. \
+                 Confirm the robot is safe, then use Stand / Reset"
+            }
+            Some(robot) if robot.phase == GatePhase::Approach => {
+                "The robot is still approaching the operator's pose (对位中). \
+                 Wait for FOLLOW before recording"
+            }
+            _ if !self.follow_gate() || self.following(now) => return None,
+            Some(_) => "The robot gate does not report FOLLOW yet. Wait for it before recording",
+            None if self.robot.is_some() => {
+                "The robot.state from the robot gate is stale (none in 2 s). Check the gate"
+            }
+            None => "No robot.state from the robot gate yet. Check that the gate is running",
+        };
+        Some(refusal)
+    }
+
     fn phase_note(&self, now: Instant) -> &'static str {
         match self.fresh_robot(now).map(|robot| robot.phase) {
             Some(GatePhase::Approach) => " · Approaching (对位中)",
@@ -373,10 +399,13 @@ impl ScreenModel {
             );
         }
         if matches!(action, EpisodeAction::Start(_)) && !self.ready_to_start(now) {
-            return Err(
-                "Finish the reset countdown, enable teleop and check XR calibration and tracking"
-                    .into(),
-            );
+            return Err(self
+                .robot_state_refusal(now)
+                .unwrap_or(
+                    "Finish the reset countdown, enable teleop and \
+                     check XR calibration and tracking",
+                )
+                .into());
         }
         let mut session = self.session.clone().ok_or("Claim a Cloud task first")?;
         let command = match action {
@@ -823,9 +852,11 @@ impl OrchestrationPanel {
 
     fn send_episode(&mut self, action: EpisodeAction, now: Instant) -> Result<(), String> {
         if matches!(action, EpisodeAction::Start(_)) && !self.can_start(now) {
-            return Err(
-                "Wait for Cloud and robot requests, then check teleop and XR tracking".into(),
-            );
+            return Err(self
+                .model
+                .robot_state_refusal(now)
+                .unwrap_or("Wait for Cloud and robot requests, then check teleop and XR tracking")
+                .into());
         }
         if self.sending.is_some() || self.pending_episode.is_some() {
             return Err("A recorder command is already pending".into());
@@ -1039,54 +1070,17 @@ impl OrchestrationPanel {
     }
 
     fn poll_arp(&mut self, now: Instant) -> bool {
-        let Some(control) = &self.control else {
-            return false;
-        };
         let mut newly_estopped = false;
         for _ in 0..8 {
+            let Some(control) = &self.control else {
+                break;
+            };
             match control.updates.try_recv() {
                 Ok(update) => {
                     if update.generation != control.generation() {
                         continue;
                     }
-                    self.control_busy = update.stopping;
-                    newly_estopped |= update.state == ArpState::Estopped && !self.model.estopped;
-                    self.model.arp = update.state;
-                    if update.state == ArpState::Estopped {
-                        self.model.latch_stop();
-                    }
-                    self.control_status = match update.result {
-                        Ok(()) => {
-                            if update.action.is_some() {
-                                self.model.control_settled_at = Some(now);
-                            }
-                            if matches!(update.action, Some(ControlAction::Connect)) {
-                                self.model.capabilities = update.capabilities;
-                            }
-                            if matches!(update.action, Some(ControlAction::Reset))
-                                && update.state == ArpState::LeaseHeld
-                            {
-                                self.model.estopped = false;
-                                let seconds = self
-                                    .model
-                                    .task
-                                    .as_ref()
-                                    .map_or(5, |task| task.reset_countdown_sec);
-                                self.model.reset_until =
-                                    Some(now + Duration::from_secs(u64::from(seconds)));
-                            }
-                            if matches!(update.action, Some(ControlAction::Release)) {
-                                self.model.reset_until = None;
-                            }
-                            format!("{} · {}", self.model.robot_label(), arp_label(update.state))
-                        }
-                        Err(error) if update.state == ArpState::Estopped && !update.stopping => {
-                            format!(
-                            "E-stop confirmation incomplete. Check the robot and gateway. {error}"
-                        )
-                        }
-                        Err(error) => error,
-                    };
+                    newly_estopped |= self.apply_control_update(update, now);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -1099,6 +1093,47 @@ impl OrchestrationPanel {
                 }
             }
         }
+        newly_estopped
+    }
+
+    /// Apply one current-generation result of the robot control worker; true if it newly
+    /// E-stopped. A completed action settles the gate state; a `Connect` brings the advert.
+    fn apply_control_update(&mut self, update: ControlUpdate, now: Instant) -> bool {
+        self.control_busy = update.stopping;
+        let newly_estopped = update.state == ArpState::Estopped && !self.model.estopped;
+        self.model.arp = update.state;
+        if update.state == ArpState::Estopped {
+            self.model.latch_stop();
+        }
+        self.control_status = match update.result {
+            Ok(()) => {
+                if update.action.is_some() {
+                    self.model.control_settled_at = Some(now);
+                }
+                if matches!(update.action, Some(ControlAction::Connect)) {
+                    self.model.capabilities = update.capabilities;
+                }
+                if matches!(update.action, Some(ControlAction::Reset))
+                    && update.state == ArpState::LeaseHeld
+                {
+                    self.model.estopped = false;
+                    let seconds = self
+                        .model
+                        .task
+                        .as_ref()
+                        .map_or(5, |task| task.reset_countdown_sec);
+                    self.model.reset_until = Some(now + Duration::from_secs(u64::from(seconds)));
+                }
+                if matches!(update.action, Some(ControlAction::Release)) {
+                    self.model.reset_until = None;
+                }
+                format!("{} · {}", self.model.robot_label(), arp_label(update.state))
+            }
+            Err(error) if update.state == ArpState::Estopped && !update.stopping => {
+                format!("E-stop confirmation incomplete. Check the robot and gateway. {error}")
+            }
+            Err(error) => error,
+        };
         newly_estopped
     }
 
@@ -1190,10 +1225,12 @@ impl OrchestrationPanel {
         let gestures = self
             .recorder
             .as_ref()
-            .into_iter()
-            .flat_map(RecorderLink::gestures)
-            .collect::<Vec<_>>();
-        for gesture in gestures {
+            .map(RecorderLink::gestures)
+            .unwrap_or_default();
+        for (gesture, received) in gestures {
+            if now.saturating_duration_since(received) > GESTURE_MAX_AGE {
+                continue;
+            }
             if let Err(error) = self.apply_gesture(&gesture.gesture, now) {
                 self.message = error;
             }
@@ -1828,7 +1865,7 @@ mod tests {
     use dorobot_studio_core::{
         arp_backend::{JointGroup, GENERIC_DISABLE, GENERIC_ENABLE, GENERIC_RESET},
         collection_task_client::AtomicStep,
-        guided_session::recorder_command_topic,
+        guided_session::{recorder_command_topic, xr_gesture_topic},
     };
 
     fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
@@ -2382,6 +2419,124 @@ mod tests {
     }
 
     #[test]
+    fn control_updates_settle_the_gate_state_and_carry_capabilities() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        let update = |action, state, result: Result<(), String>, capabilities| ControlUpdate {
+            action,
+            generation: 0,
+            state,
+            stopping: false,
+            result,
+            capabilities,
+        };
+        let connect = update(
+            Some(ControlAction::Connect),
+            ArpState::Connected,
+            Ok(()),
+            Some(generic_caps()),
+        );
+        assert!(!panel.apply_control_update(connect, now));
+        assert_eq!(panel.model.capabilities, Some(generic_caps()));
+        assert!(panel.model.follow_gate());
+        assert_eq!(panel.model.control_settled_at, Some(now));
+
+        // A failed lease heartbeat (no action) settles nothing and keeps the advert.
+        let later = now + Duration::from_secs(1);
+        let failed = update(None, ArpState::Connected, Err("lost".into()), None);
+        assert!(!panel.apply_control_update(failed, later));
+        assert_eq!(panel.model.control_settled_at, Some(now));
+        let claim = update(
+            Some(ControlAction::Claim),
+            ArpState::LeaseHeld,
+            Ok(()),
+            None,
+        );
+        panel.apply_control_update(claim, later);
+        assert_eq!(panel.model.control_settled_at, Some(later));
+        assert_eq!(panel.model.capabilities, Some(generic_caps()));
+
+        // A Connect without an advert is the G1 fallback.
+        let g1 = update(
+            Some(ControlAction::Connect),
+            ArpState::Connected,
+            Ok(()),
+            None,
+        );
+        panel.apply_control_update(g1, later);
+        assert_eq!(panel.model.capabilities, None);
+        assert!(!panel.model.follow_gate());
+    }
+
+    #[test]
+    fn fresh_approach_or_estopped_state_blocks_start_without_capabilities() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        // No advert (G1 fallback), yet the gate's robot.state still speaks for the robot.
+        assert!(!model.follow_gate());
+        model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        assert!(!model.ready_to_start(now));
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), now));
+        assert!(!model.ready_to_start(now));
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        assert!(model.ready_to_start(now));
+        // Without a fresh robot.state such a robot starts as before.
+        let later = now + Duration::from_secs(3);
+        model.tracking.as_mut().unwrap().1 = later;
+        model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        assert!(model.ready_to_start(later));
+        // M9-3: a latch inside the settle window is not yet a gate latch, but Start is refused.
+        model.control_settled_at = Some(later);
+        let inside = later + Duration::from_millis(500);
+        model.tracking.as_mut().unwrap().1 = inside;
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), inside));
+        assert!(!model.gate_latched(inside));
+        assert!(!model.ready_to_start(inside));
+    }
+
+    #[test]
+    fn start_refusals_name_the_robot_state() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        model.capabilities = Some(generic_caps());
+        let refusal = |model: &ScreenModel, at| {
+            model
+                .prepare(EpisodeAction::Start(false), at)
+                .err()
+                .unwrap()
+        };
+        let missing = refusal(&model, now);
+        assert!(missing.contains("No robot.state"), "{missing}");
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        let later = now + Duration::from_secs(3);
+        model.tracking.as_mut().unwrap().1 = later;
+        let stale = refusal(&model, later);
+        assert!(stale.contains("stale"), "{stale}");
+        model.robot = Some((state(GateState::Teleop, GatePhase::Approach), later));
+        let approach = refusal(&model, later);
+        assert!(
+            approach.contains("approaching") && approach.contains("FOLLOW"),
+            "{approach}"
+        );
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), later));
+        let estopped = refusal(&model, later);
+        assert!(estopped.contains("E-stop"), "{estopped}");
+        // With the robot following, the XR refusal is unchanged.
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), later));
+        model.tracking = None;
+        let xr = refusal(&model, later);
+        assert!(xr.contains("XR calibration"), "{xr}");
+
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.model.capabilities = Some(generic_caps());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        let error = panel
+            .send_episode(EpisodeAction::Start(false), now)
+            .unwrap_err();
+        assert!(error.contains("FOLLOW"), "{error}");
+    }
+
+    #[test]
     fn stale_estopped_state_right_after_reset_is_ignored() {
         let now = Instant::now();
         let mut model = loaded(now);
@@ -2554,6 +2709,37 @@ mod tests {
         assert_eq!(panel.gesture_command("SKIP_EPISODE", now), None);
         assert!(panel.apply_gesture("RECORD_TOGGLE", now).is_ok());
         assert!(panel.sending.is_none());
+    }
+
+    #[test]
+    fn gestures_older_than_a_second_are_dropped() {
+        use zenoh::Wait;
+
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let commands = panel_with_commands(&mut panel);
+        let session = panel.recorder.as_ref().unwrap().session();
+        let toggle = |session: &zenoh::Session| {
+            session
+                .put(
+                    xr_gesture_topic("g1-lab-01"),
+                    r#"{"gesture":"RECORD_TOGGLE","target_type":"recorder"}"#,
+                )
+                .wait()
+                .unwrap();
+        };
+        // Made while another page was selected: the capture page polls it 1.5 s later.
+        toggle(&session);
+        panel.poll_io(&mut cx, Instant::now() + Duration::from_millis(1500));
+        assert!(next_command(&commands).is_none());
+        assert_eq!(panel.model.state(), GuidedState::Recording);
+
+        // A fresh gesture still acts.
+        toggle(&session);
+        panel.poll_io(&mut cx, Instant::now());
+        let stop = next_command(&commands).unwrap();
+        assert_eq!(stop["cmd"], "stop_episode");
+        assert_eq!(stop["episode_uuid"], uuid.as_str());
     }
 
     fn panel_with_commands(

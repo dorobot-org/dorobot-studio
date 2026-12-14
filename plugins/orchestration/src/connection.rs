@@ -11,13 +11,14 @@ use dorobot_studio_core::{
     robot_state::{parse_robot_state, robot_state_topic, RobotStateMsg},
 };
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zenoh::{
     handlers::{RingChannel, RingChannelHandler},
@@ -51,6 +52,9 @@ pub fn poll<T>(pending: &mut Option<Receiver<Result<T, String>>>) -> Option<Resu
 }
 
 type Subscription = Subscriber<RingChannelHandler<Sample>>;
+/// VR gestures, oldest first, each with the `Instant` it reached Studio.
+type GestureQueue = Arc<Mutex<VecDeque<(XrGestureEvent, Instant)>>>;
+const GESTURE_QUEUE: usize = 16;
 
 /// IDs become Zenoh key segments, so they must not carry separators or wildcards.
 pub(crate) fn valid_key_id(id: &str) -> bool {
@@ -66,7 +70,8 @@ pub struct RecorderLink {
     status: Subscription,
     tracking: Subscription,
     preview: Subscription,
-    gesture: Subscription,
+    _gesture: Subscriber<()>,
+    gestures: GestureQueue,
     robot: Option<Subscription>,
 }
 
@@ -105,11 +110,30 @@ impl RecorderLink {
                 .wait()
                 .map_err(|_| "Could not subscribe to recorder telemetry".to_string())
         };
+        let gestures = GestureQueue::default();
+        let queue = Arc::clone(&gestures);
+        let gesture = session
+            .declare_subscriber(xr_gesture_topic(&device_id))
+            .callback(move |sample| {
+                // Stamp the arrival: the panel polls only while it is shown.
+                let received = Instant::now();
+                let Some(event) = read_json(&sample, 4096) else {
+                    return;
+                };
+                let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                if queue.len() == GESTURE_QUEUE {
+                    queue.pop_front();
+                }
+                queue.push_back((event, received));
+            })
+            .wait()
+            .map_err(|_| "Could not subscribe to recorder telemetry".to_string())?;
         Ok(Self {
             status: declare(recorder_status_topic(&device_id), 32)?,
             tracking: declare(tracking_status_topic(&device_id), 1)?,
             preview: declare(preview_topic(&device_id, "*"), 64)?,
-            gesture: declare(xr_gesture_topic(&device_id), 16)?,
+            _gesture: gesture,
+            gestures,
             robot: None,
             session,
             device_id,
@@ -165,10 +189,13 @@ impl RecorderLink {
         read_json(&self.tracking.try_recv().ok().flatten()?, 4096)
     }
 
-    pub fn gestures(&self) -> impl Iterator<Item = XrGestureEvent> + '_ {
-        std::iter::from_fn(|| self.gesture.try_recv().ok().flatten())
-            .take(16)
-            .filter_map(|sample| read_json(&sample, 4096))
+    /// Drain the queued VR gestures, oldest first, each with the `Instant` it arrived.
+    pub fn gestures(&self) -> Vec<(XrGestureEvent, Instant)> {
+        self.gestures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
     }
 
     /// Follow the robot gate's `robot.state` stream, replacing any earlier robot.
@@ -429,6 +456,7 @@ mod tests {
         let envelope = |gate_state: &str, phase: &str| {
             serde_json::to_vec(&serde_json::json!({
                 "stream": "robot.state",
+                "schema": "robot.state.v1",
                 "payload": {
                     "gate_state": gate_state, "phase": phase,
                     "robot_state": "RUNNING", "lease_holder": "studio",
