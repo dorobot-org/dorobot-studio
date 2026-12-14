@@ -22,9 +22,14 @@ use zenoh::{
     Wait,
 };
 
-const ENABLE: &str = "vendor.unitree.g1.teleop.enable";
-const DISABLE: &str = "vendor.unitree.g1.teleop.disable";
-const STAND: &str = "vendor.unitree.g1.loco.stand_up";
+pub const GET_CAPABILITIES: &str = "robot.get_capabilities";
+pub const GENERIC_ENABLE: &str = "robot.teleop.enable";
+pub const GENERIC_DISABLE: &str = "robot.teleop.disable";
+pub const GENERIC_RESET: &str = "robot.reset";
+// G1 compatibility verbs, used when the robot does not advertise the generic set.
+const G1_ENABLE: &str = "vendor.unitree.g1.teleop.enable";
+const G1_DISABLE: &str = "vendor.unitree.g1.teleop.disable";
+const G1_STAND: &str = "vendor.unitree.g1.loco.stand_up";
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const G1_DEADMAN_DEFAULT: Duration = Duration::from_millis(500);
 const G1_HEARTBEAT_MAX_INTERVAL: Duration = Duration::from_millis(150);
@@ -40,40 +45,145 @@ pub enum ArpState {
     Estopped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TeleopMode {
     ArmSdk,
     LowcmdSim,
+    Named(String),
+}
+
+impl TeleopMode {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::ArmSdk => "arm_sdk",
+            Self::LowcmdSim => "lowcmd_sim",
+            Self::Named(name) => name,
+        }
+    }
+}
+
+impl serde::Serialize for TeleopMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Which verb family the connected robot understands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VerbSet {
+    #[default]
+    G1,
+    Generic,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointGroup {
+    pub name: String,
+    pub joints: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RobotCapabilities {
+    pub model: String,
+    pub joint_names: Vec<String>,
+    pub cameras: Vec<String>,
+    pub teleop_modes: Vec<String>,
+    pub control_groups: Vec<JointGroup>,
+    pub reports_follow_phase: bool,
+    pub verbs: Vec<String>,
+}
+
+fn string_list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl RobotCapabilities {
+    /// Parse a `robot.get_capabilities` advert. Only `model` is mandatory.
+    pub fn from_advert(advert: &Value) -> Result<Self, ArpError> {
+        let model = advert["model"]
+            .as_str()
+            .filter(|model| !model.is_empty())
+            .ok_or(ArpError::InvalidResponse)?
+            .to_owned();
+        let robot = &advert["robot"];
+        let verbs = advert["commands"]
+            .as_array()
+            .map(|commands| {
+                commands
+                    .iter()
+                    .filter_map(|command| command["verb"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let control_groups = robot["control_groups"]
+            .as_array()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(|group| {
+                        Some(JointGroup {
+                            name: group["name"].as_str()?.to_owned(),
+                            joints: string_list(&group["joints"]),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            model,
+            joint_names: string_list(&robot["joint_names"]),
+            cameras: string_list(&robot["cameras"]),
+            teleop_modes: string_list(&robot["teleop_modes"]),
+            control_groups,
+            reports_follow_phase: robot["reports_follow_phase"].as_bool().unwrap_or(false),
+            verbs,
+        })
+    }
+
+    pub fn verb_set(&self) -> VerbSet {
+        if self.verbs.iter().any(|verb| verb == GENERIC_ENABLE) {
+            VerbSet::Generic
+        } else {
+            VerbSet::G1
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArpError {
-    #[error("Connect to the G1 gateway first")]
+    #[error("Connect to the robot gateway first")]
     Disconnected,
-    #[error("Claim the G1 control lease first")]
+    #[error("Claim the robot control lease first")]
     LeaseRequired,
-    #[error("Another controller holds the G1 lease. Release it there and retry")]
+    #[error("Another controller holds the robot lease. Release it there and retry")]
     LeaseConflict,
-    #[error("The G1 controller is busy. Check that you hold control, then use Stand / Reset before enabling teleop")]
+    #[error("The robot controller is busy. Check that you hold control, then use Stand / Reset before enabling teleop")]
     ControllerBusy,
     #[error("Emergency stop is active. Use Stand / Reset after confirming the robot is safe")]
     Estopped,
     #[error("The gateway stop was unconfirmed. Confirm the stop at the gateway before resetting")]
     StopUnconfirmed,
-    #[error("G1 release is unconfirmed. Retry Release Control or use E-stop")]
+    #[error("Robot release is unconfirmed. Retry Release Control or use E-stop")]
     ReleaseUnconfirmed,
     #[error("Enter an ARP gateway WebSocket URL, Bearer token and robot ID")]
     Configuration,
-    #[error("G1 control did not respond. Check the gateway and robot network before retrying")]
+    #[error("Robot control did not respond. Check the gateway and robot network before retrying")]
     Unavailable,
-    #[error("G1 returned an invalid or mismatched control response")]
+    #[error("The robot returned an invalid or mismatched control response")]
     InvalidResponse,
-    #[error("G1 heartbeat timed out")]
+    #[error("Robot heartbeat timed out")]
     HeartbeatLost,
-    #[error("The G1 deadman tripped and the robot entered damped mode")]
+    #[error("The robot deadman tripped and the robot entered damped mode")]
     DeadmanTripped,
-    #[error("G1 rejected the request ({0}). Check gateway permissions and robot state")]
+    #[error("The robot rejected the request ({0}). Check gateway permissions and robot state")]
     Rejected(String),
 }
 
@@ -122,7 +232,7 @@ pub trait ArpTransport {
         verb: &str,
         params: Value,
         session_id: Option<&str>,
-    ) -> Result<(), ArpError>;
+    ) -> Result<Value, ArpError>;
     fn start_vendor_heartbeat(
         &mut self,
         session_id: &str,
@@ -159,6 +269,8 @@ pub struct ArpRemoteBackend<T = ArpWsClient> {
     rearm_epoch: Option<String>,
     vendor_active: bool,
     teleop_may_be_enabled: bool,
+    capabilities: Option<RobotCapabilities>,
+    verb_set: VerbSet,
 }
 
 impl<T: ArpTransport> ArpRemoteBackend<T> {
@@ -172,6 +284,42 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
             rearm_epoch: None,
             vendor_active: false,
             teleop_may_be_enabled: false,
+            capabilities: None,
+            verb_set: VerbSet::G1,
+        }
+    }
+
+    pub fn capabilities(&self) -> Option<&RobotCapabilities> {
+        self.capabilities.as_ref()
+    }
+
+    pub fn verb_set(&self) -> VerbSet {
+        self.verb_set
+    }
+
+    /// Force a verb family, e.g. the G1 compatibility path in loopback tests.
+    pub fn set_verb_set(&mut self, verbs: VerbSet) {
+        self.verb_set = verbs;
+    }
+
+    fn enable_verb(&self) -> &'static str {
+        match self.verb_set {
+            VerbSet::Generic => GENERIC_ENABLE,
+            VerbSet::G1 => G1_ENABLE,
+        }
+    }
+
+    fn disable_verb(&self) -> &'static str {
+        match self.verb_set {
+            VerbSet::Generic => GENERIC_DISABLE,
+            VerbSet::G1 => G1_DISABLE,
+        }
+    }
+
+    fn reset_verb(&self) -> &'static str {
+        match self.verb_set {
+            VerbSet::Generic => GENERIC_RESET,
+            VerbSet::G1 => G1_STAND,
         }
     }
 
@@ -207,7 +355,9 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
 
     fn vendor_with_lease(&mut self, verb: &str, params: Value) -> Result<(), ArpError> {
         let session_id = self.session_id()?.to_owned();
-        self.transport.vendor(verb, params, Some(&session_id))
+        self.transport
+            .vendor(verb, params, Some(&session_id))
+            .map(|_| ())
     }
 
     fn motion_with_lease(&mut self, verb: &str, params: Value) -> Result<(), ArpError> {
@@ -239,6 +389,17 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
     fn connect(&mut self) -> Result<(), ArpError> {
         if self.state == ArpState::Disconnected {
             self.transport.connect()?;
+            // Any failure here (unsupported, timeout, bad advert) means a robot
+            // without the generic verbs: keep the G1 compatibility path.
+            self.capabilities = self
+                .transport
+                .vendor(GET_CAPABILITIES, json!({}), None)
+                .and_then(|advert| RobotCapabilities::from_advert(&advert))
+                .ok();
+            self.verb_set = self
+                .capabilities
+                .as_ref()
+                .map_or(VerbSet::G1, RobotCapabilities::verb_set);
             self.state = ArpState::Connected;
         }
         Ok(())
@@ -308,16 +469,16 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         if self.teleop_may_be_enabled {
             self.disable_teleop()?;
         }
-        self.motion_with_lease(STAND, json!({}))
+        self.motion_with_lease(self.reset_verb(), json!({}))
     }
 
     fn enable_teleop(&mut self, mode: TeleopMode) -> Result<(), ArpError> {
         self.require_control()?;
         self.teleop_may_be_enabled = true;
         self.motion_with_lease(
-            ENABLE,
+            self.enable_verb(),
             json!({
-                "mode":mode,"watchdog_timeout_ms":100,"max_delta_rad_per_tick":0.08
+                "mode":mode.as_str(),"watchdog_timeout_ms":100,"max_delta_rad_per_tick":0.08
             }),
         )?;
         self.state = ArpState::TeleopEnabled;
@@ -325,7 +486,7 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
     }
 
     fn disable_teleop(&mut self) -> Result<(), ArpError> {
-        self.vendor_with_lease(DISABLE, json!({}))?;
+        self.vendor_with_lease(self.disable_verb(), json!({}))?;
         self.teleop_may_be_enabled = false;
         if self.state == ArpState::TeleopEnabled {
             self.state = ArpState::LeaseHeld;
@@ -717,9 +878,9 @@ fn subscribe_vendor_replies(
         .map_err(|_| ArpError::Unavailable)
 }
 
-fn vendor_response(response: &Value) -> Result<(), ArpError> {
+fn vendor_response(response: &Value) -> Result<Value, ArpError> {
     match response["ok"].as_bool() {
-        Some(true) => Ok(()),
+        Some(true) => Ok(response["data"].clone()),
         Some(false) => response["code"]
             .as_str()
             .map(|code| Err(ArpError::rejected(code)))
@@ -866,9 +1027,10 @@ impl ArpTransport for ArpWsClient {
         verb: &str,
         params: Value,
         session_id: Option<&str>,
-    ) -> Result<(), ArpError> {
+    ) -> Result<Value, ArpError> {
         let replies = self.vendor_replies.as_ref().ok_or(ArpError::Disconnected)?;
-        let motion = matches!(verb, STAND | ENABLE).then_some(self.motion_generation);
+        let motion = matches!(verb, G1_STAND | G1_ENABLE | GENERIC_ENABLE | GENERIC_RESET)
+            .then_some(self.motion_generation);
         let request_id = send_vendor(
             &self.zenoh,
             &self.robot_id,
@@ -983,6 +1145,9 @@ mod tests {
     struct MockArpTransport {
         calls: Vec<(String, Value)>,
         fail: Option<(&'static str, ArpError)>,
+        advert: Option<Value>,
+        advert_error: Option<ArpError>,
+        capability_requests: usize,
     }
 
     type MockArpBackend = ArpRemoteBackend<MockArpTransport>;
@@ -1029,8 +1194,15 @@ mod tests {
             verb: &str,
             params: Value,
             _session_id: Option<&str>,
-        ) -> Result<(), ArpError> {
-            self.record(verb, params)
+        ) -> Result<Value, ArpError> {
+            if verb == GET_CAPABILITIES {
+                self.capability_requests += 1;
+                if let Some(error) = self.advert_error.take() {
+                    return Err(error);
+                }
+                return self.advert.clone().ok_or(ArpError::Unavailable);
+            }
+            self.record(verb, params).map(|()| Value::Null)
         }
 
         fn start_vendor_heartbeat(
@@ -1046,6 +1218,113 @@ mod tests {
         fn vendor_heartbeat_failed(&self) -> bool {
             false
         }
+    }
+
+    fn gate_advert() -> Value {
+        json!({"model":"unitree_g1_23dof_dex1","commands":[{"verb":"robot.teleop.enable"},{"verb":"robot.reset"}],
+               "robot":{"joint_names":["left_hip_pitch"],"cameras":["head_rgb","left_wrist_rgb","right_wrist_rgb"],
+                        "teleop_modes":["sim","lowcmd_sim"],"reports_follow_phase":true,
+                        "control_groups":[{"name":"left_leg","joints":["left_hip_pitch"]}]}})
+    }
+
+    #[test]
+    fn connect_reads_capabilities_and_selects_generic_verbs() {
+        let mut backend = MockArpBackend::default();
+        backend.transport.advert = Some(gate_advert());
+        backend.connect().unwrap();
+        assert_eq!(backend.verb_set(), VerbSet::Generic);
+        assert_eq!(
+            backend.capabilities().unwrap().teleop_modes,
+            ["sim", "lowcmd_sim"]
+        );
+        backend.open_and_claim_lease().unwrap();
+        backend.stand_up_reset().unwrap();
+        backend
+            .enable_teleop(TeleopMode::Named("sim".into()))
+            .unwrap();
+        backend.release_lease().unwrap();
+        let ops: Vec<_> = backend
+            .transport
+            .calls
+            .iter()
+            .map(|(op, _)| op.as_str())
+            .collect();
+        assert_eq!(
+            &ops[2..],
+            &[
+                "robot.reset",
+                "robot.teleop.enable",
+                "robot.teleop.disable",
+                "robot.release_control",
+                "release_session"
+            ]
+        );
+        assert_eq!(
+            backend.transport.calls[3].1,
+            json!({"mode":"sim","watchdog_timeout_ms":100,"max_delta_rad_per_tick":0.08})
+        );
+        assert_eq!(backend.transport.capability_requests, 1);
+    }
+
+    #[test]
+    fn capabilities_failure_falls_back_to_g1_verbs() {
+        let mut backend = MockArpBackend::default();
+        backend.transport.advert_error = Some(ArpError::Unavailable);
+        backend.connect().unwrap();
+        assert!(backend.capabilities().is_none());
+        assert_eq!(backend.verb_set(), VerbSet::G1);
+        backend.open_and_claim_lease().unwrap();
+        backend.enable_teleop(TeleopMode::LowcmdSim).unwrap();
+        assert_eq!(
+            backend.transport.calls.last().unwrap().0,
+            "vendor.unitree.g1.teleop.enable"
+        );
+    }
+
+    #[test]
+    fn advert_without_generic_enable_keeps_g1_verbs() {
+        let mut backend = MockArpBackend::default();
+        backend.transport.advert = Some(json!({
+            "model":"g1","commands":[{"verb":"vendor.unitree.g1.teleop.enable"}]
+        }));
+        backend.connect().unwrap();
+        assert_eq!(backend.verb_set(), VerbSet::G1);
+        assert_eq!(backend.capabilities().unwrap().model, "g1");
+        backend.open_and_claim_lease().unwrap();
+        backend.stand_up_reset().unwrap();
+        assert_eq!(
+            backend.transport.calls.last().unwrap().0,
+            "vendor.unitree.g1.loco.stand_up"
+        );
+    }
+
+    #[test]
+    fn advert_without_model_is_rejected() {
+        assert!(matches!(
+            RobotCapabilities::from_advert(&json!({"robot":{}})),
+            Err(ArpError::InvalidResponse)
+        ));
+        let mut backend = MockArpBackend::default();
+        backend.transport.advert = Some(json!({"robot":{}}));
+        backend.connect().unwrap();
+        assert!(backend.capabilities().is_none());
+        assert_eq!(backend.verb_set(), VerbSet::G1);
+    }
+
+    #[test]
+    fn teleop_mode_serializes_as_wire_string() {
+        assert_eq!(
+            serde_json::to_value(TeleopMode::ArmSdk).unwrap(),
+            json!("arm_sdk")
+        );
+        assert_eq!(
+            serde_json::to_value(TeleopMode::LowcmdSim).unwrap(),
+            json!("lowcmd_sim")
+        );
+        assert_eq!(
+            serde_json::to_value(TeleopMode::Named("sim".into())).unwrap(),
+            json!("sim")
+        );
     }
 
     #[test]
@@ -1074,7 +1353,12 @@ mod tests {
         while let Some(sample) = requests.recv_deadline(deadline).unwrap() {
             let request: Value = serde_json::from_slice(&sample.payload().to_bytes()).unwrap();
             match request["verb"].as_str().unwrap() {
-                STAND => stand = Some(request["request_id"].clone()),
+                GET_CAPABILITIES => reply(
+                    &zenoh,
+                    &request["request_id"],
+                    json!({"model":"g1","commands":[{"verb":"vendor.unitree.g1.teleop.enable"}]}),
+                ),
+                G1_STAND => stand = Some(request["request_id"].clone()),
                 "robot.heartbeat" => {
                     assert_eq!(request["auth"]["cmd_token"], "lease-test");
                     reply(&zenoh, &request["request_id"], json!({"deadline_ms":180}));
@@ -1127,7 +1411,12 @@ mod tests {
         while let Some(sample) = requests.recv_deadline(deadline).unwrap() {
             let request: Value = serde_json::from_slice(&sample.payload().to_bytes()).unwrap();
             match request["verb"].as_str().unwrap() {
-                ENABLE => {
+                GET_CAPABILITIES => reply(
+                    &zenoh,
+                    &request["request_id"],
+                    json!({"model":"g1","commands":[{"verb":"vendor.unitree.g1.teleop.enable"}]}),
+                ),
+                G1_ENABLE => {
                     reply(&zenoh, &request["request_id"], json!({}));
                     enabled = true;
                 }

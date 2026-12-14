@@ -207,7 +207,7 @@ fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u16, u16)> {
     None
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum ControlAction {
     Connect,
     Claim,
@@ -302,11 +302,11 @@ impl ControlLink {
                         break;
                     }
                     arp.set_motion_generation(generation);
-                    let result = match action {
+                    let result = match &action {
                         Some(ControlAction::Connect) => arp.connect(),
                         Some(ControlAction::Claim) => arp.open_and_claim_lease(),
                         Some(ControlAction::Reset) => arp.stand_up_reset(),
-                        Some(ControlAction::Enable(mode)) => arp.enable_teleop(mode),
+                        Some(ControlAction::Enable(mode)) => arp.enable_teleop(mode.clone()),
                         Some(ControlAction::Release) => arp.release_lease(),
                         Some(ControlAction::Estop) => arp.emergency_stop(),
                         None => arp.maintain_lease(),
