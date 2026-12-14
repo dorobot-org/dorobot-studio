@@ -1,12 +1,13 @@
 use dorobot_studio_core::{
     arp_backend::{
         send_emergency_stop, ArpMotionFence, ArpRemoteBackend, ArpRemoteControl, ArpState,
-        ArpWsClient, TeleopMode,
+        ArpWsClient, RobotCapabilities, TeleopMode,
     },
     guided_session::{
         preview_topic, recorder_command_topic, recorder_status_topic, tracking_status_topic,
         PreviewFrame, RecorderCmd, RecorderStatus, TrackingStatus,
     },
+    robot_state::{parse_robot_state, robot_state_topic, RobotStateMsg},
 };
 use std::{
     sync::{
@@ -50,21 +51,26 @@ pub fn poll<T>(pending: &mut Option<Receiver<Result<T, String>>>) -> Option<Resu
 
 type Subscription = Subscriber<RingChannelHandler<Sample>>;
 
+/// IDs become Zenoh key segments, so they must not carry separators or wildcards.
+fn valid_key_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 pub struct RecorderLink {
     session: zenoh::Session,
     pub device_id: String,
     status: Subscription,
     tracking: Subscription,
     preview: Subscription,
+    robot: Option<Subscription>,
 }
 
 impl RecorderLink {
     pub fn open(endpoint: &str, device_id: String) -> Result<Self, String> {
-        if device_id.is_empty()
-            || !device_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if !valid_key_id(&device_id) {
             return Err(
                 "Enter a device ID using letters, numbers, dots, hyphens or underscores".into(),
             );
@@ -101,6 +107,7 @@ impl RecorderLink {
             status: declare(recorder_status_topic(&device_id), 32)?,
             tracking: declare(tracking_status_topic(&device_id), 1)?,
             preview: declare(preview_topic(&device_id, "*"), 64)?,
+            robot: None,
             session,
             device_id,
         })
@@ -112,7 +119,7 @@ impl RecorderLink {
 
     pub fn emergency_stop(&self, robot_id: String) -> Result<Receiver<Result<(), String>>, String> {
         let session = self.session();
-        background("G1 stop", move || {
+        background("robot stop", move || {
             send_emergency_stop(&session, &robot_id).map_err(|error| error.to_string())
         })
     }
@@ -153,6 +160,32 @@ impl RecorderLink {
 
     pub fn tracking(&self) -> Option<TrackingStatus> {
         read_json(&self.tracking.try_recv().ok().flatten()?, 4096)
+    }
+
+    /// Follow the robot gate's `robot.state` stream, replacing any earlier robot.
+    pub fn watch_robot(&mut self, robot_id: &str) -> Result<(), String> {
+        if !valid_key_id(robot_id) {
+            return Err(
+                "Enter a robot ID using letters, numbers, dots, hyphens or underscores".into(),
+            );
+        }
+        self.robot = Some(
+            self.session
+                .declare_subscriber(robot_state_topic(robot_id))
+                .with(RingChannel::new(8))
+                .wait()
+                .map_err(|_| "Could not subscribe to the robot state".to_string())?,
+        );
+        Ok(())
+    }
+
+    /// Drain the queued `robot.state` messages and return the newest valid one.
+    pub fn robot_state(&self) -> Option<RobotStateMsg> {
+        let robot = self.robot.as_ref()?;
+        std::iter::from_fn(|| robot.try_recv().ok().flatten())
+            .take(8)
+            .filter_map(|sample| parse_robot_state(&sample.payload().to_bytes()))
+            .last()
     }
 
     pub fn previews(&self) -> impl Iterator<Item = PreviewFrame> + '_ {
@@ -223,6 +256,8 @@ pub struct ControlUpdate {
     pub state: ArpState,
     pub stopping: bool,
     pub result: Result<(), String>,
+    /// The robot's advert; only a successful `Connect` carries one.
+    pub capabilities: Option<RobotCapabilities>,
 }
 
 pub struct ControlLink {
@@ -250,7 +285,7 @@ impl ControlLink {
                     let _ = send_stop();
                 }
             })
-            .map_err(|error| format!("Could not start the G1 stop worker ({error})"))?;
+            .map_err(|error| format!("Could not start the robot stop worker ({error})"))?;
         let estop = Arc::new(AtomicBool::new(false));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let shutdown_requested = Arc::clone(&shutting_down);
@@ -266,7 +301,8 @@ impl ControlLink {
                     generation,
                     state: ArpState::Estopped,
                     stopping: true,
-                    result: Err(format!("G1 heartbeat failed. {error}")),
+                    result: Err(format!("Robot heartbeat failed. {error}")),
+                    capabilities: None,
                 });
                 heartbeat_stop.store(true, Ordering::Release);
                 let _ = heartbeat_priority_stop.try_send(());
@@ -311,6 +347,10 @@ impl ControlLink {
                         Some(ControlAction::Estop) => arp.emergency_stop(),
                         None => arp.maintain_lease(),
                     };
+                    let capabilities = match (&action, &result) {
+                        (Some(ControlAction::Connect), Ok(())) => arp.capabilities().cloned(),
+                        _ => None,
+                    };
                     if (action.is_some() || result.is_err())
                         && updates
                             .send(ControlUpdate {
@@ -319,6 +359,7 @@ impl ControlLink {
                                 state: arp.state(),
                                 stopping: false,
                                 result: result.map_err(|error| error.to_string()),
+                                capabilities,
                             })
                             .is_err()
                     {
@@ -326,7 +367,7 @@ impl ControlLink {
                     }
                 }
             })
-            .map_err(|error| format!("Could not start G1 control worker ({error})"))?;
+            .map_err(|error| format!("Could not start the robot control worker ({error})"))?;
         Ok(Self {
             requests,
             fence,
@@ -341,7 +382,7 @@ impl ControlLink {
     pub fn request(&self, action: ControlAction) -> Result<(), String> {
         self.requests
             .try_send((action, self.generation()))
-            .map_err(|_| "G1 control is busy or disconnected".into())
+            .map_err(|_| "Robot control is busy or disconnected".into())
     }
 
     pub fn generation(&self) -> u64 {
@@ -358,5 +399,56 @@ impl ControlLink {
         self.shutting_down.store(true, Ordering::Release);
         drop(self.requests);
         let _ = self.worker.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dorobot_studio_core::robot_state::{robot_state_topic, GatePhase, GateState};
+
+    #[test]
+    fn robot_state_stream_yields_the_newest_gate_state() {
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let mut link = RecorderLink::from_session(session.clone(), "g1-lab-01".into()).unwrap();
+        assert!(link.watch_robot("g1/*").is_err());
+        link.watch_robot("g1-shelf-sim").unwrap();
+        let envelope = |gate_state: &str, phase: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "stream": "robot.state",
+                "payload": {
+                    "gate_state": gate_state, "phase": phase,
+                    "robot_state": "RUNNING", "lease_holder": "studio",
+                },
+            }))
+            .unwrap()
+        };
+        let topic = robot_state_topic("g1-shelf-sim");
+        for payload in [
+            envelope("LEASED", "NONE"),
+            envelope("TELEOP", "APPROACH"),
+            envelope("TELEOP", "FOLLOW"),
+            b"not json".to_vec(),
+        ] {
+            session.put(&topic, payload).wait().unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let newest = loop {
+            if let Some(state) = link.robot_state() {
+                break state;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no robot.state received"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(newest.gate_state, GateState::Teleop);
+        assert_eq!(newest.phase, GatePhase::Follow);
+        assert_eq!(link.robot_state(), None);
     }
 }

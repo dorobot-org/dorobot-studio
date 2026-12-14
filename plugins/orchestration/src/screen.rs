@@ -1,12 +1,13 @@
 use crate::connection::{background, poll, ControlAction, ControlLink, RecorderLink};
 use dorobot_studio_core::{
     api::Backend,
-    arp_backend::{ArpState, ArpWsClient, TeleopMode},
+    arp_backend::{ArpState, ArpWsClient, RobotCapabilities, TeleopMode, VerbSet},
     collection_task_client::{build_reviewer_url, CloudTaskClient, CollectionTask, TaskFilters},
     guided_session::{
         GuidedCollectionSession, GuidedState, RecorderCmd, RecorderState, RecorderStatus,
         SafetyState, TrackingState, TrackingStatus,
     },
+    robot_state::{GatePhase, GateState, RobotStateMsg},
 };
 use dorobot_studio_plugin::*;
 use std::{
@@ -17,6 +18,11 @@ use std::{
 use uuid::Uuid;
 
 const RECORDER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const ROBOT_STATE_FRESH: Duration = Duration::from_secs(2);
+// Ignore an ESTOPPED sent before a Reset or rearm that only arrives after it.
+const GATE_STATE_SETTLE: Duration = Duration::from_secs(1);
+const GATE_LATCH_MESSAGE: &str = "The robot gate latched an E-stop (lease, deadman or VR stop). \
+     Confirm the robot is safe, then use Stand / Reset";
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -57,7 +63,7 @@ script_mod! {
         task_summary := Detail{text:"Select and claim a task to begin"}
         cloud_status := Detail{}
 
-        Section{text:"G1 Control & XR"}
+        control_title := Section{text:"Robot Control & XR"}
         Row{
             zenoh_endpoint := Field{empty_text:"Zenoh endpoint (tcp/localhost:7447)"}
             link := Action{text:"Connect Telemetry"}
@@ -69,7 +75,7 @@ script_mod! {
             robot_id := Field{empty_text:"ARP robot ID (defaults to device ID)"}
         }
         Row{
-            arp_connect := Action{text:"Connect G1"}
+            arp_connect := Action{text:"Connect Robot"}
             lease := Action{text:"Claim Control"}
             reset := Action{text:"Stand / Reset"}
             mode := DropDown{width:Fit height:32.0 labels:["Simulation", "G1 arm SDK"]}
@@ -127,6 +133,9 @@ struct ScreenModel {
     tracking: Option<(TrackingStatus, Instant)>,
     step_started: Option<Instant>,
     recorder: Option<RecorderStatus>,
+    capabilities: Option<RobotCapabilities>,
+    robot: Option<(RobotStateMsg, Instant)>,
+    control_settled_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -227,6 +236,83 @@ impl ScreenModel {
                         SafetyState::Active | SafetyState::Clamped
                     )
             })
+            && (!self.follow_gate() || self.following(now))
+    }
+
+    fn robot_label(&self) -> &str {
+        self.capabilities
+            .as_ref()
+            .map_or("G1", |capabilities| capabilities.model.as_str())
+    }
+
+    fn verb_set(&self) -> VerbSet {
+        self.capabilities
+            .as_ref()
+            .map_or(VerbSet::G1, RobotCapabilities::verb_set)
+    }
+
+    fn mode_choices(&self) -> Vec<(String, TeleopMode)> {
+        match &self.capabilities {
+            Some(capabilities) if capabilities.verb_set() == VerbSet::Generic => capabilities
+                .teleop_modes
+                .iter()
+                .map(|mode| (mode.clone(), TeleopMode::Named(mode.clone())))
+                .collect(),
+            _ => vec![
+                ("Simulation".into(), TeleopMode::LowcmdSim),
+                ("G1 arm SDK".into(), TeleopMode::ArmSdk),
+            ],
+        }
+    }
+
+    fn teleop_mode(&self, index: usize) -> Result<TeleopMode, String> {
+        self.mode_choices()
+            .into_iter()
+            .nth(index)
+            .map(|(_, mode)| mode)
+            .ok_or_else(|| "Select a teleop mode".into())
+    }
+
+    fn follow_gate(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.reports_follow_phase)
+    }
+
+    fn fresh_robot(&self, now: Instant) -> Option<&RobotStateMsg> {
+        self.robot
+            .as_ref()
+            .filter(|(_, received)| now.saturating_duration_since(*received) < ROBOT_STATE_FRESH)
+            .map(|(robot, _)| robot)
+    }
+
+    fn following(&self, now: Instant) -> bool {
+        self.fresh_robot(now).is_some_and(|robot| {
+            robot.gate_state == GateState::Teleop
+                && robot.phase == GatePhase::Follow
+                && matches!(robot.robot_state.as_deref(), Some("RUNNING" | "HOLDING"))
+        })
+    }
+
+    fn phase_note(&self, now: Instant) -> &'static str {
+        match self.fresh_robot(now).map(|robot| robot.phase) {
+            Some(GatePhase::Approach) => " · Approaching (对位中)",
+            Some(GatePhase::Follow) => " · Following",
+            _ => "",
+        }
+    }
+
+    /// The gate latched an E-stop on its own (lease, deadman or VR stop) while Studio held control.
+    fn gate_latched(&self, now: Instant) -> bool {
+        self.robot.as_ref().is_some_and(|(robot, received)| {
+            now.saturating_duration_since(*received) < ROBOT_STATE_FRESH
+                && robot.gate_state == GateState::Estopped
+                && !self.estopped
+                && matches!(self.arp, ArpState::LeaseHeld | ArpState::TeleopEnabled)
+                && self
+                    .control_settled_at
+                    .is_none_or(|settled| *received > settled + GATE_STATE_SETTLE)
+        })
     }
 
     fn latch_stop(&mut self) {
@@ -314,6 +400,7 @@ pub struct OrchestrationPanel {
     cloud_status: String,
     control_status: String,
     message: String,
+    mode_labels: Vec<String>,
     cloud: Option<Receiver<Result<CloudResponse, String>>>,
     opening_link: Option<Receiver<Result<RecorderLink, String>>>,
     recorder: Option<RecorderLink>,
@@ -345,6 +432,7 @@ impl OrchestrationPanel {
             cloud_status: String::new(),
             control_status: String::new(),
             message: String::new(),
+            mode_labels: Vec::new(),
             cloud: None,
             opening_link: None,
             recorder: None,
@@ -487,7 +575,15 @@ impl OrchestrationPanel {
         let robot_id = self.robot_id(cx, link);
         let client = ArpWsClient::new(&endpoint, &token, &robot_id, link.session())
             .map_err(|e| e.to_string())?;
-        self.control = Some(ControlLink::start(client)?);
+        let control = ControlLink::start(client)?;
+        self.recorder
+            .as_mut()
+            .ok_or("Connect telemetry first")?
+            .watch_robot(&robot_id)?;
+        self.control = Some(control);
+        // A new connection says which robot this is; forget the previous one.
+        self.model.capabilities = None;
+        self.model.robot = None;
         self.control_request(ControlAction::Connect)
     }
 
@@ -503,10 +599,10 @@ impl OrchestrationPanel {
     fn control_request(&mut self, action: ControlAction) -> Result<(), String> {
         self.control
             .as_ref()
-            .ok_or("Connect to the G1 gateway first")?
+            .ok_or("Connect to the robot gateway first")?
             .request(action)?;
         self.control_busy = true;
-        self.control_status = "Waiting for G1…".into();
+        self.control_status = "Waiting for the robot…".into();
         Ok(())
     }
 
@@ -518,7 +614,7 @@ impl OrchestrationPanel {
         let result = if let Some(control) = &self.control {
             control.stop();
             self.control_busy = true;
-            self.control_status = "E-stop requested. Waiting for G1 confirmation…".into();
+            self.control_status = "E-stop requested. Waiting for the robot to confirm…".into();
             Ok(())
         } else if let Some(link) = &self.recorder {
             link.emergency_stop(self.robot_id(cx, link)).map(|pending| {
@@ -526,10 +622,21 @@ impl OrchestrationPanel {
                 self.control_status = "Sending E-stop over Zenoh…".into();
             })
         } else {
-            Err("G1 stop is unconfirmed. Connect telemetry or use the robot's E-stop".into())
+            Err("The robot stop is unconfirmed. Connect telemetry or use the robot's E-stop".into())
         };
         let recorder = self.stop_episode_if_active();
         result.and(recorder)
+    }
+
+    fn apply_robot_state(&mut self, cx: &mut Cx, msg: RobotStateMsg, now: Instant) {
+        self.model.robot = Some((msg, now));
+        if self.model.gate_latched(now) {
+            // The gate already stopped the robot; latch Studio and stop the episode too.
+            self.message = match self.emergency_stop(cx) {
+                Ok(()) => GATE_LATCH_MESSAGE.into(),
+                Err(error) => format!("{GATE_LATCH_MESSAGE}. {error}"),
+            };
+        }
     }
 
     fn can_disconnect(&self) -> bool {
@@ -548,7 +655,9 @@ impl OrchestrationPanel {
 
     fn send_episode(&mut self, action: EpisodeAction, now: Instant) -> Result<(), String> {
         if matches!(action, EpisodeAction::Start(_)) && !self.can_start(now) {
-            return Err("Wait for Cloud and G1 requests, then check teleop and XR tracking".into());
+            return Err(
+                "Wait for Cloud and robot requests, then check teleop and XR tracking".into(),
+            );
         }
         if self.sending.is_some() || self.pending_episode.is_some() {
             return Err("A recorder command is already pending".into());
@@ -780,6 +889,12 @@ impl OrchestrationPanel {
                     }
                     self.control_status = match update.result {
                         Ok(()) => {
+                            if update.action.is_some() {
+                                self.model.control_settled_at = Some(now);
+                            }
+                            if matches!(update.action, Some(ControlAction::Connect)) {
+                                self.model.capabilities = update.capabilities;
+                            }
                             if matches!(update.action, Some(ControlAction::Reset))
                                 && update.state == ArpState::LeaseHeld
                             {
@@ -795,7 +910,7 @@ impl OrchestrationPanel {
                             if matches!(update.action, Some(ControlAction::Release)) {
                                 self.model.reset_until = None;
                             }
-                            format!("G1 · {}", arp_label(update.state))
+                            format!("{} · {}", self.model.robot_label(), arp_label(update.state))
                         }
                         Err(error) if update.state == ArpState::Estopped && !update.stopping => {
                             format!(
@@ -811,7 +926,7 @@ impl OrchestrationPanel {
                     self.model.arp = ArpState::Disconnected;
                     self.control_busy = false;
                     self.control_status =
-                        "G1 control worker disconnected. Reconnect to continue".into();
+                        "Robot control worker disconnected. Reconnect to continue".into();
                     break;
                 }
             }
@@ -824,7 +939,7 @@ impl OrchestrationPanel {
         let newly_estopped = self.poll_arp(now);
         if let Some(result) = poll(&mut self.telemetry_stop) {
             self.control_status = result.map_or_else(
-                |error| format!("Could not send the G1 E-stop. {error}"),
+                |error| format!("Could not send the robot E-stop. {error}"),
                 |()| "E-stop sent over Zenoh. Confirm the robot is stopped.".into(),
             );
         }
@@ -887,6 +1002,9 @@ impl OrchestrationPanel {
             if let Err(error) = self.stop_episode_if_active() {
                 self.message = error;
             }
+        }
+        if let Some(robot) = self.recorder.as_ref().and_then(RecorderLink::robot_state) {
+            self.apply_robot_state(cx, robot, now);
         }
         let statuses = self
             .recorder
@@ -1037,9 +1155,34 @@ impl OrchestrationPanel {
         self.root
             .label(cx, ids!(task_summary))
             .set_text(cx, &task_summary);
+        // Generic until a connection says which robot this is.
+        let robot = if self.model.arp == ArpState::Disconnected {
+            "Robot"
+        } else {
+            self.model.robot_label()
+        };
         self.root
-            .label(cx, ids!(control_status))
-            .set_text(cx, &self.control_status);
+            .label(cx, ids!(control_title))
+            .set_text(cx, &format!("{robot} Control & XR"));
+        self.root
+            .button(cx, ids!(arp_connect))
+            .set_text(cx, &format!("Connect {robot}"));
+        self.root.label(cx, ids!(control_status)).set_text(
+            cx,
+            &format!("{}{}", self.control_status, self.model.phase_note(now)),
+        );
+        let modes = self
+            .model
+            .mode_choices()
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<_>>();
+        if modes != self.mode_labels {
+            let dropdown = self.root.drop_down(cx, ids!(mode));
+            dropdown.set_labels(cx, modes.clone());
+            dropdown.set_selected_item(cx, 0);
+            self.mode_labels = modes;
+        }
         self.root
             .label(cx, ids!(message))
             .set_text(cx, &self.message);
@@ -1186,7 +1329,7 @@ impl OrchestrationPanel {
             && !matches!(state, GuidedState::Recording | GuidedState::Stopping);
         self.root
             .label(cx, ids!(release_warning))
-            .set_visible(cx, can_release);
+            .set_visible(cx, can_release && self.model.verb_set() == VerbSet::G1);
         let timeout = self.recorder_timeout(now);
         let timeout_banner = self.root.label(cx, ids!(recorder_timeout));
         timeout_banner.set_visible(cx, timeout.is_some());
@@ -1321,7 +1464,7 @@ impl OrchestrationPanel {
         } else if clicked(cx, ids!(unlink)) {
             if !self.can_disconnect() {
                 return Some(Err(
-                    "Finish the current G1 or recorder operation before disconnecting".into(),
+                    "Finish the current robot or recorder operation before disconnecting".into(),
                 ));
             }
             self.control = None;
@@ -1330,6 +1473,9 @@ impl OrchestrationPanel {
             self.last_recorder_status_at = None;
             self.model.arp = ArpState::Disconnected;
             self.model.tracking = None;
+            self.model.capabilities = None;
+            self.model.robot = None;
+            self.model.control_settled_at = None;
             self.control_status.clear();
             Ok(())
         } else if clicked(cx, ids!(arp_connect)) {
@@ -1339,12 +1485,10 @@ impl OrchestrationPanel {
         } else if clicked(cx, ids!(reset)) {
             self.control_request(ControlAction::Reset)
         } else if clicked(cx, ids!(enable)) {
-            let mode = if self.root.drop_down(cx, ids!(mode)).selected_item() == 1 {
-                TeleopMode::ArmSdk
-            } else {
-                TeleopMode::LowcmdSim
-            };
-            self.control_request(ControlAction::Enable(mode))
+            let selected = self.root.drop_down(cx, ids!(mode)).selected_item();
+            self.model
+                .teleop_mode(selected)
+                .and_then(|mode| self.control_request(ControlAction::Enable(mode)))
         } else if clicked(cx, ids!(release)) {
             self.control_request(ControlAction::Release)
         } else if clicked(cx, ids!(calibrate)) {
@@ -1455,7 +1599,11 @@ fn state_label(state: GuidedState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dorobot_studio_core::collection_task_client::AtomicStep;
+    use dorobot_studio_core::{
+        arp_backend::{GENERIC_DISABLE, GENERIC_ENABLE, GENERIC_RESET},
+        collection_task_client::AtomicStep,
+        guided_session::recorder_command_topic,
+    };
 
     fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -1657,6 +1805,30 @@ mod tests {
         model
     }
 
+    fn generic_caps() -> RobotCapabilities {
+        RobotCapabilities {
+            model: "unitree_g1_23dof_dex1".into(),
+            joint_names: Vec::new(),
+            cameras: vec!["head_rgb".into()],
+            teleop_modes: vec!["sim".into(), "lowcmd_sim".into()],
+            control_groups: Vec::new(),
+            reports_follow_phase: true,
+            verbs: vec![
+                GENERIC_ENABLE.into(),
+                GENERIC_DISABLE.into(),
+                GENERIC_RESET.into(),
+            ],
+        }
+    }
+
+    fn state(gate_state: GateState, phase: GatePhase) -> RobotStateMsg {
+        RobotStateMsg {
+            gate_state,
+            phase,
+            robot_state: Some("RUNNING".into()),
+        }
+    }
+
     fn review(model: &mut ScreenModel, uuid: &str) {
         model.recorder_status(episode_status(RecorderState::ReviewReady, uuid));
     }
@@ -1811,5 +1983,207 @@ mod tests {
             .is_err());
         model.reset_until = Some(now + Duration::from_secs(5));
         assert!(model.prepare(EpisodeAction::Start(false), now).is_err());
+    }
+
+    #[test]
+    fn mode_choices_map_every_index_explicitly() {
+        let mut model = loaded(Instant::now());
+        assert_eq!(
+            model
+                .mode_choices()
+                .iter()
+                .map(|(_, m)| m.clone())
+                .collect::<Vec<_>>(),
+            [TeleopMode::LowcmdSim, TeleopMode::ArmSdk]
+        );
+        assert_eq!(model.robot_label(), "G1");
+        model.capabilities = Some(generic_caps());
+        assert_eq!(
+            model.mode_choices()[1].1,
+            TeleopMode::Named("lowcmd_sim".into())
+        );
+        assert_eq!(model.robot_label(), "unitree_g1_23dof_dex1");
+        assert_eq!(model.teleop_mode(0), Ok(TeleopMode::Named("sim".into())));
+        assert_eq!(model.teleop_mode(2), Err("Select a teleop mode".into()));
+    }
+
+    #[test]
+    fn headings_and_modes_follow_the_connected_robot() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let title = |cx: &Cx, panel: &OrchestrationPanel| {
+            (
+                panel.root.label(cx, ids!(control_title)).text(),
+                panel.root.button(cx, ids!(arp_connect)).text(),
+            )
+        };
+        panel.model.arp = ArpState::Disconnected;
+        panel.render(&mut cx, now);
+        assert_eq!(
+            title(&cx, &panel),
+            ("Robot Control & XR".into(), "Connect Robot".into())
+        );
+        // Connected without an advert: the G1 compatibility path.
+        panel.model.arp = ArpState::Connected;
+        panel.render(&mut cx, now);
+        assert_eq!(title(&cx, &panel).0, "G1 Control & XR");
+        assert_eq!(
+            panel.root.drop_down(&cx, ids!(mode)).selected_label(),
+            "Simulation"
+        );
+        panel.model.capabilities = Some(generic_caps());
+        panel.render(&mut cx, now);
+        assert_eq!(title(&cx, &panel).0, "unitree_g1_23dof_dex1 Control & XR");
+        assert_eq!(
+            panel.root.drop_down(&cx, ids!(mode)).selected_label(),
+            "sim"
+        );
+    }
+
+    #[test]
+    fn follow_gate_applies_only_to_robots_reporting_the_phase() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        // G1 compatibility path: no capabilities, no robot.state needed.
+        assert!(!model.follow_gate());
+        assert!(model.ready_to_start(now));
+        let mut caps = generic_caps();
+        caps.reports_follow_phase = false;
+        model.capabilities = Some(caps);
+        assert!(!model.follow_gate());
+        assert!(model.ready_to_start(now));
+
+        model.capabilities = Some(generic_caps());
+        assert!(model.follow_gate());
+        assert!(!model.ready_to_start(now));
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        assert!(model.ready_to_start(now));
+        for robot_state in [Some("HOLDING"), Some("ESTOPPED"), Some("FAULT"), None] {
+            let follow = RobotStateMsg {
+                robot_state: robot_state.map(Into::into),
+                ..state(GateState::Teleop, GatePhase::Follow)
+            };
+            model.robot = Some((follow, now));
+            assert_eq!(
+                model.ready_to_start(now),
+                robot_state == Some("HOLDING"),
+                "{robot_state:?}"
+            );
+        }
+        model.robot = Some((state(GateState::Leased, GatePhase::Follow), now));
+        assert!(!model.ready_to_start(now));
+    }
+
+    #[test]
+    fn stale_follow_state_blocks_start() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        model.capabilities = Some(generic_caps());
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        assert!(model.ready_to_start(now));
+        // XR tracking stays fresh, so only the robot.state age differs.
+        model.tracking.as_mut().unwrap().1 = now + Duration::from_secs(3);
+        assert!(!model.ready_to_start(now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn approach_phase_blocks_start_and_reads_approaching() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.model.capabilities = Some(generic_caps());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        panel.control_status = "unitree_g1_23dof_dex1 · Teleop enabled".into();
+        assert!(!panel.model.ready_to_start(now));
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.label(&cx, ids!(control_status)).text(),
+            "unitree_g1_23dof_dex1 · Teleop enabled · Approaching (对位中)"
+        );
+
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        assert!(panel.model.ready_to_start(now));
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.label(&cx, ids!(control_status)).text(),
+            "unitree_g1_23dof_dex1 · Teleop enabled · Following"
+        );
+    }
+
+    #[test]
+    fn stale_estopped_state_right_after_reset_is_ignored() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        model.control_settled_at = Some(now);
+        let half = now + Duration::from_millis(500);
+        let later = now + Duration::from_millis(1200);
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), half));
+        assert!(!model.gate_latched(half));
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), later));
+        assert!(model.gate_latched(later));
+    }
+
+    #[test]
+    fn gate_latch_while_recording_stops_episode_and_requires_reset() {
+        use zenoh::Wait;
+
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let commands = session
+            .declare_subscriber(recorder_command_topic("g1-lab-01"))
+            .wait()
+            .unwrap();
+        panel.recorder = Some(RecorderLink::from_session(session, "g1-lab-01".into()).unwrap());
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        panel.model.commit(start, now);
+        panel.model.control_settled_at = Some(now);
+
+        let later = now + Duration::from_millis(1200);
+        panel.apply_robot_state(&mut cx, state(GateState::Estopped, GatePhase::None), later);
+        assert!(panel.model.estopped);
+        assert_eq!(panel.model.arp, ArpState::Estopped);
+        assert_eq!(
+            panel.message,
+            "The robot gate latched an E-stop (lease, deadman or VR stop). \
+             Confirm the robot is safe, then use Stand / Reset"
+        );
+        let command = commands
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        let command: serde_json::Value =
+            serde_json::from_slice(&command.payload().to_bytes()).unwrap();
+        assert_eq!(command["cmd"], "stop_episode");
+        assert_eq!(command["episode_uuid"], uuid.as_str());
+        let Err(refusal) = panel.model.prepare(EpisodeAction::Start(false), later) else {
+            panic!("start must be refused while the gate latch is active")
+        };
+        assert!(refusal.contains("Stand / Reset"), "{refusal}");
+
+        // The recorder confirms the stop; Stand / Reset recovers without reconnecting.
+        panel.apply_recorder_status(episode_status(RecorderState::ReviewReady, &uuid), later);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        panel.render(&mut cx, later);
+        assert!(panel
+            .root
+            .button(&cx, ids!(reset))
+            .borrow()
+            .is_some_and(|reset| reset.enabled()));
+        assert!(!panel
+            .root
+            .button(&cx, ids!(start))
+            .borrow()
+            .is_some_and(|start| start.enabled()));
     }
 }
