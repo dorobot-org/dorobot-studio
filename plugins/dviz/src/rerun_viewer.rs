@@ -61,10 +61,14 @@ pub fn connect_viewer(
     Ok((rec, version))
 }
 
-/// How to install the viewer that matches the SDK.
+/// How to install the viewer that matches the SDK (`cargo install rerun-cli`
+/// does not build on Rust 1.95; see docs/DVIZ.md).
 fn install_hint() -> String {
     let sdk = rerun::build_info().version;
-    format!("install it with `cargo install rerun-cli --version {sdk} --locked`")
+    format!(
+        "install it with `pip install rerun-sdk=={sdk}` in its own venv \
+         and put that venv's bin on PATH"
+    )
 }
 
 /// The viewer's version, if `<executable> --version` reports the SDK's
@@ -209,4 +213,18 @@ fn start_viewer(options: &ViewerOptions, addr: SocketAddr) -> Result<(), String>
 
 fn accepts(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn install_hint_names_the_pip_package_of_the_sdk_version() {
+        let hint = super::install_hint();
+        let sdk = rerun::build_info().version;
+        assert!(
+            hint.contains(&format!("pip install rerun-sdk=={sdk}")),
+            "{hint}"
+        );
+        assert!(!hint.contains("cargo install"), "{hint}");
+    }
 }
