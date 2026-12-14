@@ -100,13 +100,20 @@ pub struct LatencyWindow {
 impl LatencyWindow {
     /// Adds a sample and drops those pushed `LATENCY_WINDOW` or more before `now`.
     pub fn push(&mut self, ms: f64, now: Instant) {
-        // An early `now` has nothing old enough to drop.
-        if let Some(cutoff) = now.checked_sub(LATENCY_WINDOW) {
-            while self.samples.front().is_some_and(|(at, _)| *at <= cutoff) {
-                self.samples.pop_front();
-            }
-        }
+        self.expire(now);
         self.samples.push_back((now, ms));
+    }
+
+    /// Drops the samples pushed `LATENCY_WINDOW` or more before `now`, so a
+    /// stall empties the window instead of freezing its p95.
+    pub fn expire(&mut self, now: Instant) {
+        // An early `now` has nothing old enough to drop.
+        let Some(cutoff) = now.checked_sub(LATENCY_WINDOW) else {
+            return;
+        };
+        while self.samples.front().is_some_and(|(at, _)| *at <= cutoff) {
+            self.samples.pop_front();
+        }
     }
 
     /// The nearest-rank 95th percentile; `None` without samples.
@@ -296,6 +303,12 @@ impl LiveViewLogger {
         self.latency.p95()
     }
 
+    /// Forgets latency samples older than `LATENCY_WINDOW` at `now`; called
+    /// before each status refresh, so telemetry that stops reads as none.
+    pub fn expire_latency(&mut self, now: Instant) {
+        self.latency.expire(now);
+    }
+
     /// Sets the `capture_utc` time for what this thread logs next.
     fn at(&self, utc_ns: u64) {
         self.rec
@@ -474,6 +487,7 @@ fn run(
         }
         if reported.elapsed() >= STATUS_EVERY {
             reported = Instant::now();
+            logger.expire_latency(reported);
             set_status(
                 status,
                 LiveViewStatus::Running {
@@ -697,6 +711,20 @@ mod tests {
         // A capture clock ahead of Studio's gives negative samples; they count.
         window.push(-2.0, t0 + Duration::from_secs(30));
         assert_eq!(window.p95(), Some(3.0));
+    }
+
+    /// Telemetry that stops leaves no p95 behind: once the last sample is
+    /// 10 s old the window is empty, so the status line falls back to
+    /// "waiting for telemetry".
+    #[test]
+    fn latency_window_empties_when_samples_stop() {
+        let t0 = Instant::now();
+        let mut window = LatencyWindow::default();
+        window.push(42.0, t0);
+        window.expire(t0 + Duration::from_secs(9));
+        assert_eq!(window.p95(), Some(42.0));
+        window.expire(t0 + Duration::from_secs(11));
+        assert_eq!(window.p95(), None);
     }
 
     #[test]
@@ -1012,6 +1040,9 @@ mod tests {
             assert_eq!(texts(&chunks, "recorder/episode"), ["episode start ep-1"]);
             // Capture to Rerun: 40, 29, 18 and 10 ms.
             assert_eq!(logger.latency_p95_ms(), Some(40.0));
+            // Once telemetry has been quiet for the window, no p95 is left.
+            logger.expire_latency(Instant::now() + Duration::from_secs(11));
+            assert_eq!(logger.latency_p95_ms(), None);
         }
 
         #[test]
