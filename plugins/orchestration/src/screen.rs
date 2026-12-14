@@ -1,4 +1,5 @@
 use crate::connection::{background, poll, ControlAction, ControlLink, RecorderLink};
+use crate::live_preview::{LiveThumbnails, THUMB_SLOTS};
 use dorobot_studio_core::{
     api::Backend,
     arp_backend::{ArpState, ArpWsClient, RobotCapabilities, TeleopMode, VerbSet},
@@ -105,6 +106,18 @@ script_mod! {
         }
         recorder_timeout := Detail{visible:false}
         recorder_status := Detail{}
+        Row{
+            thumb0 := Image{width:160.0 height:120.0 visible:false}
+            thumb1 := Image{width:160.0 height:120.0 visible:false}
+            thumb2 := Image{width:160.0 height:120.0 visible:false}
+            thumb3 := Image{width:160.0 height:120.0 visible:false}
+        }
+        Row{
+            thumb_label0 := Detail{width:160.0}
+            thumb_label1 := Detail{width:160.0}
+            thumb_label2 := Detail{width:160.0}
+            thumb_label3 := Detail{width:160.0}
+        }
         Section{text:"Episode Preview"}
         Row{
             camera := DropDown{width:Fit height:32.0 labels:["All cameras"]}
@@ -407,6 +420,7 @@ pub struct OrchestrationPanel {
     camera: usize,
     scrub: f64,
     preview_dirty: bool,
+    live: LiveThumbnails,
     cloud_status: String,
     control_status: String,
     message: String,
@@ -442,6 +456,7 @@ impl OrchestrationPanel {
             camera: 0,
             scrub: 1.0,
             preview_dirty: true,
+            live: LiveThumbnails::default(),
             cloud_status: String::new(),
             control_status: String::new(),
             message: String::new(),
@@ -1071,7 +1086,18 @@ impl OrchestrationPanel {
                 self.model.tracking = Some((tracking, now));
             }
             // Drain frames ahead of REVIEW_READY to retain the end of the take.
+            let cameras = match &self.model.task {
+                Some(task) => task.camera_names.clone(),
+                None => self
+                    .model
+                    .capabilities
+                    .as_ref()
+                    .map(|capabilities| capabilities.cameras.clone())
+                    .unwrap_or_default(),
+            };
+            self.live.set_cameras(&cameras);
             for frame in link.previews() {
+                self.live.push(&frame.camera, &frame.jpeg, now);
                 let session = self
                     .pending_episode
                     .as_mut()
@@ -1521,6 +1547,36 @@ impl OrchestrationPanel {
             self.root.button(cx, path).set_enabled(cx, enabled);
         }
         self.render_preview(cx);
+        self.render_thumbnails(cx, now);
+    }
+
+    fn render_thumbnails(&mut self, cx: &mut Cx, now: Instant) {
+        const IMAGES: [&[LiveId]; THUMB_SLOTS] =
+            [ids!(thumb0), ids!(thumb1), ids!(thumb2), ids!(thumb3)];
+        const LABELS: [&[LiveId]; THUMB_SLOTS] = [
+            ids!(thumb_label0),
+            ids!(thumb_label1),
+            ids!(thumb_label2),
+            ids!(thumb_label3),
+        ];
+        for slot in 0..THUMB_SLOTS {
+            let image = self.root.image(cx, IMAGES[slot]);
+            let label = self.root.label(cx, LABELS[slot]);
+            let Some(camera) = self.live.cameras().get(slot).cloned() else {
+                image.set_visible(cx, false);
+                label.set_text(cx, "");
+                continue;
+            };
+            if let Some((_, jpeg)) = self.live.take_dirty(slot) {
+                let shown = image.load_jpg_from_data(cx, &jpeg).is_ok();
+                image.set_visible(cx, shown);
+                image.redraw(cx);
+            }
+            label.set_text(
+                cx,
+                &format!("{camera} · {:.1} Hz", self.live.rate_hz(&camera, now)),
+            );
+        }
     }
 
     fn action(
