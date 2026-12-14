@@ -247,12 +247,61 @@ fn gate_deadman_trips_the_studio_heartbeat() {
     arp.open_and_claim_lease().unwrap();
     arp.stand_up_reset().unwrap();
     arp.enable_teleop(TeleopMode::Named("sim".into())).unwrap();
+    let states = gate
+        .session
+        .declare_subscriber(format!("robot/{}/state", gate.robot_id))
+        .wait()
+        .expect("subscribe robot state");
     gate.send("starve_watchdog");
-    let error = rx
-        .recv_timeout(Duration::from_millis(1500))
-        .expect("deadman notification within 1.5 s");
+    // Keep the WS lease alive: its expiry reports the same deadman_timeout, so only the
+    // starved vendor watchdog may trip here.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let error = loop {
+        if let Ok(error) = rx.try_recv() {
+            break error;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "deadman notification within 1.5 s"
+        );
+        if let Err(error) = arp.maintain_lease() {
+            // Only the vendor heartbeat failing first is expected, never the WS lease.
+            assert!(matches!(error, ArpError::HeartbeatLost), "got {error:?}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     assert!(matches!(error, ArpError::DeadmanTripped), "got {error:?}");
     assert_eq!(arp.state(), ArpState::Estopped);
+    // A vendor deadman latches with the lease still held; a lease expiry clears it first.
+    let deadline = Instant::now() + SECOND;
+    let latched = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let sample = states
+            .recv_timeout(left)
+            .expect("robot state")
+            .expect("gate_state ESTOPPED within 1 s");
+        let envelope: Value = serde_json::from_slice(&sample.payload().to_bytes()).unwrap();
+        if envelope["payload"]["gate_state"] == "ESTOPPED" {
+            break envelope["payload"].clone();
+        }
+    };
+    assert!(latched["lease_holder"].is_string(), "{latched}");
+}
+
+#[test]
+#[ignore = "needs dorobot robot_gate: set DOROBOT_GATE_PYTHON"]
+fn release_leaves_the_gate_unlatched() {
+    let gate = Gate::spawn("g1-loop-f");
+    let mut arp = gate.backend();
+    arp.connect().unwrap();
+    arp.open_and_claim_lease().unwrap();
+    arp.stand_up_reset().unwrap();
+    arp.enable_teleop(TeleopMode::Named("sim".into())).unwrap();
+    assert!(gate.wait_state(|p| p["gate_state"] == "TELEOP", 2 * SECOND));
+    arp.release_lease().unwrap();
+    assert_eq!(arp.state(), ArpState::Connected);
+    // A vendor heartbeat the gate accepts after the release re-arms its 500 ms watchdog.
+    assert!(!gate.wait_state(|p| p["gate_state"] == "ESTOPPED", SECOND));
 }
 
 #[test]
