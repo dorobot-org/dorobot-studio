@@ -3,6 +3,8 @@
 use serde::Deserialize;
 
 const STATE_STREAM: &str = "robot.state";
+// The gate's schema; the G1 node's lowstate shares the stream name on the same port.
+const STATE_SCHEMA: &str = "robot.state.v1";
 const MAX_STATE_BYTES: usize = 4 * 1024;
 
 pub fn robot_state_topic(robot_id: &str) -> String {
@@ -36,6 +38,8 @@ pub struct RobotStateMsg {
 #[derive(Deserialize)]
 struct Envelope {
     stream: String,
+    #[serde(default)]
+    schema: String,
     payload: Payload,
 }
 
@@ -46,13 +50,14 @@ struct Payload {
     robot_state: Option<String>,
 }
 
-/// Read a `robot.state` stream envelope; anything else, or anything malformed, is `None`.
+/// Read the gate's `robot.state` stream envelope (schema `robot.state.v1`); anything else, or
+/// anything malformed, is `None`.
 pub fn parse_robot_state(payload: &[u8]) -> Option<RobotStateMsg> {
     if payload.len() > MAX_STATE_BYTES {
         return None;
     }
     let envelope: Envelope = serde_json::from_slice(payload).ok()?;
-    (envelope.stream == STATE_STREAM).then_some(RobotStateMsg {
+    (envelope.stream == STATE_STREAM && envelope.schema == STATE_SCHEMA).then_some(RobotStateMsg {
         gate_state: envelope.payload.gate_state,
         phase: envelope.payload.phase,
         robot_state: envelope.payload.robot_state,
@@ -105,6 +110,19 @@ mod tests {
 
         assert_eq!(
             parse_robot_state(&envelope("robot.safety_event", &payload)),
+            None
+        );
+        // The G1 node's lowstate shares the stream name and port; only the gate's schema counts.
+        let mut lowstate: Value =
+            serde_json::from_slice(&envelope("robot.state", &payload)).unwrap();
+        lowstate["schema"] = json!("vendor.unitree.g1.lowstate.v1");
+        assert_eq!(
+            parse_robot_state(&serde_json::to_vec(&lowstate).unwrap()),
+            None
+        );
+        lowstate.as_object_mut().unwrap().remove("schema").unwrap();
+        assert_eq!(
+            parse_robot_state(&serde_json::to_vec(&lowstate).unwrap()),
             None
         );
         assert_eq!(
