@@ -65,6 +65,11 @@ script_mod! {
             device_id := Field{empty_text:"Device ID"}
             claim := Action{text:"Claim / Resume Task"}
         }
+        Row{
+            local_task := Field{empty_text:"Local task ID (no Cloud)"}
+            local_steps := Field{empty_text:"Steps, comma separated (reach, grasp)"}
+            local_create := Action{text:"Create Local Task"}
+        }
         task_progress := ProgressBar{width:Fill height:8.0 value:0.0}
         task_summary := Detail{text:"Select and claim a task to begin"}
         cloud_status := Detail{}
@@ -168,6 +173,8 @@ struct ScreenModel {
     capabilities: Option<RobotCapabilities>,
     robot: Option<(RobotStateMsg, Instant)>,
     control_settled_at: Option<Instant>,
+    /// The task was created locally: episodes are saved to a local dataset, not Cloud.
+    local: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +244,38 @@ impl ScreenModel {
         self.device_id = device_id;
         self.recorder = None;
         self.step_started = None;
+        self.local = false;
+    }
+
+    fn load_local_task(&mut self, task: CollectionTask, device_id: String) {
+        self.load_task(task, String::new(), device_id);
+        self.local = true;
+    }
+
+    /// Builds a local task from the robot's capabilities (cameras, model).
+    fn create_local_task(
+        &self,
+        task_id: &str,
+        steps: &str,
+        device_id: &str,
+    ) -> Result<CollectionTask, String> {
+        let capabilities = self
+            .capabilities
+            .as_ref()
+            .ok_or("Connect the robot first so its cameras are known")?;
+        let labels: Vec<String> = steps
+            .split(',')
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .collect();
+        CollectionTask::local(
+            task_id,
+            device_id,
+            &capabilities.model,
+            capabilities.cameras.clone(),
+            &labels,
+        )
     }
 
     fn state(&self) -> GuidedState {
@@ -604,6 +643,43 @@ impl OrchestrationPanel {
             ))
         })?);
         self.cloud_status = "Opening Cloud task…".into();
+        Ok(())
+    }
+
+    fn show_task_cameras(&mut self, cx: &mut Cx, task: &CollectionTask) {
+        let mut cameras = vec!["All cameras".into()];
+        cameras.extend(task.camera_names.iter().cloned());
+        let dropdown = self.root.drop_down(cx, ids!(camera));
+        dropdown.set_labels(cx, cameras);
+        dropdown.set_selected_item(cx, 0);
+        self.camera = 0;
+        self.preview_dirty = true;
+    }
+
+    /// Creates a task on this machine, without Cloud, from the robot's capabilities.
+    fn local_create(&mut self, cx: &mut Cx) -> Result<(), String> {
+        if self.cloud.is_some()
+            || self.model.has_unfinished_episode()
+            || self.pending_episode.is_some()
+        {
+            return Err("Finish the current task or episode request before switching tasks".into());
+        }
+        let task_id = self.read(cx, ids!(local_task));
+        let steps = self.read(cx, ids!(local_steps));
+        let device = self.read(cx, ids!(device_id));
+        let task = self.model.create_local_task(&task_id, &steps, &device)?;
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|link| link.device_id != device)
+        {
+            return Err("Disconnect telemetry before switching devices".into());
+        }
+        self.cloud_status = format!("Local task {} on {device}", task.task_id);
+        self.show_task_cameras(cx, &task);
+        self.model.load_local_task(task, device);
+        self.abandoned_start = None;
+        self.upload_wait_abandoned = false;
         Ok(())
     }
 
@@ -1043,14 +1119,8 @@ impl OrchestrationPanel {
                 self.cloud_status = format!("{} Cloud tasks", self.tasks.len());
             }
             Ok(CloudResponse::Claimed(task, url, device)) => {
-                let mut cameras = vec!["All cameras".into()];
-                cameras.extend(task.camera_names.iter().cloned());
-                let dropdown = self.root.drop_down(cx, ids!(camera));
-                dropdown.set_labels(cx, cameras);
-                dropdown.set_selected_item(cx, 0);
-                self.camera = 0;
-                self.preview_dirty = true;
                 self.cloud_status = format!("Task {} is assigned to {device}", task.task_id);
+                self.show_task_cameras(cx, &task);
                 self.model.load_task(task, url, device);
                 self.abandoned_start = None;
                 self.upload_wait_abandoned = false;
@@ -1242,7 +1312,7 @@ impl OrchestrationPanel {
                 self.scrub = 1.0;
                 self.root.slider(cx, ids!(scrub)).set_value(cx, self.scrub);
             }
-            if self.model.state() == GuidedState::Uploaded {
+            if self.model.state() == GuidedState::Uploaded && !self.model.local {
                 if let Err(error) = self.refresh_progress(cx) {
                     self.cloud_status = error;
                 }
@@ -1642,12 +1712,20 @@ impl OrchestrationPanel {
             ),
             (
                 ids!(review),
-                self.model.task.is_some() && self.browser.is_none(),
+                self.model.task.is_some() && !self.model.local && self.browser.is_none(),
             ),
             (ids!(live_view), self.can_open_live_view()),
         ] {
             self.root.button(cx, path).set_enabled(cx, enabled);
         }
+        self.root.button(cx, ids!(upload)).set_text(
+            cx,
+            if self.model.local {
+                "Save"
+            } else {
+                "Keep & Upload"
+            },
+        );
         self.render_preview(cx);
         self.render_thumbnails(cx, now);
     }
@@ -1718,6 +1796,8 @@ impl OrchestrationPanel {
             self.load_tasks(cx)
         } else if clicked(cx, ids!(claim)) {
             self.claim_task(cx)
+        } else if clicked(cx, ids!(local_create)) {
+            self.local_create(cx)
         } else if clicked(cx, ids!(link)) {
             self.connect_telemetry(cx)
         } else if clicked(cx, ids!(unlink)) {
@@ -2128,6 +2208,90 @@ mod tests {
                 GENERIC_RESET.into(),
             ],
         }
+    }
+
+    #[test]
+    fn local_task_uses_capability_cameras_and_save_label() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        // Keep the fixture's teleop/tracking readiness; drop its Cloud task.
+        panel.model.task = None;
+        panel.model.session = None;
+        panel.model.cloud_url.clear();
+        let caps = generic_caps();
+        panel.model.capabilities = Some(caps.clone());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_task))
+            .set_text(&mut cx, "lt1");
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_steps))
+            .set_text(&mut cx, "reach, grasp");
+        panel
+            .root
+            .text_input(&mut cx, ids!(device_id))
+            .set_text(&mut cx, "dev-1");
+        panel.local_create(&mut cx).unwrap();
+        assert!(panel.model.local);
+        let task = panel.model.task.clone().unwrap();
+        assert_eq!(task.camera_names, caps.cameras);
+        assert_eq!(task.robot_type, caps.model);
+        let displays: Vec<_> = task
+            .atomic_steps
+            .iter()
+            .map(|s| s.display.as_str())
+            .collect();
+        assert_eq!(displays, ["reach", "grasp"]);
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.button(&mut cx, ids!(upload)).text(), "Save");
+        let review_button = panel.root.button(&mut cx, ids!(review));
+        assert!(!review_button.borrow().unwrap().enabled());
+
+        // Drive an episode to ReviewReady; the upload command carries no Cloud URL.
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        panel.model.commit(start, now);
+        let stop = panel.model.prepare(EpisodeAction::Stop, now).unwrap();
+        panel.model.commit(stop, now);
+        review(&mut panel.model, &uuid);
+        let upload = panel.model.prepare(EpisodeAction::Upload, now).unwrap();
+        let RecorderCmd::UploadEpisode { cloud_url, .. } = &upload.command else {
+            panic!()
+        };
+        assert_eq!(cloud_url, "");
+    }
+
+    #[test]
+    fn local_task_requires_capabilities() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.model = ScreenModel::default();
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_task))
+            .set_text(&mut cx, "lt1");
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_steps))
+            .set_text(&mut cx, "reach");
+        panel
+            .root
+            .text_input(&mut cx, ids!(device_id))
+            .set_text(&mut cx, "dev-1");
+        assert_eq!(
+            panel.local_create(&mut cx),
+            Err("Connect the robot first so its cameras are known".into())
+        );
+        assert!(panel.model.task.is_none());
+        assert!(!panel.model.local);
     }
 
     fn state(gate_state: GateState, phase: GatePhase) -> RobotStateMsg {
