@@ -20,6 +20,19 @@ pub fn joint_state_topic(device_id: &str) -> String {
     format!("dorobot/{device_id}/telemetry/joint_state")
 }
 
+pub fn action_joint_topic(device_id: &str) -> String {
+    format!("dorobot/{device_id}/telemetry/action_joint")
+}
+
+/// One throttled sample of `telemetry/joint_state` or `telemetry/action_joint`.
+/// The recorder sends empty `joint_names` when it cannot name every position.
+#[derive(Clone, Debug, Deserialize)]
+pub struct JointTelemetry {
+    pub capture_utc_ns: u64,
+    pub joint_names: Vec<String>,
+    pub positions: Vec<f64>,
+}
+
 pub fn xr_gesture_topic(device_id: &str) -> String {
     format!("dorobot/{device_id}/telemetry/xr_gesture")
 }
@@ -34,6 +47,37 @@ pub struct XrGestureEvent {
 
 pub fn preview_topic(device_id: &str, camera: &str) -> String {
     format!("dorobot/{device_id}/telemetry/preview/{camera}")
+}
+
+/// The capture time the recorder stamps into a preview JPEG: a COM segment
+/// `dorobot:capture_utc_ns=<decimal>` among the header segments. `None` when
+/// there is none or it is malformed.
+pub fn preview_capture_utc_ns(jpeg: &[u8]) -> Option<u64> {
+    const STAMP: &[u8] = b"dorobot:capture_utc_ns=";
+    let mut rest = jpeg.strip_prefix(&[0xff, 0xd8])?;
+    while let Some(next) = rest.strip_prefix(&[0xff]) {
+        let (&marker, after_marker) = next.split_first()?;
+        if marker == 0xff {
+            rest = next; // a fill byte
+            continue;
+        }
+        // The header segments end at the frame or scan header, or at EOI.
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf | 0xd9 | 0xda) {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes(after_marker.get(..2)?.try_into().ok()?));
+        let segment = after_marker.get(2..length)?;
+        if marker == 0xfe {
+            if let Some(digits) = segment.strip_prefix(STAMP) {
+                if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                return std::str::from_utf8(digits).ok()?.parse().ok();
+            }
+        }
+        rest = after_marker.get(length..)?;
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -411,6 +455,91 @@ mod tests {
             dataset_id: None,
             error: None,
         }
+    }
+
+    /// A JPEG header with an optional COM segment carrying `comment`.
+    fn jpeg_with_comment(comment: Option<&[u8]>) -> Vec<u8> {
+        let mut jpeg = vec![0xff, 0xd8];
+        if let Some(comment) = comment {
+            jpeg.extend_from_slice(&[0xff, 0xfe]);
+            jpeg.extend_from_slice(&(comment.len() as u16 + 2).to_be_bytes());
+            jpeg.extend_from_slice(comment);
+        }
+        // SOF0 for 320x240, then EOI.
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0xf0, 0x01, 0x40, 0x01]);
+        jpeg.extend_from_slice(&[0x01, 0x11, 0x00, 0xff, 0xd9]);
+        jpeg
+    }
+
+    #[test]
+    fn preview_stamp_is_read_from_the_jpeg_comment() {
+        let stamped = jpeg_with_comment(Some(b"dorobot:capture_utc_ns=42"));
+        assert_eq!(preview_capture_utc_ns(&stamped), Some(42));
+        let big = jpeg_with_comment(Some(b"dorobot:capture_utc_ns=1765706400123456789"));
+        assert_eq!(
+            preview_capture_utc_ns(&big),
+            Some(1_765_706_400_123_456_789)
+        );
+        // Another comment first, then the stamp.
+        let mut later = vec![0xff, 0xd8, 0xff, 0xfe, 0x00, 0x05, b'h', b'i', b'!'];
+        later.extend_from_slice(&stamped[2..]);
+        assert_eq!(preview_capture_utc_ns(&later), Some(42));
+
+        for (name, bad) in [
+            ("no stamp", jpeg_with_comment(None)),
+            ("other comment", jpeg_with_comment(Some(b"made by hand"))),
+            (
+                "non-digit",
+                jpeg_with_comment(Some(b"dorobot:capture_utc_ns=12x45")),
+            ),
+            (
+                "no digits",
+                jpeg_with_comment(Some(b"dorobot:capture_utc_ns=")),
+            ),
+            (
+                "sign",
+                jpeg_with_comment(Some(b"dorobot:capture_utc_ns=+42")),
+            ),
+            (
+                "overflow",
+                jpeg_with_comment(Some(b"dorobot:capture_utc_ns=99999999999999999999")),
+            ),
+            ("truncated", stamped[..stamped.len() - 20].to_vec()),
+            ("length past the end", {
+                let mut long = stamped.clone();
+                long[5] = 0xf0;
+                long
+            }),
+            ("short length", {
+                let mut short = stamped.clone();
+                short[5] = 0x01;
+                short
+            }),
+            ("not a JPEG", b"dorobot:capture_utc_ns=42".to_vec()),
+            ("empty", Vec::new()),
+        ] {
+            assert_eq!(preview_capture_utc_ns(&bad), None, "{name}");
+        }
+        // Every prefix of a stamped frame is safe to read.
+        for end in 0..stamped.len() {
+            let _ = preview_capture_utc_ns(&stamped[..end]);
+        }
+    }
+
+    #[test]
+    fn joint_telemetry_reads_the_recorder_json() {
+        assert_eq!(
+            action_joint_topic("g1"),
+            "dorobot/g1/telemetry/action_joint"
+        );
+        let sample: JointTelemetry = serde_json::from_value(json!({
+            "source_id": "g1", "capture_utc_ns": 7, "capture_monotonic_ns": 3,
+            "joint_names": ["left_elbow"], "positions": [0.5]
+        }))
+        .unwrap();
+        assert_eq!(sample.capture_utc_ns, 7);
+        assert_eq!(sample.joint_names, ["left_elbow"]);
+        assert_eq!(sample.positions, [0.5]);
     }
 
     #[test]

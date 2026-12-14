@@ -2,6 +2,7 @@
 
 mod connection;
 mod live_preview;
+mod live_view;
 
 use dorobot_studio_plugin::*;
 

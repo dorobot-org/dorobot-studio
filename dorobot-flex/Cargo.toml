@@ -30,7 +30,7 @@ serde_json = { workspace = true }
 [features]
 default = ["video", "rerun"]
 video = ["dorobot-studio-core/video"]
-rerun = ["dorobot-plugin-dviz/rerun"]
+rerun = ["dorobot-plugin-dviz/rerun", "dorobot-plugin-orchestration/rerun"]
 
 [dev-dependencies]
 tempfile = "3"

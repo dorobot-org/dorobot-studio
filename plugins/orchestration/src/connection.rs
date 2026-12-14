@@ -53,7 +53,7 @@ pub fn poll<T>(pending: &mut Option<Receiver<Result<T, String>>>) -> Option<Resu
 type Subscription = Subscriber<RingChannelHandler<Sample>>;
 
 /// IDs become Zenoh key segments, so they must not carry separators or wildcards.
-fn valid_key_id(id: &str) -> bool {
+pub(crate) fn valid_key_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()

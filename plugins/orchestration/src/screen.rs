@@ -1,5 +1,6 @@
 use crate::connection::{background, poll, ControlAction, ControlLink, RecorderLink};
 use crate::live_preview::{LiveThumbnails, THUMB_SLOTS};
+use crate::live_view::{LiveView, LiveViewConfig, LiveViewStatus};
 use dorobot_studio_core::{
     api::Backend,
     arp_backend::{ArpState, ArpWsClient, RobotCapabilities, TeleopMode, VerbSet},
@@ -117,6 +118,10 @@ script_mod! {
             thumb_label1 := Detail{width:160.0}
             thumb_label2 := Detail{width:160.0}
             thumb_label3 := Detail{width:160.0}
+        }
+        Row{
+            live_view := Action{text:"Open Live View"}
+            live_view_status := Detail{}
         }
         Section{text:"Episode Preview"}
         Row{
@@ -260,6 +265,18 @@ impl ScreenModel {
                     )
             })
             && (!self.follow_gate() || self.following(now))
+    }
+
+    /// The task's cameras; without a task, the robot's.
+    fn live_cameras(&self) -> Vec<String> {
+        match &self.task {
+            Some(task) => task.camera_names.clone(),
+            None => self
+                .capabilities
+                .as_ref()
+                .map(|capabilities| capabilities.cameras.clone())
+                .unwrap_or_default(),
+        }
     }
 
     fn robot_label(&self) -> &str {
@@ -421,6 +438,7 @@ pub struct OrchestrationPanel {
     scrub: f64,
     preview_dirty: bool,
     live: LiveThumbnails,
+    live_view: Option<LiveView>,
     cloud_status: String,
     control_status: String,
     message: String,
@@ -457,6 +475,7 @@ impl OrchestrationPanel {
             scrub: 1.0,
             preview_dirty: true,
             live: LiveThumbnails::default(),
+            live_view: None,
             cloud_status: String::new(),
             control_status: String::new(),
             message: String::new(),
@@ -615,6 +634,52 @@ impl OrchestrationPanel {
         self.model.capabilities = None;
         self.model.robot = None;
         self.control_request(ControlAction::Connect)
+    }
+
+    fn live_view_starting(&self) -> bool {
+        self.live_view
+            .as_ref()
+            .is_some_and(|view| view.status() == LiveViewStatus::Starting)
+    }
+
+    /// Needs telemetry and the robot's capabilities; refused while a launch runs.
+    fn can_open_live_view(&self) -> bool {
+        self.recorder.is_some() && self.model.capabilities.is_some() && !self.live_view_starting()
+    }
+
+    fn live_view_config(&self, cx: &mut Cx) -> Result<LiveViewConfig, String> {
+        let link = self.recorder.as_ref().ok_or("Connect telemetry first")?;
+        let capabilities = self
+            .model
+            .capabilities
+            .as_ref()
+            .ok_or("Connect the robot first")?;
+        Ok(LiveViewConfig {
+            device_id: link.device_id.clone(),
+            robot_id: self.robot_id(cx, link),
+            joint_names: capabilities.joint_names.clone(),
+            control_groups: capabilities.control_groups.clone(),
+            cameras: self.model.live_cameras(),
+        })
+    }
+
+    /// Opens the Rerun live view on its own subscriptions, replacing any
+    /// earlier one; thumbnails and recording go on whatever it reports.
+    fn open_live_view(&mut self, cx: &mut Cx) -> Result<(), String> {
+        if self.live_view_starting() {
+            return Err("The live view is already starting".into());
+        }
+        let config = self.live_view_config(cx)?;
+        let session = self
+            .recorder
+            .as_ref()
+            .ok_or("Connect telemetry first")?
+            .session();
+        if let Some(previous) = self.live_view.take() {
+            previous.stop();
+        }
+        self.live_view = Some(LiveView::start(session, config));
+        Ok(())
     }
 
     fn robot_id(&self, cx: &mut Cx, link: &RecorderLink) -> String {
@@ -1086,16 +1151,7 @@ impl OrchestrationPanel {
                 self.model.tracking = Some((tracking, now));
             }
             // Drain frames ahead of REVIEW_READY to retain the end of the take.
-            let cameras = match &self.model.task {
-                Some(task) => task.camera_names.clone(),
-                None => self
-                    .model
-                    .capabilities
-                    .as_ref()
-                    .map(|capabilities| capabilities.cameras.clone())
-                    .unwrap_or_default(),
-            };
-            self.live.set_cameras(&cameras);
+            self.live.set_cameras(&self.model.live_cameras());
             for frame in link.previews() {
                 self.live.push(&frame.camera, &frame.jpeg, now);
                 let session = self
@@ -1441,6 +1497,14 @@ impl OrchestrationPanel {
         self.root
             .label(cx, ids!(recorder_status))
             .set_text(cx, &status);
+        let live_view = self
+            .live_view
+            .as_ref()
+            .map(|view| view.status().to_string())
+            .unwrap_or_default();
+        self.root
+            .label(cx, ids!(live_view_status))
+            .set_text(cx, &live_view);
 
         let link = self.recorder.is_some();
         let linked_task = self
@@ -1543,6 +1607,7 @@ impl OrchestrationPanel {
                 ids!(review),
                 self.model.task.is_some() && self.browser.is_none(),
             ),
+            (ids!(live_view), self.can_open_live_view()),
         ] {
             self.root.button(cx, path).set_enabled(cx, enabled);
         }
@@ -1625,6 +1690,7 @@ impl OrchestrationPanel {
                 ));
             }
             self.control = None;
+            self.live_view = None;
             self.recorder = None;
             self.control_busy = false;
             self.last_recorder_status_at = None;
@@ -1652,6 +1718,8 @@ impl OrchestrationPanel {
             self.calibrate(cx, now)
         } else if clicked(cx, ids!(review)) {
             self.open_reviewer()
+        } else if clicked(cx, ids!(live_view)) {
+            self.open_live_view(cx)
         } else if clicked(cx, ids!(retry)) {
             self.retry_recorder_command(now)
         } else if clicked(cx, ids!(abandon)) {
@@ -1714,6 +1782,7 @@ impl PluginPanel for OrchestrationPanel {
     }
 
     fn on_shutdown(&mut self) {
+        self.live_view = None;
         let _ = self.stop_episode_if_active();
         if let Some(control) = self.control.take() {
             control.shutdown();
@@ -1757,7 +1826,7 @@ fn state_label(state: GuidedState) -> &'static str {
 mod tests {
     use super::*;
     use dorobot_studio_core::{
-        arp_backend::{GENERIC_DISABLE, GENERIC_ENABLE, GENERIC_RESET},
+        arp_backend::{JointGroup, GENERIC_DISABLE, GENERIC_ENABLE, GENERIC_RESET},
         collection_task_client::AtomicStep,
         guided_session::recorder_command_topic,
     };
@@ -1772,6 +1841,52 @@ mod tests {
         });
         panel.model = loaded(now);
         (cx, panel)
+    }
+
+    #[test]
+    fn live_view_needs_telemetry_and_capabilities() {
+        use zenoh::Wait;
+
+        let (mut cx, mut panel) = panel_fixture(Instant::now());
+        assert!(!panel.can_open_live_view());
+        assert_eq!(
+            panel.open_live_view(&mut cx),
+            Err("Connect telemetry first".into())
+        );
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        panel.recorder = Some(RecorderLink::from_session(session, "g1-lab-01".into()).unwrap());
+        assert!(!panel.can_open_live_view());
+        assert_eq!(
+            panel.open_live_view(&mut cx),
+            Err("Connect the robot first".into())
+        );
+
+        let mut caps = generic_caps();
+        caps.joint_names = vec!["left_elbow".into(), "waist_yaw".into()];
+        caps.control_groups = vec![JointGroup {
+            name: "left_arm".into(),
+            joints: vec!["left_elbow".into()],
+        }];
+        caps.cameras = vec!["head_rgb".into(), "left_wrist_rgb".into()];
+        panel.model.capabilities = Some(caps.clone());
+        assert!(panel.can_open_live_view());
+        // The task's cameras; the robot ID defaults to the device ID.
+        let config = panel.live_view_config(&mut cx).unwrap();
+        assert_eq!(config.device_id, "g1-lab-01");
+        assert_eq!(config.robot_id, "g1-lab-01");
+        assert_eq!(config.joint_names, caps.joint_names);
+        assert_eq!(config.control_groups, caps.control_groups);
+        assert_eq!(config.cameras, ["head_rgb"]);
+        // Without a task, the robot's cameras.
+        panel.model.task = None;
+        assert_eq!(
+            panel.live_view_config(&mut cx).unwrap().cameras,
+            ["head_rgb", "left_wrist_rgb"]
+        );
     }
 
     #[test]
