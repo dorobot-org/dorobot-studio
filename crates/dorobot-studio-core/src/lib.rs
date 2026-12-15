@@ -20,6 +20,7 @@ pub mod data;
 pub mod i18n;
 pub mod live_status;
 pub mod preferences;
+pub mod robot_state;
 pub mod runtime;
 pub mod shared;
 pub mod ui;

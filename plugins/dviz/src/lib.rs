@@ -11,6 +11,8 @@ mod nav_tools;
 #[cfg(feature = "rerun")]
 mod rerun_sink;
 #[cfg(feature = "rerun")]
+mod rerun_viewer;
+#[cfg(feature = "rerun")]
 mod robot_model;
 mod route;
 mod session;
@@ -32,7 +34,9 @@ pub use nav_panel::{connection_text, nav_status_text, status_is_stale, DvizNavPa
 pub use nav_scene::{nav_layer, GridLayer, NavLayer, NavScene, Pose2D};
 pub use nav_tools::{ToolKind, ToolState};
 #[cfg(feature = "rerun")]
-pub use rerun_sink::{RerunSink, ViewerOptions};
+pub use rerun_sink::RerunSink;
+#[cfg(feature = "rerun")]
+pub use rerun_viewer::{connect_viewer, ViewerOptions};
 pub use route::{
     route, CountingSink, EntityInfo, SessionState, Sink, LOG_CAP, LOG_TEXT_CAP, ROBOTS_MAX,
     ROBOT_ID_MAX,

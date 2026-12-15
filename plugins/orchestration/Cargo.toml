@@ -12,3 +12,13 @@ serde.workspace = true
 serde_json.workspace = true
 uuid = { version = "1", features = ["v4"] }
 zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tcp"] }
+# The capture page's Rerun live view reuses Dviz's viewer launcher.
+dorobot-plugin-dviz = { path = "../dviz", optional = true }
+rerun = { workspace = true, optional = true }
+
+[dev-dependencies]
+# A robot-exec/1 gateway for tests that drive the real control worker.
+tungstenite = "0.24"
+
+[features]
+rerun = ["dep:rerun", "dorobot-plugin-dviz/rerun"]

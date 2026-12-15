@@ -1,0 +1,144 @@
+//! A robot-exec/1 gateway and a Zenoh robot, for tests that drive the real control worker.
+
+use dorobot_studio_core::arp_backend::GET_CAPABILITIES;
+use serde_json::{json, Value};
+use std::{
+    io::ErrorKind,
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tungstenite::Message;
+use zenoh::{handlers::RingChannel, Wait};
+
+/// Answers robot-exec/1 calls on `addr` until dropped: sessions, claims, heartbeats, releases.
+pub struct FakeGateway {
+    stop: Arc<AtomicBool>,
+}
+
+impl FakeGateway {
+    pub fn start(addr: SocketAddr) -> Self {
+        let listener = TcpListener::bind(addr).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let stopped = stopped.clone();
+                        thread::spawn(move || serve(stream, &stopped));
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Self { stop }
+    }
+}
+
+impl Drop for FakeGateway {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+fn serve(stream: TcpStream, stop: &AtomicBool) {
+    stream.set_nonblocking(false).unwrap();
+    let Ok(mut socket) = tungstenite::accept(stream) else {
+        return;
+    };
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let mut sessions = 0;
+    while !stop.load(Ordering::Acquire) {
+        let request = match socket.read() {
+            Ok(Message::Text(request)) => request,
+            Ok(Message::Close(_)) => return,
+            Ok(_) => continue,
+            Err(tungstenite::Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                continue
+            }
+            Err(_) => return,
+        };
+        let request: Value = serde_json::from_str(&request).unwrap();
+        let operation = &request["operation"];
+        let value = match operation["op"].as_str().unwrap() {
+            "open_session" => {
+                sessions += 1;
+                json!({"session_id":format!("lease-{sessions}"),"claimed":false,
+                       "heartbeat_interval_ns":"200000000"})
+            }
+            "claim" => json!({"session_id":operation["params"]["session_id"],"claimed":true,
+                              "heartbeat_interval_ns":"200000000"}),
+            "heartbeat" => json!({"released":false,"session":{"claimed":true}}),
+            "stop" | "rearm" => json!({"control_epoch":"7"}),
+            _ => json!({"released":true}),
+        };
+        let reply = json!({
+            "schema":"robot-exec/1","call_id":request["call_id"],
+            "outcome":{"status":"ok","value":value}
+        });
+        if socket.send(Message::Text(reply.to_string())).is_err() {
+            return;
+        }
+    }
+}
+
+/// Answers the robot's Zenoh vendor verbs until dropped: `advert` for its capabilities,
+/// heartbeat deadlines, `{}` otherwise.
+pub struct FakeRobot {
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl FakeRobot {
+    pub fn start(zenoh: &zenoh::Session, robot_id: &str, advert: Value) -> Self {
+        let requests = zenoh
+            .declare_subscriber(format!("robot/{robot_id}/cmd/request"))
+            .with(RingChannel::new(64))
+            .wait()
+            .unwrap();
+        let zenoh = zenoh.clone();
+        let responses = format!("robot/{robot_id}/cmd/response");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let worker = thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                let deadline = Instant::now() + Duration::from_millis(20);
+                let Ok(Some(sample)) = requests.recv_deadline(deadline) else {
+                    continue;
+                };
+                let request: Value = serde_json::from_slice(&sample.payload().to_bytes()).unwrap();
+                let data = match request["verb"].as_str().unwrap() {
+                    GET_CAPABILITIES => advert.clone(),
+                    "robot.heartbeat" => json!({"deadline_ms":500}),
+                    _ => json!({}),
+                };
+                let response = json!({"request_id":request["request_id"],"ok":true,"data":data});
+                zenoh.put(&responses, response.to_string()).wait().unwrap();
+            }
+        });
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for FakeRobot {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}

@@ -1,6 +1,10 @@
 //! Cloud task guidance, G1 control and onboard recorder review.
 
 mod connection;
+mod live_preview;
+mod live_view;
+#[cfg(test)]
+mod test_robot;
 
 use dorobot_studio_plugin::*;
 

@@ -1010,6 +1010,120 @@ mod regression_tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn cloud_v21_export_layout_opens_and_loads_episodes() {
+        use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
+        const DIM: i32 = 25;
+        const CAMERAS: [&str; 3] = ["head_rgb", "left_wrist_rgb", "right_wrist_rgb"];
+        let root = root("cloud-v21");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("meta")).unwrap();
+        // dorobot-cloud's `dataset_store.py` V21_DATA_PATH / V21_VIDEO_PATH layout.
+        let mut features = serde_json::json!({
+            "observation.state": {"dtype": "float32", "shape": [25]},
+            "action": {"dtype": "float32", "shape": [25]},
+        });
+        for cam in CAMERAS {
+            features[format!("observation.images.{cam}")] =
+                serde_json::json!({"dtype": "video", "shape": [480, 640, 3]});
+        }
+        let info = serde_json::json!({
+            "codebase_version": "v2.1",
+            "robot_type": "g1",
+            "total_episodes": 2,
+            "total_frames": 10,
+            "total_tasks": 1,
+            "total_videos": 6,
+            "total_chunks": 1,
+            "chunks_size": 1000,
+            "fps": 30,
+            "splits": {"train": "0:2"},
+            "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
+            "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
+            "features": features,
+        });
+        fs::write(root.join("meta/info.json"), info.to_string()).unwrap();
+        fs::write(
+            root.join("meta/episodes.jsonl"),
+            "{\"episode_index\":0,\"tasks\":[\"pick\"],\"length\":5}\n\
+             {\"episode_index\":1,\"tasks\":[\"pick\"],\"length\":5}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("meta/tasks.jsonl"),
+            "{\"task_index\":0,\"task\":\"pick\"}\n",
+        )
+        .unwrap();
+
+        let vec_field = |name: &str| {
+            Field::new(
+                name,
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIM),
+                false,
+            )
+        };
+        let schema = Arc::new(Schema::new(vec![
+            vec_field("observation.state"),
+            vec_field("action"),
+            Field::new("timestamp", DataType::Float64, false),
+            Field::new("frame_index", DataType::Int64, false),
+            Field::new("episode_index", DataType::Int64, false),
+            Field::new("index", DataType::Int64, false),
+            Field::new("task_index", DataType::Int64, false),
+        ]));
+        let chunk = root.join("data/chunk-000");
+        fs::create_dir_all(&chunk).unwrap();
+        for ep in 0..2i64 {
+            let vectors = || {
+                let mut b = FixedSizeListBuilder::new(Float32Builder::new(), DIM);
+                for f in 0..5 {
+                    b.values()
+                        .append_slice(&[f as f32 + ep as f32; DIM as usize]);
+                    b.append(true);
+                }
+                Arc::new(b.finish()) as Arc<dyn Array>
+            };
+            let columns: Vec<Arc<dyn Array>> = vec![
+                vectors(),
+                vectors(),
+                Arc::new(Float64Array::from(
+                    (0..5).map(|f| f as f64 / 30.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from((0..5).collect::<Vec<i64>>())),
+                Arc::new(Int64Array::from(vec![ep; 5])),
+                Arc::new(Int64Array::from((ep * 5..ep * 5 + 5).collect::<Vec<i64>>())),
+                Arc::new(Int64Array::from(vec![0; 5])),
+            ];
+            let mut writer = ArrowWriter::try_new(
+                File::create(chunk.join(format!("episode_{ep:06}.parquet"))).unwrap(),
+                schema.clone(),
+                None,
+            )
+            .unwrap();
+            writer
+                .write(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+                .unwrap();
+            writer.close().unwrap();
+            for cam in CAMERAS {
+                let p = root.join(format!(
+                    "videos/chunk-000/observation.images.{cam}/episode_{ep:06}.mp4"
+                ));
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, "video fixture").unwrap();
+            }
+        }
+
+        let ds = LeRobotDataset::open(&root).unwrap();
+        assert_eq!(ds.num_episodes(), 2);
+        assert!(ds.has_per_episode_videos());
+        let ep = ds.load_episode(1).unwrap();
+        assert_eq!(ep.frames.len(), 5);
+        assert_eq!(ep.frames[0].state.len(), 25);
+        assert!(ep.video_paths.values().any(
+            |p| p.ends_with("videos/chunk-000/observation.images.head_rgb/episode_000001.mp4")
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn missing_chunk_size_uses_standard_default() {
         let info: DatasetInfo = serde_json::from_str(r#"{"fps":30}"#).unwrap();
         assert_eq!(info.chunks_size, 1000);
