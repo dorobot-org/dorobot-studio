@@ -322,6 +322,14 @@ impl ScreenModel {
         }
     }
 
+    /// The dataset a local task's Save writes to on the robot; `None` for a Cloud task.
+    fn local_dataset(&self) -> Option<&str> {
+        self.task
+            .as_ref()
+            .filter(|_| self.local)
+            .map(|task| task.dataset_id.as_str())
+    }
+
     fn robot_label(&self) -> &str {
         self.capabilities
             .as_ref()
@@ -1440,6 +1448,10 @@ impl OrchestrationPanel {
         let (progress, task_summary) = self.model.task.as_ref().map_or(
             (0.0, "Select and claim a task to begin".to_string()),
             |task| {
+                if let Some(dataset) = self.model.local_dataset() {
+                    // Saves are not counted locally, so a local task shows no episode count.
+                    return (0.0, format!("Local dataset {dataset}"));
+                }
                 let fraction =
                     f64::from(task.completed_episodes) / f64::from(task.target_episodes.max(1));
                 (
@@ -1541,6 +1553,7 @@ impl OrchestrationPanel {
         script_apply_eval!(cx, lamp, { draw_bg +:{ color: #(color) } });
 
         let state = self.model.state();
+        let state_text = state_label(state, self.model.local_dataset());
         let step_text =
             if let Some(deadline) = self.model.reset_until.filter(|deadline| *deadline > now) {
                 format!(
@@ -1567,7 +1580,7 @@ impl OrchestrationPanel {
                         },
                     )
             } else {
-                state_label(state).into()
+                state_text.clone()
             };
         self.root.label(cx, ids!(step)).set_text(cx, &step_text);
         let steps = self.model.task.as_ref().map_or_else(String::new, |task| {
@@ -1598,13 +1611,13 @@ impl OrchestrationPanel {
                 if state == GuidedState::Recording {
                     "Waiting for recorder status".into()
                 } else {
-                    state_label(state).into()
+                    state_text.clone()
                 }
             },
             |status| {
                 format!(
                     "{} · {} frames · {:.1} ms max skew · {} dropped{}",
-                    state_label(state),
+                    state_text,
                     status.frame_count,
                     status.max_skew_ms,
                     status.dropped_frames,
@@ -1945,15 +1958,18 @@ fn arp_label(state: ArpState) -> &'static str {
     }
 }
 
-fn state_label(state: GuidedState) -> &'static str {
-    match state {
-        GuidedState::Idle => "Ready to record",
-        GuidedState::Recording => "Recording",
-        GuidedState::Stopping => "Waiting for recorder to finish",
-        GuidedState::ReviewReady => "Ready for review",
-        GuidedState::Uploading => "Uploading from the robot",
-        GuidedState::Uploaded => "Uploaded to Cloud",
-        GuidedState::Error => "Recorder error",
+/// `local_dataset` names the dataset a local task saves to; a local Save never reaches Cloud.
+fn state_label(state: GuidedState, local_dataset: Option<&str>) -> String {
+    match (state, local_dataset) {
+        (GuidedState::Uploading, Some(dataset)) => format!("Saving to local dataset {dataset}"),
+        (GuidedState::Uploaded, Some(dataset)) => format!("Saved to local dataset {dataset}"),
+        (GuidedState::Idle, _) => "Ready to record".into(),
+        (GuidedState::Recording, _) => "Recording".into(),
+        (GuidedState::Stopping, _) => "Waiting for recorder to finish".into(),
+        (GuidedState::ReviewReady, _) => "Ready for review".into(),
+        (GuidedState::Uploading, None) => "Uploading from the robot".into(),
+        (GuidedState::Uploaded, None) => "Uploaded to Cloud".into(),
+        (GuidedState::Error, _) => "Recorder error".into(),
     }
 }
 
@@ -2330,6 +2346,40 @@ mod tests {
         let (mut cx, mut panel, _) = uploading_panel(false);
         panel.on_state_change(&mut cx, GuidedState::Uploading);
         assert!(panel.cloud.is_some(), "a Cloud task refreshes its progress");
+    }
+
+    #[test]
+    fn local_save_reads_saved_locally_without_an_episode_count() {
+        let (mut cx, mut panel, now) = uploading_panel(true);
+        panel.render(&mut cx, now);
+        let step = panel.root.label(&cx, ids!(step)).text();
+        let recorder = panel.root.label(&cx, ids!(recorder_status)).text();
+        let summary = panel.root.label(&cx, ids!(task_summary)).text();
+        assert_eq!(step, "Saved to local dataset ctask_demo");
+        assert!(recorder.starts_with("Saved to local dataset ctask_demo · "));
+        assert_eq!(summary, "Local dataset ctask_demo");
+        for text in [&step, &recorder, &summary] {
+            assert!(
+                !text.contains("Cloud") && !text.contains("episodes"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            state_label(GuidedState::Uploading, Some("ctask_demo")),
+            "Saving to local dataset ctask_demo"
+        );
+
+        // A Cloud task keeps its wording and its episode count.
+        let (mut cx, mut panel, now) = uploading_panel(false);
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.label(&cx, ids!(step)).text(),
+            "Uploaded to Cloud"
+        );
+        assert_eq!(
+            panel.root.label(&cx, ids!(task_summary)).text(),
+            "0/3 episodes · shelf\nStand at the table"
+        );
     }
 
     #[test]
