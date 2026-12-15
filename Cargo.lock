@@ -2138,6 +2138,7 @@ dependencies = [
  "rerun",
  "serde",
  "serde_json",
+ "tungstenite",
  "uuid",
  "zenoh",
 ]

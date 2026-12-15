@@ -292,7 +292,9 @@ pub struct ControlUpdate {
     pub state: ArpState,
     pub stopping: bool,
     pub result: Result<(), String>,
-    /// The robot's advert; only a successful `Connect` carries one.
+    /// This action opened the robot link: a `Connect`, or a `Claim` that had to reconnect.
+    pub connected: bool,
+    /// The advert the link read when `connected`; `None` for a robot without one (G1).
     pub capabilities: Option<RobotCapabilities>,
 }
 
@@ -338,6 +340,7 @@ impl ControlLink {
                     state: ArpState::Estopped,
                     stopping: true,
                     result: Err(format!("Robot heartbeat failed. {error}")),
+                    connected: false,
                     capabilities: None,
                 });
                 heartbeat_stop.store(true, Ordering::Release);
@@ -374,6 +377,7 @@ impl ControlLink {
                         break;
                     }
                     arp.set_motion_generation(generation);
+                    let reconnecting = arp.state() == ArpState::Disconnected;
                     let result = match &action {
                         Some(ControlAction::Connect) => arp.connect(),
                         Some(ControlAction::Claim) => arp.open_and_claim_lease(),
@@ -383,10 +387,15 @@ impl ControlLink {
                         Some(ControlAction::Estop) => arp.emergency_stop(),
                         None => arp.maintain_lease(),
                     };
-                    let capabilities = match (&action, &result) {
-                        (Some(ControlAction::Connect), Ok(())) => arp.capabilities().cloned(),
-                        _ => None,
-                    };
+                    // Opening the link reads the robot's advert again, e.g. when Studio
+                    // started before the gate or the gate closed an idle link.
+                    let connected = arp.state() != ArpState::Disconnected
+                        && match action {
+                            Some(ControlAction::Connect) => true,
+                            Some(ControlAction::Claim) => reconnecting,
+                            _ => false,
+                        };
+                    let capabilities = connected.then(|| arp.capabilities().cloned()).flatten();
                     if (action.is_some() || result.is_err())
                         && updates
                             .send(ControlUpdate {
@@ -395,6 +404,7 @@ impl ControlLink {
                                 state: arp.state(),
                                 stopping: false,
                                 result: result.map_err(|error| error.to_string()),
+                                connected,
                                 capabilities,
                             })
                             .is_err()
