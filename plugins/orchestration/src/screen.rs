@@ -65,6 +65,11 @@ script_mod! {
             device_id := Field{empty_text:"Device ID"}
             claim := Action{text:"Claim / Resume Task"}
         }
+        Row{
+            local_task := Field{empty_text:"Local task ID (no Cloud)"}
+            local_steps := Field{empty_text:"Steps, comma separated (reach, grasp)"}
+            local_create := Action{text:"Create Local Task"}
+        }
         task_progress := ProgressBar{width:Fill height:8.0 value:0.0}
         task_summary := Detail{text:"Select and claim a task to begin"}
         cloud_status := Detail{}
@@ -168,6 +173,8 @@ struct ScreenModel {
     capabilities: Option<RobotCapabilities>,
     robot: Option<(RobotStateMsg, Instant)>,
     control_settled_at: Option<Instant>,
+    /// The task was created locally: episodes are saved to a local dataset, not Cloud.
+    local: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +244,38 @@ impl ScreenModel {
         self.device_id = device_id;
         self.recorder = None;
         self.step_started = None;
+        self.local = false;
+    }
+
+    fn load_local_task(&mut self, task: CollectionTask, device_id: String) {
+        self.load_task(task, String::new(), device_id);
+        self.local = true;
+    }
+
+    /// Builds a local task from the robot's capabilities (cameras, model).
+    fn create_local_task(
+        &self,
+        task_id: &str,
+        steps: &str,
+        device_id: &str,
+    ) -> Result<CollectionTask, String> {
+        let capabilities = self
+            .capabilities
+            .as_ref()
+            .ok_or("Connect the robot first so its cameras are known")?;
+        let labels: Vec<String> = steps
+            .split(',')
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .collect();
+        CollectionTask::local(
+            task_id,
+            device_id,
+            &capabilities.model,
+            capabilities.cameras.clone(),
+            &labels,
+        )
     }
 
     fn state(&self) -> GuidedState {
@@ -281,6 +320,14 @@ impl ScreenModel {
                 .map(|capabilities| capabilities.cameras.clone())
                 .unwrap_or_default(),
         }
+    }
+
+    /// The dataset a local task's Save writes to on the robot; `None` for a Cloud task.
+    fn local_dataset(&self) -> Option<&str> {
+        self.task
+            .as_ref()
+            .filter(|_| self.local)
+            .map(|task| task.dataset_id.as_str())
     }
 
     fn robot_label(&self) -> &str {
@@ -604,6 +651,43 @@ impl OrchestrationPanel {
             ))
         })?);
         self.cloud_status = "Opening Cloud task…".into();
+        Ok(())
+    }
+
+    fn show_task_cameras(&mut self, cx: &mut Cx, task: &CollectionTask) {
+        let mut cameras = vec!["All cameras".into()];
+        cameras.extend(task.camera_names.iter().cloned());
+        let dropdown = self.root.drop_down(cx, ids!(camera));
+        dropdown.set_labels(cx, cameras);
+        dropdown.set_selected_item(cx, 0);
+        self.camera = 0;
+        self.preview_dirty = true;
+    }
+
+    /// Creates a task on this machine, without Cloud, from the robot's capabilities.
+    fn local_create(&mut self, cx: &mut Cx) -> Result<(), String> {
+        if self.cloud.is_some()
+            || self.model.has_unfinished_episode()
+            || self.pending_episode.is_some()
+        {
+            return Err("Finish the current task or episode request before switching tasks".into());
+        }
+        let task_id = self.read(cx, ids!(local_task));
+        let steps = self.read(cx, ids!(local_steps));
+        let device = self.read(cx, ids!(device_id));
+        let task = self.model.create_local_task(&task_id, &steps, &device)?;
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|link| link.device_id != device)
+        {
+            return Err("Disconnect telemetry before switching devices".into());
+        }
+        self.cloud_status = format!("Local task {} on {device}", task.task_id);
+        self.show_task_cameras(cx, &task);
+        self.model.load_local_task(task, device);
+        self.abandoned_start = None;
+        self.upload_wait_abandoned = false;
         Ok(())
     }
 
@@ -1047,14 +1131,8 @@ impl OrchestrationPanel {
                 self.cloud_status = format!("{} Cloud tasks", self.tasks.len());
             }
             Ok(CloudResponse::Claimed(task, url, device)) => {
-                let mut cameras = vec!["All cameras".into()];
-                cameras.extend(task.camera_names.iter().cloned());
-                let dropdown = self.root.drop_down(cx, ids!(camera));
-                dropdown.set_labels(cx, cameras);
-                dropdown.set_selected_item(cx, 0);
-                self.camera = 0;
-                self.preview_dirty = true;
                 self.cloud_status = format!("Task {} is assigned to {device}", task.task_id);
+                self.show_task_cameras(cx, &task);
                 self.model.load_task(task, url, device);
                 self.abandoned_start = None;
                 self.upload_wait_abandoned = false;
@@ -1246,13 +1324,18 @@ impl OrchestrationPanel {
             }
         }
 
+        self.on_state_change(cx, before);
+    }
+
+    /// Reacts to a guided-state transition; local tasks have no Cloud progress to refresh.
+    fn on_state_change(&mut self, cx: &mut Cx, before: GuidedState) {
         if self.model.state() != before {
             self.preview_dirty = true;
             if self.model.state() == GuidedState::ReviewReady {
                 self.scrub = 1.0;
                 self.root.slider(cx, ids!(scrub)).set_value(cx, self.scrub);
             }
-            if self.model.state() == GuidedState::Uploaded {
+            if self.model.state() == GuidedState::Uploaded && !self.model.local {
                 if let Err(error) = self.refresh_progress(cx) {
                     self.cloud_status = error;
                 }
@@ -1365,6 +1448,10 @@ impl OrchestrationPanel {
         let (progress, task_summary) = self.model.task.as_ref().map_or(
             (0.0, "Select and claim a task to begin".to_string()),
             |task| {
+                if let Some(dataset) = self.model.local_dataset() {
+                    // Saves are not counted locally, so a local task shows no episode count.
+                    return (0.0, format!("Local dataset {dataset}"));
+                }
                 let fraction =
                     f64::from(task.completed_episodes) / f64::from(task.target_episodes.max(1));
                 (
@@ -1466,6 +1553,7 @@ impl OrchestrationPanel {
         script_apply_eval!(cx, lamp, { draw_bg +:{ color: #(color) } });
 
         let state = self.model.state();
+        let state_text = state_label(state, self.model.local_dataset());
         let step_text =
             if let Some(deadline) = self.model.reset_until.filter(|deadline| *deadline > now) {
                 format!(
@@ -1492,7 +1580,7 @@ impl OrchestrationPanel {
                         },
                     )
             } else {
-                state_label(state).into()
+                state_text.clone()
             };
         self.root.label(cx, ids!(step)).set_text(cx, &step_text);
         let steps = self.model.task.as_ref().map_or_else(String::new, |task| {
@@ -1523,13 +1611,13 @@ impl OrchestrationPanel {
                 if state == GuidedState::Recording {
                     "Waiting for recorder status".into()
                 } else {
-                    state_label(state).into()
+                    state_text.clone()
                 }
             },
             |status| {
                 format!(
                     "{} · {} frames · {:.1} ms max skew · {} dropped{}",
-                    state_label(state),
+                    state_text,
                     status.frame_count,
                     status.max_skew_ms,
                     status.dropped_frames,
@@ -1655,12 +1743,20 @@ impl OrchestrationPanel {
             ),
             (
                 ids!(review),
-                self.model.task.is_some() && self.browser.is_none(),
+                self.model.task.is_some() && !self.model.local && self.browser.is_none(),
             ),
             (ids!(live_view), self.can_open_live_view()),
         ] {
             self.root.button(cx, path).set_enabled(cx, enabled);
         }
+        self.root.button(cx, ids!(upload)).set_text(
+            cx,
+            if self.model.local {
+                "Save"
+            } else {
+                "Keep & Upload"
+            },
+        );
         self.render_preview(cx);
         self.render_thumbnails(cx, now);
     }
@@ -1731,6 +1827,8 @@ impl OrchestrationPanel {
             self.load_tasks(cx)
         } else if clicked(cx, ids!(claim)) {
             self.claim_task(cx)
+        } else if clicked(cx, ids!(local_create)) {
+            self.local_create(cx)
         } else if clicked(cx, ids!(link)) {
             self.connect_telemetry(cx)
         } else if clicked(cx, ids!(unlink)) {
@@ -1860,15 +1958,18 @@ fn arp_label(state: ArpState) -> &'static str {
     }
 }
 
-fn state_label(state: GuidedState) -> &'static str {
-    match state {
-        GuidedState::Idle => "Ready to record",
-        GuidedState::Recording => "Recording",
-        GuidedState::Stopping => "Waiting for recorder to finish",
-        GuidedState::ReviewReady => "Ready for review",
-        GuidedState::Uploading => "Uploading from the robot",
-        GuidedState::Uploaded => "Uploaded to Cloud",
-        GuidedState::Error => "Recorder error",
+/// `local_dataset` names the dataset a local task saves to; a local Save never reaches Cloud.
+fn state_label(state: GuidedState, local_dataset: Option<&str>) -> String {
+    match (state, local_dataset) {
+        (GuidedState::Uploading, Some(dataset)) => format!("Saving to local dataset {dataset}"),
+        (GuidedState::Uploaded, Some(dataset)) => format!("Saved to local dataset {dataset}"),
+        (GuidedState::Idle, _) => "Ready to record".into(),
+        (GuidedState::Recording, _) => "Recording".into(),
+        (GuidedState::Stopping, _) => "Waiting for recorder to finish".into(),
+        (GuidedState::ReviewReady, _) => "Ready for review".into(),
+        (GuidedState::Uploading, None) => "Uploading from the robot".into(),
+        (GuidedState::Uploaded, None) => "Uploaded to Cloud".into(),
+        (GuidedState::Error, _) => "Recorder error".into(),
     }
 }
 
@@ -2141,6 +2242,204 @@ mod tests {
                 GENERIC_RESET.into(),
             ],
         }
+    }
+
+    #[test]
+    fn local_task_uses_capability_cameras_and_save_label() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        // Keep the fixture's teleop/tracking readiness; drop its Cloud task.
+        panel.model.task = None;
+        panel.model.session = None;
+        panel.model.cloud_url.clear();
+        let caps = generic_caps();
+        panel.model.capabilities = Some(caps.clone());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_task))
+            .set_text(&mut cx, "lt1");
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_steps))
+            .set_text(&mut cx, "reach, grasp");
+        panel
+            .root
+            .text_input(&mut cx, ids!(device_id))
+            .set_text(&mut cx, "dev-1");
+        panel.local_create(&mut cx).unwrap();
+        assert!(panel.model.local);
+        let task = panel.model.task.clone().unwrap();
+        assert_eq!(task.camera_names, caps.cameras);
+        assert_eq!(task.robot_type, caps.model);
+        let displays: Vec<_> = task
+            .atomic_steps
+            .iter()
+            .map(|s| s.display.as_str())
+            .collect();
+        assert_eq!(displays, ["reach", "grasp"]);
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.button(&mut cx, ids!(upload)).text(), "Save");
+        let review_button = panel.root.button(&mut cx, ids!(review));
+        assert!(!review_button.borrow().unwrap().enabled());
+
+        // Drive an episode to ReviewReady; the upload command carries no Cloud URL.
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        panel.model.commit(start, now);
+        let stop = panel.model.prepare(EpisodeAction::Stop, now).unwrap();
+        panel.model.commit(stop, now);
+        review(&mut panel.model, &uuid);
+        let upload = panel.model.prepare(EpisodeAction::Upload, now).unwrap();
+        let RecorderCmd::UploadEpisode { cloud_url, .. } = &upload.command else {
+            panic!()
+        };
+        assert_eq!(cloud_url, "");
+    }
+
+    /// Fixture panel holding a task (local or Cloud) with the model in `ReviewReady`
+    /// after an upload was requested, ready to observe the Uploaded transition.
+    fn uploading_panel(local: bool) -> (Cx, OrchestrationPanel, Instant) {
+        let now = Instant::now();
+        let (cx, mut panel) = panel_fixture(now);
+        let task = panel.model.task.clone().unwrap();
+        if local {
+            panel.model.load_local_task(task, "dev-1".into());
+        } else {
+            panel
+                .model
+                .load_task(task, "http://localhost:1".into(), "dev-1".into());
+        }
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        panel.model.commit(start, now);
+        let stop = panel.model.prepare(EpisodeAction::Stop, now).unwrap();
+        panel.model.commit(stop, now);
+        review(&mut panel.model, &uuid);
+        let upload = panel.model.prepare(EpisodeAction::Upload, now).unwrap();
+        panel.model.commit(upload, now);
+        panel
+            .model
+            .recorder_status(episode_status(RecorderState::Uploaded, &uuid));
+        assert_eq!(panel.model.state(), GuidedState::Uploaded);
+        (cx, panel, now)
+    }
+
+    #[test]
+    fn uploaded_refreshes_cloud_progress_only_for_cloud_tasks() {
+        let (mut cx, mut panel, _) = uploading_panel(true);
+        panel.on_state_change(&mut cx, GuidedState::Uploading);
+        assert!(panel.cloud.is_none(), "a local task must not query Cloud");
+
+        let (mut cx, mut panel, _) = uploading_panel(false);
+        panel.on_state_change(&mut cx, GuidedState::Uploading);
+        assert!(panel.cloud.is_some(), "a Cloud task refreshes its progress");
+    }
+
+    #[test]
+    fn local_save_reads_saved_locally_without_an_episode_count() {
+        let (mut cx, mut panel, now) = uploading_panel(true);
+        panel.render(&mut cx, now);
+        let step = panel.root.label(&cx, ids!(step)).text();
+        let recorder = panel.root.label(&cx, ids!(recorder_status)).text();
+        let summary = panel.root.label(&cx, ids!(task_summary)).text();
+        assert_eq!(step, "Saved to local dataset ctask_demo");
+        assert!(recorder.starts_with("Saved to local dataset ctask_demo · "));
+        assert_eq!(summary, "Local dataset ctask_demo");
+        for text in [&step, &recorder, &summary] {
+            assert!(
+                !text.contains("Cloud") && !text.contains("episodes"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            state_label(GuidedState::Uploading, Some("ctask_demo")),
+            "Saving to local dataset ctask_demo"
+        );
+
+        // A Cloud task keeps its wording and its episode count.
+        let (mut cx, mut panel, now) = uploading_panel(false);
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.label(&cx, ids!(step)).text(),
+            "Uploaded to Cloud"
+        );
+        assert_eq!(
+            panel.root.label(&cx, ids!(task_summary)).text(),
+            "0/3 episodes · shelf\nStand at the table"
+        );
+    }
+
+    #[test]
+    fn loading_a_cloud_task_leaves_local_mode() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let task = panel.model.task.clone().unwrap();
+        panel.model.load_local_task(task.clone(), "dev-1".into());
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.button(&mut cx, ids!(upload)).text(), "Save");
+        assert!(!panel
+            .root
+            .button(&mut cx, ids!(review))
+            .borrow()
+            .unwrap()
+            .enabled());
+
+        panel
+            .model
+            .load_task(task, "http://localhost:1".into(), "dev-1".into());
+        assert!(!panel.model.local);
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.button(&mut cx, ids!(upload)).text(),
+            "Keep & Upload"
+        );
+        assert!(panel
+            .root
+            .button(&mut cx, ids!(review))
+            .borrow()
+            .unwrap()
+            .enabled());
+        // Cloud progress refresh is available again.
+        panel.refresh_progress(&mut cx).unwrap();
+        assert!(panel.cloud.is_some());
+    }
+
+    #[test]
+    fn local_task_requires_capabilities() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.model = ScreenModel::default();
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_task))
+            .set_text(&mut cx, "lt1");
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_steps))
+            .set_text(&mut cx, "reach");
+        panel
+            .root
+            .text_input(&mut cx, ids!(device_id))
+            .set_text(&mut cx, "dev-1");
+        assert_eq!(
+            panel.local_create(&mut cx),
+            Err("Connect the robot first so its cameras are known".into())
+        );
+        assert!(panel.model.task.is_none());
+        assert!(!panel.model.local);
     }
 
     fn state(gate_state: GateState, phase: GatePhase) -> RobotStateMsg {

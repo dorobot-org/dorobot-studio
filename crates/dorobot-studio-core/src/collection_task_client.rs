@@ -32,6 +32,73 @@ pub struct CollectionTask {
     pub status: String,
 }
 
+/// Mirrors the local dataset store's id rule: `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`.
+fn valid_local_id(id: &str) -> bool {
+    id.len() <= 128
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+impl CollectionTask {
+    /// A task created on the operator's machine without Cloud; episodes go to
+    /// the local dataset named `task_id`.
+    pub fn local(
+        task_id: &str,
+        device_id: &str,
+        robot_type: &str,
+        camera_names: Vec<String>,
+        step_labels: &[String],
+    ) -> Result<CollectionTask, String> {
+        if !valid_local_id(task_id) {
+            return Err(
+                "Task ID must start with a letter or digit and use only letters, digits, '.', '-' or '_' (max 128)"
+                    .into(),
+            );
+        }
+        if !valid_local_id(device_id) {
+            return Err(
+                "Device ID must start with a letter or digit and use only letters, digits, '.', '-' or '_' (max 128)"
+                    .into(),
+            );
+        }
+        if step_labels.is_empty() {
+            return Err("Enter at least one step".into());
+        }
+        if camera_names.is_empty() {
+            return Err("The robot reports no cameras".into());
+        }
+        Ok(CollectionTask {
+            task_id: task_id.into(),
+            dataset_id: task_id.into(),
+            project: "local".into(),
+            scene: "local".into(),
+            robot_type: robot_type.into(),
+            device_id: Some(device_id.into()),
+            dataflow_template: String::new(),
+            target_episodes: 0,
+            completed_episodes: 0,
+            abnormal_ratio: 0.0,
+            initial_state_desc: String::new(),
+            reset_countdown_sec: 5,
+            camera_names,
+            atomic_steps: step_labels
+                .iter()
+                .enumerate()
+                .map(|(i, label)| AtomicStep {
+                    step_index: i as u32,
+                    label: label.clone(),
+                    display: label.clone(),
+                    expected_sec: 5.0,
+                })
+                .collect(),
+            assignee: None,
+            status: "LOCAL".into(),
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct TaskList {
     pub items: Vec<CollectionTask>,
@@ -197,6 +264,7 @@ impl CloudTaskClient {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use serde_json::json;
     use std::{
@@ -314,5 +382,35 @@ mod tests {
             "ctask_42"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn local_task_validates_ids_steps_and_cameras() {
+        let cams = || vec!["head_rgb".to_string()];
+        let steps = vec!["reach".to_string(), "grasp".to_string()];
+        let ok = CollectionTask::local("lt1.a-b_c", "dev-1", "generic", cams(), &steps).unwrap();
+        assert_eq!(ok.dataset_id, "lt1.a-b_c");
+        assert_eq!((ok.project.as_str(), ok.scene.as_str()), ("local", "local"));
+        assert_eq!(ok.status, "LOCAL");
+        assert_eq!(ok.target_episodes, 0);
+        assert_eq!(ok.reset_countdown_sec, 5);
+        assert_eq!(ok.assignee, None);
+        assert_eq!(ok.device_id.as_deref(), Some("dev-1"));
+        assert_eq!(ok.atomic_steps[1].step_index, 1);
+        assert_eq!(ok.atomic_steps[1].display, "grasp");
+        assert_eq!(ok.atomic_steps[1].expected_sec, 5.0);
+        for bad in ["bad id!", "", ".x", "-x", "_x", &"a".repeat(129)] {
+            assert!(
+                CollectionTask::local(bad, "dev", "g", cams(), &steps).is_err(),
+                "{bad}"
+            );
+            assert!(
+                CollectionTask::local("t", bad, "g", cams(), &steps).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(CollectionTask::local(&"a".repeat(128), "dev", "g", cams(), &steps).is_ok());
+        assert!(CollectionTask::local("t", "dev", "g", cams(), &[]).is_err());
+        assert!(CollectionTask::local("t", "dev", "g", Vec::new(), &steps).is_err());
     }
 }
