@@ -13,8 +13,9 @@ use dorobot_studio_core::{
     },
     robot_state::{EnableRefused, GatePhase, GateState, HandbackReport, RobotStateMsg},
 };
-use dorobot_studio_plugin::*;
+use dorobot_studio_plugin::{makepad_draw::event::TouchState, *};
 use std::{
+    collections::VecDeque,
     process::Command,
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,10 +32,17 @@ const GATE_LATCH_MESSAGE: &str = "The robot gate latched an E-stop (lease, deadm
      Confirm the robot is safe, then use Stand / Reset";
 // The gate's own mode receipt timeout is 2 s; Studio withdraws an Enable still pending after 3 s.
 const ENABLE_GRANT_TIMEOUT: Duration = Duration::from_secs(3);
+// A withdraw the gate did not answer is sent again this much later, at most this often.
+const ENABLE_WITHDRAW_RETRY: Duration = Duration::from_secs(1);
+const ENABLE_WITHDRAW_TRIES: u32 = 3;
 // Return arm sends only when Confirm return arm follows within this window.
 const HANDBACK_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
 // xr_teleop fires a DISCARD_EPISODE on the same laptop; an older one is not acted on.
 const DISCARD_MAX_AGE_NS: u64 = 2_000_000_000;
+// A VR gesture is checked against the recorder's latest status only while that is this recent.
+const RECORDER_STATUS_FRESH: Duration = Duration::from_secs(2);
+// How long the reason of a refused VR gesture stays on screen.
+const GESTURE_REFUSAL_SHOWN: Duration = Duration::from_secs(5);
 const RECOVER_HINT: &str = "Feedback recovered — press Stop to re-confirm, then Rearm";
 
 script_mod! {
@@ -60,6 +68,11 @@ script_mod! {
 
     mod.widgets.OrchestrationRecoverHint = #(RecoverHint::register_widget(vm)) {
         width:Fill height:Fit flow:Down
+    }
+
+    mod.widgets.OrchestrationEstop = #(EstopButton::register_widget(vm)) {
+        width:Fit height:Fit
+        estop := ButtonDanger{text:"E-Stop"}
     }
 
     mod.widgets.OrchestrationPage = ScrollYView{
@@ -105,7 +118,7 @@ script_mod! {
             enable := Action{text:"Enable Teleop"}
             release := Action{text:"Release Control"}
             handback := Action{text:"Return arm" visible:false}
-            estop := ButtonDanger{text:"E-Stop"}
+            estop_press := mod.widgets.OrchestrationEstop{}
         }
         release_warning := Detail{text:"Release Control puts the robot into damped mode." visible:false}
         control_status := Detail{}
@@ -135,6 +148,7 @@ script_mod! {
         }
         recorder_timeout := Detail{visible:false}
         recorder_status := Detail{}
+        gesture_refusal := Detail{visible:false}
         Row{
             thumb0 := Image{width:160.0 height:120.0 visible:false}
             thumb1 := Image{width:160.0 height:120.0 visible:false}
@@ -201,12 +215,105 @@ impl RecoverHint {
     }
 
     /// Show the hint for `prompt`, or hide it and forget what was drawn.
-    fn show(&mut self, prompt: Option<&str>) {
+    /// A new prompt id looks the same on screen but still needs its own draw pass.
+    fn show(&mut self, cx: &mut Cx, prompt: Option<&str>) {
         if prompt.is_none() {
             self.drawn = None;
         }
-        self.prompt = prompt.map(str::to_owned);
+        if self.prompt.as_deref() != prompt {
+            self.prompt = prompt.map(str::to_owned);
+            self.view.redraw(cx);
+        }
     }
+}
+
+/// How the pointer took part in an E-Stop button action. Makepad reports a Space or Enter
+/// activation with the same `ButtonAction`s as a mouse or touch one.
+#[derive(Clone, Debug, Default)]
+enum EstopPointer {
+    #[default]
+    None,
+    /// A pointer pressed the button.
+    Pressed,
+    /// The pointer that pressed the button clicked it.
+    Clicked,
+    /// The press ended without a click: let go beside the button, cancelled or replaced.
+    Ended,
+}
+
+/// The E-Stop button. Its own `ButtonAction`s pass through unchanged; `EstopPointer` comes with
+/// those a pointer made.
+#[derive(Script, ScriptHook, Widget)]
+pub struct EstopButton {
+    #[deref]
+    view: View,
+    /// One pointer press holds the button.
+    #[rust]
+    pressed: bool,
+}
+
+impl Widget for EstopButton {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let pointer = matches!(
+            event,
+            Event::MouseDown(_) | Event::MouseUp(_) | Event::TouchUpdate(_)
+        );
+        let lifted = match event {
+            Event::MouseUp(_) | Event::FingerCancel(_) => true,
+            Event::TouchUpdate(update) => update
+                .touches
+                .iter()
+                .any(|touch| matches!(touch.state, TouchState::Stop | TouchState::Cancel)),
+            _ => false,
+        };
+        // A mouse press whose release never came ends with the next one.
+        let held = self.pressed && !matches!(event, Event::MouseDown(_));
+        let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
+        let button = self.view.button(cx, ids!(estop));
+        let (pressed, clicked) = (button.pressed(&actions), button.clicked(&actions));
+        // Also how Makepad ends a press another widget or the host took away.
+        let ended = lifted || button.released(&actions);
+        cx.extend_actions(actions);
+        let uid = self.widget_uid();
+        if pressed {
+            // A second finger or a key on a held button: no longer one pointer's click.
+            self.pressed = pointer && !held;
+            cx.widget_action(
+                uid,
+                if self.pressed {
+                    EstopPointer::Pressed
+                } else {
+                    EstopPointer::Ended
+                },
+            );
+        } else if clicked || ended {
+            if self.pressed {
+                cx.widget_action(
+                    uid,
+                    if clicked && pointer {
+                        EstopPointer::Clicked
+                    } else {
+                        EstopPointer::Ended
+                    },
+                );
+            }
+            self.pressed = false;
+        } else {
+            self.pressed = held;
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+/// Who stops the robot.
+enum StopBy {
+    /// Studio itself, following a gate latch: never names a recovery prompt.
+    Studio,
+    /// The operator's E-Stop click, with the prompt it may name.
+    Operator(Option<String>),
 }
 
 /// What a VR gesture does in the current state (spec 7.6).
@@ -524,37 +631,6 @@ impl ScreenModel {
         self.fresh_robot(now)?.recover_prompt()
     }
 
-    /// The recorder state Studio's own guided state stands for; none while a Stop is unconfirmed.
-    fn recorder_view(&self) -> Option<RecorderState> {
-        Some(match self.state() {
-            GuidedState::Idle => RecorderState::Idle,
-            GuidedState::Recording => RecorderState::Recording,
-            GuidedState::Stopping => return None,
-            GuidedState::ReviewReady => RecorderState::ReviewReady,
-            GuidedState::Uploading => RecorderState::Uploading,
-            GuidedState::Uploaded => RecorderState::Uploaded,
-            GuidedState::Error => RecorderState::Error,
-        })
-    }
-
-    /// A recorder gesture's context names Studio's current recorder state and episode. Idle has
-    /// no episode of Studio's own, so there only the state counts.
-    fn context_matches(&self, context: &GestureContext) -> bool {
-        let Some(state) = self.recorder_view() else {
-            return false;
-        };
-        let state_matches = serde_json::to_value(state)
-            .ok()
-            .is_some_and(|wire| context.recorder_state.as_deref() == wire.as_str());
-        let episode = self
-            .session
-            .as_ref()
-            .map_or("", GuidedCollectionSession::episode_uuid);
-        state_matches
-            && (state == RecorderState::Idle
-                || (!episode.is_empty() && context.episode_uuid.as_deref() == Some(episode)))
-    }
-
     fn prepare(&self, action: EpisodeAction, now: Instant) -> Result<PendingEpisode, String> {
         if self.estopped
             && matches!(
@@ -655,16 +731,24 @@ pub struct OrchestrationPanel {
     control: Option<ControlLink>,
     control_busy: bool,
     command_sent_at: Option<Instant>,
-    last_recorder_status_at: Option<Instant>,
+    /// The recorder's newest status, for any episode, and when it arrived.
+    last_recorder_status: Option<(RecorderStatus, Instant)>,
     telemetry_stop: Option<Receiver<Result<(), String>>>,
     browser: Option<Receiver<Result<(), String>>>,
-    /// The gate's refusal of the pending Enable, to settle with the robot control worker.
-    enable_refusal: Option<EnableRefused>,
+    /// The gate's newest refusals since the last Enable. One may arrive before the reply that
+    /// names its mode id, so `settle_pending_enable` picks the pending Enable's own.
+    enable_refusals: VecDeque<EnableRefused>,
+    /// Withdraws sent for the pending Enable, and when the next may go.
+    enable_withdraw: (u32, Option<Instant>),
     /// Return arm was clicked once: Confirm return arm sends it until this deadline.
     handback_confirm_until: Option<Instant>,
     /// The id the gate returned for this Studio's hand-back; only its progress is shown.
     handback_id: Option<String>,
     handback_progress: Option<HandbackReport>,
+    /// The recovery prompt drawn before the pointer press that now holds the E-Stop button.
+    estop_press: Option<String>,
+    /// Why the last VR gesture was refused, and when.
+    gesture_refusal: Option<(String, Instant)>,
 }
 
 impl OrchestrationPanel {
@@ -698,13 +782,16 @@ impl OrchestrationPanel {
             control: None,
             control_busy: false,
             command_sent_at: None,
-            last_recorder_status_at: None,
+            last_recorder_status: None,
             telemetry_stop: None,
             browser: None,
-            enable_refusal: None,
+            enable_refusals: VecDeque::new(),
+            enable_withdraw: (0, None),
             handback_confirm_until: None,
             handback_id: None,
             handback_progress: None,
+            estop_press: None,
+            gesture_refusal: None,
         }
     }
 
@@ -938,49 +1025,80 @@ impl OrchestrationPanel {
     }
 
     fn control_request(&mut self, action: ControlAction) -> Result<(), String> {
+        let enables = matches!(action, ControlAction::Enable(_));
+        let ends_handback = enables || matches!(action, ControlAction::Release);
         self.control
             .as_ref()
             .ok_or("Connect to the robot gateway first")?
             .request(action)?;
+        if enables {
+            self.enable_refusals.clear();
+        }
+        if ends_handback {
+            self.forget_handback();
+        }
         self.control_busy = true;
         self.control_status = "Waiting for the robot…".into();
         Ok(())
     }
 
-    /// Studio's own stop (a gate latch it follows): never names a recovery prompt.
-    fn emergency_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
-        self.stop_robot(cx, None)
+    /// The hand-back is over or another robot answers: its progress says nothing any more.
+    fn forget_handback(&mut self) {
+        self.handback_id = None;
+        self.handback_progress = None;
     }
 
-    /// The E-Stop button. It names the recovery prompt only when a draw pass before this click
-    /// showed the hint for it and it is still the gate's current prompt; otherwise it is the
-    /// plain E-stop.
-    fn operator_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
-        let drawn = self
-            .root
-            .widget(cx, ids!(recover_hint))
-            .borrow::<RecoverHint>()
-            .and_then(|hint| hint.drawn.clone());
+    /// Studio's own stop (a gate latch it follows): never names a recovery prompt.
+    fn emergency_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
+        self.stop_robot(cx, StopBy::Studio)
+    }
+
+    /// Follow the pointer on the E-Stop button, and stop the robot when it is clicked.
+    ///
+    /// The stop names the recovery prompt only when the click began with a pointer press, a draw
+    /// pass before that press had shown the hint for it (P0-C), and it is still the gate's
+    /// current prompt. Every other click, and every keyboard one, is the plain E-stop.
+    fn estop_actions(&mut self, cx: &mut Cx, actions: &Actions) -> Option<Result<(), String>> {
+        let uid = self.root.widget(cx, ids!(estop_press)).widget_uid();
+        let mut pressed = None;
+        for pointer in actions.filter_widget_actions_cast::<EstopPointer>(uid) {
+            match pointer {
+                EstopPointer::Pressed => self.estop_press = self.drawn_prompt(cx),
+                EstopPointer::Clicked => pressed = self.estop_press.take(),
+                EstopPointer::Ended => self.estop_press = None,
+                EstopPointer::None => {}
+            }
+        }
+        if !self.root.button(cx, ids!(estop)).clicked(actions) {
+            return None;
+        }
         let current = self
             .model
             .robot
             .as_ref()
             .and_then(|(robot, _)| robot.recover_prompt());
-        let prompt = drawn.filter(|drawn| Some(drawn.as_str()) == current);
-        self.stop_robot(cx, Some(prompt))
+        let prompt = pressed.filter(|pressed| Some(pressed.as_str()) == current);
+        Some(self.stop_robot(cx, StopBy::Operator(prompt)))
     }
 
-    /// `operator` is `Some` for the operator's Stop, with the prompt it may name.
-    fn stop_robot(&mut self, cx: &mut Cx, operator: Option<Option<String>>) -> Result<(), String> {
+    /// The recovery prompt the last draw pass showed.
+    fn drawn_prompt(&self, cx: &Cx) -> Option<String> {
+        self.root
+            .widget(cx, ids!(recover_hint))
+            .borrow::<RecoverHint>()
+            .and_then(|hint| hint.drawn.clone())
+    }
+
+    fn stop_robot(&mut self, cx: &mut Cx, by: StopBy) -> Result<(), String> {
         self.model.latch_stop();
         self.handback_confirm_until = None;
         if self.model.arp != ArpState::Disconnected {
             self.model.arp = ArpState::Estopped;
         }
         let result = if let Some(control) = &self.control {
-            match operator {
-                Some(prompt) => control.operator_stop(prompt),
-                None => control.stop(),
+            match by {
+                StopBy::Operator(prompt) => control.operator_stop(prompt),
+                StopBy::Studio => control.stop(),
             }
             self.control_busy = true;
             self.control_status = "E-stop requested. Waiting for the robot to confirm…".into();
@@ -1010,44 +1128,46 @@ impl OrchestrationPanel {
         }
     }
 
-    /// Keep the gate's refusal of the pending Enable; another Enable's refusal is ignored.
     fn apply_enable_refusal(&mut self, refusal: EnableRefused) {
-        if self
-            .model
-            .pending_enable
-            .as_ref()
-            .is_some_and(|(mode_id, _)| *mode_id == refusal.mode_id)
-        {
-            self.enable_refusal = Some(refusal);
+        if self.enable_refusals.len() == 8 {
+            self.enable_refusals.pop_front();
         }
+        self.enable_refusals.push_back(refusal);
     }
 
     /// Settle the pending Enable with the robot control worker: granted, refused, or withdrawn
-    /// after `ENABLE_GRANT_TIMEOUT`. Waits while another robot request is in flight.
+    /// after `ENABLE_GRANT_TIMEOUT`. Waits while another robot request is in flight. A withdraw
+    /// that fails is retried later, then left to Stand / Reset or Release Control.
     fn settle_pending_enable(&mut self, now: Instant) {
         let Some((mode_id, since)) = self.model.pending_enable.clone() else {
-            self.enable_refusal = None;
             return;
         };
         if self.control_busy {
             return;
         }
         let refusal = self
-            .enable_refusal
-            .as_ref()
-            .filter(|refusal| refusal.mode_id == mode_id)
+            .enable_refusals
+            .iter()
+            .find(|refusal| refusal.mode_id == mode_id)
             .map(|refusal| refusal.reason.clone());
+        let (tries, retry_at) = self.enable_withdraw;
         let action = if self.model.enable_granted(now) {
             ControlAction::ConfirmEnable(mode_id)
         } else if let Some(reason) = refusal {
             ControlAction::RefuseEnable { mode_id, reason }
-        } else if now.saturating_duration_since(since) >= ENABLE_GRANT_TIMEOUT {
+        } else if now.saturating_duration_since(since) >= ENABLE_GRANT_TIMEOUT
+            && tries < ENABLE_WITHDRAW_TRIES
+            && retry_at.is_none_or(|at| now >= at)
+        {
             ControlAction::CancelEnable(mode_id)
         } else {
             return;
         };
+        let withdraws = matches!(action, ControlAction::CancelEnable(_));
         // A full request queue: settle on the next poll.
-        let _ = self.control_request(action);
+        if self.control_request(action).is_ok() && withdraws {
+            self.enable_withdraw.0 += 1;
+        }
     }
 
     /// Return arm may be sent: the lease held with teleop stopped and nothing pending, no E-stop,
@@ -1083,8 +1203,7 @@ impl OrchestrationPanel {
         match confirming {
             Some(deadline) if now < deadline => {
                 self.control_request(ControlAction::Handback)?;
-                self.handback_id = None;
-                self.handback_progress = None;
+                self.forget_handback();
                 Ok(())
             }
             _ => {
@@ -1105,7 +1224,8 @@ impl OrchestrationPanel {
         self.handback_confirm_until.is_some()
     }
 
-    /// A task with a device fills in its Device ID read-only, with Change to edit it.
+    /// A task with a device fills in its Device ID read-only, with Change to edit it. One
+    /// without a device clears an earlier task's, never text the operator typed.
     fn select_task(&mut self, cx: &mut Cx, selected: usize) {
         self.selected = selected;
         let Some(device) = self
@@ -1113,6 +1233,14 @@ impl OrchestrationPanel {
             .get(selected)
             .and_then(|task| task.device_id.clone())
         else {
+            let auto_filled = self
+                .root
+                .text_input(cx, ids!(device_id))
+                .borrow()
+                .is_some_and(|input| input.is_read_only());
+            if auto_filled {
+                self.clear_device_id(cx);
+            }
             return;
         };
         let input = self.root.text_input(cx, ids!(device_id));
@@ -1127,12 +1255,16 @@ impl OrchestrationPanel {
 
     /// Change: clear the auto-filled Device ID and make it editable again.
     fn change_device_id(&mut self, cx: &mut Cx) {
+        self.clear_device_id(cx);
+        self.root.text_input(cx, ids!(device_id)).set_key_focus(cx);
+    }
+
+    fn clear_device_id(&mut self, cx: &mut Cx) {
         let input = self.root.text_input(cx, ids!(device_id));
         input.set_text(cx, "");
         if let Some(mut input) = input.borrow_mut() {
             input.set_is_read_only(cx, false);
         }
-        input.set_key_focus(cx);
         self.root
             .button(cx, ids!(device_change))
             .set_visible(cx, false);
@@ -1157,55 +1289,129 @@ impl OrchestrationPanel {
     }
 
     /// Map a VR gesture to a recorder action (spec 7.6). Only `RECORD_TOGGLE`, `SKIP_EPISODE`
-    /// and `DISCARD_EPISODE` count, and nothing is accepted while a command is unconfirmed. A
-    /// gesture with a `context` acts only on the recorder state and episode it was pressed on.
-    /// `received_ns` is the arrival on the clock of the event's `fired_ns`.
+    /// and `DISCARD_EPISODE` count, and nothing is accepted while a command is unconfirmed.
+    /// `received_ns` is the arrival on the clock of the event's `fired_ns`. An `Err` with a
+    /// reason is shown; toggles without a `context` (older profiles) are ignored silently.
     fn gesture_command(
         &self,
         event: &XrGestureEvent,
         received_ns: Option<u64>,
         now: Instant,
-    ) -> Option<GestureCommand> {
-        if self.sending.is_some() || self.pending_episode.is_some() {
-            return None;
-        }
-        if event.gesture == "DISCARD_EPISODE" {
-            // The hold-to-discard: only the episode under review, as pressed, and fresh.
-            let fresh = matches!(
-                (event.fired_ns, received_ns),
-                (Some(fired), Some(received))
-                    if received >= fired && received - fired <= DISCARD_MAX_AGE_NS
-            );
-            return (self.model.state() == GuidedState::ReviewReady
-                && fresh
-                && event.context.as_ref().is_some_and(|context| {
-                    context.recorder_state.as_deref() == Some("REVIEW_READY")
-                        && self.model.context_matches(context)
-                }))
-            .then_some(GestureCommand::Discard);
-        }
+    ) -> Result<GestureCommand, Option<String>> {
         let toggle = match event.gesture.as_str() {
-            "RECORD_TOGGLE" => true,
-            "SKIP_EPISODE" => false,
-            _ => return None,
+            "RECORD_TOGGLE" => Some(true),
+            "SKIP_EPISODE" => Some(false),
+            "DISCARD_EPISODE" => None,
+            _ => return Err(None),
         };
-        if event
+        let command = if self.sending.is_some() || self.pending_episode.is_some() {
+            Err("a recorder command is still waiting for its confirmation".into())
+        } else if let Some(toggle) = toggle {
+            self.toggle_gesture(toggle, event.context.as_ref(), now)
+        } else {
+            self.discard_gesture(event, received_ns)
+        };
+        command.map_err(|reason| (toggle.is_none() || event.context.is_some()).then_some(reason))
+    }
+
+    /// The hold-to-discard: only the episode under review in Studio, as pressed, and fresh.
+    fn discard_gesture(
+        &self,
+        event: &XrGestureEvent,
+        received_ns: Option<u64>,
+    ) -> Result<GestureCommand, String> {
+        let episode = self
+            .model
+            .session
+            .as_ref()
+            .filter(|session| session.state() == GuidedState::ReviewReady)
+            .map(GuidedCollectionSession::episode_uuid)
+            .ok_or("no episode is under review")?;
+        let context = event
             .context
             .as_ref()
-            .is_some_and(|context| !self.model.context_matches(context))
-        {
-            return None;
+            .ok_or("it does not name the episode it was pressed on")?;
+        if context.recorder_state.as_deref() != Some("REVIEW_READY") {
+            return Err("the recorder was not ready for review when it was pressed".into());
         }
+        if context.episode_uuid.as_deref() != Some(episode) {
+            return Err("it was pressed on another episode".into());
+        }
+        match (event.fired_ns, received_ns) {
+            (Some(fired), Some(received))
+                if received >= fired && received - fired <= DISCARD_MAX_AGE_NS =>
+            {
+                Ok(GestureCommand::Discard)
+            }
+            _ => Err("it arrived too late".into()),
+        }
+    }
+
+    /// `RECORD_TOGGLE` (`toggle`) or `SKIP_EPISODE`. A `context` must still be what the recorder
+    /// itself last reported; what the gesture then does comes from Studio's own session.
+    fn toggle_gesture(
+        &self,
+        toggle: bool,
+        context: Option<&GestureContext>,
+        now: Instant,
+    ) -> Result<GestureCommand, String> {
+        let recorder = context
+            .map(|context| self.pressed_recorder_state(context, now))
+            .transpose()?;
         match (self.model.state(), toggle) {
             (GuidedState::Idle | GuidedState::Uploaded, true) => {
-                self.can_start(now).then_some(GestureCommand::Start)
+                if let Some(busy) = recorder.filter(|state| {
+                    !matches!(
+                        state,
+                        RecorderState::Idle | RecorderState::Uploaded | RecorderState::Error
+                    )
+                }) {
+                    return Err(format!("the recorder is busy ({})", recorder_wire(busy)));
+                }
+                if self.can_start(now) {
+                    return Ok(GestureCommand::Start);
+                }
+                Err(self
+                    .model
+                    .robot_state_refusal(now)
+                    .unwrap_or("enable teleop and check XR tracking before recording")
+                    .into())
             }
-            (GuidedState::Recording, true) => Some(GestureCommand::Stop),
-            (GuidedState::Recording, false) => Some(GestureCommand::StopThenDiscard),
-            (GuidedState::ReviewReady, true) => Some(GestureCommand::Upload),
-            (GuidedState::ReviewReady | GuidedState::Error, false) => Some(GestureCommand::Discard),
-            _ => None,
+            (GuidedState::Recording, true) => Ok(GestureCommand::Stop),
+            (GuidedState::Recording, false) => Ok(GestureCommand::StopThenDiscard),
+            (GuidedState::ReviewReady, true) => Ok(GestureCommand::Upload),
+            (GuidedState::ReviewReady | GuidedState::Error, false) => Ok(GestureCommand::Discard),
+            (state, _) => Err(format!(
+                "nothing to do for it now ({})",
+                state_label(state, self.model.local_dataset())
+            )),
         }
+    }
+
+    /// The recorder state a gesture was pressed on, if the recorder still reports exactly that
+    /// state and episode in a recent status.
+    fn pressed_recorder_state(
+        &self,
+        context: &GestureContext,
+        now: Instant,
+    ) -> Result<RecorderState, String> {
+        let status = self
+            .last_recorder_status
+            .as_ref()
+            .filter(|(_, seen)| now.saturating_duration_since(*seen) <= RECORDER_STATUS_FRESH)
+            .map(|(status, _)| status)
+            .ok_or("no recent status from the recorder")?;
+        let state = recorder_wire(status.state);
+        let pressed = context.recorder_state.as_deref().unwrap_or("unknown");
+        if pressed != state {
+            return Err(format!(
+                "it was pressed while the recorder was {pressed}, which is now {state}"
+            ));
+        }
+        if context.episode_uuid.as_deref().unwrap_or_default() != status.episode_uuid {
+            return Err("the recorder has moved to another episode since it was pressed".into());
+        }
+        Ok(status.state)
     }
 
     fn apply_gesture(
@@ -1214,9 +1420,18 @@ impl OrchestrationPanel {
         received_ns: Option<u64>,
         now: Instant,
     ) -> Result<(), String> {
-        let Some(command) = self.gesture_command(event, received_ns, now) else {
-            return Ok(());
+        let command = match self.gesture_command(event, received_ns, now) {
+            Ok(command) => command,
+            Err(reason) => {
+                // Its own line, so repeats neither pile up nor hide the recorder's message.
+                if let Some(reason) = reason {
+                    let text = format!("VR {} ignored: {reason}", event.gesture);
+                    self.gesture_refusal = Some((text, now));
+                }
+                return Ok(());
+            }
         };
+        self.gesture_refusal = None;
         match command {
             GestureCommand::Start => {
                 self.send_episode(EpisodeAction::Start(self.abnormal_checked), now)
@@ -1324,12 +1539,12 @@ impl OrchestrationPanel {
         if now.saturating_duration_since(sent) < RECORDER_ACK_TIMEOUT {
             return None;
         }
-        let last_seen = self.last_recorder_status_at.map_or_else(
+        let last_seen = self.last_recorder_status.as_ref().map_or_else(
             || "No recorder status received yet.".into(),
-            |seen| {
+            |(_, seen)| {
                 format!(
                     "Last recorder status {} s ago.",
-                    now.saturating_duration_since(seen).as_secs()
+                    now.saturating_duration_since(*seen).as_secs()
                 )
             },
         );
@@ -1528,7 +1743,12 @@ impl OrchestrationPanel {
             (None, _) => None,
         };
         if self.model.pending_enable.is_none() {
-            self.enable_refusal = None;
+            self.enable_withdraw = (0, None);
+        } else if matches!(update.action, Some(ControlAction::CancelEnable(_))) {
+            self.enable_withdraw.1 = Some(now + ENABLE_WITHDRAW_RETRY);
+        }
+        if update.connected {
+            self.forget_handback();
         }
         if let Some(started) = update.handback {
             self.handback_id = started.handback_id;
@@ -1545,6 +1765,14 @@ impl OrchestrationPanel {
                 Some(format!("Arm mode refused ({reason})"))
             }
             (Ok(()), Some(ControlAction::CancelEnable(_))) => Some("Arm mode timed out".into()),
+            (Err(error), Some(ControlAction::CancelEnable(_)))
+                if self.enable_withdraw.0 >= ENABLE_WITHDRAW_TRIES =>
+            {
+                Some(format!(
+                    "Arm mode timed out and could not be withdrawn. {error}. \
+                     Use Stand / Reset or Release Control"
+                ))
+            }
             (Err(error), Some(ControlAction::CancelEnable(_))) => {
                 Some(format!("Arm mode timed out. {error}"))
             }
@@ -1730,7 +1958,11 @@ impl OrchestrationPanel {
     }
 
     fn apply_recorder_status(&mut self, status: RecorderStatus, now: Instant) {
-        self.last_recorder_status_at = Some(now);
+        let repeats_error = status.state == RecorderState::Error
+            && self.last_recorder_status.as_ref().is_some_and(|(last, _)| {
+                last.state == status.state && last.episode_uuid == status.episode_uuid
+            });
+        self.last_recorder_status = Some((status.clone(), now));
         if let Some(pending) = &self.pending_episode {
             if pending.confirmed_by(&status) {
                 if let Some(pending) = self.pending_episode.take() {
@@ -1776,6 +2008,10 @@ impl OrchestrationPanel {
             return;
         }
         let before = self.model.state();
+        if repeats_error && before == GuidedState::ReviewReady {
+            // The failed upload already went back to review; the recorder only says so again.
+            return;
+        }
         self.model.recorder_status(status);
         if self.model.state() == GuidedState::Uploading {
             self.upload_observed_at.get_or_insert(now);
@@ -2024,6 +2260,14 @@ impl OrchestrationPanel {
         self.root
             .label(cx, ids!(recorder_status))
             .set_text(cx, &status);
+        let refusal = self
+            .gesture_refusal
+            .as_ref()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < GESTURE_REFUSAL_SHOWN)
+            .map(|(text, _)| text.as_str());
+        let refusal_label = self.root.label(cx, ids!(gesture_refusal));
+        refusal_label.set_visible(cx, refusal.is_some());
+        refusal_label.set_text(cx, refusal.unwrap_or_default());
         let live_view = self
             .live_view
             .as_ref()
@@ -2190,7 +2434,7 @@ impl OrchestrationPanel {
         let prompt = self.model.shown_prompt(now).map(str::to_owned);
         let hint = self.root.widget(cx, ids!(recover_hint));
         if let Some(mut hint) = hint.borrow_mut::<RecoverHint>() {
-            hint.show(prompt.as_deref());
+            hint.show(cx, prompt.as_deref());
         }
         hint.set_visible(cx, prompt.is_some());
         self.root
@@ -2233,10 +2477,10 @@ impl OrchestrationPanel {
         actions: &Actions,
         now: Instant,
     ) -> Option<Result<(), String>> {
-        let clicked = |cx: &mut Cx, path| self.root.button(cx, path).clicked(actions);
-        if clicked(cx, ids!(estop)) {
-            return Some(self.operator_stop(cx));
+        if let Some(stopped) = self.estop_actions(cx, actions) {
+            return Some(stopped);
         }
+        let clicked = |cx: &mut Cx, path| self.root.button(cx, path).clicked(actions);
         if let Some(selected) = self.root.drop_down(cx, ids!(task_picker)).selected(actions) {
             self.select_task(cx, selected);
             return Some(Ok(()));
@@ -2274,7 +2518,8 @@ impl OrchestrationPanel {
             self.live_view = None;
             self.recorder = None;
             self.control_busy = false;
-            self.last_recorder_status_at = None;
+            self.last_recorder_status = None;
+            self.forget_handback();
             self.model.arp = ArpState::Disconnected;
             self.model.tracking = None;
             self.model.capabilities = None;
@@ -2377,6 +2622,18 @@ impl PluginPanel for OrchestrationPanel {
                 let _ = sending.recv_timeout(RECORDER_ACK_TIMEOUT);
             }
         }
+    }
+}
+
+/// The state as the recorder and the gesture context spell it.
+fn recorder_wire(state: RecorderState) -> &'static str {
+    match state {
+        RecorderState::Idle => "IDLE",
+        RecorderState::Recording => "RECORDING",
+        RecorderState::ReviewReady => "REVIEW_READY",
+        RecorderState::Uploading => "UPLOADING",
+        RecorderState::Uploaded => "UPLOADED",
+        RecorderState::Error => "ERROR",
     }
 }
 
@@ -2526,7 +2783,7 @@ mod tests {
         }))
         .unwrap();
         panel.apply_recorder_status(status, now);
-        assert_eq!(panel.last_recorder_status_at, Some(now));
+        assert_eq!(panel.last_recorder_status.as_ref().unwrap().1, now);
         assert!(panel.pending_episode.is_some());
         assert_eq!(panel.model.state(), GuidedState::Idle);
     }
@@ -2877,6 +3134,15 @@ mod tests {
 
     fn state(gate_state: GateState, phase: GatePhase) -> RobotStateMsg {
         RobotStateMsg::new(gate_state, phase, Some("RUNNING".into()))
+    }
+
+    fn command_of(
+        panel: &OrchestrationPanel,
+        event: &XrGestureEvent,
+        received_ns: Option<u64>,
+        now: Instant,
+    ) -> Option<GestureCommand> {
+        panel.gesture_command(event, received_ns, now).ok()
     }
 
     /// A gesture from a profile without recorder context.
@@ -3627,17 +3893,17 @@ mod tests {
         for (state, toggle, skip) in rows {
             let (_cx, panel, _) = panel_in(state, now);
             assert_eq!(
-                panel.gesture_command(&gesture("RECORD_TOGGLE"), None, now),
+                command_of(&panel, &gesture("RECORD_TOGGLE"), None, now),
                 toggle,
                 "{state:?}"
             );
             assert_eq!(
-                panel.gesture_command(&gesture("SKIP_EPISODE"), None, now),
+                command_of(&panel, &gesture("SKIP_EPISODE"), None, now),
                 skip,
                 "{state:?}"
             );
             assert_eq!(
-                panel.gesture_command(&gesture("SOMETHING_ELSE"), None, now),
+                command_of(&panel, &gesture("SOMETHING_ELSE"), None, now),
                 None
             );
         }
@@ -3645,14 +3911,14 @@ mod tests {
         let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
         panel.model.tracking = None;
         assert_eq!(
-            panel.gesture_command(&gesture("RECORD_TOGGLE"), None, now),
+            command_of(&panel, &gesture("RECORD_TOGGLE"), None, now),
             None
         );
         let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
         panel.model.capabilities = Some(generic_caps());
         panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
         assert_eq!(
-            panel.gesture_command(&gesture("RECORD_TOGGLE"), None, now),
+            command_of(&panel, &gesture("RECORD_TOGGLE"), None, now),
             None
         );
     }
@@ -3668,11 +3934,11 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            panel.gesture_command(&gesture("RECORD_TOGGLE"), None, now),
+            command_of(&panel, &gesture("RECORD_TOGGLE"), None, now),
             None
         );
         assert_eq!(
-            panel.gesture_command(&gesture("SKIP_EPISODE"), None, now),
+            command_of(&panel, &gesture("SKIP_EPISODE"), None, now),
             None
         );
         assert!(panel
@@ -3784,7 +4050,7 @@ mod tests {
         assert_eq!(panel.discard_after_review, None);
         assert!(next_command(&commands).is_none());
         assert_eq!(
-            panel.gesture_command(&gesture("SKIP_EPISODE"), None, now),
+            command_of(&panel, &gesture("SKIP_EPISODE"), None, now),
             Some(GestureCommand::Discard)
         );
     }
@@ -3820,9 +4086,14 @@ mod tests {
     // ---- P5 Task 15: Return arm, id-checked Enable, recovery prompt, hold-to-discard ----
 
     use crate::test_robot::{FakeGateway, FakeRobot};
+    use dorobot_studio_core::api::mock::MockBackend;
     use dorobot_studio_core::{
         arp_backend::{HandbackStarted, GENERIC_HANDBACK},
         robot_state::{robot_safety_event_topic, GateMode, RobotReport},
+    };
+    use makepad_draw::{
+        cx_draw::CxDraw,
+        event::{TouchPoint, TouchUpdateEvent},
     };
     use serde_json::{json, Value};
     use std::collections::HashMap;
@@ -3863,14 +4134,151 @@ mod tests {
         panel.root.widget(cx, path).visible()
     }
 
-    /// What a draw pass of the panel does to the recovery hint (`RecoverHint::draw_walk`).
-    fn draw_pass(cx: &Cx, panel: &OrchestrationPanel) {
-        panel
-            .root
-            .widget(cx, ids!(recover_hint))
-            .borrow_mut::<RecoverHint>()
-            .unwrap()
-            .mark_drawn();
+    const PAGE: Vec2d = Vec2d {
+        x: 1600.0,
+        y: 3000.0,
+    };
+    const WINDOW: WindowId = WindowId(1, 1);
+
+    /// The page in a window without a screen: real draw passes, and the events a window sends.
+    struct Window {
+        pass: DrawPass,
+        list: DrawList2d,
+        press: Option<Event>,
+        time: f64,
+    }
+
+    impl Window {
+        fn new(cx: &mut Cx) -> Self {
+            Self {
+                pass: DrawPass::new(cx),
+                list: DrawList2d::new(cx),
+                press: None,
+                time: 0.0,
+            }
+        }
+
+        fn draw(&mut self, cx: &mut Cx, panel: &OrchestrationPanel) {
+            self.pass.set_size(cx, PAGE);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&self.pass, None);
+            self.list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(PAGE, Layout::flow_down());
+            panel.root.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            self.list.end(&mut cx2d);
+            cx2d.end_pass(&self.pass);
+        }
+
+        /// One window event through the page's widgets, then its actions through the panel.
+        fn send(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, event: &Event) {
+            let root = panel.root.clone();
+            let actions =
+                cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
+            panel.handle_actions(cx, &actions, &mut MockBackend::new());
+        }
+
+        /// Deliver the key focus a press moved.
+        fn focus(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel) {
+            loop {
+                let prev = cx.key_focus();
+                cx.action(());
+                cx.handle_actions();
+                let focus = cx.key_focus();
+                if focus == prev {
+                    break;
+                }
+                self.send(cx, panel, &Event::KeyFocus(KeyFocusEvent { prev, focus }));
+            }
+        }
+
+        fn estop_center(&self, cx: &mut Cx, panel: &OrchestrationPanel) -> Vec2d {
+            let rect = panel.root.button(cx, ids!(estop)).area().rect(cx);
+            assert!(
+                rect.size.x > 0.0 && rect.size.y > 0.0,
+                "E-Stop is not drawn"
+            );
+            rect.pos + rect.size * 0.5
+        }
+
+        fn mouse_down(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel) {
+            let abs = self.estop_center(cx, panel);
+            self.time += 1.0;
+            cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
+            let event = Event::MouseDown(MouseDownEvent {
+                abs,
+                button: MouseButton::PRIMARY,
+                window_id: WINDOW,
+                modifiers: KeyModifiers::default(),
+                handled: std::cell::Cell::new(Area::Empty),
+                time: self.time,
+            });
+            self.send(cx, panel, &event);
+            self.press = Some(event);
+            self.focus(cx, panel);
+        }
+
+        /// Let go of the button, over it or (`away`) beside it.
+        fn mouse_up(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, away: bool) {
+            let mut abs = self.estop_center(cx, panel);
+            if away {
+                abs.y += 500.0;
+            }
+            self.time += 0.1;
+            let event = Event::MouseUp(MouseUpEvent {
+                abs,
+                button: MouseButton::PRIMARY,
+                window_id: WINDOW,
+                modifiers: KeyModifiers::default(),
+                time: self.time,
+            });
+            self.send(cx, panel, &event);
+            if let Some(event) = self.press.take() {
+                if let Event::MouseDown(down) = &event {
+                    event.unhandle(cx, &down.handled.get());
+                }
+            }
+            cx.fingers.first_mouse_button = None;
+            self.focus(cx, panel);
+        }
+
+        fn touch(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, state: TouchState) {
+            self.time += 0.1;
+            let event = Event::TouchUpdate(TouchUpdateEvent {
+                time: self.time,
+                window_id: WINDOW,
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state,
+                    abs: self.estop_center(cx, panel),
+                    time: self.time,
+                    uid: 7,
+                    rotation_angle: 0.0,
+                    force: 1.0,
+                    radius: dvec2(1.0, 1.0),
+                    handled: std::cell::Cell::new(Area::Empty),
+                    sweep_lock: std::cell::Cell::new(Area::Empty),
+                }],
+            });
+            self.send(cx, panel, &event);
+        }
+
+        fn key(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, down: bool) {
+            let key = KeyEvent {
+                key_code: KeyCode::Space,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: self.time,
+            };
+            let event = if down {
+                Event::KeyDown(key)
+            } else {
+                Event::KeyUp(key)
+            };
+            self.send(cx, panel, &event);
+        }
     }
 
     fn settle(panel: &mut OrchestrationPanel) {
@@ -3894,6 +4302,7 @@ mod tests {
     struct Live {
         cx: Cx,
         panel: OrchestrationPanel,
+        window: Window,
         session: zenoh::Session,
         gateway: FakeGateway,
         robot: FakeRobot,
@@ -3936,12 +4345,59 @@ mod tests {
         settle(&mut panel);
         assert_eq!(panel.model.arp, ArpState::LeaseHeld);
         assert!(panel.model.supports_handback());
+        let window = Window::new(&mut cx);
         Live {
             cx,
             panel,
+            window,
             session,
             gateway,
             robot,
+        }
+    }
+
+    impl Live {
+        /// The gate's `robot.state` as the next timer tick shows it, not drawn yet.
+        fn show(&mut self, robot: RobotStateMsg) {
+            let now = Instant::now();
+            self.panel.apply_robot_state(&mut self.cx, robot, now);
+            self.panel.render(&mut self.cx, now);
+        }
+
+        fn draw(&mut self) {
+            self.window.draw(&mut self.cx, &self.panel);
+        }
+
+        fn press(&mut self) {
+            self.window.mouse_down(&mut self.cx, &mut self.panel);
+        }
+
+        fn release(&mut self) {
+            self.window.mouse_up(&mut self.cx, &mut self.panel, false);
+        }
+
+        fn key(&mut self, down: bool) {
+            self.window.key(&mut self.cx, &mut self.panel, down);
+        }
+
+        /// Run one E-Stop activation: the gateway `stop` it sent, without `stop_request_id`.
+        fn stop_of(&mut self, activate: impl FnOnce(&mut Self)) -> Value {
+            let before = self.gateway.params("stop").len();
+            activate(self);
+            assert!(self.panel.control_busy, "the activation did not stop");
+            settle(&mut self.panel);
+            let stops = self.gateway.params("stop");
+            assert_eq!(stops.len(), before + 1, "{stops:?}");
+            let mut stop = stops[before].clone();
+            stop.as_object_mut().unwrap().remove("stop_request_id");
+            stop
+        }
+
+        fn click(&mut self) -> Value {
+            self.stop_of(|live| {
+                live.press();
+                live.release();
+            })
         }
     }
 
@@ -4282,6 +4738,101 @@ mod tests {
         assert_eq!(panel.model.arp, ArpState::LeaseHeld);
     }
 
+    #[test]
+    fn failing_enable_withdraw_is_retried_later_and_at_most_three_times() {
+        let mut replies = pending_enable_replies();
+        replies.insert(GENERIC_DISABLE, json!({"refused": "VENDOR_UNREACHABLE"}));
+        let mut live = live(replies);
+        let since = enable_pending(&mut live);
+        let mut now = since + ENABLE_GRANT_TIMEOUT;
+        for sent in 1..=3 {
+            live.panel.settle_pending_enable(now);
+            assert!(live.panel.control_busy, "withdraw {sent}");
+            wait_for("the withdraw", || {
+                live.robot.params(GENERIC_DISABLE).len() == sent
+            });
+            // The poll that brings the failure does not send the next one.
+            let (cx, panel) = (&mut live.cx, &mut live.panel);
+            wait_for("the failure", || {
+                panel.poll_io(cx, now);
+                !panel.control_busy
+            });
+            panel.poll_io(cx, now);
+            panel.render(cx, now);
+            assert!(!panel.control_busy, "resent at once after {sent}");
+            assert!(panel.model.pending_enable.is_some());
+            // Between and after the retries the operator has both ways out.
+            assert!(enabled(cx, panel, ids!(reset)));
+            assert!(enabled(cx, panel, ids!(release)));
+            now += Duration::from_secs(1);
+        }
+        let panel = &mut live.panel;
+        panel.settle_pending_enable(now + Duration::from_secs(60));
+        assert!(!panel.control_busy);
+        assert!(
+            panel
+                .control_status
+                .contains("Use Stand / Reset or Release"),
+            "{}",
+            panel.control_status
+        );
+        assert_eq!(live.robot.params(GENERIC_DISABLE).len(), 3);
+    }
+
+    #[test]
+    fn enable_refusal_before_the_enable_reply_keeps_its_reason() {
+        let mut live = live(pending_enable_replies());
+        let panel = &mut live.panel;
+        panel
+            .control_request(ControlAction::Enable(TeleopMode::Named("arm_sdk".into())))
+            .unwrap();
+        // The gate refused while its reply is still with the control worker.
+        for (mode_id, reason) in [("m-0", "older"), ("m-1", "robot_not_ready")] {
+            panel.apply_enable_refusal(EnableRefused {
+                mode_id: mode_id.into(),
+                reason: reason.into(),
+            });
+        }
+        let now = Instant::now();
+        panel.settle_pending_enable(now);
+        settle(panel);
+        panel.settle_pending_enable(now);
+        settle(panel);
+        assert_eq!(panel.model.pending_enable, None);
+        assert_eq!(panel.control_status, "Arm mode refused (robot_not_ready)");
+        assert!(live.robot.params(GENERIC_DISABLE).is_empty());
+    }
+
+    #[test]
+    fn handback_progress_is_cleared_by_enable_release_and_reconnect() {
+        for action in [
+            ControlAction::Enable(TeleopMode::Named("arm_sdk".into())),
+            ControlAction::Release,
+            ControlAction::Connect,
+        ] {
+            let mut live = live(HashMap::new());
+            let done = || RobotStateMsg {
+                handback: Some(HandbackReport {
+                    id: "hb-1".into(),
+                    status: "done".into(),
+                    reason: None,
+                }),
+                ..leased_arm(None)
+            };
+            live.panel.handback_id = Some("hb-1".into());
+            live.show(done());
+            assert!(visible(&live.cx, &live.panel, ids!(arm_status)));
+            live.panel.control_request(action.clone()).unwrap();
+            settle(&mut live.panel);
+            // The gate keeps reporting its last hand-back.
+            live.show(done());
+            assert!(
+                !visible(&live.cx, &live.panel, ids!(arm_status)),
+                "{action:?}"
+            );
+        }
+    }
+
     /// A DISCARD_EPISODE as xr_teleop sends it, `age_ns` before it arrives at `RECEIVED_NS`.
     const RECEIVED_NS: u64 = 50_000_000_000;
 
@@ -4303,13 +4854,13 @@ mod tests {
         let (_cx, panel, uuid) = panel_in(GuidedState::ReviewReady, now);
         let ok = discard(Some(("REVIEW_READY", &uuid)), ms(300));
         assert_eq!(
-            panel.gesture_command(&ok, Some(RECEIVED_NS), now),
+            command_of(&panel, &ok, Some(RECEIVED_NS), now),
             Some(GestureCommand::Discard)
         );
         // Exactly 2 s old still counts.
         let edge = discard(Some(("REVIEW_READY", &uuid)), ms(2000));
         assert_eq!(
-            panel.gesture_command(&edge, Some(RECEIVED_NS), now),
+            command_of(&panel, &edge, Some(RECEIVED_NS), now),
             Some(GestureCommand::Discard)
         );
         let refused = [
@@ -4329,7 +4880,7 @@ mod tests {
         ];
         for (name, event) in &refused {
             assert_eq!(
-                panel.gesture_command(event, Some(RECEIVED_NS), now),
+                command_of(&panel, event, Some(RECEIVED_NS), now),
                 None,
                 "{name}"
             );
@@ -4337,14 +4888,11 @@ mod tests {
         // Fired after it arrived, or no arrival clock: not fresh.
         let mut future = ok.clone();
         future.fired_ns = Some(RECEIVED_NS + 1);
-        assert_eq!(panel.gesture_command(&future, Some(RECEIVED_NS), now), None);
-        assert_eq!(panel.gesture_command(&ok, None, now), None);
+        assert_eq!(command_of(&panel, &future, Some(RECEIVED_NS), now), None);
+        assert_eq!(command_of(&panel, &ok, None, now), None);
         let mut unstamped = ok.clone();
         unstamped.fired_ns = None;
-        assert_eq!(
-            panel.gesture_command(&unstamped, Some(RECEIVED_NS), now),
-            None
-        );
+        assert_eq!(command_of(&panel, &unstamped, Some(RECEIVED_NS), now), None);
         // Only Studio's own ReviewReady: never Error, Recording or any other state.
         for state in [
             GuidedState::Error,
@@ -4358,7 +4906,7 @@ mod tests {
             for recorder_state in ["REVIEW_READY", "ERROR", "RECORDING"] {
                 let event = discard(Some((recorder_state, &uuid)), ms(300));
                 assert_eq!(
-                    panel.gesture_command(&event, Some(RECEIVED_NS), now),
+                    command_of(&panel, &event, Some(RECEIVED_NS), now),
                     None,
                     "{state:?} {recorder_state}"
                 );
@@ -4373,57 +4921,155 @@ mod tests {
         .unwrap()
     }
 
+    /// The recorder reports `state` for `uuid` now; a gesture pressed on exactly that.
+    fn reported(
+        panel: &mut OrchestrationPanel,
+        state: RecorderState,
+        uuid: &str,
+        now: Instant,
+    ) -> impl Fn(&str) -> XrGestureEvent {
+        panel.apply_recorder_status(episode_status(state, uuid), now);
+        let wire = serde_json::to_value(state).unwrap();
+        let uuid = uuid.to_owned();
+        move |name| with_context(name, wire.as_str().unwrap(), &uuid)
+    }
+
+    /// What the page shows about the last refused gesture.
+    fn refusal(cx: &mut Cx, panel: &mut OrchestrationPanel, now: Instant) -> Option<String> {
+        panel.render(cx, now);
+        let label = panel.root.label(cx, ids!(gesture_refusal));
+        visible(cx, panel, ids!(gesture_refusal)).then(|| label.text())
+    }
+
     #[test]
     fn record_toggle_with_mismatched_context_ignored() {
         use GestureCommand::*;
         let now = Instant::now();
-        let (_cx, panel, uuid) = panel_in(GuidedState::Recording, now);
-        let command = |event: &XrGestureEvent| panel.gesture_command(event, None, now);
-        assert_eq!(
-            command(&with_context("RECORD_TOGGLE", "RECORDING", &uuid)),
-            Some(Stop)
-        );
-        assert_eq!(
-            command(&with_context("RECORD_TOGGLE", "RECORDING", "older")),
-            None
-        );
-        assert_eq!(
-            command(&with_context("RECORD_TOGGLE", "REVIEW_READY", &uuid)),
-            None
-        );
-        assert_eq!(
-            command(&with_context("SKIP_EPISODE", "RECORDING", &uuid)),
-            Some(StopThenDiscard)
-        );
-        assert_eq!(command(&with_context("SKIP_EPISODE", "IDLE", "")), None);
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let pressed = reported(&mut panel, RecorderState::Recording, &uuid, now);
+        let command = |event: &XrGestureEvent| command_of(&panel, event, None, now);
+        assert_eq!(command(&pressed("RECORD_TOGGLE")), Some(Stop));
+        assert_eq!(command(&pressed("SKIP_EPISODE")), Some(StopThenDiscard));
         // Without a context (older profiles) nothing changes.
         assert_eq!(command(&gesture("RECORD_TOGGLE")), Some(Stop));
+        let others = [
+            with_context("RECORD_TOGGLE", "RECORDING", "older"),
+            with_context("RECORD_TOGGLE", "REVIEW_READY", &uuid),
+            with_context("SKIP_EPISODE", "IDLE", ""),
+        ];
+        for event in &others {
+            assert_eq!(command(event), None, "{event:?}");
+        }
+        // Refused with the reason, which repeats neither stack nor put over the message.
+        panel.message = "Recorder message".into();
+        assert_eq!(refusal(&mut cx, &mut panel, now), None);
+        for _ in 0..3 {
+            panel.apply_gesture(&others[1], None, now).unwrap();
+        }
+        assert_eq!(
+            refusal(&mut cx, &mut panel, now).as_deref(),
+            Some(
+                "VR RECORD_TOGGLE ignored: it was pressed while the recorder was REVIEW_READY, \
+                 which is now RECORDING"
+            )
+        );
+        assert_eq!(panel.message, "Recorder message");
+        let later = now + Duration::from_secs(5);
+        assert_eq!(refusal(&mut cx, &mut panel, later), None);
+        // A refused toggle without a context stays silent, as before.
+        let (mut cx, mut panel, _) = panel_in(GuidedState::Stopping, now);
+        panel
+            .apply_gesture(&gesture("RECORD_TOGGLE"), None, now)
+            .unwrap();
+        assert_eq!(refusal(&mut cx, &mut panel, now), None);
+    }
 
-        let (_cx, panel, uuid) = panel_in(GuidedState::ReviewReady, now);
-        let command = |event: &XrGestureEvent| panel.gesture_command(event, None, now);
+    #[test]
+    fn gesture_context_needs_a_fresh_recorder_status() {
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let event = with_context("RECORD_TOGGLE", "RECORDING", &uuid);
+        assert_eq!(command_of(&panel, &event, None, now), None);
+        panel.apply_recorder_status(episode_status(RecorderState::Recording, &uuid), now);
+        let edge = now + Duration::from_secs(2);
         assert_eq!(
-            command(&with_context("SKIP_EPISODE", "REVIEW_READY", &uuid)),
-            Some(Discard)
+            command_of(&panel, &event, None, edge),
+            Some(GestureCommand::Stop)
         );
+        let stale = edge + Duration::from_millis(1);
+        panel.apply_gesture(&event, None, stale).unwrap();
         assert_eq!(
-            command(&with_context("SKIP_EPISODE", "REVIEW_READY", "older")),
-            None
+            refusal(&mut cx, &mut panel, stale).as_deref(),
+            Some("VR RECORD_TOGGLE ignored: no recent status from the recorder")
         );
-        assert_eq!(
-            command(&with_context("RECORD_TOGGLE", "UPLOADING", &uuid)),
-            None
-        );
-        // Idle has no episode of Studio's own: the recorder's last one does not matter.
-        let (_cx, panel, _) = panel_in(GuidedState::Idle, now);
-        let command = |event: &XrGestureEvent| panel.gesture_command(event, None, now);
-        assert_eq!(
-            command(&with_context("RECORD_TOGGLE", "IDLE", "discarded")),
-            Some(Start)
-        );
-        assert_eq!(
-            command(&with_context("RECORD_TOGGLE", "REVIEW_READY", "discarded")),
-            None
-        );
+        assert_eq!(panel.model.state(), GuidedState::Recording);
+    }
+
+    #[test]
+    fn record_toggle_starts_from_idle_whatever_episode_the_recorder_finished() {
+        let now = Instant::now();
+        for (state, starts) in [
+            (RecorderState::Idle, true),
+            (RecorderState::Uploaded, true),
+            (RecorderState::Error, true),
+            (RecorderState::Recording, false),
+            (RecorderState::ReviewReady, false),
+            (RecorderState::Uploading, false),
+        ] {
+            // After a task switch or a Studio restart the recorder still reports the old episode.
+            let (mut cx, mut panel, _) = panel_in(GuidedState::Idle, now);
+            let commands = panel_with_commands(&mut panel);
+            let toggle = reported(&mut panel, state, "old-episode", now)("RECORD_TOGGLE");
+            assert_eq!(panel.model.state(), GuidedState::Idle);
+            panel.apply_gesture(&toggle, None, now).unwrap();
+            let shown = refusal(&mut cx, &mut panel, now);
+            if starts {
+                assert_eq!(next_command(&commands).unwrap()["cmd"], "start_episode");
+                assert_eq!(shown, None, "{state:?}");
+            } else {
+                assert!(panel.pending_episode.is_none(), "{state:?}");
+                let shown = shown.unwrap();
+                assert!(shown.contains("the recorder is busy ("), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_save_leaves_vr_retry_and_skip_working() {
+        use GestureCommand::*;
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Uploading, now);
+        let pressed = reported(&mut panel, RecorderState::Error, &uuid, now);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        // A recorder that repeats its status says ERROR again: still the failed save.
+        panel.apply_recorder_status(episode_status(RecorderState::Error, &uuid), now);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        let command = |event: &XrGestureEvent| command_of(&panel, event, Some(RECEIVED_NS), now);
+        assert_eq!(command(&pressed("RECORD_TOGGLE")), Some(Upload));
+        assert_eq!(command(&pressed("SKIP_EPISODE")), Some(Discard));
+        // The hold-to-discard stays strict: the recorder itself must be ready for review.
+        let hold = discard(Some(("ERROR", &uuid)), 300_000_000);
+        assert_eq!(command(&hold), None);
+        panel.apply_gesture(&hold, Some(RECEIVED_NS), now).unwrap();
+        assert!(refusal(&mut cx, &mut panel, now)
+            .unwrap()
+            .starts_with("VR DISCARD_EPISODE ignored: "));
+    }
+
+    #[test]
+    fn gesture_events_of_the_xr_node_parse() {
+        // As dorobot/teleop/xr/node.py `_send_gesture` sends a timed recorder button.
+        let event: XrGestureEvent = serde_json::from_value(json!({
+            "gesture": "RECORD_TOGGLE", "hand": "right", "confidence": 1.0,
+            "origin": "button", "target_type": "recorder", "target_payload": {},
+            "context": {"recorder_state": "IDLE", "episode_uuid": null},
+            "pressed_ns": 1_000_000_000_u64, "fired_ns": 1_200_000_000_u64,
+        }))
+        .unwrap();
+        let context = event.context.unwrap();
+        assert_eq!(context.recorder_state.as_deref(), Some("IDLE"));
+        assert_eq!(context.episode_uuid, None);
+        assert_eq!(event.fired_ns, Some(1_200_000_000));
     }
 
     #[test]
@@ -4452,7 +5098,7 @@ mod tests {
             panel.apply_robot_state(cx, faulted(Some("prompt-1")), now);
             panel.poll_io(cx, Instant::now());
             panel.render(cx, now);
-            draw_pass(cx, panel);
+            live.window.draw(cx, panel);
         }
         assert_eq!(
             hint(cx, panel).as_deref(),
@@ -4471,58 +5117,140 @@ mod tests {
         assert_eq!(live.panel.model.arp, ArpState::LeaseHeld);
     }
 
-    /// Click E-Stop and wait for its gateway `stop`; its params without `stop_request_id`.
-    fn click_stop(live: &mut Live) -> Value {
-        let before = live.gateway.params("stop").len();
-        live.panel.operator_stop(&mut live.cx).unwrap();
-        settle(&mut live.panel);
-        let stops = live.gateway.params("stop");
-        assert_eq!(stops.len(), before + 1, "{stops:?}");
-        let mut stop = stops[before].clone();
-        stop.as_object_mut().unwrap().remove("stop_request_id");
-        stop
+    fn plain() -> Value {
+        json!({"resource": "base"})
+    }
+
+    fn named(prompt: &str) -> Value {
+        json!({"resource": "base", "recover_prompt": prompt})
     }
 
     #[test]
     fn stop_click_carries_prompt_only_after_hint_rendered() {
         let mut live = live(HashMap::new());
-        let now = Instant::now();
-        let show = |live: &mut Live, prompt: Option<&str>| {
-            live.panel
-                .apply_robot_state(&mut live.cx, faulted(prompt), now);
-            live.panel.render(&mut live.cx, now);
-        };
-        let plain = json!({"resource": "base"});
-        // The hint and the click in the same frame: no draw pass showed it yet.
-        show(&mut live, Some("prompt-1"));
-        assert_eq!(click_stop(&mut live), plain);
-        // Drawn in an earlier frame: the click names the current prompt.
-        draw_pass(&live.cx, &live.panel);
-        assert_eq!(
-            click_stop(&mut live),
-            json!({"resource": "base", "recover_prompt": "prompt-1"})
-        );
-        // The gate opened a new window: its prompt was not drawn yet.
-        show(&mut live, Some("prompt-2"));
-        assert_eq!(click_stop(&mut live), plain);
-        // A newer robot.state than the last frame, not yet rendered.
-        draw_pass(&live.cx, &live.panel);
-        live.panel
-            .apply_robot_state(&mut live.cx, faulted(Some("prompt-3")), now);
-        assert_eq!(click_stop(&mut live), plain);
+        live.show(faulted(None));
+        live.draw();
+        // The gate opened a prompt, but no draw pass showed its hint yet.
+        live.show(faulted(Some("prompt-1")));
+        assert_eq!(live.click(), plain());
+        // Drawn before the press: the click names it.
+        live.draw();
+        assert_eq!(live.click(), named("prompt-1"));
+        // A new prompt looks the same but has not been drawn.
+        live.show(faulted(Some("prompt-2")));
+        assert_eq!(live.click(), plain());
         // Drawn, then gone.
-        show(&mut live, Some("prompt-3"));
-        draw_pass(&live.cx, &live.panel);
-        show(&mut live, None);
-        draw_pass(&live.cx, &live.panel);
-        assert_eq!(click_stop(&mut live), plain);
+        live.draw();
+        live.show(faulted(None));
+        live.draw();
+        assert_eq!(live.click(), plain());
         // The robot override never carries the prompt.
         let estops = live.robot.params("robot.estop");
-        assert!(estops.len() >= 5, "{estops:?}");
+        assert!(estops.len() >= 4, "{estops:?}");
         assert!(
             estops.iter().all(|params| params == &json!({})),
             "{estops:?}"
         );
+    }
+
+    #[test]
+    fn stop_pressed_before_the_hint_was_drawn_is_plain() {
+        let mut live = live(HashMap::new());
+        live.show(faulted(None));
+        live.draw();
+        let stop = live.stop_of(|live| {
+            live.press();
+            live.show(faulted(Some("prompt-1")));
+            live.draw();
+            assert!(!live.panel.control_busy, "stopped before the click");
+            live.release();
+        });
+        assert_eq!(stop, plain());
+    }
+
+    #[test]
+    fn stop_is_plain_when_the_prompt_changes_between_press_and_release() {
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        let stop = live.stop_of(|live| {
+            live.press();
+            live.show(faulted(Some("prompt-2")));
+            live.draw();
+            live.release();
+        });
+        assert_eq!(stop, plain());
+        // The next click starts over, with the prompt now on screen.
+        assert_eq!(live.click(), named("prompt-2"));
+    }
+
+    #[test]
+    fn keyboard_stop_never_names_the_prompt() {
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        // The mouse click leaves the key focus on E-Stop.
+        assert_eq!(live.click(), named("prompt-1"));
+        live.draw();
+        let by_key = |live: &mut Live| {
+            live.key(true);
+            live.key(false);
+        };
+        assert_eq!(live.stop_of(by_key), plain());
+        // A press let go beside the button stops nothing and leaves nothing to a later key.
+        live.press();
+        live.window.mouse_up(&mut live.cx, &mut live.panel, true);
+        assert!(!live.panel.control_busy);
+        assert_eq!(live.stop_of(by_key), plain());
+        // Nor does a press still held when the key is used.
+        live.press();
+        assert_eq!(live.stop_of(by_key), plain());
+        assert_eq!(live.stop_of(Live::release), plain());
+        // Nor does a key pressed elsewhere and let go on the held button.
+        live.press();
+        assert_eq!(live.stop_of(|live| live.key(false)), plain());
+        assert_eq!(live.stop_of(Live::release), plain());
+        assert_eq!(live.click(), named("prompt-1"));
+    }
+
+    #[test]
+    fn touch_stop_names_the_prompt_and_a_cancelled_touch_leaves_nothing() {
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        let touch = |live: &mut Live, state| {
+            live.window.touch(&mut live.cx, &mut live.panel, state);
+        };
+        touch(&mut live, TouchState::Start);
+        assert_eq!(live.panel.estop_press.as_deref(), Some("prompt-1"));
+        touch(&mut live, TouchState::Cancel);
+        assert_eq!(live.panel.estop_press, None);
+        assert!(!live.panel.control_busy);
+        let stop = live.stop_of(|live| {
+            touch(live, TouchState::Start);
+            touch(live, TouchState::Stop);
+        });
+        assert_eq!(stop, named("prompt-1"));
+        assert_eq!(live.panel.estop_press, None);
+    }
+
+    #[test]
+    fn a_new_prompt_id_alone_requests_a_redraw() {
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        let mut redraws = |prompt| {
+            live.cx.new_draw_event = DrawEvent::default();
+            live.panel
+                .root
+                .widget(&live.cx, ids!(recover_hint))
+                .borrow_mut::<RecoverHint>()
+                .unwrap()
+                .show(&mut live.cx, Some(prompt));
+            live.cx.new_draw_event.will_redraw()
+        };
+        assert!(!redraws("prompt-1"));
+        assert!(redraws("prompt-2"));
     }
 
     #[test]
@@ -4532,7 +5260,7 @@ mod tests {
         live.panel
             .apply_robot_state(&mut live.cx, faulted(Some("prompt-1")), now);
         live.panel.render(&mut live.cx, now);
-        draw_pass(&live.cx, &live.panel);
+        live.draw();
         // `stop()` (heartbeat failure, gate latch, Studio's own stops) never names the prompt,
         // even with the hint drawn.
         live.panel.control.as_ref().unwrap().stop();
@@ -4621,6 +5349,27 @@ mod tests {
         assert_eq!(panel.read(&mut cx, ids!(device_id)), "");
         assert!(!read_only(&cx, &panel));
         assert!(!visible(&cx, &panel, ids!(device_change)));
+    }
+
+    #[test]
+    fn task_without_a_device_clears_only_an_auto_filled_device_id() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let mut assigned = panel.model.task.clone().unwrap();
+        assigned.device_id = Some("g1-lab-01".into());
+        let mut open = assigned.clone();
+        open.device_id = None;
+        panel.tasks = vec![open, assigned];
+        panel.select_task(&mut cx, 1);
+        panel.select_task(&mut cx, 0);
+        let input = panel.root.text_input(&cx, ids!(device_id));
+        assert_eq!(input.text(), "");
+        assert!(!input.borrow().unwrap().is_read_only());
+        assert!(!visible(&cx, &panel, ids!(device_change)));
+        // Typed by the operator: kept.
+        input.set_text(&mut cx, "g1-typed");
+        panel.select_task(&mut cx, 0);
+        assert_eq!(input.text(), "g1-typed");
     }
 
     #[test]

@@ -2074,21 +2074,20 @@ mod tests {
                 "{name}: release_session while beating: {:?}",
                 transport.beating_calls
             );
-            // Every beat loop starts under a lease: after a claim, before the next release.
-            let last_release = transport
-                .calls
-                .iter()
-                .rposition(|(op, _)| op == "release_session")
-                .unwrap();
-            assert!(
-                transport
-                    .heartbeat_starts
+            // Every beat loop starts under a lease: the last claim or release before it is a claim.
+            for &at in &transport.heartbeat_starts {
+                let lease = transport.calls[..at]
                     .iter()
-                    .all(|&at| at <= last_release),
-                "{name}: heartbeat started after release_session: {:?} {:?}",
-                transport.heartbeat_starts,
-                transport.calls
-            );
+                    .rev()
+                    .map(|(op, _)| op.as_str())
+                    .find(|op| matches!(*op, "claim" | "release_session"));
+                assert_eq!(
+                    lease,
+                    Some("claim"),
+                    "{name}: heartbeat started at call {at} without a lease: {:?}",
+                    transport.calls
+                );
+            }
             assert!(!transport.heartbeat_starts.is_empty(), "{name}");
         }
     }

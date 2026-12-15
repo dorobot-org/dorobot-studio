@@ -135,7 +135,8 @@ impl FakeRobot {
         Self::start_with(zenoh, robot_id, advert, HashMap::new())
     }
 
-    /// Like `start`, answering the verbs in `replies` with their data.
+    /// Like `start`, answering the verbs in `replies` with their data, or refusing one whose
+    /// data is `{"refused": code}`.
     pub fn start_with(
         zenoh: &zenoh::Session,
         robot_id: &str,
@@ -172,7 +173,11 @@ impl FakeRobot {
                     "robot.heartbeat" => json!({"deadline_ms":500}),
                     verb => replies.get(verb).cloned().unwrap_or_else(|| json!({})),
                 };
-                let response = json!({"request_id":request["request_id"],"ok":true,"data":data});
+                let response = match data.get("refused") {
+                    Some(code) => json!({"request_id":request["request_id"],"ok":false,
+                                         "code":code}),
+                    None => json!({"request_id":request["request_id"],"ok":true,"data":data}),
+                };
                 zenoh.put(&responses, response.to_string()).wait().unwrap();
             }
         });
