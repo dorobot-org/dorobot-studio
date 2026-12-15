@@ -1,0 +1,29 @@
+{
+  "schema": "dorobot.nexus-contact-source.v1",
+  "variant": "contact-c94-v1",
+  "upstream": "https://github.com/dimforge/nexus",
+  "revision": "c94e14bd1a8a20408a1fb159364b57a5347c0198",
+  "base_tree": "5544b2f829e31fe680f042ed7aaf07bf8c8beacf",
+  "patched_tree": "5a5638afab4871fc185a8d5b2a9ff3116c39681d",
+  "collision": {
+    "path": "patches/nexus-contact-c94.patch",
+    "sha256": "6b7a4ec42777087d398e2a1ae8372c1774872a7f517d6b1fd72bc0b8941f8e39",
+    "upstream_algorithm": [
+      "https://github.com/dimforge/parry/commit/e32424193b885f4116ade337ec57b4b8d0a03152",
+      "https://github.com/dimforge/parry/commit/08c43eae18537c694c4fdb4681dddc004e25b887"
+    ],
+    "attribution": "Parry, Copyright 2020 Sébastien Crozet; Apache-2.0. Nexus retains its upstream MIT OR Apache-2.0 license."
+  },
+  "readback": {
+    "path": "patches/nexus-contact-readback-c94.patch",
+    "sha256": "4ed69f591f1c65c71077709629808e378d3d90e2346e647e1eafb82367a97d77",
+    "scope": "COPY_SRC on joint_constraints and contact_jac_cols, at creation and after growth"
+  },
+  "host_hull": {"package": "parry3d-f64", "version": "0.31.1", "registry_sha256": "ffb9e04261f1783d8f66f36767b2b73132a63c9b30b12a5ed47e1faa240f7591"},
+  "shader_workspace_lock_sha256": "8487eadf2c8f2496ddd23114f513776671adcb89249efe7d40d6e6fc527bd982",
+  "reference_shader_workspace_lock_sha256": "838937f702b13bf720894fcc367c0a1a441e959caabadb4151ad8ffb2f714629",
+  "qualified_rbd_module_set_sha256": "9c8f25309c01b7d8feda8faf6c5c2aa0954c4ea4319cc1179fcdaf5fddb15b50",
+  "qualification_spirv_receipt_sha256": "189c0d689fbcc6d8fa673b54980c89db3d3f7714df5d647f8f0ed752e54f8cc4",
+  "expected_rbd_modules": 148,
+  "naga": "30.0.2"
+}

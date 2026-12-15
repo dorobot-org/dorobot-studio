@@ -1,0 +1,496 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -66,6 +66,8 @@
+ [dependencies]
+ # Used by the operational [[bin]] targets (bins cannot see dev-dependencies).
+ serde_json = "=1.0.150"
++serde = { version = "=1.0.228", features = ["derive"] }
++sha2 = "=0.10.9"
+ nalgebra = { version = "0.35", optional = true }
+ async-std = { version = "1", features = ["attributes"], optional = true }
+ anyhow = { version = "1", optional = true }
+@@ -130,7 +132,7 @@
+ required-features = ["gpu", "biped_gpu"]
+ 
+ [[bin]]
+-name = "dorobot_walk23_train"
++name = "dorobot_walk23_train_v3"
+ path = "src/bin/biped_train_gpu.rs"
+ required-features = ["gpu", "biped_gpu"]
+ 
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4326,6 +4326,17 @@
+  "proc-macro2",
+  "quote",
+  "syn 3.0.3",
++]
++
++[[package]]
++name = "sha2"
++version = "0.10.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "digest",
+ ]
+ 
+ [[package]]
+@@ -5926,7 +5937,9 @@
+  "rapier3d",
+  "rayon",
+  "roxmltree",
++ "serde",
+  "serde_json",
++ "sha2",
+  "vortx",
+  "wasm-bindgen",
+  "wasm-bindgen-futures",
+--- a/src/biped/checkpoint_contract.rs
++++ b/src/biped/checkpoint_contract.rs
+@@ -24,7 +24,11 @@
+ 
+ pub fn load_walk_checkpoint(path:&str) -> std::io::Result<zealot_rl::ActorCritic> {
+     let bytes=std::fs::read(path)?;
+-    let (_,header)=checkpoint_header(&bytes)?;
++    load_walk_bytes(&bytes)
++}
++
++pub fn load_walk_bytes(bytes:&[u8]) -> std::io::Result<zealot_rl::ActorCritic> {
++    let (_,header)=checkpoint_header(bytes)?;
+     if header["__metadata__"]["dorobot_walk_contract"].as_str()!=Some(PACKAGE_ID) {
+         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"wrong or missing walk23 feedback package"));
+     }
+--- a/zealot-rl/src/trainstate.rs
++++ b/zealot-rl/src/trainstate.rs
+@@ -166,7 +166,11 @@
+ 
+     pub fn load(path: &str) -> std::io::Result<Self> {
+         let bytes = std::fs::read(path)?;
+-        let st = SafeTensors::deserialize(&bytes).map_err(io_err)?;
++        Self::from_bytes(&bytes)
++    }
++
++    pub fn from_bytes(bytes: &[u8]) -> std::io::Result<Self> {
++        let st = SafeTensors::deserialize(bytes).map_err(io_err)?;
+         let read_f32 = |name: &str| -> std::io::Result<Vec<f32>> {
+             Ok(bytes_to_f32(st.tensor(name).map_err(io_err)?.data()))
+         };
+--- a/src/biped/walk_contract.rs
++++ b/src/biped/walk_contract.rs
+@@ -5,7 +5,7 @@
+ pub fn assert_walk_profile() {
+     let p: serde_json::Value=serde_json::from_str(include_str!("profile.json")).unwrap();
+     for (key,v) in p["profile"].as_object().unwrap() {
+-        if matches!(key.as_str(),"DOROBOT_23_EFFORT_TRACE"|"DOROBOT_23_TORQUE_TASK"|"BIPED_EVAL_CMD") {continue;}
++        if matches!(key.as_str(),"DOROBOT_23_EFFORT_TRACE"|"DOROBOT_23_TORQUE_TASK"|"BIPED_EVAL_CMD"|"DOROBOT_TRAIN_SEED") {continue;}
+         assert_eq!(std::env::var(key).ok().as_deref(),v.as_str(),"frozen runtime option {key}");
+     }
+     let mode=std::env::var("DOROBOT_23_TORQUE_TASK").unwrap();
+--- a/src/biped/biped_env_nexus.rs
++++ b/src/biped/biped_env_nexus.rs
+@@ -7679,3 +7679,5 @@
+ 
+ include!("walk_contract.rs");
+ include!("walk_contract_checks.rs");
++
++include!("episode_streams.rs");
+--- a/src/bin/biped_train_gpu.rs
++++ b/src/bin/biped_train_gpu.rs
+@@ -26,6 +26,12 @@
+ mod biped_env_nexus;
+ #[path = "../biped/checkpoint_contract.rs"]
+ mod checkpoint_contract;
++#[path = "../biped/continuation.rs"]
++mod continuation;
++#[path = "../biped/archive_checks.rs"]
++mod archive_checks;
++#[path = "../biped/rollout_witness.rs"]
++mod rollout_witness;
+ #[cfg(feature = "cutile")]
+ #[path = "../biped/cublas.rs"]
+ mod cublas;
+@@ -730,6 +736,16 @@
+         .nth(2)
+         .and_then(|s| s.parse().ok())
+         .unwrap_or(2048);
++    if std::env::args().nth(1).as_deref()==Some("cpu-archive") {
++        println!("{}",archive_checks::run());
++        return;
++    }
++    if std::env::args().nth(1).as_deref()==Some("verify-archive") {
++        let dir=std::env::args().nth(2).expect("archive directory");
++        let state=continuation::load(std::path::Path::new(&dir)).expect("invalid archive");
++        println!("{}",serde_json::to_string(&state.manifest).unwrap());
++        return;
++    }
+     if std::env::args().nth(1).as_deref()==Some("cpu-contract") {
+         println!("{}", check_pilot_optimizer());
+         return;
+@@ -752,21 +768,42 @@
+     let cancelled = || parent_lost.load(std::sync::atomic::Ordering::Acquire)
+         || std::env::var_os("DOROBOT_TRAIN_CANCEL_FILE")
+             .is_some_and(|p| std::path::Path::new(&p).is_file());
+-    let requested_seed = std::env::var("DOROBOT_TRAIN_SEED").ok()
+-        .map(|s| s.parse::<u64>().expect("valid training seed"));
++    let request=continuation::Request::parse(iters);
++    let option=std::env::args().nth(4);
++    let boundary=option.as_deref()==Some("--verify-episode-boundary");
++    let verify=match option.as_deref() {
++        None=>false,Some("--verify-episode-boundary")=>{
++            assert_eq!(request.horizon,3);assert!(request.updates<=3);
++            true
++        },Some("--record-rollout")=>{assert!(request.updates<=3);true},Some(_)=>panic!("unknown training option"),
++    };
++    let loaded=request.restore().expect("invalid optimizer continuation archive");
++    let origin=loaded.as_ref().map_or(0,|s|s.manifest.completed_updates);
++    let seed=u64::from(request.seed);
+     biped_env_nexus::assert_walk_profile();
+-    assert_eq!(requested_seed,Some(231129));
++    assert_eq!(std::env::var("DOROBOT_23_TORQUE_TASK").as_deref(), Ok("walk"));
++    assert!(std::env::var_os("DOROBOT_23_HELDOUT").is_none());
+     let xml = std::fs::read_to_string(default_mjcf_path()).expect("read mjcf");
+ 
+     pollster::block_on(async {
+         println!("building {n} GPU nexus envs...");
+-        let mut env = BipedNexusBatchEnv::new(&xml, n, 32, requested_seed.unwrap_or(0xC0FFEE)).await;
++        let mut env = BipedNexusBatchEnv::new(&xml, n, 32, seed).await;
+         assert_eq!(env.obs_dim(),79,"reference task requires BIPED_OBS_HISTORY=1");
+         let (od, cd) = (env.obs_dim(), env.critic_obs_dim());
+-        let mut rng = Lcg::new(requested_seed.unwrap_or(7));
+-        assert!(!std::path::Path::new(&ckpt).exists(),"fresh pilot only; new checkpoint destination required");
+-        let resumed=false;
+-        let mut ac=ActorCritic::new(&[od,256,256,128,NUM_JOINTS], &[cd,512,256,128,1], WALK_INIT_STD, LR, &mut rng);
++        let mut rng=Lcg::new(seed);
++        assert!(!std::path::Path::new(&ckpt).exists(),"new output path required");
++        let (mut ac,extra,resume_state)=if let Some(old)=loaded {
++            rng.0=old.extra.exploration_lcg;
++            (old.policy,Some(old.extra),Some(old.optimizer))
++        } else if request.mode=="warm_start" {
++            assert_eq!(request.mode,"warm_start");
++            let mut ac=request.warm_policy().expect("warm-start policy");
++            continuation::check_network(&ac).expect("invalid warm-start tensors");
++            ac.lr=request.warm_start_lr.unwrap() as f32;
++            (ac,None,None)
++        } else {
++            (ActorCritic::new(&[od,256,256,128,NUM_JOINTS], &[cd,512,256,128,1], WALK_INIT_STD, LR, &mut rng),None,None)
++        };
+         // Symmetry method 4 — NET (BIPED_MIRROR_NET): project the actor+critic
+         // weights onto the equivariant subspace so the policy is symmetric BY
+         // CONSTRUCTION. Done here (before the GPU nets are built from `ac`) so the
+@@ -937,54 +974,14 @@
+         );
+         let mut a_net = GpuMlp::new(&bk, &ac.actor, mb);
+         let mut c_net = GpuMlp::new(&bk, &ac.critic, mb);
+-        // Training state the POLICY checkpoint deliberately does not carry (it
+-        // stays small because the wasm demos embed it): Adam's moments + global
+-        // step, the best-so-far reward EMA, and the terrain curriculum. Losing
+-        // those is not cosmetic — Adam restarts from zero moments at t=0, so
+-        // bias correction makes the first updates enormous and kicks a
+-        // converged policy off its optimum, and the best-tracker re-arms from
+-        // -inf, overwriting a `<ckpt>.best` that was BETTER than anything the
+-        // resumed run will reach. Optional by design: a missing or mismatched
+-        // sidecar just means the old cold-start behavior.
+-        let resume_state = if resumed {
+-            let sc = sidecar_path(&ckpt);
+-            match TrainState::load(&sc) {
+-                Ok(ts) if ts.matches(&ac.actor.dims, &ac.critic.dims) => {
+-                    a_net.write_moments(&bk, &ts.actor);
+-                    c_net.write_moments(&bk, &ts.critic);
+-                    env.set_terrain_curriculum_state(&ts.terrain);
+-                    println!(
+-                        "[resume] optimizer state restored from {sc} (gstep {}, {} iters done, best reward-EMA {:.4}, {} terrain envs)",
+-                        ts.gstep,
+-                        ts.iter_done,
+-                        ts.best_ema,
+-                        ts.terrain.len()
+-                    );
+-                    Some(ts)
+-                }
+-                Ok(ts) => {
+-                    println!(
+-                        "[resume] WARNING {sc} is for a different architecture (actor {:?} critic {:?}) — Adam COLD-STARTS and `.best` re-arms",
+-                        ts.actor.dims, ts.critic.dims
+-                    );
+-                    None
+-                }
+-                Err(e) => {
+-                    println!(
+-                        "[resume] WARNING no usable optimizer state at {sc} ({e}) — Adam COLD-STARTS from zero moments and `.best` re-arms from -inf. Expect a transient reward drop; back up `{ckpt}.best` first."
+-                    );
+-                    None
+-                }
+-            }
+-        } else {
+-            None
+-        };
+-        let ad_ = NUM_JOINTS;
+-        let mut lst = mk(&bk, &DMatrix::from_fn(ad_, 1, |r, _| ac.log_std[r]), rw);
+-        let (mut mls, mut vls) = (
+-            mk(&bk, &DMatrix::<f32>::zeros(ad_, 1), st),
+-            mk(&bk, &DMatrix::<f32>::zeros(ad_, 1), st),
+-        );
++        if let Some(ts)=&resume_state {
++            a_net.write_moments(&bk,&ts.actor);
++            c_net.write_moments(&bk,&ts.critic);
++        }
++        let ad_=NUM_JOINTS;
++        let mut lst=mk(&bk,&DMatrix::from_fn(ad_,1,|r,_|ac.log_std[r]),rw);
++        let mut mls=mk(&bk,&DMatrix::from_fn(ad_,1,|r,_|extra.as_ref().map_or(0.0,|x|x.log_std_adam_m[r])),rw);
++        let mut vls=mk(&bk,&DMatrix::from_fn(ad_,1,|r,_|extra.as_ref().map_or(0.0,|x|x.log_std_adam_v[r])),rw);
+         // Reused mb-sized scratch.
+         let mut action_t = mk(&bk, &DMatrix::<f32>::zeros(ad_, mb), rw);
+         let mut adv_t = mk(&bk, &DMatrix::<f32>::zeros(1, mb), rw);
+@@ -1025,7 +1022,7 @@
+         );
+         // Continues the Adam bias-correction schedule across a resume.
+         let mut gstep: u64 = resume_state.as_ref().map_or(0, |ts| ts.gstep);
+-        let mut lr = LR; // adaptive-KL LR, persists across iterations
++        let mut lr = extra.as_ref().map_or(ac.lr,|x|x.adaptive_lr); // adaptive-KL LR, persists across iterations
+         // Best-checkpoint tracking. The adaptive-KL controller can oscillate a
+         // CONVERGED policy off its peak late in training (reward drifts down,
+         // terrain curriculum collapses), and the periodic `ckpt` save keeps only
+@@ -1064,7 +1061,7 @@
+         let mut rew_ema = resume_state.as_ref().map_or(0.0f32, |ts| ts.rew_ema);
+         let mut best_ema = resume_state
+             .as_ref()
+-            .map_or(f32::NEG_INFINITY, |ts| ts.best_ema);
++            .map_or(f32::MIN, |ts| ts.best_ema);
+         // LR floor override (BIPED_LR_MIN). rsl_rl's adaptive-KL schedule brakes
+         // down to 1e-5; our 1e-4 default was tuned for the shaped reward and is
+         // too high a floor for spikier reward sets (KL runs away when the
+@@ -1134,7 +1131,7 @@
+         let mut pn_cobs = zealot_rl::ppo::PendingNorm::default();
+ 
+         assert!(norm_freeze && !gpu_obs_dev && mirror_loss==0.0);
+-        let (mut gc, mut gcc) = env.walk_reset_all().await;
++        let (mut gc,mut gcc)=if let Some(s)=&extra {env.walk_restart_episodes(&s.env).await} else {env.walk_reset_all().await};
+         // Velocity-command curriculum: STAND-BEFORE-WALK. Hold the command at 0
+         // (cscale=0 → all commands standing) for the first `stand_frac` of training
+         // so the policy first learns to BALANCE, then ramp the command 0→1 over
+@@ -1151,13 +1148,13 @@
+         let stand_frac: f32 = std::env::var("BIPED_STAND_FRAC")
+             .ok()
+             .and_then(|s| s.parse().ok())
+-            .unwrap_or(if resumed { 0.0 } else { 0.3 });
++            .unwrap_or(0.3);
+         // Fraction of training by which the velocity command reaches full scale
+         // (command ramps 0→1 over [stand_frac, ramp_end]).
+         let ramp_end: f32 = std::env::var("BIPED_RAMP_END")
+             .ok()
+             .and_then(|s| s.parse().ok())
+-            .unwrap_or(if resumed { 0.2 } else { 0.7 });
++            .unwrap_or(0.7);
+         println!(
+             "\n{:>4}  {:>5}  {:>9}  {:>7}  {:>8}  {:>9}  {:>7}  {:>6}",
+             "iter", "curr", "step_rew", "falls", "torso_z", "lr", "kl", "sec"
+@@ -1192,12 +1189,33 @@
+                  (stand/ramp curricula bypassed)"
+             );
+         }
+-        let mut completed_iterations = 0usize;
+-        for it in 0..iters {
++        let out=std::path::Path::new(&ckpt).parent().unwrap();
++        let archive_dir=out.join("archives");
++        if verify {std::fs::create_dir(out.join("diagnostics")).unwrap();}
++        for local_it in 0..iters {
++            let it=origin+local_it;
++            if boundary && it==1 && local_it>0 {
++                // Match the explicit new-episode intervention at a restarted process boundary.
++                let streams=env.walk_streams();
++                (gc,gcc)=env.walk_restart_episodes(&streams).await;
++            }
++            if verify {
++                let input=out.join("diagnostics").join(format!("input-{:06}",it+1));
++                let ts=TrainState {
++                    actor:a_net.read_moments(&bk).await,critic:c_net.read_moments(&bk).await,
++                    gstep,iter_done:it as u64,best_ema,rew_ema,terrain:env.terrain_curriculum_state().unwrap_or_default(),
++                };
++                let scalars=continuation::Extra {
++                    adaptive_lr:lr,log_std_adam_m:bk.slow_read_vec(mls.buffer()).await.unwrap()[..12].try_into().unwrap(),
++                    log_std_adam_v:bk.slow_read_vec(vls.buffer()).await.unwrap()[..12].try_into().unwrap(),
++                    exploration_lcg:rng.0,env:env.walk_streams(),
++                };
++                rollout_witness::input(&input,&ac,&ts,&scalars,&request,&gc,&gcc);
++            }
+             if cancelled() { break; }
+             assert!(mirror_loss==0.0 && !mirror_aug && !mirror_net);
+             let t_iter = Instant::now();
+-            let frac = it as f32 / iters as f32;
++            let frac = it as f32 / request.horizon as f32;
+             let cscale = if terrain_on {
+                 1.0
+             } else if frac < stand_frac {
+@@ -1206,7 +1224,7 @@
+                 ((frac - stand_frac) / (ramp_end - stand_frac)).clamp(0.0, 1.0) * max_cscale
+             };
+             env.set_command_scale(cscale);
+-            let tscale = ((it as f32 / iters as f32 - 0.4) / 0.5).clamp(0.0, 1.0) * torque_max;
++            let tscale = ((it as f32 / request.horizon as f32 - 0.4) / 0.5).clamp(0.0, 1.0) * torque_max;
+             env.set_torque_scale(tscale);
+             // Annealed ACTOR cue dropout (asymmetric AC exploration schedule):
+             // start near-blind (0.9) so the policy practices crossing steps
+@@ -1479,6 +1497,7 @@
+                     batch.push(std::mem::take(&mut se[t]));
+                 }
+             }
++            let raw_gae=verify.then(||batch.iter().map(|s|s.adv).collect::<Vec<_>>());
+             // Mirror augmentation: add the L/R mirror of every sample. `total`
+             // doubles; minibatch size `mb` is unchanged, so `n_mb` (count) doubles.
+             // Mirrored copies go FIRST, originals LAST: the adaptive-KL LR
+@@ -1508,6 +1527,7 @@
+             for s in batch.iter_mut() {
+                 s.adv = (s.adv - amean) / asd;
+             }
++            if let Some(raw)=raw_gae {rollout_witness::emit(out,it+1,&batch,&raw,&rs,&ds,&boot_vals);}
+ 
+             let gae_s = t_gae.elapsed().as_secs_f64();
+             // ---------------- GPU PPO UPDATE (persistent nets, advancing Adam) -------
+@@ -2294,7 +2314,7 @@
+                 "walk23 full-batch KL hard stop: {full_iteration_kl}");
+             let upd_s = t_upd.elapsed().as_secs_f64();
+ 
+-            if it % 10 == 0 || it == iters - 1 {
++            if it % 10 == 0 || local_it == iters - 1 {
+                 let zs = env.torso_heights().await;
+                 let torso = zs.iter().sum::<f32>() / n as f32;
+                 println!(
+@@ -2379,76 +2399,45 @@
+                     println!("{s}");
+                 }
+             }
+-            if !ckpt.is_empty() && (it % 50 == 0 || it == iters - 1) {
+-                checkpoint_contract::save_walk_checkpoint(&ac,&ckpt).expect("private checkpoint");
+-            }
+-            let completed = it + 1;
+-            if completed % 100 == 0 {
+-                checkpoint_contract::save_walk_checkpoint(&ac, &format!("{ckpt}.iter{completed}"))
+-                    .expect("archive completed update");
+-            }
+-            // Best-checkpoint: EMA-smooth the mean step reward (α=0.02, ~50-iter
+-            // window) so we save on a sustained improvement, not a noisy spike;
+-            // warm up 200 iters before arming so early-training garbage never
+-            // wins. `<ckpt>.best` = the peak policy to deploy.
+             let mean_step_rew = total_reward / total as f32;
+             rew_ema = if it == 0 && resume_state.is_none() {
+                 mean_step_rew
+             } else {
+                 0.98 * rew_ema + 0.02 * mean_step_rew
+             };
+-            if !ckpt.is_empty() && it >= 200 && rew_ema > best_ema {
+-                best_ema = rew_ema;
+-                if checkpoint_contract::save_walk_checkpoint(&ac,&format!("{ckpt}.best")).is_ok() {
+-                    println!("[best] new peak reward-EMA {rew_ema:.4} @iter {it} → {ckpt}.best");
+-                }
+-            }
+-            // Optimizer/curriculum sidecar, on the same cadence as the latest
+-            // checkpoint so a resume always finds state matching those weights.
+-            if !ckpt.is_empty() && (it % 50 == 0 || it == iters - 1) {
+-                let ts = TrainState {
+-                    actor: a_net.read_moments(&bk).await,
+-                    critic: c_net.read_moments(&bk).await,
+-                    gstep,
+-                    iter_done: it as u64 + 1,
+-                    best_ema,
+-                    rew_ema,
+-                    terrain: env.terrain_curriculum_state().unwrap_or_default(),
++            if it >= 200 && rew_ema>best_ema {best_ema=rew_ema;}
++            let completed=it+1;
++            ac.lr=lr;
++            if verify || completed%100==0 || local_it+1==iters {
++                let ts=TrainState {
++                    actor:a_net.read_moments(&bk).await,critic:c_net.read_moments(&bk).await,
++                    gstep,iter_done:completed as u64,best_ema,rew_ema,
++                    terrain:env.terrain_curriculum_state().unwrap_or_default(),
+                 };
+-                let _ = ts.save(&sidecar_path(&ckpt));
+-            }
+-            completed_iterations = it + 1;
++                let extra=continuation::Extra {
++                    adaptive_lr:lr,log_std_adam_m:bk.slow_read_vec(mls.buffer()).await.unwrap()[..12].try_into().unwrap(),
++                    log_std_adam_v:bk.slow_read_vec(vls.buffer()).await.unwrap()[..12].try_into().unwrap(),
++                    exploration_lcg:rng.0,env:env.walk_streams(),
++                };
++                let committed=continuation::save(&archive_dir,&request,&ac,&ts,&extra).expect("publish optimizer archive");
++                if verify {rollout_witness::verify_archive(&committed);}
++                if local_it+1==iters {
++                    checkpoint_contract::save_walk_checkpoint(&ac,&ckpt).expect("publish final policy");
++                }
++            }
+             if std::env::var("DOROBOT_TRAIN_PROGRESS").as_deref() == Ok("1") {
+                 use std::io::Write;
+                 println!("DOROBOT_ZEALOT_TRAIN {}", serde_json::json!({
+-                    "iteration":completed_iterations,"total":iters,"num_envs":n,
+-                    "environment_steps":completed_iterations*n*T,"optimizer_step":gstep,
++                    "iteration":local_it+1,"total":iters,"num_envs":n,"absolute_iteration":completed,
++                    "absolute_environment_steps":completed*n*T,"schedule_horizon":request.horizon,
++                    "recipe":continuation::RECIPE,"run_mode":request.mode,"seed":request.seed,
++                    "environment_steps":(local_it+1)*n*T,"optimizer_step":gstep,
+                     "mean_reward":mean_step_rew,"falls":falls,"full_iteration_kl":full_iteration_kl,
+                     "native_lr_controller_minibatch_kl":last_kl
+                 }));
+                 std::io::stdout().flush().expect("flush training progress");
+             }
+         }
+-        if !ckpt.is_empty() {
+-            checkpoint_contract::save_walk_checkpoint(&ac,&ckpt).expect("save");
+-            let ts = TrainState {
+-                actor: a_net.read_moments(&bk).await,
+-                critic: c_net.read_moments(&bk).await,
+-                gstep,
+-                iter_done: completed_iterations as u64,
+-                best_ema,
+-                rew_ema,
+-                terrain: env.terrain_curriculum_state().unwrap_or_default(),
+-            };
+-            let sc = sidecar_path(&ckpt);
+-            match ts.save(&sc) {
+-                Ok(()) => println!("saved → {ckpt} (latest) + {sc} (optimizer state, resumable)"),
+-                Err(e) => println!(
+-                    "saved → {ckpt} (latest); WARNING {sc} failed ({e}) — a resume will cold-start Adam"
+-                ),
+-            }
+-            println!("best policy at {ckpt}.best (reward-EMA {best_ema:.4})");
+-        }
+     });
+ }
+ 
+--- a/zealot-rl/src/net.rs
++++ b/zealot-rl/src/net.rs
+@@ -337,3 +337,13 @@
+         assert!((g.l2_norm() - 1.0).abs() < 1e-4);
+     }
+ }
++
++impl Adam {
++    pub(crate) fn walk23_probe_moments(&self, dims:&[usize])->crate::trainstate::MomentSet {
++        crate::trainstate::MomentSet{dims:dims.to_vec(),mw:self.mw.clone(),vw:self.vw.clone(),mb:self.mb.clone(),vb:self.vb.clone()}
++    }
++    pub(crate) fn walk23_probe_restore(&mut self, m:&crate::trainstate::MomentSet, step:i32) {
++        self.mw.clone_from(&m.mw);self.vw.clone_from(&m.vw);
++        self.mb.clone_from(&m.mb);self.vb.clone_from(&m.vb);self.t=step;
++    }
++}
+--- a/zealot-rl/src/ppo.rs
++++ b/zealot-rl/src/ppo.rs
+@@ -857,3 +857,18 @@
+         assert!((m[1] - target[1]).abs() < 0.25, "mean[1] off: {}", m[1]);
+     }
+ }
++
++impl ActorCritic {
++    /// CPU qualification of the archive schema against the author's native PPO update.
++    pub fn walk23_probe_state(&self, completed:u64)->(crate::trainstate::TrainState,Vec<f32>,Vec<f32>) {
++        (crate::trainstate::TrainState{actor:self.opt_actor.walk23_probe_moments(&self.actor.dims),
++            critic:self.opt_critic.walk23_probe_moments(&self.critic.dims),
++            gstep:self.t_logstd as u64,iter_done:completed,best_ema:f32::MIN,rew_ema:0.,terrain:vec![]},
++            self.m_logstd.clone(),self.v_logstd.clone())
++    }
++    pub fn walk23_probe_restore(&mut self, s:&crate::trainstate::TrainState, m:&[f32], v:&[f32]) {
++        let step=i32::try_from(s.gstep).unwrap();
++        self.opt_actor.walk23_probe_restore(&s.actor,step);self.opt_critic.walk23_probe_restore(&s.critic,step);
++        self.m_logstd.copy_from_slice(m);self.v_logstd.copy_from_slice(v);self.t_logstd=step;
++    }
++}

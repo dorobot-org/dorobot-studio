@@ -1,7 +1,7 @@
 #[cfg(feature = "physics")]
 use crate::control;
 use crate::{
-    control::{Guard, Mapper, Model},
+    control::{Guard, Mapper, Model, RIGHT_ARM_MODE},
     protocol::*,
 };
 use anyhow::{Result, ensure};
@@ -152,6 +152,11 @@ fn control_node(
         Model::read_nano(&config.model)?.names
     };
     let mut mapper = Mapper::new(names.clone());
+    if config.teleop == "f710" {
+        // Pin instead of cycle: a gamepad take under teleop must not reach the
+        // base, the left arm or the head.
+        mapper.pin(RIGHT_ARM_MODE)?;
+    }
     let mut guard = Guard::new(names);
     let mut base_mapper = crate::base::BaseMapper::default();
     let mut base_guard = crate::base::BaseGuard::default();
@@ -194,7 +199,42 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
         &json!({"message":"Preparing native physics and 3 cameras…"}),
     )?;
     let mut sim = crate::physics::Simulation::new(&config.model)?;
-    let info = json!({"version":1,"session":format!("Nano gamepad · {}",config.run_id),"fps":FPS,"joint_names":sim.model.names,"objects":sim.objects,"cameras":sim.camera_specs,"recording":false,"physics_dt":DT,"requested_control_hz":50,"mode":"simulation","controller":"PS4 / PS5 via gilrs","studio_session_version":1,"contact_audit_hz":100,"initial_objects":sim.initial_objects,"model":config.model.file_name(),"runtime":"rust","engine":"Nexus ca2cc91"});
+    // Right-arm teleop: `so101` binds the local socket the leader publisher
+    // writes to; `f710` pins the gamepad mapper instead. `off` is unchanged.
+    let mut teleop = match config.teleop.as_str() {
+        "so101" => {
+            let path = config
+                .teleop_socket
+                .clone()
+                .unwrap_or_else(crate::teleop::default_socket);
+            crate::teleop::check_socket_path(&path)?;
+            Some(crate::teleop::Source::bind(&path)?)
+        }
+        _ => None,
+    };
+    // Both teleop modes take the arm map: `f710` uses it to re-baseline only
+    // the right six joints, `so101` to place the leader sample. `off` keeps the
+    // accepted whole-vector behaviour and needs neither.
+    let arm = match config.teleop.as_str() {
+        "so101" | "f710" => Some(crate::teleop::Arm::nano(&sim.model.names, &sim.model.limits)?),
+        _ => None,
+    };
+    let mapping = crate::teleop::Mapping::load_opt(config.teleop_map.as_deref())?;
+    let teleop_info = json!({
+        "mode": config.teleop.clone(),
+        "transport": if teleop.is_some() { "local unix datagram" } else if config.teleop == "f710" { "gilrs, right arm only" } else { "none" },
+        "zenoh_key": crate::teleop::key(&config.robot_id)?,
+        "robot_id": config.robot_id.clone(),
+        "socket": teleop.as_ref().map(|s| s.path.display().to_string()),
+        "joints": crate::teleop::NANO_RIGHT_JOINTS,
+        "leader_order": crate::control::SO101_JOINTS,
+        "mapping": mapping,
+        "rate_limit_rad_s": crate::teleop::RATE_LIMIT,
+        "timeout_ms": crate::control::TIMEOUT_NS / 1_000_000,
+        "dora_cli": config.dora_cli.clone(),
+        "contract": "docs/NANO_RIGHT_ARM_TELEOP.md"
+    });
+    let info = json!({"version":1,"session":format!("Nano {} · {}",if arm.is_some() { "right arm" } else { "gamepad" },config.run_id),"fps":FPS,"joint_names":sim.model.names,"objects":sim.objects,"cameras":sim.camera_specs,"recording":false,"physics_dt":DT,"requested_control_hz":50,"mode":"simulation","controller":if config.teleop == "so101" { "SO-101 leader over Zenoh" } else if config.teleop == "f710" { "F710 via gilrs" } else { "PS4 / PS5 via gilrs" },"studio_session_version":1,"contact_audit_hz":100,"initial_objects":sim.initial_objects,"model":config.model.file_name(),"runtime":"rust","engine":"Nexus ca2cc91","teleop":teleop_info,"dora_cli":config.dora_cli});
     write_json(&config.output.join("scene-info.json"), &info)?;
     send(node, "scene_info", &Message::Info(info.to_string()))?;
     let mut command: Option<Command> = None;
@@ -202,6 +242,8 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
     let started = Instant::now();
     let mut next_preview = 20;
     let mut armed_before = false;
+    // Newest accepted leader sample, for `progress.json`.
+    let mut teleop_last: Option<(u64, String)> = None;
     let mut rearm = false;
     let mut request_id = Value::Null;
     let mut recording = false;
@@ -279,15 +321,85 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
                     rearm = false;
                 }
                 let armed = control::active(command.as_ref(), now) && !rearm;
-                let velocity = if armed {
-                    command.as_ref().unwrap().velocities.clone()
-                } else {
-                    vec![0.0; 17]
+                // Teleop owns the whole vector when it is on: the leader can only
+                // reach the right six joints, and the gamepad path is bypassed so
+                // base/left arm/head cannot be commanded from a leader packet.
+                let (velocity, teleop_fresh) = match (&mut teleop, &arm) {
+                    (Some(source), Some(arm)) => {
+                        source.poll(now);
+                        let live = source.fresh(now);
+                        let velocity = if live {
+                            let sample = source.latest().expect("live sample");
+                            if let Some(joints) = sample.joints() {
+                                // Absolute pose: ramp from the current targets,
+                                // not a GPU readback. The rate bound is what
+                                // keeps a reconnect smooth.
+                                let target = mapping.apply(&joints, &arm.limits);
+                                let current = arm.gather(&sim.targets);
+                                arm.scatter(
+                                    &crate::teleop::ramp(&current, &target),
+                                    sim.targets.len(),
+                                )
+                            } else {
+                                // Rates: integrate against the pose the
+                                // simulation already holds, so a pad cannot drag
+                                // an arm it never commanded towards zero. A
+                                // released enable is exactly zero rate: hold.
+                                //
+                                // The map applies here too: a joint declared
+                                // flipped (gain -1) must flip for the pad the
+                                // same way it flips for the leader. Offsets do
+                                // not apply to a rate, and `scale_rates` clamps
+                                // again so a large gain cannot exceed the rate
+                                // limit the simulation is tuned to.
+                                arm.scatter(
+                                    &mapping.scale_rates(&sample.rates().unwrap_or([0.0; 6])),
+                                    sim.targets.len(),
+                                )
+                            }
+                        } else {
+                            vec![0.0; sim.targets.len()]
+                        };
+                        if live {
+                            teleop_last = source
+                                .latest()
+                                .map(|s| (s.sequence, s.source.clone()));
+                        }
+                        (velocity, live)
+                    }
+                    // F710 right-arm take: the gamepad still supplies the
+                    // vector, but a release re-baselines only the six right
+                    // joints. Resetting all 17 onto measured angles would drift
+                    // the left elbow and move wheel and head targets that this
+                    // take never commanded.
+                    (None, Some(arm)) => {
+                        let velocity = if armed {
+                            command.as_ref().unwrap().velocities.clone()
+                        } else {
+                            vec![0.0; sim.targets.len()]
+                        };
+                        if armed_before && !armed {
+                            let measured = sim.measured()?;
+                            arm.hold(&mut sim.targets, &measured);
+                        }
+                        armed_before = armed;
+                        // The pad keeps publishing after a release, so the
+                        // stream is fresh; only a real input timeout is a hold.
+                        (velocity, fresh)
+                    }
+                    _ => {
+                        let velocity = if armed {
+                            command.as_ref().unwrap().velocities.clone()
+                        } else {
+                            vec![0.0; 17]
+                        };
+                        if armed_before && !armed {
+                            sim.targets = sim.measured()?;
+                        }
+                        armed_before = armed;
+                        (velocity, false)
+                    }
                 };
-                if armed_before && !armed {
-                    sim.targets = sim.measured()?;
-                }
-                armed_before = armed;
                 for _ in 0..2 {
                     control::integrate(&mut sim.targets, &velocity, &sim.model.limits, DT as f64);
                     contacts.extend(sim.step(recording)?);
@@ -303,20 +415,81 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
                 {
                     recording = false;
                 }
-                let mode = command.as_ref().map_or("Drive", |c| c.mode.as_str());
-                let status = if !fresh || rearm {
-                    "Input timed out · release L1"
+                // A fresh stream is not the same fact as a commanding one: a
+                // rate packet with `enabled: false` arrives on time and asks
+                // for a hold. Reading freshness alone printed `Following` while
+                // `progress.json` on that same frame said `enabled: false`, so
+                // the banner claimed the arm was following a leader that had
+                // explicitly let go.
+                let teleop_enabled = teleop_fresh
+                    && teleop
+                        .as_ref()
+                        .and_then(|s| s.latest())
+                        .is_some_and(|s| s.enabled());
+                // Both teleop modes read their words from `crate::teleop`, which
+                // is also what the UI matches on: the line always carries
+                // "· Right arm ·" so the joints light up, and it ends in
+                // "Moving" while the arm is actually commanded.
+                let status = if teleop.is_some() {
+                    crate::teleop::phase("so101", teleop_enabled)
+                } else if arm.is_some() {
+                    // The pad has the richer state of its own: "Paused",
+                    // "Hold L1 to move", "Moving". Reporting only the stream's
+                    // freshness said "Following" after a timeout, when the arm
+                    // was in fact waiting for L1 to be released first — the
+                    // operator had no way to tell why it would not move.
+                    let f710 = command.as_ref().map_or("Hold L1 to move", |c| c.status.as_str());
+                    crate::teleop::phase_with(
+                        "f710",
+                        if !fresh {
+                            "Input timed out · release L1"
+                        } else if rearm {
+                            "Release L1 and center sticks"
+                        } else {
+                            f710
+                        },
+                    )
                 } else {
-                    command.as_ref().unwrap().status.as_str()
+                    format!(
+                        "Gamepad · {} · {}",
+                        command.as_ref().map_or("Drive", |c| c.mode.as_str()),
+                        if !fresh || rearm {
+                            "Input timed out · release L1"
+                        } else {
+                            command.as_ref().unwrap().status.as_str()
+                        }
+                    )
                 };
                 let phase = format!(
-                    "{} · Gamepad · {mode} · {status}",
+                    "{} · {status}",
                     if recording {
                         "Recording"
                     } else {
                         "Preview only"
                     }
                 );
+                // `progress.json` describes whichever input actually drives the
+                // arm. A remote leader has no gamepad mode, enable button,
+                // freshness flag or input sequence, so the teleop state stands
+                // in for them instead of leaving stale gamepad values behind.
+                let remote = teleop.is_some();
+                let mode = if remote || arm.is_some() {
+                    "Right arm"
+                } else {
+                    command.as_ref().map_or("Drive", |c| c.mode.as_str())
+                };
+                // Same fact as the phase line above, so `progress.json` and the
+                // banner cannot disagree about whether the arm is commanded.
+                let enabled = if remote { teleop_enabled } else { armed };
+                // `teleop_fresh` keeps its own meaning: packets are arriving.
+                // A reader asking "is the link alive" must not be told no
+                // because the sender is holding.
+                let controller_fresh = if remote { teleop_fresh } else { fresh };
+                let input_sequence = if remote {
+                    teleop_last.as_ref().map(|(sequence, _)| *sequence)
+                } else {
+                    command.as_ref().map(|c| c.sequence)
+                };
                 let mut frame = sim.frame(
                     if recording { record_seq } else { seq },
                     recording,
@@ -337,7 +510,7 @@ fn sim(config: &Config, node: &mut DoraNode, events: &mut EventStream) -> Result
                 let elapsed = started.elapsed().as_secs_f64();
                 write_json(
                     &config.output.join("progress.json"),
-                    &json!({"frame":seq,"sim_time":sim.tick as f64*0.01,"wall_seconds":elapsed,"physics_hz":sim.tick as f64/elapsed,"preview_hz":(seq+1) as f64/elapsed,"phase":phase,"mode":mode,"enabled":armed,"controller_fresh":fresh,"input_sequence":command.as_ref().map(|c|c.sequence),"base_position":&frame.observation[..3],"base_quat_wxyz":&frame.observation[3..7],"joints":&frame.observation[7..24],"targets":&frame.observation[24..41],"velocity":frame.command_velocity,"recording":recording,"root_pose_writes":0}),
+                    &json!({"frame":seq,"sim_time":sim.tick as f64*0.01,"wall_seconds":elapsed,"physics_hz":sim.tick as f64/elapsed,"preview_hz":(seq+1) as f64/elapsed,"phase":phase,"mode":mode,"enabled":enabled,"controller_fresh":controller_fresh,"input_sequence":input_sequence,"base_position":&frame.observation[..3],"base_quat_wxyz":&frame.observation[3..7],"joints":&frame.observation[7..24],"targets":&frame.observation[24..41],"velocity":frame.command_velocity,"recording":recording,"root_pose_writes":0,"teleop":config.teleop,"teleop_fresh":teleop_fresh,"teleop_sequence":teleop_last.as_ref().map(|(s,_)|s),"teleop_source":teleop_last.as_ref().map(|(_,s)|s),"teleop_packets":teleop.as_ref().map(|s|s.received),"teleop_rejected":teleop.as_ref().map(|s|s.rejected),"teleop_error":teleop.as_ref().and_then(|s|s.last_error.clone()),"dora_cli":config.dora_cli}),
                 )?;
                 send(node, "preview_frame", &Message::Frame(frame))?;
                 seq += 1;

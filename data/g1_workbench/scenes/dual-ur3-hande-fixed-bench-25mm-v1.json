@@ -1,0 +1,704 @@
+{
+  "schema": "dorobot.environment.v1",
+  "id": "dual-ur3-hande-fixed-bench-25mm-v1",
+  "version": 1,
+  "title": {
+    "en": "Dual UR3 Hand-E qualification bench",
+    "zh-CN": "双 UR3 Hand-E 资格试验台"
+  },
+  "bounds": {
+    "min": [
+      -1.0,
+      -1.0,
+      -0.1
+    ],
+    "max": [
+      1.5,
+      1.0,
+      2.0
+    ]
+  },
+  "overview": {
+    "lookat": [
+      0.245,
+      0.0,
+      0.82
+    ],
+    "distance": 1.5,
+    "azimuth": 30.0,
+    "elevation": -20.0
+  },
+  "stations": [],
+  "objects": [
+    {
+      "id": "table",
+      "semantic": "table",
+      "position": [
+        0.245,
+        0.0,
+        0.7525
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.34,
+            0.42,
+            0.055
+          ],
+          "color": "#707c88"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.34,
+            0.42,
+            0.055
+          ],
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "marker",
+      "semantic": "marker",
+      "position": [
+        0.2,
+        0.0,
+        0.7801
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.035,
+            0.035,
+            0.0002
+          ],
+          "color": "#2357a9"
+        }
+      ],
+      "colliders": []
+    },
+    {
+      "id": "table-leg-0",
+      "semantic": "table-leg-0",
+      "position": [
+        0.105,
+        -0.17,
+        0.3625
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.725
+          ],
+          "color": "#525b61"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.725
+          ],
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "table-leg-1",
+      "semantic": "table-leg-1",
+      "position": [
+        0.105,
+        0.17,
+        0.3625
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.725
+          ],
+          "color": "#525b61"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.725
+          ],
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "table-leg-2",
+      "semantic": "table-leg-2",
+      "position": [
+        0.385,
+        -0.17,
+        0.3625
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.725
+          ],
+          "color": "#525b61"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.725
+          ],
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "table-leg-3",
+      "semantic": "table-leg-3",
+      "position": [
+        0.385,
+        0.17,
+        0.3625
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.725
+          ],
+          "color": "#525b61"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.725
+          ],
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "left-pedestal",
+      "semantic": "fixed-arm-mount",
+      "position": [
+        0.0,
+        0.3,
+        0.39
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "cylinder",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.055,
+          "length": 0.78,
+          "color": "#586370"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "cylinder",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.055,
+          "length": 0.78,
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "right-pedestal",
+      "semantic": "fixed-arm-mount",
+      "position": [
+        0.0,
+        -0.3,
+        0.39
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "cylinder",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.055,
+          "length": 0.78,
+          "color": "#586370"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "cylinder",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 0.055,
+          "length": 0.78,
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "external-camera-post",
+      "semantic": "external-camera-post",
+      "position": [
+        0.9,
+        0.0,
+        0.54
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            1.08
+          ],
+          "color": "#52636c"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            1.08
+          ],
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "external-camera-boom",
+      "semantic": "external-camera-boom",
+      "position": [
+        0.882,
+        0.0,
+        1.081
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "fixed",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.042,
+            0.018,
+            0.012
+          ],
+          "color": "#52636c"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.042,
+            0.018,
+            0.012
+          ],
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ]
+    },
+    {
+      "id": "cube",
+      "semantic": "cube",
+      "position": [
+        0.245,
+        0.0,
+        0.7925
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "motion": "dynamic",
+      "visuals": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.025
+          ],
+          "color": "#d78526"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "size": [
+            0.025,
+            0.025,
+            0.025
+          ],
+          "friction": 0.8,
+          "restitution": 0.0
+        }
+      ],
+      "mass_kg": 0.015
+    },
+    {
+      "id": "floor",
+      "semantic": "floor",
+      "motion": "fixed",
+      "position": [
+        0.0,
+        0.0,
+        -0.05
+      ],
+      "rpy": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "visuals": [
+        {
+          "kind": "box",
+          "size": [
+            40.0,
+            40.0,
+            0.1
+          ],
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "color": "#888888"
+        }
+      ],
+      "colliders": [
+        {
+          "kind": "box",
+          "size": [
+            40.0,
+            40.0,
+            0.1
+          ],
+          "position": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "rpy": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "friction": 0.9,
+          "restitution": 0.0
+        }
+      ]
+    }
+  ],
+  "physics": {
+    "solver_params": {
+      "internal_pgs_iterations": 4,
+      "allowed_linear_error": 0.0005
+    }
+  }
+}

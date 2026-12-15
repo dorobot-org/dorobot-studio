@@ -13,6 +13,12 @@ pub const FPS: u64 = 5;
 pub const FRAME_NS: u64 = 1_000_000_000 / FPS;
 pub const DT: f32 = 0.01;
 
+/// The `dora-node-api` release this binary links, kept in step with the manifest
+/// pin. `DORA_CLI` is what that library is tested against: the CLI the
+/// supervisor starts must report exactly this, not merely the same major.
+pub const DORA_NODE_API: &str = "1.1.0";
+pub const DORA_CLI: &str = "dora-cli 1.1.0";
+
 /// CLOCK_MONOTONIC is shared by all Dora processes; Instant epochs are not.
 pub fn now_ns() -> u64 {
     let mut t = libc::timespec {
@@ -46,7 +52,32 @@ pub struct Config {
     pub port: Option<String>,
     #[serde(default)]
     pub self_test: bool,
+    /// `off` (today's gamepad take), `f710` (gamepad pinned to the right arm) or
+    /// `so101` (leader over the local teleop socket). See docs/NANO_RIGHT_ARM_TELEOP.md.
+    #[serde(default = "teleop_off")]
+    pub teleop: String,
+    /// Where the leader publisher writes; set for `so101`.
+    #[serde(default)]
+    pub teleop_socket: Option<PathBuf>,
+    /// Optional gain/offset trim applied to the six leader joints.
+    #[serde(default)]
+    pub teleop_map: Option<PathBuf>,
+    /// `robot_id` of the `dviz/<robot_id>/teleop/right_arm` key expression.
+    #[serde(default = "robot_id_default")]
+    pub robot_id: String,
+    /// `dora-cli` version this run actually used, for provenance in the dataset.
+    #[serde(default)]
+    pub dora_cli: Option<String>,
 }
+
+fn teleop_off() -> String {
+    "off".into()
+}
+
+fn robot_id_default() -> String {
+    "nano-pc".into()
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Input {
     pub sequence: u64,

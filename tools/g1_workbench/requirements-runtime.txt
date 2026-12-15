@@ -1,0 +1,5 @@
+# No Torch, CUDA, CAD or training libraries are needed to run the simulator.
+psutil==7.2.2
+numpy==2.2.6
+Pillow==11.3.0
+safetensors==0.6.2

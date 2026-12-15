@@ -1,0 +1,28 @@
+# Robot contracts and native-source provenance hash exact file bytes. Preserve
+# these payloads on every OS instead of applying checkout-specific CRLF changes.
+* whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+/data/g1_workbench/** -text
+/data/g1_workbench/**/*.stl binary
+/data/g1_workbench/**/*.step binary
+/data/robot_profiles/** -text
+/data/zealot_*23/** -text
+/data/robotics_examples/** -text
+/crates/nexus-sim-runtime/** -text
+/crates/nexus-presentation/** -text
+/crates/nexus-editor-grid/** -text
+/tools/g1_workbench/** -text
+/tools/studio_robotics_*.py -text
+/mise.toml -text
+/patches/nexus-contact*.patch -text
+
+# Patch context and verbatim upstream license notices retain their source bytes.
+/patches/nexus-contact*.patch -whitespace
+/tools/g1_workbench/**/*.patch -whitespace
+/vendor/kiss3d/** -text
+/vendor/kiss3d/src/text/OFL.txt -whitespace
+/data/robotics_examples/licenses/** -whitespace
+
+# These frozen trainer/generator sources are part of model provenance hashes.
+/tools/g1_workbench/zealot-*/** -whitespace
+/tools/g1_workbench/zealot_stand23_training.py -whitespace
+/tools/g1_workbench/zealot_straight23_*.py -whitespace

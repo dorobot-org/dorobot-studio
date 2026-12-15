@@ -1,0 +1,21 @@
+[package]
+name = "nexus-editor-grid"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+kiss3d = "=0.47.0"
+glamx = "0.3"
+wgpu = "30"
+serde = { version = "1", features = ["derive"] }
+
+[patch.crates-io]
+kiss3d = { path = "../../vendor/kiss3d" }
+
+[dev-dependencies]
+naga = { version = "=30.0.2", features = ["wgsl-in"] }
+wesl = "0.4"

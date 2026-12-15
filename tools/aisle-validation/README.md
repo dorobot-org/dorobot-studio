@@ -169,7 +169,10 @@ uv run --project ../AISLE --frozen --python 3.13.5 \
 ```
 
 Use an unused output directory and socket path. Install Dora CLI **1.0.1** on
-`PATH`; the runner checks it against the Python API. `--no-wait-viewer` permits
+`PATH`; the runner checks it against the Python API. These workflows own that
+CLI pin. The native Rust runtime (`dorobot-nano-runtime`) needs **1.1.0**
+instead and refuses any other version, so do not repoint `PATH` to make one of
+them work: give the runtime its own binary with `DOROBOT_DORA=/path/to/1.1.0/dora`. `--no-wait-viewer` permits
 recording without Studio. `--goals '[[1.25,0],[2.2,1.6],[2.2,3.9],[-2.2,3.9]]'`
 overrides goals; `--seed` changes cube placement. A timeout or failed node aborts
 the run and preserves diagnostics. A truncated `--max-frames` run exports its

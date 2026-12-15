@@ -7,7 +7,7 @@
     "integration": "Native Rust port of the Nano room, control and capture flow"
   },
   "makepad": "44d8220f12acfa46157019267e119e0866dd6b05",
-  "dora": "1.0.1",
+  "dora": "1.1.0",
   "nexus": "ca2cc91d6a3cabbed1ccff9b7f08b22d76c7865d",
   "runtime": "rust"
 }

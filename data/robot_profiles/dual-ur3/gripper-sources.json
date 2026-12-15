@@ -1,0 +1,152 @@
+{
+  "schema": "dorobot.robot-sources.v1",
+  "repository": "robotiq/robotiq-ros",
+  "revision": "2aa9724d6f74a24595ae1eadd9eae0176d447966",
+  "license": "BSD-3-Clause",
+  "files": [
+    {
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/LICENSE",
+      "sha256": "376150a80f36fc6ca750935fb74f99b6a77b9942f1c6c5bf1d51a2adc853b096",
+      "bytes": 1515
+    },
+    {
+      "path": "grippers/LICENSE",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/LICENSE",
+      "sha256": "a47544ef0ad645c587e46348dc10e68b89c3e74732bd124c005cfcd8ede3b3b8",
+      "bytes": 1524
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/left_finger.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/left_finger.stl",
+      "sha256": "f39a50be121122fc1c53c588a762ad1da8a0f64d39bc6f299cbe9b0597e7257b",
+      "bytes": 19684
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/left_finger_tip.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/left_finger_tip.stl",
+      "sha256": "9d90031cd99106a8be63609f8ff78580638d91cc4167bf66c09198329f2e65cf",
+      "bytes": 11284
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/left_inner_knuckle.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/left_inner_knuckle.stl",
+      "sha256": "f250a3fea49be4d1bb2383d9980172c59fc44031193ef2293ca540f756f6c1e6",
+      "bytes": 17984
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/left_knuckle.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/left_knuckle.stl",
+      "sha256": "b7ec787f57a7db5b2b14e64ffbedaac28739e38f14aac8afa8b575bac941feb7",
+      "bytes": 4384
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/right_finger.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/right_finger.stl",
+      "sha256": "1d018fa2f0b50aca5941778d78810b211b1abfc8637c7953451d76d4833ba6f8",
+      "bytes": 19684
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/right_finger_tip.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/right_finger_tip.stl",
+      "sha256": "126f1559f2f7dca62449a6ca926c609fbdaa93ca66df805ff7c069bb206e3d10",
+      "bytes": 11284
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/right_inner_knuckle.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/right_inner_knuckle.stl",
+      "sha256": "c936d951ede875b91c180bd41d45b22ae23f8a39d9c3e09e29066453a8e863ef",
+      "bytes": 17784
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/right_knuckle.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/right_knuckle.stl",
+      "sha256": "d151fb38f59748f1e6e627312e2ede96f2c98ba267bf722091665b20c78e7a8d",
+      "bytes": 4384
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/robotiq_base.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/robotiq_base.stl",
+      "sha256": "ede5cd7d7846c051b88645f33d6bbb5ed9b36bbef404a19a46557639bfab7060",
+      "bytes": 20084
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/collision/2f_85/ur_to_robotiq_adapter.stl",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/collision/2f_85/ur_to_robotiq_adapter.stl",
+      "sha256": "e5b4eaba7f75c4071c9c0213281af4798098c971891808d87e948383cd2b9aa9",
+      "bytes": 48884
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/left_finger.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/left_finger.dae",
+      "sha256": "5fb9e5659c735e48eb55269da431cf61b3b7a6745922c1932a7adefb1db86dc3",
+      "bytes": 191399
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/left_finger_tip.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/left_finger_tip.dae",
+      "sha256": "785ec7a83b4fc6357c211a39bb117833b1cfd4e9bccbef2efc7f35aeb2fdb92e",
+      "bytes": 174578
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/left_inner_knuckle.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/left_inner_knuckle.dae",
+      "sha256": "2df009ef28868c90a4904370f5f4995c74ec84e0b8ca1371044e0ea669edcd71",
+      "bytes": 110219
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/left_knuckle.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/left_knuckle.dae",
+      "sha256": "1b82214363d9548f3562be70e25cd23217a304c72ccd37bc1551cf1a3a64029d",
+      "bytes": 78865
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/right_finger.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/right_finger.dae",
+      "sha256": "3b2245b5537eb596d7f8a4c64b12e3aedea46e365fc589019184d3b4200e664f",
+      "bytes": 190861
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/right_finger_tip.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/right_finger_tip.dae",
+      "sha256": "568371d25ddbcee8e432c0610bdcc7afcd1393d48d973eed92168e353eb4edf5",
+      "bytes": 173460
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/right_inner_knuckle.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/right_inner_knuckle.dae",
+      "sha256": "4cc6de99e177773ba755805b58b67537c3af24b2fd8f3a1bf4bbced87d6240a5",
+      "bytes": 111109
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/right_knuckle.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/right_knuckle.dae",
+      "sha256": "532b6f6f8794883ff34995701036ca392461f26127757f92003db127693bc57c",
+      "bytes": 79122
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/robotiq_base.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/robotiq_base.dae",
+      "sha256": "761a79d586a48d367d60f146ca77ef7d2821ad790f7b1b1c93b061ac59799267",
+      "bytes": 2159533
+    },
+    {
+      "path": "grippers/robotiq_description/meshes/visual/2f_85/ur_to_robotiq_adapter.dae",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/meshes/visual/2f_85/ur_to_robotiq_adapter.dae",
+      "sha256": "ed326c745df2942d2efb8dd902ecfafa84c692d360a7c03ce9276ad491614ac4",
+      "bytes": 188335
+    },
+    {
+      "path": "grippers/robotiq_description/urdf/2f_85.ros2_control.xacro",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/urdf/2f_85.ros2_control.xacro",
+      "sha256": "212379d9b4c2cb3d12db19e2a4111d3824cf114530250cb347b5dd0e93517df8",
+      "bytes": 6041
+    },
+    {
+      "path": "grippers/robotiq_description/urdf/robotiq_2f_85_macro.urdf.xacro",
+      "url": "https://raw.githubusercontent.com/robotiq/robotiq-ros/2aa9724d6f74a24595ae1eadd9eae0176d447966/grippers/robotiq_description/urdf/robotiq_2f_85_macro.urdf.xacro",
+      "sha256": "06a2b7f8cd3d484abfaf50e418ed557dcafddd904c78afcf59594b8b48b547cf",
+      "bytes": 15566
+    }
+  ]
+}

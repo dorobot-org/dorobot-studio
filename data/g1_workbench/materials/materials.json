@@ -1,0 +1,562 @@
+{
+  "schema": "dorobot.material-library.v1",
+  "retrieved_at_utc": "2026-11-27T12:37:44.6443123Z",
+  "purpose": "Presentation-only original CC0 base-color, OpenGL normal and linear roughness maps, plus linear RGBE HDR IBL source. Asset presence does not certify renderer integration; physics and sensor configuration remain separate.",
+  "download_policy": {
+    "method": "Official single-asset APIs and publisher download links; downloaded images retained unchanged",
+    "api_user_agent": "Dorobot-Nexus-Material-Research/1.0",
+    "polyhaven_api_terms": "https://github.com/Poly-Haven/Public-API/blob/master/ToS.md",
+    "polyhaven_api_guide": "https://polyhaven.com/llms.txt",
+    "ambientcg_api_docs": "https://docs.ambientcg.com/api/v2/",
+    "live_api_in_product": false
+  },
+  "materials": {
+    "wood": {
+      "base_color": "oak_veneer_03_diff_1k.jpg",
+      "repeat_m": [
+        1,
+        1
+      ],
+      "repeat_m_basis": "Publisher physical dimensions (millimetres converted to metres)",
+      "source": "Poly Haven",
+      "asset_id": "oak_veneer_03",
+      "asset_page": "https://polyhaven.com/a/oak_veneer_03",
+      "source_url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/oak_veneer_03/oak_veneer_03_diff_1k.jpg",
+      "api_info_url": "https://api.polyhaven.com/info/oak_veneer_03",
+      "api_files_url": "https://api.polyhaven.com/files/oak_veneer_03",
+      "license": "CC0-1.0",
+      "license_url": "https://polyhaven.com/license",
+      "authors": {
+        "Jenelle van Heerden": "All"
+      },
+      "sha256": "5107c0400b3ceb551b2d9d3200460efc0509b543dca04be891a49869795d6ed7",
+      "publisher_md5": "c6b42ce1605db4e9479f87ddc1e02529",
+      "bytes": 577314,
+      "dimensions_px": [
+        1024,
+        1024
+      ],
+      "color_space": "sRGB",
+      "map_semantic": "diffuse/base_color",
+      "original_bytes": true,
+      "maps_included": [
+        "base_color",
+        "normal",
+        "roughness"
+      ],
+      "pbr_material_complete": false,
+      "normal": "oak_veneer_03_nor_gl_1k.png",
+      "roughness": "oak_veneer_03_rough_1k.jpg",
+      "normal_convention": "OpenGL tangent space +Y",
+      "map_metadata": {
+        "normal": {
+          "file": "oak_veneer_03_nor_gl_1k.png",
+          "source_url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/oak_veneer_03/oak_veneer_03_nor_gl_1k.png",
+          "source": "Poly Haven",
+          "asset_id": "oak_veneer_03",
+          "license": "CC0-1.0",
+          "license_url": "https://polyhaven.com/license",
+          "sha256": "708769292e2c6cc5761bbc1385fb60becef78a8201910cbf662df2e8f58a04c3",
+          "bytes": 4368331,
+          "dimensions_px": [
+            1024,
+            1024
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T13:54:35.9827986Z",
+          "normal_convention": "OpenGL tangent space +Y",
+          "green_channel_inverted": false,
+          "decode": "RGB * 2 - 1; normalize in shader",
+          "publisher_md5": "685d6f22abeb95ac60589f7de3835228"
+        },
+        "roughness": {
+          "file": "oak_veneer_03_rough_1k.jpg",
+          "source_url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/oak_veneer_03/oak_veneer_03_rough_1k.jpg",
+          "source": "Poly Haven",
+          "asset_id": "oak_veneer_03",
+          "license": "CC0-1.0",
+          "license_url": "https://polyhaven.com/license",
+          "sha256": "a681ab188a9066528dce5003dd5ddd00070f762101719aefa2172ee7f8a124d0",
+          "bytes": 789620,
+          "dimensions_px": [
+            1024,
+            1024
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T13:54:35.9827986Z",
+          "value_semantics": "0=smooth, 1=rough; scalar sampled without gamma conversion",
+          "publisher_md5": "82a5dea41cd0f64b9f9de1109a2403f6"
+        }
+      }
+    },
+    "fabric": {
+      "base_color": "rough_linen_diff_1k.jpg",
+      "repeat_m": [
+        0.2707081392676629,
+        0.27129998803138733
+      ],
+      "repeat_m_basis": "Publisher physical dimensions (millimetres converted to metres)",
+      "source": "Poly Haven",
+      "asset_id": "rough_linen",
+      "asset_page": "https://polyhaven.com/a/rough_linen",
+      "source_url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rough_linen/rough_linen_diff_1k.jpg",
+      "api_info_url": "https://api.polyhaven.com/info/rough_linen",
+      "api_files_url": "https://api.polyhaven.com/files/rough_linen",
+      "license": "CC0-1.0",
+      "license_url": "https://polyhaven.com/license",
+      "authors": {
+        "colormass": "Photography",
+        "Rico Cilliers": "Processing"
+      },
+      "sha256": "04897d7611d7390ddf5b2c6f7273f448dfc48341fdbd1f4f207fa30b331d7f57",
+      "publisher_md5": "663db789fb075462b685c1f740e58930",
+      "bytes": 835801,
+      "dimensions_px": [
+        1024,
+        1026
+      ],
+      "color_space": "sRGB",
+      "map_semantic": "diffuse/base_color",
+      "original_bytes": true,
+      "maps_included": [
+        "base_color",
+        "normal",
+        "roughness"
+      ],
+      "pbr_material_complete": false,
+      "normal": "rough_linen_nor_gl_1k.png",
+      "roughness": "rough_linen_rough_1k.jpg",
+      "normal_convention": "OpenGL tangent space +Y",
+      "map_metadata": {
+        "normal": {
+          "file": "rough_linen_nor_gl_1k.png",
+          "source_url": "https://dl.polyhaven.org/file/ph-assets/Textures/png/1k/rough_linen/rough_linen_nor_gl_1k.png",
+          "source": "Poly Haven",
+          "asset_id": "rough_linen",
+          "license": "CC0-1.0",
+          "license_url": "https://polyhaven.com/license",
+          "sha256": "ebafddfe30e304f9479e1005c800c4b0b2280fd8de9eeb1a96f92f57b999ea72",
+          "bytes": 5653944,
+          "dimensions_px": [
+            1024,
+            1026
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T13:54:35.9827986Z",
+          "normal_convention": "OpenGL tangent space +Y",
+          "green_channel_inverted": false,
+          "decode": "RGB * 2 - 1; normalize in shader",
+          "publisher_md5": "46ebc7a3ca1e8650d7de6b5737b63c12"
+        },
+        "roughness": {
+          "file": "rough_linen_rough_1k.jpg",
+          "source_url": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/rough_linen/rough_linen_rough_1k.jpg",
+          "source": "Poly Haven",
+          "asset_id": "rough_linen",
+          "license": "CC0-1.0",
+          "license_url": "https://polyhaven.com/license",
+          "sha256": "734ad6718841a6e296aacaa6e9ee2e1686eed5f62bb8d71c915c5605e162bcb4",
+          "bytes": 1083725,
+          "dimensions_px": [
+            1024,
+            1026
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T13:54:35.9827986Z",
+          "value_semantics": "0=smooth, 1=rough; scalar sampled without gamma conversion",
+          "publisher_md5": "a380b24cc43cff88c39510305ebf0020"
+        }
+      }
+    },
+    "concrete": {
+      "base_color": "Concrete016_1K-JPG_Color.jpg",
+      "repeat_m": [
+        2.0,
+        2.0
+      ],
+      "repeat_m_basis": "Project appearance scale: publisher API dimensionX/dimensionY are 0 (unknown). Wall uses a 1 m repeat for fine plaster grain; floor uses a 2 m repeat for subtle, clean concrete. This is a chosen UV scale, not a measured publisher dimension.",
+      "publisher_dimensions": {
+        "dimensionX": 0,
+        "dimensionY": 0,
+        "dimensionZ": 0
+      },
+      "source": "ambientCG",
+      "asset_id": "Concrete016",
+      "asset_page": "https://ambientcg.com/a/Concrete016",
+      "source_url": "https://ambientcg.com/get?file=Concrete016_1K-JPG.zip",
+      "api_info_url": "https://ambientcg.com/api/v2/full_json?id=Concrete016&include=downloadData,technicalData",
+      "license": "CC0-1.0",
+      "license_url": "https://docs.ambientcg.com/license/",
+      "authors": [
+        "ambientCG / Lennart Demes"
+      ],
+      "sha256": "8c874515553c3cd1078911db8a73a8d3faefc862729ab6d2fd79d65aefc4d9c2",
+      "bytes": 578904,
+      "dimensions_px": [
+        1024,
+        1024
+      ],
+      "color_space": "sRGB",
+      "map_semantic": "color/base_color",
+      "original_bytes": true,
+      "archive_member": "Concrete016_1K-JPG_Color.jpg",
+      "archive_sha256": "ec312de0cfa5ce8d97f5319a58551a8240dab1d9c3f045de54579796664aadc3",
+      "archive_bytes": 7177049,
+      "archive_retained": false,
+      "maps_included": [
+        "base_color",
+        "normal",
+        "roughness"
+      ],
+      "pbr_material_complete": false,
+      "normal": "Concrete016_1K-JPG_NormalGL.jpg",
+      "roughness": "Concrete016_1K-JPG_Roughness.jpg",
+      "normal_convention": "OpenGL tangent space +Y",
+      "map_metadata": {
+        "normal": {
+          "file": "Concrete016_1K-JPG_NormalGL.jpg",
+          "source_url": "https://ambientcg.com/get?file=Concrete016_1K-JPG.zip",
+          "source": "ambientCG",
+          "asset_id": "Concrete016",
+          "license": "CC0-1.0",
+          "license_url": "https://docs.ambientcg.com/license/",
+          "sha256": "9c4f4097806a0f7117404a00f4e6ddfb4ee94589d7949e6cbe54d5e421356a9c",
+          "bytes": 2032757,
+          "dimensions_px": [
+            1024,
+            1024
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T15:01:46.152898+00:00",
+          "archive_member": "Concrete016_1K-JPG_NormalGL.jpg",
+          "archive_sha256": "ec312de0cfa5ce8d97f5319a58551a8240dab1d9c3f045de54579796664aadc3",
+          "archive_bytes": 7177049,
+          "archive_retained": false,
+          "normal_convention": "OpenGL tangent space +Y",
+          "green_channel_inverted": false,
+          "decode": "RGB * 2 - 1; normalize in shader"
+        },
+        "roughness": {
+          "file": "Concrete016_1K-JPG_Roughness.jpg",
+          "source_url": "https://ambientcg.com/get?file=Concrete016_1K-JPG.zip",
+          "source": "ambientCG",
+          "asset_id": "Concrete016",
+          "license": "CC0-1.0",
+          "license_url": "https://docs.ambientcg.com/license/",
+          "sha256": "e9a22435de41aff7b122f1b086bab39ea8442eb583e0b22537c8eff7433fb6ea",
+          "bytes": 608151,
+          "dimensions_px": [
+            1024,
+            1024
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T15:01:46.153906+00:00",
+          "archive_member": "Concrete016_1K-JPG_Roughness.jpg",
+          "archive_sha256": "ec312de0cfa5ce8d97f5319a58551a8240dab1d9c3f045de54579796664aadc3",
+          "archive_bytes": 7177049,
+          "archive_retained": false,
+          "value_semantics": "0=smooth, 1=rough; scalar sampled without gamma conversion"
+        }
+      },
+      "selection": {
+        "role": "neutral light-grey clean fine-concrete laboratory floor",
+        "publisher_tags": [
+          "16",
+          "clean",
+          "concrete",
+          "light",
+          "smooth"
+        ],
+        "publisher_creation_method": "Height field photogrammetry",
+        "approved_in_scene": false,
+        "note": "Selected from original publisher previews; scene lighting/material integration still requires native visual validation."
+      },
+      "replaces": {
+        "asset_id": "Concrete048",
+        "reason": "Previous floor reads as directional wood-like bands; select a neutral fine concrete without directional grain.",
+        "old_original_assets_retained": true,
+        "old_files": [
+          {
+            "file": "Concrete048_1K-JPG_Color.jpg",
+            "sha256": "1bf2156b86866732660e6d3ccd1942598ac2b9e73a9bb97a23763574ac4d7722",
+            "bytes": 1126366,
+            "source_url": "https://ambientcg.com/get?file=Concrete048_1K-JPG.zip",
+            "license": "CC0-1.0",
+            "status": "retained; consumer audit pending"
+          },
+          {
+            "file": "Concrete048_1K-JPG_NormalGL.jpg",
+            "sha256": "16d110670d8a1ca4dd85d498bb46afaa6953456878dae7ab6717053600dddcfc",
+            "bytes": 1548946,
+            "source_url": "https://ambientcg.com/get?file=Concrete048_1K-JPG.zip",
+            "license": "CC0-1.0",
+            "status": "retained; consumer audit pending"
+          },
+          {
+            "file": "Concrete048_1K-JPG_Roughness.jpg",
+            "sha256": "cf9b741e1ffc25b89a7d7a8971656463009c25b30c3fd300b3296c60daef729f",
+            "bytes": 702183,
+            "source_url": "https://ambientcg.com/get?file=Concrete048_1K-JPG.zip",
+            "license": "CC0-1.0",
+            "status": "retained; consumer audit pending"
+          }
+        ]
+      }
+    },
+    "metal": {
+      "base_color": "Metal011_1K-JPG_Color.jpg",
+      "repeat_m": [
+        0.5,
+        0.5
+      ],
+      "repeat_m_basis": "Project UV suggestion; publisher does not provide a nonzero physical size",
+      "source": "ambientCG",
+      "asset_id": "Metal011",
+      "asset_page": "https://ambientcg.com/a/Metal011",
+      "source_url": "https://ambientcg.com/get?file=Metal011_1K-JPG.zip",
+      "api_info_url": "https://ambientcg.com/api/v2/full_json?id=Metal011&include=downloadData,technicalData",
+      "license": "CC0-1.0",
+      "license_url": "https://docs.ambientcg.com/license/",
+      "authors": [
+        "ambientCG / Lennart Demes"
+      ],
+      "sha256": "8e7823f54208e8765e4ceaf9221ccc475710cb80e6dfe39c89bca3ea9023aa6f",
+      "bytes": 622004,
+      "dimensions_px": [
+        1024,
+        1024
+      ],
+      "color_space": "sRGB",
+      "map_semantic": "color/base_color",
+      "original_bytes": true,
+      "archive_member": "Metal011_1K-JPG_Color.jpg",
+      "archive_sha256": "d366e840e8361182fc69a5657e71bee762646ec54c2473abf921ecae57fa4b8c",
+      "archive_bytes": 4305137,
+      "archive_retained": false,
+      "maps_included": [
+        "base_color",
+        "normal",
+        "roughness"
+      ],
+      "pbr_material_complete": false,
+      "normal": "Metal011_1K-JPG_NormalGL.jpg",
+      "roughness": "Metal011_1K-JPG_Roughness.jpg",
+      "normal_convention": "OpenGL tangent space +Y",
+      "map_metadata": {
+        "normal": {
+          "file": "Metal011_1K-JPG_NormalGL.jpg",
+          "source_url": "https://ambientcg.com/get?file=Metal011_1K-JPG.zip",
+          "source": "ambientCG",
+          "asset_id": "Metal011",
+          "license": "CC0-1.0",
+          "license_url": "https://docs.ambientcg.com/license/",
+          "sha256": "e9f4e6eae2c860538f1fdd0ed88d06b606deb13e0a342a392c914130bc138249",
+          "bytes": 664103,
+          "dimensions_px": [
+            1024,
+            1024
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T13:54:35.9827986Z",
+          "normal_convention": "OpenGL tangent space +Y",
+          "green_channel_inverted": false,
+          "decode": "RGB * 2 - 1; normalize in shader",
+          "archive_member": "Metal011_1K-JPG_NormalGL.jpg",
+          "archive_sha256": "d366e840e8361182fc69a5657e71bee762646ec54c2473abf921ecae57fa4b8c",
+          "archive_bytes": 4305137,
+          "archive_local_path": "tmp/g1-workbench/pbr-assets/Metal011_1K-JPG.zip"
+        },
+        "roughness": {
+          "file": "Metal011_1K-JPG_Roughness.jpg",
+          "source_url": "https://ambientcg.com/get?file=Metal011_1K-JPG.zip",
+          "source": "ambientCG",
+          "asset_id": "Metal011",
+          "license": "CC0-1.0",
+          "license_url": "https://docs.ambientcg.com/license/",
+          "sha256": "14e89c4d658bb67e1eca246bc404c37ea06a227aa7a877730d4d28827cb7fa7b",
+          "bytes": 423697,
+          "dimensions_px": [
+            1024,
+            1024
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T13:54:35.9827986Z",
+          "value_semantics": "0=smooth, 1=rough; scalar sampled without gamma conversion",
+          "archive_member": "Metal011_1K-JPG_Roughness.jpg",
+          "archive_sha256": "d366e840e8361182fc69a5657e71bee762646ec54c2473abf921ecae57fa4b8c",
+          "archive_bytes": 4305137,
+          "archive_local_path": "tmp/g1-workbench/pbr-assets/Metal011_1K-JPG.zip"
+        }
+      }
+    },
+    "wall": {
+      "base_color": "Plaster001_1K-JPG_Color.jpg",
+      "repeat_m": [
+        1.0,
+        1.0
+      ],
+      "repeat_m_basis": "Project appearance scale: publisher API dimensionX/dimensionY are 0 (unknown). Wall uses a 1 m repeat for fine plaster grain; floor uses a 2 m repeat for subtle, clean concrete. This is a chosen UV scale, not a measured publisher dimension.",
+      "publisher_dimensions": {
+        "dimensionX": 0,
+        "dimensionY": 0,
+        "dimensionZ": 0
+      },
+      "source": "ambientCG",
+      "asset_id": "Plaster001",
+      "asset_page": "https://ambientcg.com/a/Plaster001",
+      "source_url": "https://ambientcg.com/get?file=Plaster001_1K-JPG.zip",
+      "api_info_url": "https://ambientcg.com/api/v2/full_json?id=Plaster001&include=downloadData,technicalData",
+      "license": "CC0-1.0",
+      "license_url": "https://docs.ambientcg.com/license/",
+      "authors": [
+        "ambientCG / Lennart Demes"
+      ],
+      "sha256": "d3fe43282859ab7293ad41f2fa3c29f02df077e5bc326cf90a65cc588a4ac5a4",
+      "bytes": 828790,
+      "dimensions_px": [
+        1024,
+        1024
+      ],
+      "color_space": "sRGB",
+      "map_semantic": "color/base_color",
+      "original_bytes": true,
+      "archive_member": "Plaster001_1K-JPG_Color.jpg",
+      "archive_sha256": "944b4831016e42ace4a89422e4e7190912ca2f7fed6f561354c48ec7bb54d3a4",
+      "archive_bytes": 7414156,
+      "archive_retained": false,
+      "maps_included": [
+        "base_color",
+        "normal",
+        "roughness"
+      ],
+      "pbr_material_complete": false,
+      "normal": "Plaster001_1K-JPG_NormalGL.jpg",
+      "roughness": "Plaster001_1K-JPG_Roughness.jpg",
+      "normal_convention": "OpenGL tangent space +Y",
+      "map_metadata": {
+        "normal": {
+          "file": "Plaster001_1K-JPG_NormalGL.jpg",
+          "source_url": "https://ambientcg.com/get?file=Plaster001_1K-JPG.zip",
+          "source": "ambientCG",
+          "asset_id": "Plaster001",
+          "license": "CC0-1.0",
+          "license_url": "https://docs.ambientcg.com/license/",
+          "sha256": "ea293c335a0b9243f0a825573b81304b8f99e60b2c067e493d0792adf96dfc72",
+          "bytes": 2091491,
+          "dimensions_px": [
+            1024,
+            1024
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T15:02:00.723036+00:00",
+          "archive_member": "Plaster001_1K-JPG_NormalGL.jpg",
+          "archive_sha256": "944b4831016e42ace4a89422e4e7190912ca2f7fed6f561354c48ec7bb54d3a4",
+          "archive_bytes": 7414156,
+          "archive_retained": false,
+          "normal_convention": "OpenGL tangent space +Y",
+          "green_channel_inverted": false,
+          "decode": "RGB * 2 - 1; normalize in shader"
+        },
+        "roughness": {
+          "file": "Plaster001_1K-JPG_Roughness.jpg",
+          "source_url": "https://ambientcg.com/get?file=Plaster001_1K-JPG.zip",
+          "source": "ambientCG",
+          "asset_id": "Plaster001",
+          "license": "CC0-1.0",
+          "license_url": "https://docs.ambientcg.com/license/",
+          "sha256": "6028dbe3cb2ea250eacf3fb87d2c4e5ae8c2a7ff10ecad7883c27d721f2f8e88",
+          "bytes": 367391,
+          "dimensions_px": [
+            1024,
+            1024
+          ],
+          "color_space": "linear data (no sRGB transfer)",
+          "srgb_decode": false,
+          "original_bytes": true,
+          "downloaded_at_utc": "2026-11-27T15:02:00.723564+00:00",
+          "archive_member": "Plaster001_1K-JPG_Roughness.jpg",
+          "archive_sha256": "944b4831016e42ace4a89422e4e7190912ca2f7fed6f561354c48ec7bb54d3a4",
+          "archive_bytes": 7414156,
+          "archive_retained": false,
+          "value_semantics": "0=smooth, 1=rough; scalar sampled without gamma conversion"
+        }
+      },
+      "selection": {
+        "role": "warm-white fine-grain plaster wall",
+        "publisher_tags": [
+          "001",
+          "1",
+          "clean",
+          "matte",
+          "modern",
+          "outdoor",
+          "plaster",
+          "rough",
+          "solid",
+          "stucco",
+          "surface",
+          "wall",
+          "white"
+        ],
+        "publisher_creation_method": "Height field photogrammetry",
+        "approved_in_scene": false,
+        "note": "Selected from original publisher previews; scene lighting/material integration still requires native visual validation."
+      }
+    }
+  },
+  "environment": {
+    "file": "studio_small_09_1k.hdr",
+    "source": "Poly Haven",
+    "asset_id": "studio_small_09",
+    "asset_page": "https://polyhaven.com/a/studio_small_09",
+    "source_url": "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/studio_small_09_1k.hdr",
+    "api_files_url": "https://api.polyhaven.com/files/studio_small_09",
+    "license": "CC0-1.0",
+    "license_url": "https://polyhaven.com/license",
+    "authors": {
+      "Sergej Majboroda": "All"
+    },
+    "sha256": "e7cfda5f4e98e623db12b8bfd0184e048488e4855d9c83e2751fb44a32e80c45",
+    "publisher_md5": "d5d7eb9d26d341d6aa4d11c1a54fd97c",
+    "bytes": 1615248,
+    "dimensions_px": [
+      1024,
+      512
+    ],
+    "format": "Radiance RGBE HDR",
+    "color_space": "linear scene-referred HDR radiance; no sRGB transfer",
+    "srgb_decode": false,
+    "original_bytes": true,
+    "downloaded_at_utc": "2026-11-27T13:54:35.9827986Z",
+    "usage": "IBL source; no baked highlights or pixel edits",
+    "selection": "Neutral photography studio; large softboxes; medium contrast; no direct sunset",
+    "orientation": {
+      "projection": "equirectangular longitude-latitude 2:1",
+      "radiance_scanline_header": "-Y 512 +X 1024",
+      "image_origin": "top-left (-Y +X scanline order)",
+      "rotation_degrees": 0,
+      "rotation_applied_to_file": false,
+      "world_alignment": "Renderer-defined world up/yaw; no robot/world axis alignment assumed from source asset",
+      "runtime_transform_required": "Use renderer equirectangular sampling convention; adjust yaw at runtime if required"
+    }
+  },
+  "extended_at_utc": "2026-11-27T15:02:00.730382+00:00"
+}

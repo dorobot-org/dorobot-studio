@@ -1,0 +1,46 @@
+[package]
+name = "nexus-sim-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Independent GPU toolchain and lockfile: the author's application workspace
+# must remain buildable without the simulation shader compiler.
+[workspace]
+
+[features]
+default = ["webgpu"]
+webgpu = ["nexus3d/webgpu", "khal/webgpu", "nexus_viewer3d/webgpu"]
+metal = ["nexus3d/metal", "khal/metal", "nexus_viewer3d/metal"]
+
+[dependencies]
+nexus3d = { git = "https://github.com/dimforge/nexus", rev = "c94e14bd1a8a20408a1fb159364b57a5347c0198", default-features = false, features = ["dim3", "f32", "rbd", "mpm"] }
+rapier3d = "=0.36.0"
+nexus_viewer3d = { git = "https://github.com/dimforge/nexus", rev = "c94e14bd1a8a20408a1fb159364b57a5347c0198", default-features = false, features = ["dim3"] }
+rapier3d-urdf = { version = "=0.36.0", features = ["stl", "wavefront"] }
+glamx = "0.3"
+khal = { version = "0.4", default-features = false }
+wgpu = "30"
+kiss3d = "=0.47.0"
+nexus-editor-grid = { path = "../nexus-editor-grid" }
+pollster = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+base64 = "0.22"
+stl_io = "0.10"
+
+# Cargo does not inherit patches from a dependency's workspace. Mirror the
+# upstream release's exact backend tags, including its CUDA-oxide declarations.
+[patch.crates-io]
+kiss3d = { path = "../../vendor/kiss3d" }
+khal = { git = "https://github.com/dimforge/khal", tag = "v0.4.0" }
+khal-derive = { git = "https://github.com/dimforge/khal", tag = "v0.4.0" }
+khal-std = { git = "https://github.com/dimforge/khal", tag = "v0.4.0" }
+khal-builder = { git = "https://github.com/dimforge/khal", tag = "v0.4.0" }
+vortx = { git = "https://github.com/dimforge/vortx", tag = "v0.5.0" }
+vortx-shaders = { git = "https://github.com/dimforge/vortx", tag = "v0.5.0" }
+
+[profile.release]
+opt-level = 3

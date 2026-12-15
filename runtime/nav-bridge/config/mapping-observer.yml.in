@@ -1,0 +1,8 @@
+# Optional entry to append to the generated DORA_NAV mapping flow's nodes list.
+# Replace both @...@ placeholders with absolute paths from the launcher.
+- id: studio_map_preview
+  path: '@MAPPING_PREVIEW_BIN@'
+  args: '@MAPPING_PREVIEW_CONFIG@'
+  inputs:
+    cloud_world: {source: super_lio/cloud_world, queue_size: 2}
+    odom: {source: super_lio/odom, queue_size: 8}

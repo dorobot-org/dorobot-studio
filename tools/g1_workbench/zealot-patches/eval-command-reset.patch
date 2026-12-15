@@ -1,0 +1,12 @@
+diff --git a/src/biped/biped_env_nexus.rs b/src/biped/biped_env_nexus.rs
+--- a/src/biped/biped_env_nexus.rs
++++ b/src/biped/biped_env_nexus.rs
+@@ -7335,7 +7335,7 @@ impl BipedNexusBatchEnv {
+                 .reset_env_from_snapshot(&self.gpu, e as u32, &self.template_snapshots[0]);
+         }
+         self.foot_sole_local[e] = self.idx.foot_sole_local;
+-        self.cmd[e] = VelocityCommand::default();
++        self.cmd[e] = eval_cmd_override().unwrap_or_default();
+         self.arm_reset(e); // eval reset: deterministic home arms, no playback
+         // BIPED_EVAL_ARM_CLIP=<idx>: pin clip <idx> from t=0 for THIS eval
+         // rollout (deterministic — no RNG), so renders/evals can show the

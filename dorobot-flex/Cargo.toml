@@ -9,10 +9,17 @@ description = "DoRobot Studio plugin workbench"
 dorobot-studio-core = { path = "../crates/dorobot-studio-core", default-features = false }
 dorobot-studio-plugin = { path = "../crates/dorobot-studio-plugin" }
 dorobot-plugin-collection = { path = "../plugins/collection" }
+dorobot-plugin-orchestration = { path = "../plugins/orchestration" }
 dorobot-plugin-aisle = { path = "../plugins/aisle" }
+dorobot-plugin-training-lab = { path = "../plugins/training-lab" }
+dorobot-plugin-assembly-lab = { path = "../plugins/assembly-lab" }
+dorobot-plugin-robot-manager = { path = "../plugins/robot-manager" }
 dorobot-plugin-policy = { path = "../plugins/policy" }
 dorobot-plugin-control = { path = "../plugins/control" }
+dorobot-plugin-dviz = { path = "../plugins/dviz" }
+dorobot-plugin-slam-nav-console = { path = "../plugins/slam_nav_console" }
 dorobot-plugin-diagnostics = { path = "../plugins/diagnostics" }
+dorobot-plugin-node-status = { path = "../plugins/node_status" }
 dorobot-plugin-dora-cli = { path = "../plugins/dora-cli" }
 dorobot-ux = { workspace = true }
 makepad-widgets = { workspace = true }
@@ -22,9 +29,14 @@ env_logger = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-default = ["video"]
+default = ["video", "rerun"]
 video = ["dorobot-studio-core/video"]
+rerun = ["dorobot-plugin-dviz/rerun", "dorobot-plugin-orchestration/rerun"]
 
 [dev-dependencies]
 tempfile = "3"
 urdf-rs = "0.9"
+# 实时面板的宿主回归测试要自己起一块真 Zenoh 板（pub/sub + 存活令牌 + 快照
+# queryable）。与 `crates/dorobot-studio-core` 里定的是同一个版本与同一组
+# feature，所以 Cargo.lock 里不会多出任何一个包。
+zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tcp"] }

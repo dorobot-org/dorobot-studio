@@ -1,0 +1,34 @@
+name: Robotics resource downloads
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - 'data/robotics_assets/**'
+      - 'data/robotics_examples/**'
+      - 'tools/g1_workbench/*download*'
+      - 'tools/g1_workbench/local_paths.py'
+      - 'tools/g1_workbench/artifact_staging.py'
+      - '.github/workflows/robotics-assets.yml'
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-contracts:
+    name: Resource download and offline safety contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          install_args: python@3.12.16
+          cache: false
+      - name: Test standard-library downloaders without credentials or servers
+        run: mise exec python@3.12.16 -- python -S -m unittest discover -s tools/g1_workbench -p 'test_studio_*_download.py' -v

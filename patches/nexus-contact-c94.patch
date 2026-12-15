@@ -1,0 +1,896 @@
+diff --git a/src_rbd_shaders/queries/gjk/gjk.rs b/src_rbd_shaders/queries/gjk/gjk.rs
+--- a/src_rbd_shaders/queries/gjk/gjk.rs
++++ b/src_rbd_shaders/queries/gjk/gjk.rs
+@@ -51,6 +51,9 @@
+ }
+ 
+ /// Computes closest points between two shapes using GJK algorithm.
++/// The bounded stall classification is adapted from dimforge/parry 0.31.1,
++/// e3242419 and 08c43eae, under Apache-2.0 (Copyright 2020 Sébastien Crozet).
++/// This GPU adaptation carries the active simplex into EPA and uses scalar axis selection.
+ pub fn closest_points(
+     pose12: Pose,
+     g1: &Shape,
+@@ -76,6 +79,9 @@
+     let mut old_dir = -proj.point / proj_len;
+     let mut max_bound = MAX_FLT;
+     let mut dir;
++    let mut best_min_bound = -MAX_FLT;
++    let mut support_scale: f32 = 0.0;
++    let mut perturbations = 0;
+ 
+     for _ in 0..100 {
+         let old_max_bound = max_bound;
+@@ -91,17 +97,25 @@
+         }
+ 
+         if max_bound >= old_max_bound {
+-            if exact_dist {
+-                let pts = proj.simplex.result(true);
+-                return gjk_result_closest_points(pts.read(0), pts.read(1), old_dir);
+-            // upper bounds inconsistencies
++            if best_min_bound > 0.0 || (exact_dist && best_min_bound >= -_eps_rel * support_scale) {
++                if exact_dist {
++                    let pts = proj.simplex.result(true);
++                    return gjk_result_closest_points(pts.read(0), pts.read(1), old_dir);
++                }
++                return gjk_result_proximity(old_dir);
++            } else if perturbations < 2 * DIM {
++                perturbations += 1;
++                dir = perturbed_direction(dir, perturbations);
+             } else {
+-                return gjk_result_proximity(old_dir);
++                *simplex = proj.simplex;
++                return gjk_result_intersection();
+             }
+         }
+ 
+         let cso_point = cso_point_from_shapes(pose12, g1, g2, dir, vertices);
+         let min_bound = -dir.dot(cso_point.point);
++        best_min_bound = best_min_bound.max(min_bound);
++        support_scale = support_scale.max(cso_point.point.length());
+ 
+         if min_bound > max_dist {
+             return gjk_result_no_intersection(dir);
+@@ -122,12 +136,17 @@
+ 
+         // Check if we pushed the same support point twice.
+         if dim_before_add == proj.simplex.dim {
+-            if exact_dist {
+-                let pts = proj.simplex.result(false);
+-                return gjk_result_closest_points(pts.read(0), pts.read(1), dir);
+-            } else {
++            if best_min_bound > 0.0 || (exact_dist && best_min_bound >= -_eps_rel * support_scale) {
++                if exact_dist {
++                    let pts = proj.simplex.result(false);
++                    return gjk_result_closest_points(pts.read(0), pts.read(1), dir);
++                }
+                 return gjk_result_proximity(dir);
+-            }
++            } else if perturbations < 2 * DIM {
++                continue;
++            }
++            *simplex = proj.simplex;
++            return gjk_result_intersection();
+         }
+ 
+         old_dir = dir;
+@@ -150,6 +169,22 @@
+     }
+ 
+     gjk_result_no_intersection(Vector::X)
++}
++
++// Parry 0.31.1's deterministic axis perturbations, without private-array
++// dynamic indexing on Metal. Two passes probe both signs of every axis.
++fn perturbed_direction(dir: Vector, seed: u32) -> Vector {
++    let sign = if seed <= DIM { 0.01 } else { -0.01 };
++    let mut result = dir;
++    match (seed - 1) % DIM {
++        0 => result.x += sign,
++        1 => result.y += sign,
++        #[cfg(feature = "dim3")]
++        _ => result.z += sign,
++        #[cfg(feature = "dim2")]
++        _ => (),
++    }
++    crate::queries::normalized_or_zero(result)
+ }
+ 
+ impl VoronoiSimplex {
+diff --git a/src_rbd_shaders/queries/gjk/voronoi_simplex3.rs b/src_rbd_shaders/queries/gjk/voronoi_simplex3.rs
+--- a/src_rbd_shaders/queries/gjk/voronoi_simplex3.rs
++++ b/src_rbd_shaders/queries/gjk/voronoi_simplex3.rs
+@@ -57,14 +57,16 @@
+     pub fn add_point(&self, pt: CsoPoint) -> VoronoiSimplex {
+         if self.dim == 0 {
+             let dpt = self.vertices.at(0).point - pt.point;
+-            if dpt.dot(dpt) < EPS_TOL {
++            let scale_sq = self.vertices.at(0).point.length_squared().max(pt.point.length_squared());
++            if dpt.length_squared() <= EPS_TOL * EPS_TOL * scale_sq {
+                 return *self;
+             }
+         } else if self.dim == 1 {
+             let ab = self.vertices.at(1).point - self.vertices.at(0).point;
+             let ac = pt.point - self.vertices.at(0).point;
+             let ab_ac = ab.cross(ac);
+-            if ab_ac.dot(ab_ac) < EPS_TOL {
++            let span_sq = ab.length_squared().max(ac.length_squared()).max((ab - ac).length_squared());
++            if ab_ac.length_squared() <= EPS_TOL * EPS_TOL * span_sq * span_sq {
+                 return *self;
+             }
+         } else {
+@@ -73,9 +75,10 @@
+             let ac = self.vertices.at(2).point - self.vertices.at(0).point;
+             let ap = pt.point - self.vertices.at(0).point;
+             let ab_ac = ab.cross(ac);
+-            let n = ab_ac / ab_ac.length();
+-
+-            if n.dot(ap).abs() < EPS_TOL {
++            let span_sq = ab.length_squared().max(ac.length_squared()).max(ap.length_squared())
++                .max((ab - ac).length_squared()).max((ab - ap).length_squared()).max((ac - ap).length_squared());
++            let height_numerator = ab_ac.dot(ap);
++            if height_numerator * height_numerator <= EPS_TOL * EPS_TOL * ab_ac.length_squared() * span_sq {
+                 return *self;
+             }
+         }
+diff --git a/src_rbd_shaders/queries/polygonal_feature.rs b/src_rbd_shaders/queries/polygonal_feature.rs
+--- a/src_rbd_shaders/queries/polygonal_feature.rs
++++ b/src_rbd_shaders/queries/polygonal_feature.rs
+@@ -367,40 +367,17 @@
+         edge2_a: Vec2,
+         edge2_b: Vec2,
+     ) -> Vec2 {
+-        // Inspired by Real-time collision detection by Christer Ericson.
+         let dir1 = edge1_b - edge1_a;
+         let dir2 = edge2_b - edge2_a;
+-        let r = edge1_a - edge2_a;
+-
+-        let a = dir1.dot(dir1);
+-        let e = dir2.dot(dir2);
+-        let f = dir2.dot(r);
+-
+-        if a <= EPSILON && e <= EPSILON {
+-            Vec2::new(0.0, 0.0)
+-        } else if a <= EPSILON {
+-            Vec2::new(0.0, f / e)
++        let offset = edge2_a - edge1_a;
++        let determinant = perp(dir1, dir2);
++        // Work in area units on both sides. Endpoint containment handles collinear
++        // overlap on polygon boundaries; an edge crossing needs a unique line solution.
++        let scale_sq = dir1.length_squared() * dir2.length_squared();
++        if determinant * determinant <= (8.0 * EPSILON) * (8.0 * EPSILON) * scale_sq {
++            Vec2::new(MAX_FLT, MAX_FLT)
+         } else {
+-            let c = dir1.dot(r);
+-            if e <= EPSILON {
+-                Vec2::new(-c / a, 0.0)
+-            } else {
+-                let b = dir1.dot(dir2);
+-                let ae = a * e;
+-                let bb = b * b;
+-                let denom = ae - bb;
+-
+-                // Use absolute and ulps error to test collinearity.
+-                let parallel = denom <= EPSILON;
+-
+-                if !parallel {
+-                    let s = (b * f - c * e) / denom;
+-                    let t = (b * s + f) / e;
+-                    Vec2::new(s, t)
+-                } else {
+-                    Vec2::new(MAX_FLT, MAX_FLT)
+-                }
+-            }
++            Vec2::new(perp(offset, dir2) / determinant, perp(offset, dir1) / determinant)
+         }
+     }
+ 
+diff --git a/src_rbd_shaders/shapes/triangle.rs b/src_rbd_shaders/shapes/triangle.rs
+--- a/src_rbd_shaders/shapes/triangle.rs
++++ b/src_rbd_shaders/shapes/triangle.rs
+@@ -273,25 +273,9 @@
+         let p1p2 = p2 - p1;
+         let p1p3 = p3 - p1;
+         let c = p1p2.cross(p1p3);
+-        relative_eq_scalar(c.dot(c), 0.0, eps * eps)
+-    }
+-}
+-
+-/// Approximately equal comparison for scalars.
+-#[cfg(feature = "dim3")]
+-fn relative_eq_scalar(a: f32, b: f32, eps: f32) -> bool {
+-    let abs_diff = (a - b).abs();
+-
+-    // For when the numbers are really close together
+-    if abs_diff <= eps {
+-        return true;
+-    }
+-
+-    let abs_a = a.abs();
+-    let abs_b = b.abs();
+-
+-    // Use a relative difference comparison
+-    abs_diff <= abs_a.max(abs_b) * eps
++        let span_sq = p1p2.length_squared().max(p1p3.length_squared()).max((p2 - p3).length_squared());
++        c.length_squared() <= eps * eps * span_sq * span_sq
++    }
+ }
+ 
+ /// Checks on which edge voronoi region the point is.
+diff --git a/src_rbd_shaders/queries/mod.rs b/src_rbd_shaders/queries/mod.rs
+--- a/src_rbd_shaders/queries/mod.rs
++++ b/src_rbd_shaders/queries/mod.rs
+@@ -10,6 +10,8 @@
+ pub(crate) mod contact; // This is pub(crate) for tests.
+ mod contact_manifold;
+ mod contact_pfm_pfm;
++#[cfg(feature = "dim3")]
++pub(crate) mod face_ring;
+ pub(crate) mod gjk; // This is pub(crate) for tests.
+ mod polygonal_feature;
+ mod projection;
+@@ -66,3 +68,15 @@
+ 
+     result
+ }
++
++/// Same reciprocal-length test used by glam normalize_or_zero. Inspect the IEEE exponent
++/// so Rust-GPU does not emit a nonfinite floating literal rejected by WebGPU validators.
++#[inline]
++pub(crate) fn normalized_or_zero(v: crate::Vector) -> crate::Vector {
++    let rcp = v.length_recip();
++    if (rcp.to_bits() & 0x7f80_0000) != 0x7f80_0000 && rcp > 0.0 {
++        v * rcp
++    } else {
++        crate::Vector::ZERO
++    }
++}
+diff --git a/src_rbd_shaders/queries/contact_pfm_pfm.rs b/src_rbd_shaders/queries/contact_pfm_pfm.rs
+--- a/src_rbd_shaders/queries/contact_pfm_pfm.rs
++++ b/src_rbd_shaders/queries/contact_pfm_pfm.rs
+@@ -162,10 +162,7 @@
+             let feature1 = pfm1.support_face(local_n1, vertices);
+             #[cfg(feature = "dim2")]
+             let feature2 = pfm2.support_face(local_n2, vertices);
+-            #[cfg(feature = "dim3")]
+-            let feature1 = pfm1.support_face(local_n1, vertices, indices);
+-            #[cfg(feature = "dim3")]
+-            let feature2 = pfm2.support_face(local_n2, vertices, indices);
++            #[cfg(feature = "dim2")]
+             let mut manifold = polygonal_feature::contacts(
+                 pose12,
+                 pose12.inverse(),
+@@ -176,12 +173,26 @@
+                 total_prediction,
+                 false,
+             );
++            #[cfg(feature = "dim3")]
++            let has_ring = pfm1.shape_type() == crate::shapes::SHAPE_TYPE_CONVEX_POLY
++                       || pfm2.shape_type() == crate::shapes::SHAPE_TYPE_CONVEX_POLY;
++            #[cfg(feature = "dim2")]
++            let has_ring = false;
++            #[cfg(feature = "dim3")]
++            let mut manifold = if has_ring {
++                super::face_ring::contacts(pose12,local_n1,pfm1,pfm2,total_prediction,vertices,indices)
++            } else {
++                let feature1 = pfm1.support_face(local_n1, vertices, indices);
++                let feature2 = pfm2.support_face(local_n2, vertices, indices);
++                polygonal_feature::contacts(pose12,pose12.inverse(),local_n1,local_n2,
++                                            &feature1,&feature2,total_prediction,false)
++            };
+ 
+             // The fallback's projected deepest point may lie outside the triangle, so it is
+             // only used when feature clipping produced nothing.
+             if manifold.len < MAX_MANIFOLD_POINTS as u32
+                 && (DIM == 3 || (DIM == 2 && manifold.len == 0))
+-                && !(fallback && manifold.len > 0)
++                && !((fallback || has_ring) && manifold.len > 0)
+             {
+                 let dist = (p2_1 - p1).dot(local_n1);
+                 manifold
+@@ -198,7 +209,7 @@
+                 }
+             }
+ 
+-            dedup_manifold_points(&mut manifold, prediction);
++            if !has_ring { dedup_manifold_points(&mut manifold, prediction); }
+             manifold.normal_a = local_n1;
+             manifold
+         }
+diff --git a/src_rbd_shaders/queries/face_ring.rs b/src_rbd_shaders/queries/face_ring.rs
+new file mode 100644
+--- /dev/null
++++ b/src_rbd_shaders/queries/face_ring.rs
+@@ -0,0 +1,271 @@
++//! Complete support faces for uploaded 3D convex hulls. No private n-vertex arrays.
++use super::{ContactManifold, ContactPoint};
++use glamx::Vec4;
++use crate::shapes::{SHAPE_TYPE_CONVEX_POLY, Shape};
++use crate::{MAX_FLT, PaddedVector, Pose, Vector as V};
++use khal_std::index::MaybeIndexUnchecked;
++
++const REL: f32 = 8.0 * f32::EPSILON;
++
++// A shader-local value. An embedded [Vec3; 4] feature has a Rust size of 52
++// but a Naga struct span of 64; four-lane values keep the private layouts identical.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct Face {
++    inline: [Vec4; 4],
++    normal: Vec4,
++    first: u32,
++    vertex_base: u32,
++    count: u32,
++    indexed: u32,
++}
++impl Face {
++    fn support(shape: &Shape, dir: V, vertices: &[PaddedVector], indices: &[u32]) -> Self {
++        if shape.shape_type() != SHAPE_TYPE_CONVEX_POLY {
++            let f = shape.support_face(dir, vertices, indices);
++            let n = if f.num_vertices >= 3 {
++                super::normalized_or_zero(
++                    (f.vertices[1] - f.vertices[0]).cross(f.vertices[2] - f.vertices[0]),
++                )
++            } else {
++                V::ZERO
++            };
++            return Self {
++                inline: [
++                    f.vertices[0].extend(0.0), f.vertices[1].extend(0.0),
++                    f.vertices[2].extend(0.0), f.vertices[3].extend(0.0),
++                ],
++                first: 0,
++                vertex_base: 0,
++                count: f.num_vertices,
++                indexed: 0,
++                normal: n.extend(0.0),
++            };
++        }
++        let h = shape.to_convex_poly();
++        let mut best = -MAX_FLT;
++        let mut result = Self {
++            inline: [Vec4::ZERO; 4],
++            first: 0,
++            vertex_base: h.first_vtx_id,
++            count: 0,
++            indexed: 1,
++            normal: Vec4::ZERO,
++        };
++        for face in 0..(h.end_face_id - h.first_face_id) / 3 {
++            let i = (h.end_face_id + 5 * face) as usize;
++            let n = V::new(
++                f32::from_bits(indices.read(i + 2)),
++                f32::from_bits(indices.read(i + 3)),
++                f32::from_bits(indices.read(i + 4)),
++            );
++            let score = n.dot(dir);
++            if score > best {
++                best = score;
++                result.first = indices.read(i);
++                result.count = indices.read(i + 1);
++                result.normal = n.extend(0.0);
++            }
++        }
++        result
++    }
++    fn point(self, i: u32, vertices: &[PaddedVector], indices: &[u32]) -> V {
++        if self.indexed != 0 {
++            let j = indices.read((self.first + i) as usize);
++            *vertices.read((self.vertex_base + j) as usize)
++        } else {
++            match i {
++                0 => self.inline[0].truncate(),
++                1 => self.inline[1].truncate(),
++                2 => self.inline[2].truncate(),
++                _ => self.inline[3].truncate(),
++            }
++        }
++    }
++}
++
++struct Patch<'a> {
++    a: Face,
++    b: Face,
++    pose: Pose,
++    axis: V,
++    vertices: &'a [PaddedVector],
++    indices: &'a [u32],
++    prediction: f32,
++}
++impl Patch<'_> {
++    #[inline]
++    fn point(&self, b: bool, i: u32) -> V {
++        if b {
++            self.pose * self.b.point(i, self.vertices, self.indices)
++        } else {
++            self.a.point(i, self.vertices, self.indices)
++        }
++    }
++    fn inside(&self, b: bool, p: V) -> bool {
++        let count = if b { self.b.count } else { self.a.count };
++        if count < 3 {
++            return false;
++        }
++        let mut positive = false;
++        let mut negative = false;
++        let mut last = self.point(b, count - 1);
++        for i in 0..count {
++            let next = self.point(b, i);
++            let edge = next - last;
++            let offset = p - last;
++            let s = self.axis.dot(edge.cross(offset));
++            let tol = REL * REL * edge.length_squared() * offset.length_squared();
++            if s * s > tol {
++                positive |= s > 0.0;
++                negative |= s < 0.0;
++            }
++            if positive && negative {
++                return false;
++            }
++            last = next;
++        }
++        true
++    }
++    fn scan(&self, mut emit: impl FnMut(ContactPoint)) {
++        let na = self.a.normal.truncate();
++        let nb = self.pose.rotation * self.b.normal.truncate();
++        let a0 = self.point(false, 0);
++        let b0 = self.point(true, 0);
++        let da = na.dot(self.axis);
++        let db = nb.dot(self.axis);
++        for i in 0..self.a.count {
++            let a = self.point(false, i);
++            if db.abs() > REL && self.inside(true, a) {
++                let d = (b0 - a).dot(nb) / db;
++                if d <= self.prediction {
++                    emit(ContactPoint::new(a, d));
++                }
++            }
++        }
++        for j in 0..self.b.count {
++            let b = self.point(true, j);
++            if da.abs() > REL && self.inside(false, b) {
++                let d = (b - a0).dot(na) / da;
++                if d <= self.prediction {
++                    emit(ContactPoint::new(b - d * self.axis, d));
++                }
++            }
++        }
++        let ea = if self.a.count == 2 { 1 } else { self.a.count };
++        let eb = if self.b.count == 2 { 1 } else { self.b.count };
++        for i in 0..ea {
++            let a = self.point(false, i);
++            let u = self.point(false, (i + 1) % self.a.count) - a;
++            for j in 0..eb {
++                let b = self.point(true, j);
++                let v = self.point(true, (j + 1) % self.b.count) - b;
++                let det = self.axis.dot(u.cross(v));
++                // The projected edges may be shorter than their 3D embedding.
++                let pu = u - self.axis * u.dot(self.axis);
++                let pv = v - self.axis * v.dot(self.axis);
++                if det * det <= REL * REL * pu.length_squared() * pv.length_squared() {
++                    continue;
++                }
++                let off = b - a;
++                let t = self.axis.dot(off.cross(v)) / det;
++                let s = self.axis.dot(off.cross(u)) / det;
++                // Endpoint candidates are emitted by containment, including collinear edges.
++                if t > 0.0 && t < 1.0 && s > 0.0 && s < 1.0 {
++                    let pa = a + t * u;
++                    let d = (b + s * v - pa).dot(self.axis);
++                    if d <= self.prediction {
++                        emit(ContactPoint::new(pa, d));
++                    }
++                }
++            }
++        }
++    }
++}
++#[inline]
++fn lex(p: V, q: V) -> bool {
++    p.x < q.x || (p.x == q.x && (p.y < q.y || (p.y == q.y && p.z < q.z)))
++}
++
++/// Find the deepest point, a distant point and the two tangent extremes over
++/// every valid candidate. Keep at most four witnesses even for large support faces.
++pub fn contacts(
++    pose: Pose,
++    n: V,
++    a: &Shape,
++    b: &Shape,
++    prediction: f32,
++    vertices: &[PaddedVector],
++    indices: &[u32],
++) -> ContactManifold {
++    let patch = Patch {
++        a: Face::support(a, n, vertices, indices),
++        b: Face::support(b, pose.inverse_transform_vector(-n), vertices, indices),
++        pose,
++        axis: n,
++        vertices,
++        indices,
++        prediction,
++    };
++    let mut out = ContactManifold::default();
++    out.normal_a = n;
++    if patch.a.count == 0 || patch.b.count == 0 {
++        return out;
++    }
++    let mut deepest = ContactPoint::new(V::ZERO, MAX_FLT);
++    patch.scan(|p| {
++        if p.dist < deepest.dist || (p.dist == deepest.dist && lex(p.pt, deepest.pt)) {
++            deepest = p;
++        }
++    });
++    if deepest.dist == MAX_FLT {
++        return out;
++    }
++    out.points_a[0] = deepest;
++    out.len = 1;
++    let mut far = deepest;
++    let mut far_sq = 0.0;
++    patch.scan(|p| {
++        let delta = p.pt - deepest.pt;
++        let tangent = delta - n * delta.dot(n);
++        let ds = tangent.length_squared();
++        if ds > far_sq || (ds == far_sq && lex(p.pt, far.pt)) {
++            far = p;
++            far_sq = ds;
++        }
++    });
++    if far_sq <= REL * REL * deepest.pt.length_squared().max(far.pt.length_squared()) {
++        return out;
++    }
++    out.points_a[1] = far;
++    out.len = 2;
++    let tangent = (far.pt - deepest.pt).cross(n);
++    let mut low = deepest;
++    let mut high = deepest;
++    let mut low_area = -REL * far_sq;
++    let mut high_area = REL * far_sq;
++    patch.scan(|p| {
++        let h = (p.pt - deepest.pt).dot(tangent);
++        if h < low_area || (h == low_area && lex(p.pt, low.pt)) {
++            low = p;
++            low_area = h;
++        }
++        if h > high_area || (h == high_area && lex(p.pt, high.pt)) {
++            high = p;
++            high_area = h;
++        }
++    });
++    if low_area < -REL * far_sq {
++        out.points_a[2] = low;
++        out.len = 3;
++    }
++    if high_area > REL * far_sq {
++        if out.len == 3 {
++            out.points_a[3] = high;
++        } else {
++            out.points_a[2] = high;
++        }
++        out.len += 1;
++    }
++    out
++}
+diff --git a/src_rbd/shapes/shape.rs b/src_rbd/shapes/shape.rs
+--- a/src_rbd/shapes/shape.rs
++++ b/src_rbd/shapes/shape.rs
+@@ -9,6 +9,10 @@
+ use crate::parry::shape::{Shape as ParryShape, TypedShape};
+ use crate::shaders::PaddedVector;
+ use crate::shaders::shapes::Shape;
++
++#[cfg(feature = "dim3")]
++#[path = "strict_faces.rs"]
++pub(crate) mod strict_faces;
+ 
+ /// Auxiliary buffers for complex shape types like polylines and triangle meshes.
+ ///
+@@ -216,23 +220,39 @@
+         TypedShape::ConvexPolyhedron(poly) => {
+             let first_vtx_id = buffers.vertices.len();
+             let first_face_id = buffers.indices.len();
+-            let all_idx = poly.vertices_adj_to_face();
++            let faces = strict_faces::from_parry(poly).map_err(|e| {
++                eprintln!("Rejected convex support mesh: {e}");
++            }).ok()?;
++            let face_count = faces.len();
++            let end_face_id = first_face_id.checked_add(3usize.checked_mul(face_count)?)?;
++            let end_headers = end_face_id.checked_add(5usize.checked_mul(face_count)?)?;
++            let end_ring = faces.iter().try_fold(end_headers, |end, f|
++                end.checked_add(f.ids.len()))?;
++            u32::try_from(end_ring).ok()?;
++            u32::try_from(first_vtx_id.checked_add(poly.points().len())?).ok()?;
+ 
+             buffers
+                 .vertices
+                 .extend(poly.points().iter().copied().map(PaddedVector::new));
+-            for face in poly.faces() {
+-                let id = face.first_vertex_or_edge as usize;
+-
+-                if face.num_vertices_or_edges >= 3 {
+-                    buffers.indices.push(all_idx[id]);
+-                    buffers.indices.push(all_idx[id + 1]);
+-                    buffers.indices.push(all_idx[id + 2]);
+-                }
++            for face in &faces {
++                buffers.indices.extend_from_slice(&face.ids[..3]);
+             }
+ 
+             let end_vtx_id = buffers.vertices.len();
+-            let end_face_id = buffers.indices.len();
++            debug_assert_eq!(end_face_id, buffers.indices.len());
++            // Preserve the bounded triangle feature API. The narrow phase reads a
++            // five-word header per face followed by the complete cyclic local IDs.
++            // Header offsets index the shared index buffer; ring IDs index this shape.
++            buffers.indices.resize(end_headers, 0);
++            for (i, face) in faces.iter().enumerate() {
++                let count = face.ids.len();
++                let header = end_face_id + i * 5;
++                let start = u32::try_from(buffers.indices.len()).ok()?;
++                buffers.indices[header..header + 5].copy_from_slice(&[
++                    start, count as u32, face.normal.x.to_bits(), face.normal.y.to_bits(), face.normal.z.to_bits()
++                ]);
++                buffers.indices.extend_from_slice(&face.ids);
++            }
+             Some(Shape::convex_poly(
+                 first_vtx_id as u32,
+                 end_vtx_id as u32,
+diff --git a/src_rbd/shapes/strict_faces.rs b/src_rbd/shapes/strict_faces.rs
+new file mode 100644
+--- /dev/null
++++ b/src_rbd/shapes/strict_faces.rs
+@@ -0,0 +1,240 @@
++//! Host-side reconstruction of an oriented convex support mesh from unmodified f32 points.
++//! Parry's face IDs merge adjacent near-parallel triangles. A connected strip need not be planar.
++use crate::parry::shape::ConvexPolyhedron;
++use parry3d_f64::transformation::try_convex_hull;
++use glamx::{DVec3, Vec3};
++use std::collections::{BTreeMap, BTreeSet, VecDeque};
++
++const MAX_RING: usize = 512;
++const REL: f64 = 8.0 * f32::EPSILON as f64;
++#[derive(Clone)]
++pub struct Face {
++    pub ids: Vec<u32>,
++    pub normal: Vec3,
++}
++type Edge = (u32, u32);
++fn key(i: u32, j: u32) -> Edge {
++    (i.min(j), i.max(j))
++}
++fn edges(ids: &[u32]) -> impl Iterator<Item = Edge> + '_ {
++    ids.iter()
++        .copied()
++        .zip(ids.iter().cycle().skip(1).copied())
++        .take(ids.len())
++}
++struct Cloud {
++    xyz: Vec<DVec3>,
++    tol: f64,
++}
++impl Cloud {
++    fn p(&self, i: u32) -> DVec3 {
++        self.xyz[i as usize]
++    }
++    fn face(&self, ids: Vec<u32>, anchor: DVec3) -> Result<Face, String> {
++        if ids.len() < 3 || ids.iter().copied().collect::<BTreeSet<_>>().len() != ids.len() {
++            return Err("boundary has fewer than three vertices or repeats a vertex".into());
++        }
++        let a = self.p(ids[0]);
++        let mut area = DVec3::ZERO;
++        for (i, j) in edges(&ids) {
++            area += (self.p(i) - a).cross(self.p(j) - a);
++        }
++        let n = area.try_normalize().ok_or("zero-area boundary")?;
++        if n.dot(anchor) <= 0. {
++            return Err("face winding disagrees with outward orientation".into());
++        }
++        if ids.iter().any(|&i| n.dot(self.p(i) - a).abs() > self.tol) {
++            return Err("ring is nonplanar".into());
++        }
++        if self.xyz.iter().any(|p| n.dot(*p - a) > self.tol) {
++            return Err("plane cuts the source point cloud".into());
++        }
++        for (i, j) in edges(&ids) {
++            let p = self.p(i);
++            let edge = self.p(j) - p;
++            if edge.length_squared() == 0. {
++                return Err("zero-length boundary edge".into());
++            }
++            let inward = n.cross(edge);
++            if ids
++                .iter()
++                .any(|&v| inward.dot(self.p(v) - p) < -self.tol * edge.length())
++            {
++                return Err("ring is nonconvex or crosses itself".into());
++            }
++        }
++        Ok(Face {
++            ids,
++            normal: n.as_vec3(),
++        })
++    }
++    fn closed(&self, faces: &[Face]) -> Result<(), String> {
++        let mut uses = BTreeMap::new();
++        for f in faces {
++            for (i, j) in edges(&f.ids) {
++                let t = uses.entry(key(i, j)).or_insert((0u32, 0i32));
++                t.0 += 1;
++                t.1 += if i < j { 1 } else { -1 };
++            }
++        }
++        if faces.len() < 4 || uses.values().any(|&p| p != (2, 0)) {
++            return Err(
++                "support mesh has an open, nonmanifold or incorrectly oriented edge".into(),
++            );
++        }
++        Ok(())
++    }
++}
++fn cap(faces: Vec<Face>) -> Result<Vec<Face>, String> {
++    if let Some(f) = faces.iter().find(|f| f.ids.len() > MAX_RING) {
++        return Err(format!(
++            "{} vertices exceeds per-face GPU limit {MAX_RING}",
++            f.ids.len()
++        ));
++    }
++    Ok(faces)
++}
++fn boundary(
++    tris: &[[u32; 3]],
++    set: &BTreeSet<usize>,
++    adj: &BTreeMap<Edge, [usize; 2]>,
++) -> Option<Vec<u32>> {
++    let mut next = BTreeMap::new();
++    for &t in set {
++        for (i, j) in edges(&tris[t]) {
++            let pair = adj[&key(i, j)];
++            let other = if pair[0] == t { pair[1] } else { pair[0] };
++            if !set.contains(&other) && next.insert(i, j).is_some() {
++                return None;
++            }
++        }
++    }
++    let start = *next.keys().next()?;
++    let mut ring = Vec::with_capacity(next.len());
++    let mut i = start;
++    for _ in 0..next.len() {
++        ring.push(i);
++        i = next.remove(&i)?;
++    }
++    (i == start && next.is_empty()).then_some(ring)
++}
++pub fn from_parry(poly: &ConvexPolyhedron) -> Result<Vec<Face>, String> {
++    let pts = poly.points();
++    if pts.len() < 4 {
++        return Err("3D support requires four or more points".into());
++    }
++    if pts.iter().any(|p| !p.is_finite()) {
++        return Err("nonfinite support point".into());
++    }
++    let xyz: Vec<_> = pts.iter().map(|p| p.as_dvec3()).collect();
++    let lo = xyz.iter().copied().fold(xyz[0], DVec3::min);
++    let hi = xyz.iter().copied().fold(xyz[0], DVec3::max);
++    let cloud = Cloud {
++        xyz,
++        tol: REL * (hi - lo).length(),
++    };
++    let source: Result<Vec<_>, _> = poly
++        .faces()
++        .iter()
++        .map(|f| {
++            let first = f.first_vertex_or_edge as usize;
++            let last = first + f.num_vertices_or_edges as usize;
++            cloud.face(
++                poly.vertices_adj_to_face()[first..last].to_vec(),
++                f.normal.as_dvec3(),
++            )
++        })
++        .collect();
++    if let Ok(valid) = source {
++        if cloud.closed(&valid).is_ok() {
++            return cap(valid);
++        }
++    }
++    // Keep support coordinates exactly. The raw triangle API precedes the approximate
++    // adjacent-normal merge in Parry::from_convex_mesh. It is used only at upload time.
++    let (vertices, mut tris) =
++        try_convex_hull(&cloud.xyz).map_err(|e| format!("f64 triangle convex hull failed: {e:?}"))?;
++    let vertex_key = |p: &Vec3| p.to_array().map(f32::to_bits);
++    let mut ids = BTreeMap::new();
++    for (i, p) in pts.iter().enumerate() {
++        // Exact duplicate coordinates share the first source index. No coordinates are inserted or displaced.
++        ids.entry(vertex_key(p)).or_insert(i as u32);
++    }
++    let remap: Result<Vec<_>, _> = vertices
++        .iter()
++        .map(|p| {
++            let original=p.as_vec3();
++            if original.as_dvec3()!=*p {return Err("f64 hull returned a non-source coordinate");}
++            ids.get(&vertex_key(&original))
++                .copied()
++                .ok_or("hull returned a new coordinate")
++        })
++        .collect();
++    let remap = remap?;
++    let mut adjacent: BTreeMap<Edge, [usize; 2]> = BTreeMap::new();
++    let mut normals = Vec::with_capacity(tris.len());
++    let interior = cloud.xyz.iter().sum::<DVec3>() / (cloud.xyz.len() as f64);
++    for (t, tri) in tris.iter_mut().enumerate() {
++        *tri = tri.map(|id| remap[id as usize]);
++        let [a, b, c] = tri.map(|id| cloud.p(id));
++        let mut n = (b - a)
++            .cross(c - a)
++            .try_normalize()
++            .ok_or("degenerate triangle in computed hull")?;
++        if n.dot(interior - a) > 0. {
++            tri.swap(1, 2);
++            n = -n;
++        }
++        normals.push(n);
++        for (i, j) in edges(tri) {
++            let pair = adjacent.entry(key(i, j)).or_insert([usize::MAX; 2]);
++            if pair[0] == usize::MAX {
++                pair[0] = t;
++            } else if pair[1] == usize::MAX {
++                pair[1] = t;
++            } else {
++                return Err("three triangles share an edge".into());
++            }
++        }
++    }
++    if adjacent.values().any(|p| p[1] == usize::MAX) {
++        return Err("triangular convex hull is open".into());
++    }
++    let mut used = vec![false; tris.len()];
++    let mut out = Vec::new();
++    for seed in 0..tris.len() {
++        if used[seed] {
++            continue;
++        }
++        let a = cloud.p(tris[seed][0]);
++        let n = normals[seed];
++        let mut set = BTreeSet::new();
++        let mut q = VecDeque::from([seed]);
++        used[seed] = true;
++        while let Some(t) = q.pop_front() {
++            set.insert(t);
++            for (i, j) in edges(&tris[t]) {
++                let pair = adjacent[&key(i, j)];
++                let k = if pair[0] == t { pair[1] } else { pair[0] };
++                if !used[k]
++                    && normals[k].dot(n) > 1. - REL
++                    && tris[k]
++                        .iter()
++                        .all(|&v| n.dot(cloud.p(v) - a).abs() <= cloud.tol)
++                {
++                    used[k] = true;
++                    q.push_back(k);
++                }
++            }
++        }
++        if let Some(f) = boundary(&tris, &set, &adjacent).and_then(|ids| cloud.face(ids, n).ok()) {
++            out.push(f);
++        } else {
++            for k in set {
++                out.push(cloud.face(tris[k].to_vec(), normals[k])?);
++            }
++        }
++    }
++    cloud.closed(&out)?;
++    cap(out)
++}
+diff --git a/crates/nexus_rbd3d/Cargo.toml b/crates/nexus_rbd3d/Cargo.toml
+--- a/crates/nexus_rbd3d/Cargo.toml
++++ b/crates/nexus_rbd3d/Cargo.toml
+@@ -35,6 +35,7 @@
+ cuda-oxide = ["cuda", "khal-builder/cuda-oxide"]
+ 
+ [dependencies]
++parry3d-f64 = "=0.31.1"
+ nexus_rbd_shaders3d = { workspace = true, features = ["default"] }
+ glamx = { workspace = true }
+ include_dir = { workspace = true }

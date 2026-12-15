@@ -1,0 +1,70 @@
+{
+  "schema": "dorobot.g1-23-custom-dex1-design.v1",
+  "identity": "g1-23-rev1-custom-plug-dex1-standalone-v1",
+  "body": "g1_23dof_rev_1_0.urdf",
+  "removal_reference": "https://www.unitree.com/images/G1-End%20Prosthetic%20Hand%20Disassembly%20and%20Assembly%20Guide%20Manual.pdf",
+  "assembly": "Basic/Standard six-M3 prosthetic-hand clamp. Simulated replacement uses registered palm envelopes, a community plug and a custom drilled transition plate.",
+  "sources": [
+    {
+      "repository": "unitreerobotics/unitree_ros",
+      "revision": "ed3803887b2690d445b534084df0c50d7507d76a",
+      "files": {
+        "LICENSE": "84aac59fd3246e3ddc49d1387644e8fcf43b0def4f0b9fe687f372e90446df2d",
+        "robots/dexterous_hand_description/dex1_1/dex1_1.urdf": "17af519c155ee210cd21d17ee72398c2b67ed3fcb871f0696c6fced6d21f30f8",
+        "robots/dexterous_hand_description/dex1_1/meshes/Dex1_base_link.STL": "a4e95f91e1b3a349580080bf01d34307221c6be1462c01900392e677dbf668e5",
+        "robots/dexterous_hand_description/dex1_1/meshes/Dex1_finger_link_1.STL": "f34639c388f4a0b14670b7076307c76aae927dd076b426887d4677adf82790a8",
+        "robots/dexterous_hand_description/dex1_1/meshes/Dex1_finger_link_2.STL": "ee154ad8f5209d23387d85bed5622319151615e31bec0bd12fc44eccfa29603d",
+        "robots/dexterous_hand_description/dex1_1/meshes/Camera.STL": "9ac57a9bc1fe9f8a1aff2b679626f61bbb3a8e7c789cb330a07ae000be8a66b3"
+      }
+    },
+    {
+      "repository": "Uoghluvm/unitree-g1-hand-connector",
+      "revision": "001842e9a5ec53cea001849026c67aa10742b7df",
+      "files": {
+        "LICENSE": "72988b5e0ddee598f268826fd72882caab4f586d258cda024c9ef9962cd44c57",
+        "README.md": "2a41aed5d8c6dc6c6384aa15e3fb569020702b6f0ff2bd659ad3d9f482e36ae4",
+        "G1_Connector_Custom.step": "fa5d9a31cccb0c86c80ad21ba19949f8257dfacdf423150abe72ea215eec447b",
+        "G1_Connector_Custom.stl": "45de60d4858aba1cc399ad81b3f1140afbe0892ae3a8a883db327a5c6d0bc09e"
+      }
+    },
+    {
+      "repository": "unitreerobotics/unitree_ros",
+      "revision": "157ff950351e5f535e03c5d85a16b7d594b3dbcc",
+      "files": {
+        "robots/g1_description/g1_29dof_rev_1_0.urdf": "c0ae739c640c3e2c00d1bdd8810b5d6e59601487bd1a3995859f9543269ee5c8",
+        "robots/g1_description/meshes/left_rubber_hand.STL": "cff2221a690fa69303f61fce68f2d155c1517b52efb6ca9262dd56e0bc6e70fe",
+        "robots/g1_description/meshes/right_rubber_hand.STL": "99533b778bca6246144fa511bb9d4e555e075c641f2a0251e04372869cd99d67"
+      }
+    }
+  ],
+  "wrist_seam_x_m": 0.12124,
+  "palm_template_origin_in_wrist_m": {"left":[0.121486,0.0055,0.001506],"right":[0.121486,-0.0055,0.001506]},
+  "plug_length_m": 0.025,
+  "plate_radius_m": 0.0225,
+  "plate_thickness_m": 0.006,
+  "plate_hole_diameter_m": 0.0034,
+  "plate_hole_centers_yz_m": [[-0.005,-0.015],[-0.005,0.015],[0.005,-0.015],[0.005,0.015]],
+  "dex1_rear_land_x_m": -0.0049,
+  "adapter_density_kg_m3": 2700,
+  "density_basis": "Custom solid aluminum design assumption; plug and plate are modeled as one material.",
+  "finger_servo_effort_n": 20,
+  "finger_servo_velocity_m_s": 0.04,
+  "finger_collision_cut_x_m": [0.073, 0.100],
+  "finger_collision_basis": "Separate the rear transverse rack, shank and distal jaw in gripper-base X. Each clipped source mesh is imported as a distinct convex collider.",
+  "ready_left_arm_rad": [0.778064, 0.39785, -0.02483, -0.503868, -0.36042],
+  "ready_aperture_m": 0.075,
+  "ready_basis": "Mirrored model-specific ready pose with TCP at approximately (0.23, +/-0.21, 0.84) m and closing axis along world Y above the nearbench.",
+  "control_basis": "Simulation force and slew settings; standalone Dex1 URDF publishes zero placeholders. Two opposed slides receive a shared per-side aperture command.",
+  "tcp_x_m": 0.142,
+  "aperture_reference": "At the TCP transverse plane, measure the inwardmost exterior of both fingertip meshes. The action is the distance between these two planes in metres.",
+  "qualifications": {
+    "custom_simulation_design": true,
+    "factory_equivalent": false,
+    "device_fit_verified": false,
+    "socket_clocking_insertion_verified": false,
+    "split_inertial_measured": false,
+    "sensor_hand_eye_measured": false,
+    "native_contact_qualified": false,
+    "capture_training_qualified": false
+  }
+}

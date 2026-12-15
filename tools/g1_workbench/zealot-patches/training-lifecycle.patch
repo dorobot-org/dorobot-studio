@@ -1,0 +1,70 @@
+--- a/src/bin/biped_train_gpu.rs
++++ b/src/bin/biped_train_gpu.rs
+@@ -757,13 +757,29 @@
+     let ckpt = std::env::args()
+         .nth(3)
+         .unwrap_or_else(|| "/tmp/biped_policy_gpu.safetensors".to_string());
++    // Optional application ownership only; original CLI behaviour is unchanged.
++    let parent_lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
++    if std::env::var("DOROBOT_TRAIN_PARENT_PIPE").as_deref() == Ok("1") {
++        let lost = parent_lost.clone();
++        std::thread::spawn(move || {
++            use std::io::Read;
++            let mut byte = [0u8; 1];
++            while std::io::stdin().read(&mut byte).unwrap_or(0) != 0 {}
++            lost.store(true, std::sync::atomic::Ordering::Release);
++        });
++    }
++    let cancelled = || parent_lost.load(std::sync::atomic::Ordering::Acquire)
++        || std::env::var_os("DOROBOT_TRAIN_CANCEL_FILE")
++            .is_some_and(|p| std::path::Path::new(&p).is_file());
++    let requested_seed = std::env::var("DOROBOT_TRAIN_SEED").ok()
++        .map(|s| s.parse::<u64>().expect("valid training seed"));
+     let xml = std::fs::read_to_string(default_mjcf_path()).expect("read mjcf");
+ 
+     pollster::block_on(async {
+         println!("building {n} GPU nexus envs...");
+-        let mut env = BipedNexusBatchEnv::new(&xml, n, 32, 0xC0FFEE).await;
++        let mut env = BipedNexusBatchEnv::new(&xml, n, 32, requested_seed.unwrap_or(0xC0FFEE)).await;
+         let (od, cd) = (env.obs_dim(), env.critic_obs_dim());
+-        let mut rng = Lcg::new(7);
++        let mut rng = Lcg::new(requested_seed.unwrap_or(7));
+         let resumed = !ckpt.is_empty() && std::path::Path::new(&ckpt).exists();
+         let mut ac = if resumed {
+             println!("resuming from {ckpt}...");
+@@ -1214,7 +1230,9 @@
+                  (stand/ramp curricula bypassed)"
+             );
+         }
++        let mut completed_iterations = 0usize;
+         for it in 0..iters {
++            if cancelled() { break; }
+             let t_iter = Instant::now();
+             let frac = it as f32 / iters as f32;
+             let cscale = if terrain_on {
+@@ -2407,6 +2425,16 @@
+                 };
+                 let _ = ts.save(&sidecar_path(&ckpt));
+             }
++            completed_iterations = it + 1;
++            if std::env::var("DOROBOT_TRAIN_PROGRESS").as_deref() == Ok("1") {
++                use std::io::Write;
++                println!("DOROBOT_ZEALOT_TRAIN {}", serde_json::json!({
++                    "iteration":completed_iterations,"total":iters,"num_envs":n,
++                    "environment_steps":completed_iterations*n*T,"optimizer_step":gstep,
++                    "mean_reward":mean_step_rew,"falls":falls
++                }));
++                std::io::stdout().flush().expect("flush training progress");
++            }
+         }
+         if !ckpt.is_empty() {
+             ac.save(&ckpt).expect("save");
+@@ -2414,7 +2442,7 @@
+                 actor: a_net.read_moments(&bk).await,
+                 critic: c_net.read_moments(&bk).await,
+                 gstep,
+-                iter_done: iters as u64,
++                iter_done: completed_iterations as u64,
+                 best_ema,
+                 rew_ema,
+                 terrain: env.terrain_curriculum_state().unwrap_or_default(),

@@ -3,6 +3,8 @@
 Adora Nano simulation, SO-100/SO-101 LeRobot data collection and dataset review
 with the **Makepad** UI framework.
 
+**自有机器人插件：** [机器人管理、训练与装配使用流程](ROBOTS_TRAINING_ASSEMBLY_GUIDE.md) · [当前架构与资源合同](ENGINEERING.md)
+
 **AISLE Studio** · [Nano and G1 simulation workbench, requirements, UX and verification](docs/product/aisle-studio/README.md)
 
 **SO-101 on Linux:** [live follower mirror](#physical-teleop-and-live-follower-mirror) ·
@@ -51,6 +53,8 @@ The default JIT launch omits FFmpeg. With FFmpeg installed, use
 for runtime versions, source editing and tested limits.
 
 ### Adora Nano preview
+
+[Nano 虚拟右臂遥操与数采（中文操作指南）](docs/NANO_RIGHT_ARM_TELEOP_ZH.md)
 
 Nano's Feetech mobile base is also a supported robot in **Robot control → Robot setup → Real robot → Adora Nano**. It has a simulated-bus test mode and an explicit USB connection
 for PS4/PS5 control through Dora. See the [driver guide](robots/adora_nano_feetech/README.md)
@@ -343,6 +347,15 @@ dataset/
 - **makepad-urdf-player**: URDF model loader and renderer
 - **ffmpeg-next**: Video decoding
 - **parquet/arrow**: Data file parsing
+
+## Studio Robotics Plugins
+
+新增 **机器人 / Robots、训练 / Training、装配 / Assembly** 三个独立页面，提供机器人描述管理、G1 平地 RL、三摄采集与 ACT 训练，以及能力装配、Agent 测试和顺序编排。
+
+- [机器人管理、训练与装配插件使用流程](ROBOTS_TRAINING_ASSEMBLY_GUIDE.md)：准备与启动、示例模型、逐步操作、状态说明和退出。
+- [当前架构与资源合同](ENGINEERING.md)：插件边界、接口、资源版本、运行目录及平台约定。
+
+原有 Nano、SO-101、硬件、采集和回放入口沿用各自文档。
 
 ## License
 

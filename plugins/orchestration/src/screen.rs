@@ -1,0 +1,3351 @@
+use crate::connection::{
+    background, poll, ControlAction, ControlLink, ControlUpdate, RecorderLink,
+};
+use crate::live_preview::{LiveThumbnails, THUMB_SLOTS};
+use crate::live_view::{LiveView, LiveViewConfig, LiveViewStatus};
+use dorobot_studio_core::{
+    api::Backend,
+    arp_backend::{ArpState, ArpWsClient, RobotCapabilities, TeleopMode, VerbSet},
+    collection_task_client::{build_reviewer_url, CloudTaskClient, CollectionTask, TaskFilters},
+    guided_session::{
+        GuidedCollectionSession, GuidedState, RecorderCmd, RecorderState, RecorderStatus,
+        SafetyState, TrackingState, TrackingStatus,
+    },
+    robot_state::{GatePhase, GateState, RobotStateMsg},
+};
+use dorobot_studio_plugin::*;
+use std::{
+    process::Command,
+    sync::mpsc::{Receiver, TryRecvError},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+const RECORDER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const ROBOT_STATE_FRESH: Duration = Duration::from_secs(2);
+// A gesture that waited longer (e.g. while another page was shown) is dropped, not applied late.
+const GESTURE_MAX_AGE: Duration = Duration::from_secs(1);
+// Ignore an ESTOPPED sent before a Reset or rearm that only arrives after it.
+const GATE_STATE_SETTLE: Duration = Duration::from_secs(1);
+const GATE_LATCH_MESSAGE: &str = "The robot gate latched an E-stop (lease, deadman or VR stop). \
+     Confirm the robot is safe, then use Stand / Reset";
+
+script_mod! {
+    use mod.prelude.widgets.*
+    use mod.widgets.*
+
+    let Section = Label{draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
+    let Detail = Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_META{}}}
+    let Row = View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}}
+    let Action = mod.widgets.ux.ToolButton{}
+    let Field = TextInput{width:Fill height:32.0}
+    let Lamp = View{width:10.0 height:10.0 show_bg:true
+        draw_bg +:{
+            color:instance(#x82828B)
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.circle(5.0, 5.0, 4.0)
+                sdf.fill(self.color)
+                return sdf.result
+            }
+        }
+    }
+
+    mod.widgets.OrchestrationPage = ScrollYView{
+        width:Fill height:Fill flow:Down padding:18.0 spacing:11.0
+        Section{text:"Cloud Tasks"}
+        Row{
+            cloud_url := Field{empty_text:"Cloud URL (http://localhost:8080)"}
+            cloud_token := Field{empty_text:"Cloud Bearer token" is_password:true}
+            project := Field{empty_text:"Project (optional)"}
+            load := Action{text:"Load Tasks"}
+        }
+        Row{
+            task_picker := DropDown{width:Fill height:32.0 labels:["Load Cloud tasks"]}
+            device_id := Field{empty_text:"Device ID"}
+            claim := Action{text:"Claim / Resume Task"}
+        }
+        Row{
+            local_task := Field{empty_text:"Local task ID (no Cloud)"}
+            local_steps := Field{empty_text:"Steps, comma separated (reach, grasp)"}
+            local_create := Action{text:"Create Local Task"}
+        }
+        task_progress := ProgressBar{width:Fill height:8.0 value:0.0}
+        task_summary := Detail{text:"Select and claim a task to begin"}
+        cloud_status := Detail{}
+
+        control_title := Section{text:"Robot Control & XR"}
+        Row{
+            zenoh_endpoint := Field{empty_text:"Zenoh endpoint (tcp/localhost:7447)"}
+            link := Action{text:"Connect Telemetry"}
+            unlink := Action{text:"Disconnect"}
+        }
+        Row{
+            gateway_url := Field{empty_text:"ARP gateway (ws://localhost:9000)"}
+            gateway_token := Field{empty_text:"ARP Bearer token" is_password:true}
+            robot_id := Field{empty_text:"ARP robot ID (defaults to device ID)"}
+        }
+        Row{
+            arp_connect := Action{text:"Connect Robot"}
+            lease := Action{text:"Claim Control"}
+            reset := Action{text:"Stand / Reset"}
+            mode := DropDown{width:Fit height:32.0 labels:["Simulation", "G1 arm SDK"]}
+            enable := Action{text:"Enable Teleop"}
+            release := Action{text:"Release Control"}
+            estop := ButtonDanger{text:"E-Stop"}
+        }
+        release_warning := Detail{text:"Release Control puts the robot into damped mode." visible:false}
+        control_status := Detail{}
+        Row{
+            tracking_lamp := Lamp{}
+            tracking_text := Detail{text:"Waiting for XR tracking"}
+            source := Field{empty_text:"XR source ID (optional)"}
+            calibrate := Action{text:"Calibrate XR"}
+        }
+
+        Section{text:"Guided Episode"}
+        step := Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
+        step_list := Detail{}
+        Row{
+            abnormal := CheckBox{text:"Abnormal episode"}
+            start := Action{text:"Start Recording"}
+            mark := Action{text:"Mark Step"}
+            stop := Action{text:"Stop Recording"}
+            retry := Action{text:"Retry Recorder Command"}
+            abandon := Action{text:"Abandon Wait"}
+        }
+        recorder_timeout := Detail{visible:false}
+        recorder_status := Detail{}
+        Row{
+            thumb0 := Image{width:160.0 height:120.0 visible:false}
+            thumb1 := Image{width:160.0 height:120.0 visible:false}
+            thumb2 := Image{width:160.0 height:120.0 visible:false}
+            thumb3 := Image{width:160.0 height:120.0 visible:false}
+        }
+        Row{
+            thumb_label0 := Detail{width:160.0}
+            thumb_label1 := Detail{width:160.0}
+            thumb_label2 := Detail{width:160.0}
+            thumb_label3 := Detail{width:160.0}
+        }
+        Row{
+            live_view := Action{text:"Open Live View"}
+            live_view_status := Detail{}
+        }
+        Section{text:"Episode Preview"}
+        Row{
+            camera := DropDown{width:Fit height:32.0 labels:["All cameras"]}
+            scrub := Slider{width:Fill min:0.0 max:1.0 default:1.0}
+            frame_count := Detail{width:Fit}
+        }
+        preview := Image{width:320.0 height:240.0 visible:false}
+        Row{
+            upload := Action{text:"Keep & Upload"}
+            discard := Action{text:"Discard & Retry"}
+            review := Action{text:"Open in Cloud Reviewer"}
+        }
+        message := Detail{}
+    }
+}
+
+/// What a VR gesture does in the current state (spec 7.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GestureCommand {
+    Start,
+    Stop,
+    StopThenDiscard,
+    Upload,
+    Discard,
+}
+
+#[derive(Default)]
+struct ScreenModel {
+    task: Option<CollectionTask>,
+    cloud_url: String,
+    device_id: String,
+    session: Option<GuidedCollectionSession>,
+    arp: ArpState,
+    estopped: bool,
+    reset_until: Option<Instant>,
+    tracking: Option<(TrackingStatus, Instant)>,
+    step_started: Option<Instant>,
+    recorder: Option<RecorderStatus>,
+    capabilities: Option<RobotCapabilities>,
+    robot: Option<(RobotStateMsg, Instant)>,
+    control_settled_at: Option<Instant>,
+    /// The task was created locally: episodes are saved to a local dataset, not Cloud.
+    local: bool,
+}
+
+#[derive(Clone, Copy)]
+enum EpisodeAction {
+    Start(bool),
+    Mark,
+    Stop,
+    Upload,
+    Discard,
+}
+
+struct PendingEpisode {
+    session: GuidedCollectionSession,
+    command: RecorderCmd,
+}
+
+impl PendingEpisode {
+    fn matches_episode(&self, status: &RecorderStatus) -> bool {
+        let id = match &self.command {
+            RecorderCmd::StartEpisode { episode_uuid, .. }
+            | RecorderCmd::MarkStep { episode_uuid, .. }
+            | RecorderCmd::StopEpisode { episode_uuid }
+            | RecorderCmd::DiscardEpisode { episode_uuid }
+            | RecorderCmd::UploadEpisode { episode_uuid, .. } => episode_uuid,
+            RecorderCmd::CalibrateXr { .. } => return false,
+        };
+        id == &status.episode_uuid
+    }
+
+    fn confirmed_by(&self, status: &RecorderStatus) -> bool {
+        self.matches_episode(status)
+            && match &self.command {
+                RecorderCmd::StartEpisode { .. } => status.state == RecorderState::Recording,
+                RecorderCmd::MarkStep { step_index, .. } => {
+                    status.state == RecorderState::Recording
+                        && i64::from(status.current_step_index) == i64::from(*step_index)
+                }
+                RecorderCmd::StopEpisode { .. } => matches!(
+                    status.state,
+                    RecorderState::ReviewReady | RecorderState::Error
+                ),
+                RecorderCmd::UploadEpisode { .. } => {
+                    matches!(status.state, RecorderState::Uploaded | RecorderState::Error)
+                }
+                RecorderCmd::DiscardEpisode { .. } => status.state == RecorderState::Idle,
+                RecorderCmd::CalibrateXr { .. } => false,
+            }
+    }
+
+    fn can_preempt_with_stop(&self) -> bool {
+        matches!(
+            self.command,
+            RecorderCmd::StartEpisode { .. } | RecorderCmd::MarkStep { .. }
+        )
+    }
+}
+
+impl ScreenModel {
+    fn load_task(&mut self, task: CollectionTask, cloud_url: String, device_id: String) {
+        self.session = Some(GuidedCollectionSession::new(
+            &task.task_id,
+            &task.dataset_id,
+            task.atomic_steps.clone(),
+        ));
+        self.task = Some(task);
+        self.cloud_url = cloud_url;
+        self.device_id = device_id;
+        self.recorder = None;
+        self.step_started = None;
+        self.local = false;
+    }
+
+    fn load_local_task(&mut self, task: CollectionTask, device_id: String) {
+        self.load_task(task, String::new(), device_id);
+        self.local = true;
+    }
+
+    /// Builds a local task from the robot's capabilities (cameras, model).
+    fn create_local_task(
+        &self,
+        task_id: &str,
+        steps: &str,
+        device_id: &str,
+    ) -> Result<CollectionTask, String> {
+        let capabilities = self
+            .capabilities
+            .as_ref()
+            .ok_or("Connect the robot first so its cameras are known")?;
+        let labels: Vec<String> = steps
+            .split(',')
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .collect();
+        CollectionTask::local(
+            task_id,
+            device_id,
+            &capabilities.model,
+            capabilities.cameras.clone(),
+            &labels,
+        )
+    }
+
+    fn state(&self) -> GuidedState {
+        self.session
+            .as_ref()
+            .map_or(GuidedState::Idle, GuidedCollectionSession::state)
+    }
+
+    fn has_unfinished_episode(&self) -> bool {
+        !matches!(self.state(), GuidedState::Idle | GuidedState::Uploaded)
+    }
+
+    fn fresh_tracking(&self, now: Instant) -> Option<&TrackingStatus> {
+        self.tracking
+            .as_ref()
+            .filter(|(_, received)| now.duration_since(*received) < Duration::from_secs(2))
+            .map(|(tracking, _)| tracking)
+    }
+
+    fn ready_to_start(&self, now: Instant) -> bool {
+        self.arp == ArpState::TeleopEnabled
+            && !self.estopped
+            && self.reset_until.is_none_or(|deadline| now >= deadline)
+            && self.fresh_tracking(now).is_some_and(|tracking| {
+                tracking.calibrated
+                    && tracking.tracking_state == TrackingState::Ok
+                    && matches!(
+                        tracking.safety_state,
+                        SafetyState::Active | SafetyState::Clamped
+                    )
+            })
+            && self.robot_state_refusal(now).is_none()
+    }
+
+    /// The task's cameras; without a task, the robot's.
+    fn live_cameras(&self) -> Vec<String> {
+        match &self.task {
+            Some(task) => task.camera_names.clone(),
+            None => self
+                .capabilities
+                .as_ref()
+                .map(|capabilities| capabilities.cameras.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The dataset a local task's Save writes to on the robot; `None` for a Cloud task.
+    fn local_dataset(&self) -> Option<&str> {
+        self.task
+            .as_ref()
+            .filter(|_| self.local)
+            .map(|task| task.dataset_id.as_str())
+    }
+
+    fn robot_label(&self) -> &str {
+        self.capabilities
+            .as_ref()
+            .map_or("G1", |capabilities| capabilities.model.as_str())
+    }
+
+    fn verb_set(&self) -> VerbSet {
+        self.capabilities
+            .as_ref()
+            .map_or(VerbSet::G1, RobotCapabilities::verb_set)
+    }
+
+    fn mode_choices(&self) -> Vec<(String, TeleopMode)> {
+        match &self.capabilities {
+            Some(capabilities) if capabilities.verb_set() == VerbSet::Generic => capabilities
+                .teleop_modes
+                .iter()
+                .map(|mode| (mode.clone(), TeleopMode::Named(mode.clone())))
+                .collect(),
+            _ => vec![
+                ("Simulation".into(), TeleopMode::LowcmdSim),
+                ("G1 arm SDK".into(), TeleopMode::ArmSdk),
+            ],
+        }
+    }
+
+    fn teleop_mode(&self, index: usize) -> Result<TeleopMode, String> {
+        self.mode_choices()
+            .into_iter()
+            .nth(index)
+            .map(|(_, mode)| mode)
+            .ok_or_else(|| "Select a teleop mode".into())
+    }
+
+    fn follow_gate(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.reports_follow_phase)
+    }
+
+    fn fresh_robot(&self, now: Instant) -> Option<&RobotStateMsg> {
+        self.robot
+            .as_ref()
+            .filter(|(_, received)| now.saturating_duration_since(*received) < ROBOT_STATE_FRESH)
+            .map(|(robot, _)| robot)
+    }
+
+    fn following(&self, now: Instant) -> bool {
+        self.fresh_robot(now).is_some_and(|robot| {
+            robot.gate_state == GateState::Teleop
+                && robot.phase == GatePhase::Follow
+                && matches!(robot.robot_state.as_deref(), Some("RUNNING" | "HOLDING"))
+        })
+    }
+
+    /// Why the gate's `robot.state` refuses a Start, if it does. A fresh APPROACH or ESTOPPED
+    /// refuses any robot; a robot reporting the phase must also be following.
+    fn robot_state_refusal(&self, now: Instant) -> Option<&'static str> {
+        let refusal = match self.fresh_robot(now) {
+            Some(robot) if robot.gate_state == GateState::Estopped => {
+                "The robot gate reports an E-stop. \
+                 Confirm the robot is safe, then use Stand / Reset"
+            }
+            Some(robot) if robot.phase == GatePhase::Approach => {
+                "The robot is still approaching the operator's pose (对位中). \
+                 Wait for FOLLOW before recording"
+            }
+            _ if !self.follow_gate() || self.following(now) => return None,
+            Some(_) => "The robot gate does not report FOLLOW yet. Wait for it before recording",
+            None if self.robot.is_some() => {
+                "The robot.state from the robot gate is stale (none in 2 s). Check the gate"
+            }
+            None => "No robot.state from the robot gate yet. Check that the gate is running",
+        };
+        Some(refusal)
+    }
+
+    fn phase_note(&self, now: Instant) -> &'static str {
+        match self.fresh_robot(now).map(|robot| robot.phase) {
+            Some(GatePhase::Approach) => " · Approaching (对位中)",
+            Some(GatePhase::Follow) => " · Following",
+            _ => "",
+        }
+    }
+
+    /// The gate latched an E-stop on its own (lease, deadman or VR stop) while Studio held control.
+    fn gate_latched(&self, now: Instant) -> bool {
+        self.robot.as_ref().is_some_and(|(robot, received)| {
+            now.saturating_duration_since(*received) < ROBOT_STATE_FRESH
+                && robot.gate_state == GateState::Estopped
+                && !self.estopped
+                && matches!(self.arp, ArpState::LeaseHeld | ArpState::TeleopEnabled)
+                && self
+                    .control_settled_at
+                    .is_none_or(|settled| *received > settled + GATE_STATE_SETTLE)
+        })
+    }
+
+    fn latch_stop(&mut self) {
+        self.estopped = true;
+        self.reset_until = None;
+    }
+
+    fn prepare(&self, action: EpisodeAction, now: Instant) -> Result<PendingEpisode, String> {
+        if self.estopped
+            && matches!(
+                action,
+                EpisodeAction::Start(_) | EpisodeAction::Mark | EpisodeAction::Upload
+            )
+        {
+            return Err(
+                "E-stop is active. Confirm the robot is safe and use Stand / Reset to resume"
+                    .into(),
+            );
+        }
+        if matches!(action, EpisodeAction::Start(_)) && !self.ready_to_start(now) {
+            return Err(self
+                .robot_state_refusal(now)
+                .unwrap_or(
+                    "Finish the reset countdown, enable teleop and \
+                     check XR calibration and tracking",
+                )
+                .into());
+        }
+        let mut session = self.session.clone().ok_or("Claim a Cloud task first")?;
+        let command = match action {
+            EpisodeAction::Start(abnormal) => session.start(&Uuid::new_v4().to_string(), abnormal),
+            EpisodeAction::Mark => session.mark_step(capture_utc_ns()),
+            EpisodeAction::Stop => session.stop(),
+            EpisodeAction::Upload => session.upload(&self.cloud_url),
+            EpisodeAction::Discard => session.discard(),
+        }
+        .map_err(|error| error.to_string())?;
+        Ok(PendingEpisode { session, command })
+    }
+
+    fn commit(&mut self, pending: PendingEpisode, now: Instant) {
+        match pending.command {
+            RecorderCmd::StartEpisode { .. } => {
+                self.recorder = None;
+                self.step_started = Some(now);
+            }
+            RecorderCmd::MarkStep { .. } => self.step_started = Some(now),
+            RecorderCmd::DiscardEpisode { .. } => {
+                self.recorder = None;
+                self.step_started = None;
+            }
+            _ => {}
+        }
+        self.session = Some(pending.session);
+    }
+
+    fn recorder_status(&mut self, status: RecorderStatus) {
+        if let Some(session) = &mut self.session {
+            if session.apply_status(&status) {
+                self.recorder = Some(status);
+            }
+        }
+    }
+}
+
+fn capture_utc_ns() -> u64 {
+    // Markers share the recorder's camera capture timeline across machines.
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+enum CloudResponse {
+    Tasks(Vec<CollectionTask>),
+    Claimed(CollectionTask, String, String),
+    Progress(CollectionTask),
+}
+
+pub struct OrchestrationPanel {
+    root: WidgetRef,
+    model: ScreenModel,
+    tasks: Vec<CollectionTask>,
+    selected: usize,
+    camera: usize,
+    scrub: f64,
+    preview_dirty: bool,
+    live: LiveThumbnails,
+    live_view: Option<LiveView>,
+    cloud_status: String,
+    control_status: String,
+    message: String,
+    mode_labels: Vec<String>,
+    cloud: Option<Receiver<Result<CloudResponse, String>>>,
+    opening_link: Option<Receiver<Result<RecorderLink, String>>>,
+    recorder: Option<RecorderLink>,
+    sending: Option<Receiver<Result<(), String>>>,
+    pending_episode: Option<PendingEpisode>,
+    /// Episode UUID whose Skip gesture is waiting for its REVIEW_READY before the Discard.
+    discard_after_review: Option<String>,
+    abnormal_checked: bool,
+    abandoned_start: Option<PendingEpisode>,
+    upload_observed_at: Option<Instant>,
+    upload_wait_abandoned: bool,
+    control: Option<ControlLink>,
+    control_busy: bool,
+    command_sent_at: Option<Instant>,
+    last_recorder_status_at: Option<Instant>,
+    telemetry_stop: Option<Receiver<Result<(), String>>>,
+    browser: Option<Receiver<Result<(), String>>>,
+}
+
+impl OrchestrationPanel {
+    pub fn new(vm: &mut ScriptVm) -> Self {
+        let value =
+            script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* OrchestrationPage{} });
+        Self {
+            root: WidgetRef::script_from_value(vm, value),
+            model: ScreenModel::default(),
+            tasks: Vec::new(),
+            selected: 0,
+            camera: 0,
+            scrub: 1.0,
+            preview_dirty: true,
+            live: LiveThumbnails::default(),
+            live_view: None,
+            cloud_status: String::new(),
+            control_status: String::new(),
+            message: String::new(),
+            mode_labels: Vec::new(),
+            cloud: None,
+            opening_link: None,
+            recorder: None,
+            sending: None,
+            pending_episode: None,
+            discard_after_review: None,
+            abnormal_checked: false,
+            abandoned_start: None,
+            upload_observed_at: None,
+            upload_wait_abandoned: false,
+            control: None,
+            control_busy: false,
+            command_sent_at: None,
+            last_recorder_status_at: None,
+            telemetry_stop: None,
+            browser: None,
+        }
+    }
+
+    fn read(&self, cx: &mut Cx, field: &[LiveId]) -> String {
+        self.root.text_input(cx, field).text().trim().to_owned()
+    }
+
+    fn cloud_url(&self, cx: &mut Cx) -> String {
+        let value = self.read(cx, ids!(cloud_url));
+        if value.is_empty() {
+            "http://localhost:8080".into()
+        } else {
+            value
+        }
+    }
+
+    fn load_tasks(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let url = self.cloud_url(cx);
+        let token = self.read(cx, ids!(cloud_token));
+        let project = self.read(cx, ids!(project));
+        self.cloud = Some(background("Cloud task list", move || {
+            let client = CloudTaskClient::new(&url, &token).map_err(|e| e.to_string())?;
+            client
+                .list(&TaskFilters {
+                    project: (!project.is_empty()).then_some(&project),
+                    ..Default::default()
+                })
+                .map(|list| CloudResponse::Tasks(list.items))
+                .map_err(|e| e.to_string())
+        })?);
+        self.cloud_status = "Loading Cloud tasks…".into();
+        Ok(())
+    }
+
+    fn claim_task(&mut self, cx: &mut Cx) -> Result<(), String> {
+        if self.cloud.is_some()
+            || self.model.has_unfinished_episode()
+            || self.pending_episode.is_some()
+        {
+            return Err("Finish the current task or episode request before switching tasks".into());
+        }
+        let task = self
+            .tasks
+            .get(self.selected)
+            .ok_or("Select a Cloud task")?
+            .clone();
+        let device = self.read(cx, ids!(device_id));
+        if device.is_empty() {
+            return Err("Enter the device ID for this task".into());
+        }
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|link| link.device_id != device)
+        {
+            return Err("Disconnect telemetry before switching devices".into());
+        }
+        let url = self.cloud_url(cx);
+        let token = self.read(cx, ids!(cloud_token));
+        self.cloud = Some(background("Cloud task claim", move || {
+            let client = CloudTaskClient::new(&url, &token).map_err(|e| e.to_string())?;
+            let current = client.get(&task.task_id).map_err(|e| e.to_string())?;
+            let task = if current.status == "IN_PROGRESS" {
+                if current.device_id.as_deref() != Some(&device) {
+                    return Err("This task is assigned to another device".into());
+                }
+                current
+            } else {
+                client
+                    .claim(&current.task_id, &device, None)
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(CloudResponse::Claimed(
+                task,
+                client.base_url().into(),
+                device,
+            ))
+        })?);
+        self.cloud_status = "Opening Cloud task…".into();
+        Ok(())
+    }
+
+    fn show_task_cameras(&mut self, cx: &mut Cx, task: &CollectionTask) {
+        let mut cameras = vec!["All cameras".into()];
+        cameras.extend(task.camera_names.iter().cloned());
+        let dropdown = self.root.drop_down(cx, ids!(camera));
+        dropdown.set_labels(cx, cameras);
+        dropdown.set_selected_item(cx, 0);
+        self.camera = 0;
+        self.preview_dirty = true;
+    }
+
+    /// Creates a task on this machine, without Cloud, from the robot's capabilities.
+    fn local_create(&mut self, cx: &mut Cx) -> Result<(), String> {
+        if self.cloud.is_some()
+            || self.model.has_unfinished_episode()
+            || self.pending_episode.is_some()
+        {
+            return Err("Finish the current task or episode request before switching tasks".into());
+        }
+        let task_id = self.read(cx, ids!(local_task));
+        let steps = self.read(cx, ids!(local_steps));
+        let device = self.read(cx, ids!(device_id));
+        let task = self.model.create_local_task(&task_id, &steps, &device)?;
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(|link| link.device_id != device)
+        {
+            return Err("Disconnect telemetry before switching devices".into());
+        }
+        self.cloud_status = format!("Local task {} on {device}", task.task_id);
+        self.show_task_cameras(cx, &task);
+        self.model.load_local_task(task, device);
+        self.abandoned_start = None;
+        self.upload_wait_abandoned = false;
+        Ok(())
+    }
+
+    fn refresh_progress(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let Some(task) = &self.model.task else {
+            return Ok(());
+        };
+        if self.cloud.is_some() {
+            return Ok(());
+        }
+        let task_id = task.task_id.clone();
+        let url = self.model.cloud_url.clone();
+        let token = self.read(cx, ids!(cloud_token));
+        self.cloud = Some(background("Cloud task progress", move || {
+            let client = CloudTaskClient::new(&url, &token).map_err(|e| e.to_string())?;
+            client
+                .get(&task_id)
+                .map(CloudResponse::Progress)
+                .map_err(|e| e.to_string())
+        })?);
+        Ok(())
+    }
+
+    fn connect_telemetry(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let mut endpoint = self.read(cx, ids!(zenoh_endpoint));
+        if endpoint.is_empty() {
+            endpoint = "tcp/localhost:7447".into();
+        }
+        let mut device = self.read(cx, ids!(device_id));
+        if !self.model.device_id.is_empty() {
+            device = self.model.device_id.clone();
+        }
+        self.opening_link = Some(background("Zenoh recorder", move || {
+            RecorderLink::open(&endpoint, device)
+        })?);
+        self.message = "Connecting to recorder telemetry…".into();
+        Ok(())
+    }
+
+    fn connect_arp(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let link = self.recorder.as_ref().ok_or("Connect telemetry first")?;
+        let mut endpoint = self.read(cx, ids!(gateway_url));
+        if endpoint.is_empty() {
+            endpoint = "ws://localhost:9000".into();
+        }
+        let token = self.read(cx, ids!(gateway_token));
+        let robot_id = self.robot_id(cx, link);
+        let client = ArpWsClient::new(&endpoint, &token, &robot_id, link.session())
+            .map_err(|e| e.to_string())?;
+        let control = ControlLink::start(client)?;
+        self.recorder
+            .as_mut()
+            .ok_or("Connect telemetry first")?
+            .watch_robot(&robot_id)?;
+        self.control = Some(control);
+        // A new connection says which robot this is; forget the previous one.
+        self.model.capabilities = None;
+        self.model.robot = None;
+        self.control_request(ControlAction::Connect)
+    }
+
+    fn live_view_starting(&self) -> bool {
+        self.live_view
+            .as_ref()
+            .is_some_and(|view| view.status() == LiveViewStatus::Starting)
+    }
+
+    /// Needs telemetry and the robot's capabilities; refused while a launch runs.
+    fn can_open_live_view(&self) -> bool {
+        self.recorder.is_some() && self.model.capabilities.is_some() && !self.live_view_starting()
+    }
+
+    fn live_view_config(&self, cx: &mut Cx) -> Result<LiveViewConfig, String> {
+        let link = self.recorder.as_ref().ok_or("Connect telemetry first")?;
+        let capabilities = self
+            .model
+            .capabilities
+            .as_ref()
+            .ok_or("Connect the robot first")?;
+        Ok(LiveViewConfig {
+            device_id: link.device_id.clone(),
+            robot_id: self.robot_id(cx, link),
+            joint_names: capabilities.joint_names.clone(),
+            control_groups: capabilities.control_groups.clone(),
+            cameras: self.model.live_cameras(),
+        })
+    }
+
+    /// Opens the Rerun live view on its own subscriptions, replacing any
+    /// earlier one; thumbnails and recording go on whatever it reports.
+    fn open_live_view(&mut self, cx: &mut Cx) -> Result<(), String> {
+        if self.live_view_starting() {
+            return Err("The live view is already starting".into());
+        }
+        let config = self.live_view_config(cx)?;
+        let session = self
+            .recorder
+            .as_ref()
+            .ok_or("Connect telemetry first")?
+            .session();
+        if let Some(previous) = self.live_view.take() {
+            previous.stop();
+        }
+        self.live_view = Some(LiveView::start(session, config));
+        Ok(())
+    }
+
+    fn robot_id(&self, cx: &mut Cx, link: &RecorderLink) -> String {
+        let configured = self.read(cx, ids!(robot_id));
+        if configured.is_empty() {
+            link.device_id.clone()
+        } else {
+            configured
+        }
+    }
+
+    fn control_request(&mut self, action: ControlAction) -> Result<(), String> {
+        self.control
+            .as_ref()
+            .ok_or("Connect to the robot gateway first")?
+            .request(action)?;
+        self.control_busy = true;
+        self.control_status = "Waiting for the robot…".into();
+        Ok(())
+    }
+
+    fn emergency_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
+        self.model.latch_stop();
+        if self.model.arp != ArpState::Disconnected {
+            self.model.arp = ArpState::Estopped;
+        }
+        let result = if let Some(control) = &self.control {
+            control.stop();
+            self.control_busy = true;
+            self.control_status = "E-stop requested. Waiting for the robot to confirm…".into();
+            Ok(())
+        } else if let Some(link) = &self.recorder {
+            link.emergency_stop(self.robot_id(cx, link)).map(|pending| {
+                self.telemetry_stop = Some(pending);
+                self.control_status = "Sending E-stop over Zenoh…".into();
+            })
+        } else {
+            Err("The robot stop is unconfirmed. Connect telemetry or use the robot's E-stop".into())
+        };
+        let recorder = self.stop_episode_if_active();
+        result.and(recorder)
+    }
+
+    fn apply_robot_state(&mut self, cx: &mut Cx, msg: RobotStateMsg, now: Instant) {
+        self.model.robot = Some((msg, now));
+        if self.model.gate_latched(now) {
+            self.follow_gate_latch(cx);
+        }
+    }
+
+    /// The gate already stopped the robot; latch Studio and stop the episode too.
+    fn follow_gate_latch(&mut self, cx: &mut Cx) {
+        self.message = match self.emergency_stop(cx) {
+            Ok(()) => GATE_LATCH_MESSAGE.into(),
+            Err(error) => format!("{GATE_LATCH_MESSAGE}. {error}"),
+        };
+    }
+
+    fn can_disconnect(&self) -> bool {
+        self.model.arp == ArpState::Estopped
+            || (!self.model.has_unfinished_episode()
+                && self.sending.is_none()
+                && self.pending_episode.is_none()
+                && !self.control_busy
+                && matches!(self.model.arp, ArpState::Connected | ArpState::Disconnected))
+            || (self.model.arp == ArpState::Disconnected && self.model.estopped)
+    }
+
+    /// Map a VR gesture to a recorder action (spec 7.6). Only `RECORD_TOGGLE` and
+    /// `SKIP_EPISODE` count, and nothing is accepted while a command is unconfirmed.
+    fn gesture_command(&self, gesture: &str, now: Instant) -> Option<GestureCommand> {
+        if self.sending.is_some() || self.pending_episode.is_some() {
+            return None;
+        }
+        let toggle = match gesture {
+            "RECORD_TOGGLE" => true,
+            "SKIP_EPISODE" => false,
+            _ => return None,
+        };
+        match (self.model.state(), toggle) {
+            (GuidedState::Idle | GuidedState::Uploaded, true) => {
+                self.can_start(now).then_some(GestureCommand::Start)
+            }
+            (GuidedState::Recording, true) => Some(GestureCommand::Stop),
+            (GuidedState::Recording, false) => Some(GestureCommand::StopThenDiscard),
+            (GuidedState::ReviewReady, true) => Some(GestureCommand::Upload),
+            (GuidedState::ReviewReady | GuidedState::Error, false) => Some(GestureCommand::Discard),
+            _ => None,
+        }
+    }
+
+    fn apply_gesture(&mut self, gesture: &str, now: Instant) -> Result<(), String> {
+        let Some(command) = self.gesture_command(gesture, now) else {
+            return Ok(());
+        };
+        match command {
+            GestureCommand::Start => {
+                self.send_episode(EpisodeAction::Start(self.abnormal_checked), now)
+            }
+            GestureCommand::Stop => self.send_episode(EpisodeAction::Stop, now),
+            GestureCommand::StopThenDiscard => {
+                let uuid = self
+                    .model
+                    .session
+                    .as_ref()
+                    .map(|session| session.episode_uuid().to_owned());
+                self.send_episode(EpisodeAction::Stop, now)?;
+                self.discard_after_review = uuid;
+                Ok(())
+            }
+            GestureCommand::Upload => self.send_episode(EpisodeAction::Upload, now),
+            GestureCommand::Discard => self.send_episode(EpisodeAction::Discard, now),
+        }
+    }
+
+    /// Send the Discard owed to a Skip once its own episode reaches REVIEW_READY, exactly once.
+    fn settle_skipped_episode(&mut self, now: Instant) {
+        let Some(uuid) = self.discard_after_review.as_deref() else {
+            return;
+        };
+        if self.sending.is_some() || self.pending_episode.is_some() {
+            return;
+        }
+        let Some(session) = self.model.session.as_ref() else {
+            self.discard_after_review = None;
+            return;
+        };
+        match (session.state(), session.episode_uuid() == uuid) {
+            // The Stop is still in flight, or has been recorded but not yet reviewed.
+            (GuidedState::Stopping, true) => {}
+            (GuidedState::ReviewReady, true) => {
+                self.discard_after_review = None;
+                if let Err(error) = self.send_episode(EpisodeAction::Discard, now) {
+                    self.message = error;
+                }
+            }
+            // Stop never took effect, the episode errored (manual Discard remains), or moved on.
+            _ => self.discard_after_review = None,
+        }
+    }
+
+    fn can_start(&self, now: Instant) -> bool {
+        self.cloud.is_none() && !self.control_busy && self.model.ready_to_start(now)
+    }
+
+    fn send_episode(&mut self, action: EpisodeAction, now: Instant) -> Result<(), String> {
+        if matches!(action, EpisodeAction::Start(_)) && !self.can_start(now) {
+            return Err(self
+                .model
+                .robot_state_refusal(now)
+                .unwrap_or("Wait for Cloud and robot requests, then check teleop and XR tracking")
+                .into());
+        }
+        if self.sending.is_some() || self.pending_episode.is_some() {
+            return Err("A recorder command is already pending".into());
+        }
+        let pending = self.model.prepare(action, now)?;
+        let link = self
+            .recorder
+            .as_ref()
+            .filter(|link| link.device_id == self.model.device_id)
+            .ok_or("Connect telemetry for the claimed device first")?;
+        self.sending = Some(link.publish(pending.command.clone())?);
+        self.abandoned_start = None;
+        self.pending_episode = Some(pending);
+        self.command_sent_at = Some(now);
+        self.message = "Sending recorder command…".into();
+        Ok(())
+    }
+
+    fn retry_recorder_command(&mut self, now: Instant) -> Result<(), String> {
+        if !self.can_retry(now) {
+            return Err("Wait for the recorder acknowledgement".into());
+        }
+        let pending = self
+            .pending_episode
+            .as_ref()
+            .ok_or("No recorder command to retry")?;
+        let link = self.recorder.as_ref().ok_or("Connect telemetry first")?;
+        self.sending = Some(link.publish(pending.command.clone())?);
+        self.command_sent_at = Some(now);
+        self.message = "Retrying the recorder command…".into();
+        Ok(())
+    }
+
+    fn can_retry(&self, now: Instant) -> bool {
+        self.sending.is_none()
+            && self.pending_episode.as_ref().is_some_and(|pending| {
+                !self.model.estopped
+                    || matches!(
+                        pending.command,
+                        RecorderCmd::StopEpisode { .. } | RecorderCmd::DiscardEpisode { .. }
+                    )
+            })
+            && self.recorder_timeout(now).is_some()
+    }
+
+    fn recorder_timeout(&self, now: Instant) -> Option<String> {
+        let sent = self.command_sent_at.or(self.upload_observed_at)?;
+        if now.saturating_duration_since(sent) < RECORDER_ACK_TIMEOUT {
+            return None;
+        }
+        let last_seen = self.last_recorder_status_at.map_or_else(
+            || "No recorder status received yet.".into(),
+            |seen| {
+                format!(
+                    "Last recorder status {} s ago.",
+                    now.saturating_duration_since(seen).as_secs()
+                )
+            },
+        );
+        Some(format!(
+            "The recorder has not acknowledged the request. {last_seen}"
+        ))
+    }
+
+    fn abandon_recorder_wait(&mut self) {
+        if let Some(start) = self
+            .pending_episode
+            .take()
+            .filter(|pending| matches!(pending.command, RecorderCmd::StartEpisode { .. }))
+        {
+            self.abandoned_start = Some(start);
+        }
+        if let Some(session) = self.model.session.as_mut() {
+            if session.state() == GuidedState::Uploading {
+                session.abandon_upload_wait();
+                self.upload_wait_abandoned = true;
+            }
+        }
+        self.upload_observed_at = None;
+        self.sending = None;
+        self.command_sent_at = None;
+        self.preview_dirty = true;
+        self.message = "Stopped waiting. A command already sent may still take effect.".into();
+    }
+
+    fn can_stop_recording(&self) -> bool {
+        self.pending_episode.as_ref().map_or(
+            self.model.state() == GuidedState::Recording,
+            PendingEpisode::can_preempt_with_stop,
+        )
+    }
+
+    fn stop_episode_if_active(&mut self) -> Result<(), String> {
+        if !self.can_stop_recording() {
+            return Ok(());
+        }
+        let Some(pending) = self.pending_episode.as_ref() else {
+            if self.sending.is_none() {
+                return self.send_episode(EpisodeAction::Stop, Instant::now());
+            }
+            return Err("A recorder request is already pending".into());
+        };
+        let link = self.recorder.as_ref().ok_or("Connect telemetry first")?;
+        let mut session = pending.session.clone();
+        let command = session.stop().map_err(|error| error.to_string())?;
+        self.sending = Some(link.publish_after(command.clone(), self.sending.take())?);
+        self.pending_episode = Some(PendingEpisode { session, command });
+        self.command_sent_at = Some(Instant::now());
+        self.message = "Stopping recorder…".into();
+        Ok(())
+    }
+
+    fn calibrate(&mut self, cx: &mut Cx, now: Instant) -> Result<(), String> {
+        if self.sending.is_some() || self.pending_episode.is_some() {
+            return Err("A recorder command is already pending".into());
+        }
+        let link = self.recorder.as_ref().ok_or("Connect telemetry first")?;
+        let mut source_id = self.read(cx, ids!(source));
+        if source_id.is_empty() {
+            source_id = self
+                .model
+                .fresh_tracking(now)
+                .map(|tracking| tracking.source_id.clone())
+                .ok_or("Enter the XR source ID or wait for tracking telemetry")?;
+        }
+        self.sending = Some(link.publish(RecorderCmd::CalibrateXr { source_id })?);
+        self.command_sent_at = Some(now);
+        Ok(())
+    }
+
+    fn open_reviewer(&mut self) -> Result<(), String> {
+        let task = self.model.task.as_ref().ok_or("Claim a Cloud task first")?;
+        let url = build_reviewer_url(&self.model.cloud_url, &task.dataset_id);
+        if url.is_empty() {
+            return Err("Check the Cloud URL before opening the reviewer".into());
+        }
+        self.browser = Some(background("Cloud reviewer", move || {
+            let mut launcher = if cfg!(target_os = "windows") {
+                let mut command = Command::new("rundll32");
+                command.arg("url.dll,FileProtocolHandler");
+                command
+            } else {
+                Command::new(if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                })
+            };
+            let status = launcher
+                .arg(url)
+                .status()
+                .map_err(|_| "Could not open the system browser")?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("Could not open the Cloud reviewer in the system browser".into())
+            }
+        })?);
+        Ok(())
+    }
+
+    fn poll_cloud(&mut self, cx: &mut Cx) {
+        let Some(result) = poll(&mut self.cloud) else {
+            return;
+        };
+        match result {
+            Ok(CloudResponse::Tasks(tasks)) => {
+                let old = self.tasks.get(self.selected).map(|task| &task.task_id);
+                self.selected = tasks
+                    .iter()
+                    .position(|task| Some(&task.task_id) == old)
+                    .unwrap_or(0);
+                let mut labels = tasks
+                    .iter()
+                    .map(|task| format!("{} · {} · {}", task.scene, task.status, task.task_id))
+                    .collect::<Vec<_>>();
+                if labels.is_empty() {
+                    labels.push("No tasks".into());
+                }
+                let dropdown = self.root.drop_down(cx, ids!(task_picker));
+                dropdown.set_labels(cx, labels);
+                dropdown.set_selected_item(cx, self.selected);
+                self.tasks = tasks;
+                self.cloud_status = format!("{} Cloud tasks", self.tasks.len());
+            }
+            Ok(CloudResponse::Claimed(task, url, device)) => {
+                self.cloud_status = format!("Task {} is assigned to {device}", task.task_id);
+                self.show_task_cameras(cx, &task);
+                self.model.load_task(task, url, device);
+                self.abandoned_start = None;
+                self.upload_wait_abandoned = false;
+            }
+            Ok(CloudResponse::Progress(task)) => {
+                if let Some(current) = &mut self.model.task {
+                    if current.task_id == task.task_id {
+                        current.completed_episodes = task.completed_episodes;
+                        current.target_episodes = task.target_episodes;
+                        current.status = task.status;
+                        self.cloud_status = "Cloud progress refreshed".into();
+                    }
+                }
+            }
+            Err(error) => self.cloud_status = error,
+        }
+    }
+
+    fn poll_arp(&mut self, now: Instant) -> bool {
+        let mut newly_estopped = false;
+        for _ in 0..8 {
+            let Some(control) = &self.control else {
+                break;
+            };
+            match control.updates.try_recv() {
+                Ok(update) => {
+                    if update.generation != control.generation() {
+                        continue;
+                    }
+                    newly_estopped |= self.apply_control_update(update, now);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.control = None;
+                    self.model.arp = ArpState::Disconnected;
+                    self.control_busy = false;
+                    self.control_status =
+                        "Robot control worker disconnected. Reconnect to continue".into();
+                    break;
+                }
+            }
+        }
+        newly_estopped
+    }
+
+    /// Apply one current-generation result of the robot control worker; true if it newly
+    /// E-stopped. A completed action settles the gate state; one that opened the link (a
+    /// `Connect`, or a `Claim` that reconnected) brings the advert of the robot that answered.
+    fn apply_control_update(&mut self, update: ControlUpdate, now: Instant) -> bool {
+        self.control_busy = update.stopping;
+        let newly_estopped = update.state == ArpState::Estopped && !self.model.estopped;
+        self.model.arp = update.state;
+        if update.state == ArpState::Estopped {
+            self.model.latch_stop();
+        }
+        if update.connected {
+            self.model.capabilities = update.capabilities;
+        }
+        self.control_status = match update.result {
+            Ok(()) => {
+                if update.action.is_some() {
+                    self.model.control_settled_at = Some(now);
+                }
+                if matches!(update.action, Some(ControlAction::Reset))
+                    && update.state == ArpState::LeaseHeld
+                {
+                    self.model.estopped = false;
+                    let seconds = self
+                        .model
+                        .task
+                        .as_ref()
+                        .map_or(5, |task| task.reset_countdown_sec);
+                    self.model.reset_until = Some(now + Duration::from_secs(u64::from(seconds)));
+                }
+                if matches!(update.action, Some(ControlAction::Release)) {
+                    self.model.reset_until = None;
+                }
+                format!("{} · {}", self.model.robot_label(), arp_label(update.state))
+            }
+            Err(error) if update.state == ArpState::Estopped && !update.stopping => {
+                match update.action {
+                    Some(ControlAction::Estop) | None => format!(
+                        "E-stop confirmation incomplete. Check the robot and gateway. {error}"
+                    ),
+                    // E.g. a Stand / Reset that did not get through: retrying it is safe.
+                    Some(_) => format!("Emergency stop still active. {error}"),
+                }
+            }
+            Err(error) => error,
+        };
+        newly_estopped
+    }
+
+    fn poll_io(&mut self, cx: &mut Cx, now: Instant) {
+        self.poll_cloud(cx);
+        let newly_estopped = self.poll_arp(now);
+        if let Some(result) = poll(&mut self.telemetry_stop) {
+            self.control_status = result.map_or_else(
+                |error| format!("Could not send the robot E-stop. {error}"),
+                |()| "E-stop sent over Zenoh. Confirm the robot is stopped.".into(),
+            );
+        }
+        if let Some(result) = poll(&mut self.opening_link) {
+            match result {
+                Ok(link) => {
+                    self.message = format!("Telemetry connected for {}", link.device_id);
+                    self.recorder = Some(link);
+                }
+                Err(error) => self.message = error,
+            }
+        }
+        if let Some(result) = poll(&mut self.sending) {
+            match result {
+                Ok(()) if self.pending_episode.is_some() => {
+                    self.message = "Waiting for recorder confirmation…".into();
+                }
+                Ok(()) => {
+                    self.command_sent_at = None;
+                    self.message =
+                        "Calibration requested. Watch the XR status for confirmation".into()
+                }
+                Err(error) => {
+                    self.pending_episode = None;
+                    self.command_sent_at = None;
+                    self.message = error;
+                }
+            }
+        }
+        if let Some(Err(error)) = poll(&mut self.browser) {
+            self.message = error;
+        }
+
+        let before = self.model.state();
+        let mut tracking_estopped = false;
+        if let Some(link) = &self.recorder {
+            if let Some(tracking) = link.tracking() {
+                tracking_estopped = tracking.safety_state == SafetyState::Estopped
+                    && self.model.arp == ArpState::TeleopEnabled
+                    && !self.model.estopped;
+                self.model.tracking = Some((tracking, now));
+            }
+            // Drain frames ahead of REVIEW_READY to retain the end of the take.
+            self.live.set_cameras(&self.model.live_cameras());
+            for frame in link.previews() {
+                self.live.push(&frame.camera, &frame.jpeg, now);
+                let session = self
+                    .pending_episode
+                    .as_mut()
+                    .map(|pending| &mut pending.session)
+                    .or(self.model.session.as_mut());
+                if let Some(session) = session {
+                    session.push_preview(frame);
+                }
+            }
+        }
+        if tracking_estopped {
+            // The VR stop gesture: the gate latches on the same gesture.
+            self.follow_gate_latch(cx);
+        } else if newly_estopped {
+            if let Err(error) = self.stop_episode_if_active() {
+                self.message = error;
+            }
+        }
+        if let Some(robot) = self.recorder.as_ref().and_then(RecorderLink::robot_state) {
+            self.apply_robot_state(cx, robot, now);
+        }
+        let statuses = self
+            .recorder
+            .as_ref()
+            .into_iter()
+            .flat_map(RecorderLink::statuses)
+            .collect::<Vec<_>>();
+        for status in statuses {
+            self.apply_recorder_status(status, now);
+        }
+        self.settle_skipped_episode(now);
+        self.abnormal_checked = self.root.check_box(cx, ids!(abnormal)).active(cx);
+        let gestures = self
+            .recorder
+            .as_ref()
+            .map(RecorderLink::gestures)
+            .unwrap_or_default();
+        for (gesture, received) in gestures {
+            if now.saturating_duration_since(received) > GESTURE_MAX_AGE {
+                continue;
+            }
+            if let Err(error) = self.apply_gesture(&gesture.gesture, now) {
+                self.message = error;
+            }
+        }
+
+        self.on_state_change(cx, before);
+    }
+
+    /// Reacts to a guided-state transition; local tasks have no Cloud progress to refresh.
+    fn on_state_change(&mut self, cx: &mut Cx, before: GuidedState) {
+        if self.model.state() != before {
+            self.preview_dirty = true;
+            if self.model.state() == GuidedState::ReviewReady {
+                self.scrub = 1.0;
+                self.root.slider(cx, ids!(scrub)).set_value(cx, self.scrub);
+            }
+            if self.model.state() == GuidedState::Uploaded && !self.model.local {
+                if let Err(error) = self.refresh_progress(cx) {
+                    self.cloud_status = error;
+                }
+            }
+        }
+    }
+
+    fn apply_recorder_status(&mut self, status: RecorderStatus, now: Instant) {
+        self.last_recorder_status_at = Some(now);
+        if let Some(pending) = &self.pending_episode {
+            if pending.confirmed_by(&status) {
+                if let Some(pending) = self.pending_episode.take() {
+                    if matches!(pending.command, RecorderCmd::StartEpisode { .. }) {
+                        self.upload_wait_abandoned = false;
+                    }
+                    self.model.commit(pending, now);
+                }
+                self.sending = None;
+                self.command_sent_at = None;
+                self.message.clear();
+                self.preview_dirty = true;
+            } else if pending.matches_episode(&status) {
+                if let Some(error) = &status.error {
+                    self.pending_episode = None;
+                    self.sending = None;
+                    self.command_sent_at = None;
+                    self.message = format!("Recorder rejected the request. {error}");
+                } else if status.state == RecorderState::Uploading {
+                    self.message = "Uploading from the robot…".into();
+                    // Keep the committed review state available if upload never finishes.
+                    return;
+                }
+            }
+        } else if self
+            .abandoned_start
+            .as_ref()
+            .is_some_and(|start| start.confirmed_by(&status))
+        {
+            if let Some(start) = self.abandoned_start.take() {
+                self.model.commit(start, now);
+                self.upload_wait_abandoned = false;
+                self.message =
+                    "The recorder started the episode after the wait was abandoned.".into();
+            }
+        }
+        if self.upload_wait_abandoned && status.state == RecorderState::Uploading {
+            return;
+        }
+        let before = self.model.state();
+        self.model.recorder_status(status);
+        if self.model.state() == GuidedState::Uploading {
+            self.upload_observed_at.get_or_insert(now);
+        } else if before == GuidedState::Uploading {
+            self.upload_observed_at = None;
+        }
+    }
+
+    fn render_preview(&mut self, cx: &mut Cx) {
+        if !self.preview_dirty {
+            return;
+        }
+        self.preview_dirty = false;
+        let image = self.root.image(cx, ids!(preview));
+        let label = self.root.label(cx, ids!(frame_count));
+        let Some(session) = &self.model.session else {
+            return;
+        };
+        let ring = session.preview();
+        let selected_camera = self.model.task.as_ref().and_then(|task| {
+            self.camera
+                .checked_sub(1)
+                .and_then(|index| task.camera_names.get(index))
+        });
+        let frames = (0..ring.len())
+            .filter_map(|index| ring.get(index))
+            .filter(|frame| selected_camera.is_none_or(|camera| camera == &frame.camera))
+            .collect::<Vec<_>>();
+        if !matches!(
+            self.model.state(),
+            GuidedState::ReviewReady
+                | GuidedState::Uploading
+                | GuidedState::Uploaded
+                | GuidedState::Error
+        ) || frames.is_empty()
+        {
+            image.set_texture(cx, None);
+            image.set_visible(cx, false);
+            label.set_text(cx, "No preview frames");
+            return;
+        }
+        let index = (self.scrub.clamp(0.0, 1.0) * (frames.len() - 1) as f64).round() as usize;
+        let frame = frames[index];
+        let shown = image.load_jpg_from_data(cx, &frame.jpeg).is_ok();
+        image.set_visible(cx, shown);
+        if shown {
+            label.set_text(
+                cx,
+                &format!("{} · {}/{}", frame.camera, index + 1, frames.len()),
+            );
+            image.redraw(cx);
+        } else {
+            label.set_text(cx, "Could not decode preview frame");
+        }
+    }
+
+    fn render(&mut self, cx: &mut Cx, now: Instant) {
+        self.root
+            .label(cx, ids!(cloud_status))
+            .set_text(cx, &self.cloud_status);
+        let (progress, task_summary) = self.model.task.as_ref().map_or(
+            (0.0, "Select and claim a task to begin".to_string()),
+            |task| {
+                if let Some(dataset) = self.model.local_dataset() {
+                    // Saves are not counted locally, so a local task shows no episode count.
+                    return (0.0, format!("Local dataset {dataset}"));
+                }
+                let fraction =
+                    f64::from(task.completed_episodes) / f64::from(task.target_episodes.max(1));
+                (
+                    fraction,
+                    format!(
+                        "{}/{} episodes · {}\n{}",
+                        task.completed_episodes,
+                        task.target_episodes,
+                        task.scene,
+                        task.initial_state_desc
+                    ),
+                )
+            },
+        );
+        self.root
+            .progress_bar(cx, ids!(task_progress))
+            .set_value(cx, progress);
+        self.root
+            .label(cx, ids!(task_summary))
+            .set_text(cx, &task_summary);
+        // Generic until a connection says which robot this is.
+        let robot = if self.model.arp == ArpState::Disconnected {
+            "Robot"
+        } else {
+            self.model.robot_label()
+        };
+        self.root
+            .label(cx, ids!(control_title))
+            .set_text(cx, &format!("{robot} Control & XR"));
+        self.root
+            .button(cx, ids!(arp_connect))
+            .set_text(cx, &format!("Connect {robot}"));
+        self.root.label(cx, ids!(control_status)).set_text(
+            cx,
+            &format!("{}{}", self.control_status, self.model.phase_note(now)),
+        );
+        let modes = self
+            .model
+            .mode_choices()
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect::<Vec<_>>();
+        if modes != self.mode_labels {
+            let dropdown = self.root.drop_down(cx, ids!(mode));
+            dropdown.set_labels(cx, modes.clone());
+            dropdown.set_selected_item(cx, 0);
+            self.mode_labels = modes;
+        }
+        self.root
+            .label(cx, ids!(message))
+            .set_text(cx, &self.message);
+        let tracking = self.model.fresh_tracking(now);
+        let (color, tracking_text) = tracking.map_or_else(
+            || {
+                (
+                    vec4(0.51, 0.51, 0.55, 1.0),
+                    if self.model.tracking.is_some() {
+                        "XR telemetry stale".into()
+                    } else {
+                        "Waiting for XR tracking".into()
+                    },
+                )
+            },
+            |tracking| {
+                let color = match (
+                    tracking.tracking_state,
+                    tracking.safety_state,
+                    tracking.calibrated,
+                ) {
+                    (TrackingState::Ok, SafetyState::Active, true) => vec4(0.13, 0.72, 0.42, 1.0),
+                    (TrackingState::Lost, _, _)
+                    | (
+                        _,
+                        SafetyState::FrozenLost
+                        | SafetyState::FrozenTimeout
+                        | SafetyState::Estopped,
+                        _,
+                    ) => vec4(0.91, 0.23, 0.29, 1.0),
+                    _ => vec4(0.87, 0.60, 0.15, 1.0),
+                };
+                let calibrated = if tracking.calibrated {
+                    format!("Calibrated ({})", tracking.calibration_id)
+                } else {
+                    "Calibration required".into()
+                };
+                (
+                    color,
+                    format!(
+                        "{} · {:?} · {:?} · {calibrated}",
+                        tracking.source_id, tracking.tracking_state, tracking.safety_state
+                    ),
+                )
+            },
+        );
+        self.root
+            .label(cx, ids!(tracking_text))
+            .set_text(cx, &tracking_text);
+        let mut lamp = self.root.view(cx, ids!(tracking_lamp));
+        script_apply_eval!(cx, lamp, { draw_bg +:{ color: #(color) } });
+
+        let state = self.model.state();
+        let state_text = state_label(state, self.model.local_dataset());
+        let step_text =
+            if let Some(deadline) = self.model.reset_until.filter(|deadline| *deadline > now) {
+                format!(
+                    "Reset countdown · {:.0} s",
+                    deadline.duration_since(now).as_secs_f64().ceil()
+                )
+            } else if state == GuidedState::Recording {
+                self.model
+                    .session
+                    .as_ref()
+                    .and_then(GuidedCollectionSession::active_step)
+                    .map_or_else(
+                        || "Recording · stop when finished".into(),
+                        |step| {
+                            let elapsed = self
+                                .model
+                                .step_started
+                                .map_or(0.0, |start| now.duration_since(start).as_secs_f64());
+                            format!(
+                                "{} · {:.0} s remaining",
+                                step.display,
+                                (step.expected_sec - elapsed).max(0.0).ceil()
+                            )
+                        },
+                    )
+            } else {
+                state_text.clone()
+            };
+        self.root.label(cx, ids!(step)).set_text(cx, &step_text);
+        let steps = self.model.task.as_ref().map_or_else(String::new, |task| {
+            let marked = self
+                .model
+                .session
+                .as_ref()
+                .map_or(0, GuidedCollectionSession::marked_steps);
+            task.atomic_steps
+                .iter()
+                .enumerate()
+                .map(|(index, step)| {
+                    let prefix = if index < marked {
+                        "✓"
+                    } else if index == marked && state == GuidedState::Recording {
+                        "▶"
+                    } else {
+                        "·"
+                    };
+                    format!("{prefix} {}", step.display)
+                })
+                .collect::<Vec<_>>()
+                .join("     ")
+        });
+        self.root.label(cx, ids!(step_list)).set_text(cx, &steps);
+        let status = self.model.recorder.as_ref().map_or_else(
+            || {
+                if state == GuidedState::Recording {
+                    "Waiting for recorder status".into()
+                } else {
+                    state_text.clone()
+                }
+            },
+            |status| {
+                format!(
+                    "{} · {} frames · {:.1} ms max skew · {} dropped{}",
+                    state_text,
+                    status.frame_count,
+                    status.max_skew_ms,
+                    status.dropped_frames,
+                    status
+                        .error
+                        .as_ref()
+                        .map(|error| format!(" · {error}"))
+                        .unwrap_or_default()
+                )
+            },
+        );
+        self.root
+            .label(cx, ids!(recorder_status))
+            .set_text(cx, &status);
+        let live_view = self
+            .live_view
+            .as_ref()
+            .map(|view| view.status().to_string())
+            .unwrap_or_default();
+        self.root
+            .label(cx, ids!(live_view_status))
+            .set_text(cx, &live_view);
+
+        let link = self.recorder.is_some();
+        let linked_task = self
+            .recorder
+            .as_ref()
+            .is_some_and(|link| link.device_id == self.model.device_id);
+        let ready = linked_task && self.sending.is_none() && self.pending_episode.is_none();
+        let local_control = !self.control_busy;
+        let estopped = self.model.estopped;
+        let can_release = local_control
+            && self.control.is_some()
+            && !matches!(self.model.arp, ArpState::Disconnected | ArpState::Connected)
+            && !matches!(state, GuidedState::Recording | GuidedState::Stopping);
+        self.root
+            .label(cx, ids!(release_warning))
+            .set_visible(cx, can_release && self.model.verb_set() == VerbSet::G1);
+        let timeout = self.recorder_timeout(now);
+        let timeout_banner = self.root.label(cx, ids!(recorder_timeout));
+        timeout_banner.set_visible(cx, timeout.is_some());
+        timeout_banner.set_text(cx, timeout.as_deref().unwrap_or_default());
+        let can_reset = local_control
+            && matches!(
+                self.model.arp,
+                ArpState::LeaseHeld | ArpState::TeleopEnabled
+            );
+        for (path, enabled) in [
+            (ids!(load) as &[LiveId], self.cloud.is_none()),
+            (
+                ids!(claim),
+                self.cloud.is_none()
+                    && !self.tasks.is_empty()
+                    && !self.model.has_unfinished_episode()
+                    && self.pending_episode.is_none(),
+            ),
+            (ids!(link), !link && self.opening_link.is_none()),
+            (ids!(unlink), link && self.can_disconnect()),
+            (
+                ids!(arp_connect),
+                link && local_control && self.model.arp == ArpState::Disconnected,
+            ),
+            (
+                ids!(lease),
+                local_control
+                    && (self.model.arp == ArpState::Connected
+                        // The gateway closed the link; Claim reconnects.
+                        || (self.model.arp == ArpState::Disconnected && self.control.is_some())),
+            ),
+            (
+                ids!(reset),
+                (can_reset || (local_control && self.model.arp == ArpState::Estopped))
+                    && !matches!(state, GuidedState::Recording | GuidedState::Stopping),
+            ),
+            (
+                ids!(enable),
+                can_reset
+                    && self.model.arp == ArpState::LeaseHeld
+                    && !estopped
+                    && self
+                        .model
+                        .reset_until
+                        .is_some_and(|deadline| now >= deadline),
+            ),
+            (ids!(release), can_release),
+            (ids!(estop), self.control.is_some() || link),
+            (
+                ids!(calibrate),
+                link && self.sending.is_none()
+                    && self.pending_episode.is_none()
+                    && !matches!(state, GuidedState::Recording | GuidedState::Stopping),
+            ),
+            (
+                ids!(start),
+                ready
+                    && self.can_start(now)
+                    && matches!(state, GuidedState::Idle | GuidedState::Uploaded),
+            ),
+            (
+                ids!(mark),
+                ready
+                    && !estopped
+                    && state == GuidedState::Recording
+                    && self
+                        .model
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.next_step().is_some()),
+            ),
+            (ids!(stop), linked_task && self.can_stop_recording()),
+            (ids!(retry), linked_task && self.can_retry(now)),
+            (
+                ids!(abandon),
+                self.command_sent_at.is_some() || self.upload_observed_at.is_some(),
+            ),
+            (
+                ids!(upload),
+                ready && !estopped && state == GuidedState::ReviewReady,
+            ),
+            (
+                ids!(discard),
+                ready && matches!(state, GuidedState::ReviewReady | GuidedState::Error),
+            ),
+            (
+                ids!(review),
+                self.model.task.is_some() && !self.model.local && self.browser.is_none(),
+            ),
+            (ids!(live_view), self.can_open_live_view()),
+        ] {
+            self.root.button(cx, path).set_enabled(cx, enabled);
+        }
+        self.root.button(cx, ids!(upload)).set_text(
+            cx,
+            if self.model.local {
+                "Save"
+            } else {
+                "Keep & Upload"
+            },
+        );
+        self.render_preview(cx);
+        self.render_thumbnails(cx, now);
+    }
+
+    fn render_thumbnails(&mut self, cx: &mut Cx, now: Instant) {
+        const IMAGES: [&[LiveId]; THUMB_SLOTS] =
+            [ids!(thumb0), ids!(thumb1), ids!(thumb2), ids!(thumb3)];
+        const LABELS: [&[LiveId]; THUMB_SLOTS] = [
+            ids!(thumb_label0),
+            ids!(thumb_label1),
+            ids!(thumb_label2),
+            ids!(thumb_label3),
+        ];
+        for slot in 0..THUMB_SLOTS {
+            let image = self.root.image(cx, IMAGES[slot]);
+            let label = self.root.label(cx, LABELS[slot]);
+            let Some(camera) = self.live.cameras().get(slot).cloned() else {
+                image.set_visible(cx, false);
+                label.set_text(cx, "");
+                continue;
+            };
+            if let Some((_, jpeg)) = self.live.take_dirty(slot) {
+                let shown = image.load_jpg_from_data(cx, &jpeg).is_ok();
+                image.set_visible(cx, shown);
+                image.redraw(cx);
+            }
+            label.set_text(
+                cx,
+                &format!("{camera} · {:.1} Hz", self.live.rate_hz(&camera, now)),
+            );
+        }
+    }
+
+    fn action(
+        &mut self,
+        cx: &mut Cx,
+        actions: &Actions,
+        now: Instant,
+    ) -> Option<Result<(), String>> {
+        let clicked = |cx: &mut Cx, path| self.root.button(cx, path).clicked(actions);
+        if clicked(cx, ids!(estop)) {
+            return Some(self.emergency_stop(cx));
+        }
+        if let Some(selected) = self.root.drop_down(cx, ids!(task_picker)).selected(actions) {
+            self.selected = selected;
+            if let Some(device) = self
+                .tasks
+                .get(selected)
+                .and_then(|task| task.device_id.as_ref())
+            {
+                self.root
+                    .text_input(cx, ids!(device_id))
+                    .set_text(cx, device);
+            }
+            return Some(Ok(()));
+        }
+        if let Some(camera) = self.root.drop_down(cx, ids!(camera)).selected(actions) {
+            self.camera = camera;
+            self.preview_dirty = true;
+            return Some(Ok(()));
+        }
+        if let Some(scrub) = self.root.slider(cx, ids!(scrub)).slided(actions) {
+            self.scrub = scrub;
+            self.preview_dirty = true;
+            return Some(Ok(()));
+        }
+        let result = if clicked(cx, ids!(load)) {
+            self.load_tasks(cx)
+        } else if clicked(cx, ids!(claim)) {
+            self.claim_task(cx)
+        } else if clicked(cx, ids!(local_create)) {
+            self.local_create(cx)
+        } else if clicked(cx, ids!(link)) {
+            self.connect_telemetry(cx)
+        } else if clicked(cx, ids!(unlink)) {
+            if !self.can_disconnect() {
+                return Some(Err(
+                    "Finish the current robot or recorder operation before disconnecting".into(),
+                ));
+            }
+            self.control = None;
+            self.live_view = None;
+            self.recorder = None;
+            self.control_busy = false;
+            self.last_recorder_status_at = None;
+            self.model.arp = ArpState::Disconnected;
+            self.model.tracking = None;
+            self.model.capabilities = None;
+            self.model.robot = None;
+            self.model.control_settled_at = None;
+            self.control_status.clear();
+            Ok(())
+        } else if clicked(cx, ids!(arp_connect)) {
+            self.connect_arp(cx)
+        } else if clicked(cx, ids!(lease)) {
+            self.control_request(ControlAction::Claim)
+        } else if clicked(cx, ids!(reset)) {
+            self.control_request(ControlAction::Reset)
+        } else if clicked(cx, ids!(enable)) {
+            let selected = self.root.drop_down(cx, ids!(mode)).selected_item();
+            self.model
+                .teleop_mode(selected)
+                .and_then(|mode| self.control_request(ControlAction::Enable(mode)))
+        } else if clicked(cx, ids!(release)) {
+            self.control_request(ControlAction::Release)
+        } else if clicked(cx, ids!(calibrate)) {
+            self.calibrate(cx, now)
+        } else if clicked(cx, ids!(review)) {
+            self.open_reviewer()
+        } else if clicked(cx, ids!(live_view)) {
+            self.open_live_view(cx)
+        } else if clicked(cx, ids!(retry)) {
+            self.retry_recorder_command(now)
+        } else if clicked(cx, ids!(abandon)) {
+            self.abandon_recorder_wait();
+            Ok(())
+        } else if clicked(cx, ids!(stop)) {
+            self.stop_episode_if_active()
+        } else {
+            let action = if clicked(cx, ids!(start)) {
+                EpisodeAction::Start(self.root.check_box(cx, ids!(abnormal)).active(cx))
+            } else if clicked(cx, ids!(mark)) {
+                EpisodeAction::Mark
+            } else if clicked(cx, ids!(upload)) {
+                EpisodeAction::Upload
+            } else if clicked(cx, ids!(discard)) {
+                EpisodeAction::Discard
+            } else {
+                return None;
+            };
+            self.send_episode(action, now)
+        };
+        Some(result)
+    }
+}
+
+impl PluginPanel for OrchestrationPanel {
+    fn root(&self) -> WidgetRef {
+        self.root.clone()
+    }
+
+    fn wants_periodic_sync(&self) -> bool {
+        self.cloud.is_some()
+            || self.opening_link.is_some()
+            || self.recorder.is_some()
+            || self.browser.is_some()
+    }
+
+    fn sync(&mut self, cx: &mut Cx, _context: &PanelContext<'_>) {
+        let now = Instant::now();
+        self.poll_io(cx, now);
+        self.render(cx, now);
+    }
+
+    fn handle_actions(
+        &mut self,
+        cx: &mut Cx,
+        actions: &Actions,
+        _backend: &mut dyn Backend,
+    ) -> bool {
+        let now = Instant::now();
+        if let Some(result) = self.action(cx, actions, now) {
+            if let Err(error) = result {
+                self.message = error;
+            }
+            self.render(cx, now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_shutdown(&mut self) {
+        self.live_view = None;
+        let _ = self.stop_episode_if_active();
+        if let Some(control) = self.control.take() {
+            control.shutdown();
+        }
+        if self
+            .pending_episode
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.command, RecorderCmd::StopEpisode { .. }))
+        {
+            if let Some(sending) = self.sending.take() {
+                let _ = sending.recv_timeout(RECORDER_ACK_TIMEOUT);
+            }
+        }
+    }
+}
+
+fn arp_label(state: ArpState) -> &'static str {
+    match state {
+        ArpState::Disconnected => "Disconnected",
+        ArpState::Connected => "Connected · no lease",
+        ArpState::LeaseHeld => "Exclusive lease held",
+        ArpState::TeleopEnabled => "Teleop enabled",
+        ArpState::ReleasePending => "Release unconfirmed",
+        ArpState::Estopped => "Emergency stop active",
+    }
+}
+
+/// `local_dataset` names the dataset a local task saves to; a local Save never reaches Cloud.
+fn state_label(state: GuidedState, local_dataset: Option<&str>) -> String {
+    match (state, local_dataset) {
+        (GuidedState::Uploading, Some(dataset)) => format!("Saving to local dataset {dataset}"),
+        (GuidedState::Uploaded, Some(dataset)) => format!("Saved to local dataset {dataset}"),
+        (GuidedState::Idle, _) => "Ready to record".into(),
+        (GuidedState::Recording, _) => "Recording".into(),
+        (GuidedState::Stopping, _) => "Waiting for recorder to finish".into(),
+        (GuidedState::ReviewReady, _) => "Ready for review".into(),
+        (GuidedState::Uploading, None) => "Uploading from the robot".into(),
+        (GuidedState::Uploaded, None) => "Uploaded to Cloud".into(),
+        (GuidedState::Error, _) => "Recorder error".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dorobot_studio_core::{
+        arp_backend::{JointGroup, GENERIC_DISABLE, GENERIC_ENABLE, GENERIC_RESET},
+        collection_task_client::AtomicStep,
+        guided_session::{recorder_command_topic, tracking_status_topic, xr_gesture_topic},
+    };
+
+    fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut panel = cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            script_mod(vm);
+            OrchestrationPanel::new(vm)
+        });
+        panel.model = loaded(now);
+        (cx, panel)
+    }
+
+    #[test]
+    fn live_view_needs_telemetry_and_capabilities() {
+        use zenoh::Wait;
+
+        let (mut cx, mut panel) = panel_fixture(Instant::now());
+        assert!(!panel.can_open_live_view());
+        assert_eq!(
+            panel.open_live_view(&mut cx),
+            Err("Connect telemetry first".into())
+        );
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        panel.recorder = Some(RecorderLink::from_session(session, "g1-lab-01".into()).unwrap());
+        assert!(!panel.can_open_live_view());
+        assert_eq!(
+            panel.open_live_view(&mut cx),
+            Err("Connect the robot first".into())
+        );
+
+        let mut caps = generic_caps();
+        caps.joint_names = vec!["left_elbow".into(), "waist_yaw".into()];
+        caps.control_groups = vec![JointGroup {
+            name: "left_arm".into(),
+            joints: vec!["left_elbow".into()],
+        }];
+        caps.cameras = vec!["head_rgb".into(), "left_wrist_rgb".into()];
+        panel.model.capabilities = Some(caps.clone());
+        assert!(panel.can_open_live_view());
+        // The task's cameras; the robot ID defaults to the device ID.
+        let config = panel.live_view_config(&mut cx).unwrap();
+        assert_eq!(config.device_id, "g1-lab-01");
+        assert_eq!(config.robot_id, "g1-lab-01");
+        assert_eq!(config.joint_names, caps.joint_names);
+        assert_eq!(config.control_groups, caps.control_groups);
+        assert_eq!(config.cameras, ["head_rgb"]);
+        // Without a task, the robot's cameras.
+        panel.model.task = None;
+        assert_eq!(
+            panel.live_view_config(&mut cx).unwrap().cameras,
+            ["head_rgb", "left_wrist_rgb"]
+        );
+    }
+
+    #[test]
+    fn hiding_the_panel_leaves_armed_controls_and_the_episode_untouched() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.model.reset_until = Some(now);
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        panel.model.commit(start, now);
+        panel.on_disable(&mut cx);
+        assert_eq!(panel.model.arp, ArpState::TeleopEnabled);
+        assert_eq!(panel.model.reset_until, Some(now));
+        assert_eq!(panel.model.state(), GuidedState::Recording);
+        assert!(panel.message.is_empty());
+    }
+
+    #[test]
+    fn recorder_timeout_and_abandon_restore_the_last_committed_state() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.pending_episode = Some(
+            panel
+                .model
+                .prepare(EpisodeAction::Start(false), now)
+                .unwrap(),
+        );
+        panel.command_sent_at = Some(now);
+        let later = now + Duration::from_secs(5);
+        assert!(panel.recorder_timeout(now).is_none());
+        assert!(panel.recorder_timeout(later).is_some());
+        panel.abandon_recorder_wait();
+        assert!(panel.pending_episode.is_none());
+        assert!(panel.recorder_timeout(later).is_none());
+        assert_eq!(panel.model.state(), GuidedState::Idle);
+    }
+
+    #[test]
+    fn unrelated_recorder_status_updates_last_seen_without_acknowledging_a_command() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.pending_episode = Some(
+            panel
+                .model
+                .prepare(EpisodeAction::Start(false), now)
+                .unwrap(),
+        );
+        let status = serde_json::from_value(serde_json::json!({
+            "state":"IDLE", "episode_uuid":"older", "frame_count":0,
+            "current_step_index":-1, "max_skew_ms":0.0, "dropped_frames":0
+        }))
+        .unwrap();
+        panel.apply_recorder_status(status, now);
+        assert_eq!(panel.last_recorder_status_at, Some(now));
+        assert!(panel.pending_episode.is_some());
+        assert_eq!(panel.model.state(), GuidedState::Idle);
+    }
+
+    #[test]
+    fn late_start_ack_after_abandon_makes_the_recording_stoppable() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let status = episode_status(RecorderState::Recording, episode_uuid);
+        panel.pending_episode = Some(start);
+        panel.abandon_recorder_wait();
+        assert_eq!(panel.model.state(), GuidedState::Idle);
+        panel.apply_recorder_status(status, now);
+        assert!(panel.can_stop_recording());
+    }
+
+    #[test]
+    fn stalled_late_upload_can_be_abandoned_and_still_accepts_completion() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        let session = panel.model.session.as_mut().unwrap();
+        session.start("episode", false).unwrap();
+        session.stop().unwrap();
+        panel.apply_recorder_status(episode_status(RecorderState::ReviewReady, "episode"), now);
+        panel.apply_recorder_status(episode_status(RecorderState::Uploading, "episode"), now);
+        assert_eq!(panel.model.state(), GuidedState::Uploading);
+        let later = now + Duration::from_secs(5);
+        assert!(panel.recorder_timeout(later).is_some());
+        panel.abandon_recorder_wait();
+        panel.apply_recorder_status(episode_status(RecorderState::Uploading, "episode"), later);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        panel.apply_recorder_status(episode_status(RecorderState::Uploaded, "episode"), later);
+        assert_eq!(panel.model.state(), GuidedState::Uploaded);
+        assert!(panel.recorder_timeout(later).is_none());
+    }
+
+    #[test]
+    fn estopped_control_allows_disconnect_even_with_an_unfinished_episode() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        panel.model.commit(start, now);
+        assert!(!panel.can_disconnect());
+        panel.model.arp = ArpState::Estopped;
+        assert!(panel.can_disconnect());
+    }
+
+    #[test]
+    fn emergency_stop_publishes_on_telemetry_without_a_gateway_client() {
+        use zenoh::Wait;
+
+        let (mut cx, mut panel) = panel_fixture(Instant::now());
+        panel.model.arp = ArpState::Disconnected;
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let requests = session
+            .declare_subscriber("robot/g1-lab-01/cmd/request")
+            .wait()
+            .unwrap();
+        panel.recorder = Some(RecorderLink::from_session(session, "g1-lab-01".into()).unwrap());
+        panel.emergency_stop(&mut cx).unwrap();
+        let request = requests
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&request.payload().to_bytes()).unwrap();
+        assert_eq!(envelope["verb"], "robot.estop");
+        assert_eq!(envelope["auth"], serde_json::json!({}));
+        assert!(panel.model.estopped);
+    }
+
+    fn loaded(now: Instant) -> ScreenModel {
+        let task = CollectionTask {
+            task_id: "ctask_demo".into(),
+            dataset_id: "ctask_demo".into(),
+            project: "robotics".into(),
+            scene: "shelf".into(),
+            robot_type: "unitree_g1_23dof_dex1".into(),
+            device_id: Some("g1-lab-01".into()),
+            dataflow_template: "g1_xr_teleop_record.yml".into(),
+            target_episodes: 3,
+            completed_episodes: 0,
+            abnormal_ratio: 0.0,
+            initial_state_desc: "Stand at the table".into(),
+            reset_countdown_sec: 5,
+            camera_names: vec!["head_rgb".into()],
+            atomic_steps: vec![
+                AtomicStep {
+                    step_index: 0,
+                    label: "approach".into(),
+                    display: "Approach".into(),
+                    expected_sec: 3.0,
+                },
+                AtomicStep {
+                    step_index: 1,
+                    label: "grasp".into(),
+                    display: "Grasp".into(),
+                    expected_sec: 2.0,
+                },
+            ],
+            assignee: None,
+            status: "IN_PROGRESS".into(),
+        };
+        let mut model = ScreenModel::default();
+        model.load_task(task, "http://cloud:8080/".into(), "g1-lab-01".into());
+        model.arp = ArpState::TeleopEnabled;
+        model.tracking = Some((
+            TrackingStatus {
+                source_id: "mock".into(),
+                tracking_state: TrackingState::Ok,
+                calibrated: true,
+                calibration_id: "test".into(),
+                safety_state: SafetyState::Active,
+                ts_ns: 1,
+            },
+            now,
+        ));
+        model
+    }
+
+    fn generic_caps() -> RobotCapabilities {
+        RobotCapabilities {
+            model: "unitree_g1_23dof_dex1".into(),
+            joint_names: Vec::new(),
+            cameras: vec!["head_rgb".into()],
+            teleop_modes: vec!["sim".into(), "lowcmd_sim".into()],
+            control_groups: Vec::new(),
+            reports_follow_phase: true,
+            verbs: vec![
+                GENERIC_ENABLE.into(),
+                GENERIC_DISABLE.into(),
+                GENERIC_RESET.into(),
+            ],
+        }
+    }
+
+    #[test]
+    fn local_task_uses_capability_cameras_and_save_label() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        // Keep the fixture's teleop/tracking readiness; drop its Cloud task.
+        panel.model.task = None;
+        panel.model.session = None;
+        panel.model.cloud_url.clear();
+        let caps = generic_caps();
+        panel.model.capabilities = Some(caps.clone());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_task))
+            .set_text(&mut cx, "lt1");
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_steps))
+            .set_text(&mut cx, "reach, grasp");
+        panel
+            .root
+            .text_input(&mut cx, ids!(device_id))
+            .set_text(&mut cx, "dev-1");
+        panel.local_create(&mut cx).unwrap();
+        assert!(panel.model.local);
+        let task = panel.model.task.clone().unwrap();
+        assert_eq!(task.camera_names, caps.cameras);
+        assert_eq!(task.robot_type, caps.model);
+        let displays: Vec<_> = task
+            .atomic_steps
+            .iter()
+            .map(|s| s.display.as_str())
+            .collect();
+        assert_eq!(displays, ["reach", "grasp"]);
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.button(&mut cx, ids!(upload)).text(), "Save");
+        let review_button = panel.root.button(&mut cx, ids!(review));
+        assert!(!review_button.borrow().unwrap().enabled());
+
+        // Drive an episode to ReviewReady; the upload command carries no Cloud URL.
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        panel.model.commit(start, now);
+        let stop = panel.model.prepare(EpisodeAction::Stop, now).unwrap();
+        panel.model.commit(stop, now);
+        review(&mut panel.model, &uuid);
+        let upload = panel.model.prepare(EpisodeAction::Upload, now).unwrap();
+        let RecorderCmd::UploadEpisode { cloud_url, .. } = &upload.command else {
+            panic!()
+        };
+        assert_eq!(cloud_url, "");
+    }
+
+    /// Fixture panel holding a task (local or Cloud) with the model in `ReviewReady`
+    /// after an upload was requested, ready to observe the Uploaded transition.
+    fn uploading_panel(local: bool) -> (Cx, OrchestrationPanel, Instant) {
+        let now = Instant::now();
+        let (cx, mut panel) = panel_fixture(now);
+        let task = panel.model.task.clone().unwrap();
+        if local {
+            panel.model.load_local_task(task, "dev-1".into());
+        } else {
+            panel
+                .model
+                .load_task(task, "http://localhost:1".into(), "dev-1".into());
+        }
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        panel.model.commit(start, now);
+        let stop = panel.model.prepare(EpisodeAction::Stop, now).unwrap();
+        panel.model.commit(stop, now);
+        review(&mut panel.model, &uuid);
+        let upload = panel.model.prepare(EpisodeAction::Upload, now).unwrap();
+        panel.model.commit(upload, now);
+        panel
+            .model
+            .recorder_status(episode_status(RecorderState::Uploaded, &uuid));
+        assert_eq!(panel.model.state(), GuidedState::Uploaded);
+        (cx, panel, now)
+    }
+
+    #[test]
+    fn uploaded_refreshes_cloud_progress_only_for_cloud_tasks() {
+        let (mut cx, mut panel, _) = uploading_panel(true);
+        panel.on_state_change(&mut cx, GuidedState::Uploading);
+        assert!(panel.cloud.is_none(), "a local task must not query Cloud");
+
+        let (mut cx, mut panel, _) = uploading_panel(false);
+        panel.on_state_change(&mut cx, GuidedState::Uploading);
+        assert!(panel.cloud.is_some(), "a Cloud task refreshes its progress");
+    }
+
+    #[test]
+    fn local_save_reads_saved_locally_without_an_episode_count() {
+        let (mut cx, mut panel, now) = uploading_panel(true);
+        panel.render(&mut cx, now);
+        let step = panel.root.label(&cx, ids!(step)).text();
+        let recorder = panel.root.label(&cx, ids!(recorder_status)).text();
+        let summary = panel.root.label(&cx, ids!(task_summary)).text();
+        assert_eq!(step, "Saved to local dataset ctask_demo");
+        assert!(recorder.starts_with("Saved to local dataset ctask_demo · "));
+        assert_eq!(summary, "Local dataset ctask_demo");
+        for text in [&step, &recorder, &summary] {
+            assert!(
+                !text.contains("Cloud") && !text.contains("episodes"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            state_label(GuidedState::Uploading, Some("ctask_demo")),
+            "Saving to local dataset ctask_demo"
+        );
+
+        // A Cloud task keeps its wording and its episode count.
+        let (mut cx, mut panel, now) = uploading_panel(false);
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.label(&cx, ids!(step)).text(),
+            "Uploaded to Cloud"
+        );
+        assert_eq!(
+            panel.root.label(&cx, ids!(task_summary)).text(),
+            "0/3 episodes · shelf\nStand at the table"
+        );
+    }
+
+    #[test]
+    fn loading_a_cloud_task_leaves_local_mode() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let task = panel.model.task.clone().unwrap();
+        panel.model.load_local_task(task.clone(), "dev-1".into());
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.button(&mut cx, ids!(upload)).text(), "Save");
+        assert!(!panel
+            .root
+            .button(&mut cx, ids!(review))
+            .borrow()
+            .unwrap()
+            .enabled());
+
+        panel
+            .model
+            .load_task(task, "http://localhost:1".into(), "dev-1".into());
+        assert!(!panel.model.local);
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.button(&mut cx, ids!(upload)).text(),
+            "Keep & Upload"
+        );
+        assert!(panel
+            .root
+            .button(&mut cx, ids!(review))
+            .borrow()
+            .unwrap()
+            .enabled());
+        // Cloud progress refresh is available again.
+        panel.refresh_progress(&mut cx).unwrap();
+        assert!(panel.cloud.is_some());
+    }
+
+    #[test]
+    fn local_task_requires_capabilities() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.model = ScreenModel::default();
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_task))
+            .set_text(&mut cx, "lt1");
+        panel
+            .root
+            .text_input(&mut cx, ids!(local_steps))
+            .set_text(&mut cx, "reach");
+        panel
+            .root
+            .text_input(&mut cx, ids!(device_id))
+            .set_text(&mut cx, "dev-1");
+        assert_eq!(
+            panel.local_create(&mut cx),
+            Err("Connect the robot first so its cameras are known".into())
+        );
+        assert!(panel.model.task.is_none());
+        assert!(!panel.model.local);
+    }
+
+    fn state(gate_state: GateState, phase: GatePhase) -> RobotStateMsg {
+        RobotStateMsg {
+            gate_state,
+            phase,
+            robot_state: Some("RUNNING".into()),
+        }
+    }
+
+    fn review(model: &mut ScreenModel, uuid: &str) {
+        model.recorder_status(episode_status(RecorderState::ReviewReady, uuid));
+    }
+
+    fn episode_status(state: RecorderState, uuid: &str) -> RecorderStatus {
+        RecorderStatus {
+            state,
+            episode_uuid: uuid.into(),
+            frame_count: 7,
+            current_step_index: 1,
+            max_skew_ms: 5.0,
+            dropped_frames: 0,
+            record_id: None,
+            dataset_id: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn guided_actions_advance_steps_and_wait_for_review_before_upload() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        assert!(model.prepare(EpisodeAction::Upload, now).is_err());
+        let start = model.prepare(EpisodeAction::Start(false), now).unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        assert_eq!(model.state(), GuidedState::Idle);
+        model.commit(start, now);
+        assert_eq!(
+            model
+                .session
+                .as_ref()
+                .unwrap()
+                .active_step()
+                .unwrap()
+                .display,
+            "Approach"
+        );
+        let mark = model.prepare(EpisodeAction::Mark, now).unwrap();
+        assert!(matches!(
+            mark.command,
+            RecorderCmd::MarkStep { step_index: 1, .. }
+        ));
+        model.commit(mark, now);
+        assert_eq!(
+            model
+                .session
+                .as_ref()
+                .unwrap()
+                .active_step()
+                .unwrap()
+                .display,
+            "Grasp"
+        );
+        let stop = model.prepare(EpisodeAction::Stop, now).unwrap();
+        model.commit(stop, now);
+        assert!(model.prepare(EpisodeAction::Upload, now).is_err());
+        review(&mut model, &uuid);
+        let upload = model.prepare(EpisodeAction::Upload, now).unwrap();
+        assert!(
+            matches!(upload.command, RecorderCmd::UploadEpisode { episode_uuid, .. } if episode_uuid == uuid)
+        );
+        assert_eq!(model.state(), GuidedState::ReviewReady);
+    }
+
+    #[test]
+    fn emergency_stop_blocks_recording_and_marking_but_allows_stopping_and_discard() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        let start = model.prepare(EpisodeAction::Start(true), now).unwrap();
+        let RecorderCmd::StartEpisode {
+            episode_uuid,
+            abnormal: true,
+            ..
+        } = &start.command
+        else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        model.commit(start, now);
+        model.latch_stop();
+        assert!(model.prepare(EpisodeAction::Mark, now).is_err());
+        let stop = model.prepare(EpisodeAction::Stop, now).unwrap();
+        model.commit(stop, now);
+        review(&mut model, &uuid);
+        assert!(model.prepare(EpisodeAction::Upload, now).is_err());
+        let discard = model.prepare(EpisodeAction::Discard, now).unwrap();
+        model.commit(discard, now);
+        assert_eq!(model.state(), GuidedState::Idle);
+        assert!(model.prepare(EpisodeAction::Start(false), now).is_err());
+    }
+
+    #[test]
+    fn command_acknowledgement_is_scoped_to_episode_and_target_step() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        let start = model.prepare(EpisodeAction::Start(false), now).unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let mut status = RecorderStatus {
+            state: RecorderState::Recording,
+            episode_uuid: "previous".into(),
+            frame_count: 4,
+            current_step_index: 0,
+            max_skew_ms: 5.0,
+            dropped_frames: 0,
+            record_id: None,
+            dataset_id: None,
+            error: None,
+        };
+        assert!(!start.confirmed_by(&status));
+        status.episode_uuid.clone_from(episode_uuid);
+        assert!(start.confirmed_by(&status));
+        model.commit(start, now);
+
+        let mark = model.prepare(EpisodeAction::Mark, now).unwrap();
+        assert!(!mark.confirmed_by(&status));
+        status.current_step_index = 1;
+        assert!(mark.confirmed_by(&status));
+    }
+
+    #[test]
+    fn step_mark_uses_the_camera_capture_clock() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        let start = model.prepare(EpisodeAction::Start(false), now).unwrap();
+        model.commit(start, now);
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let mark = model.prepare(EpisodeAction::Mark, now).unwrap();
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let RecorderCmd::MarkStep { ts_ns, .. } = mark.command else {
+            panic!()
+        };
+        assert!((before..=after).contains(&ts_ns));
+    }
+
+    #[test]
+    fn start_requires_fresh_tracking_and_reset_countdown() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        assert!(model
+            .prepare(EpisodeAction::Start(false), now + Duration::from_secs(30))
+            .is_err());
+        model.reset_until = Some(now + Duration::from_secs(5));
+        assert!(model.prepare(EpisodeAction::Start(false), now).is_err());
+    }
+
+    #[test]
+    fn mode_choices_map_every_index_explicitly() {
+        let mut model = loaded(Instant::now());
+        assert_eq!(
+            model
+                .mode_choices()
+                .iter()
+                .map(|(_, m)| m.clone())
+                .collect::<Vec<_>>(),
+            [TeleopMode::LowcmdSim, TeleopMode::ArmSdk]
+        );
+        assert_eq!(model.robot_label(), "G1");
+        model.capabilities = Some(generic_caps());
+        assert_eq!(
+            model.mode_choices()[1].1,
+            TeleopMode::Named("lowcmd_sim".into())
+        );
+        assert_eq!(model.robot_label(), "unitree_g1_23dof_dex1");
+        assert_eq!(model.teleop_mode(0), Ok(TeleopMode::Named("sim".into())));
+        assert_eq!(model.teleop_mode(2), Err("Select a teleop mode".into()));
+    }
+
+    #[test]
+    fn headings_and_modes_follow_the_connected_robot() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let title = |cx: &Cx, panel: &OrchestrationPanel| {
+            (
+                panel.root.label(cx, ids!(control_title)).text(),
+                panel.root.button(cx, ids!(arp_connect)).text(),
+            )
+        };
+        panel.model.arp = ArpState::Disconnected;
+        panel.render(&mut cx, now);
+        assert_eq!(
+            title(&cx, &panel),
+            ("Robot Control & XR".into(), "Connect Robot".into())
+        );
+        // Connected without an advert: the G1 compatibility path.
+        panel.model.arp = ArpState::Connected;
+        panel.render(&mut cx, now);
+        assert_eq!(title(&cx, &panel).0, "G1 Control & XR");
+        assert_eq!(
+            panel.root.drop_down(&cx, ids!(mode)).selected_label(),
+            "Simulation"
+        );
+        panel.model.capabilities = Some(generic_caps());
+        panel.render(&mut cx, now);
+        assert_eq!(title(&cx, &panel).0, "unitree_g1_23dof_dex1 Control & XR");
+        assert_eq!(
+            panel.root.drop_down(&cx, ids!(mode)).selected_label(),
+            "sim"
+        );
+    }
+
+    #[test]
+    fn follow_gate_applies_only_to_robots_reporting_the_phase() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        // G1 compatibility path: no capabilities, no robot.state needed.
+        assert!(!model.follow_gate());
+        assert!(model.ready_to_start(now));
+        let mut caps = generic_caps();
+        caps.reports_follow_phase = false;
+        model.capabilities = Some(caps);
+        assert!(!model.follow_gate());
+        assert!(model.ready_to_start(now));
+
+        model.capabilities = Some(generic_caps());
+        assert!(model.follow_gate());
+        assert!(!model.ready_to_start(now));
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        assert!(model.ready_to_start(now));
+        for robot_state in [Some("HOLDING"), Some("ESTOPPED"), Some("FAULT"), None] {
+            let follow = RobotStateMsg {
+                robot_state: robot_state.map(Into::into),
+                ..state(GateState::Teleop, GatePhase::Follow)
+            };
+            model.robot = Some((follow, now));
+            assert_eq!(
+                model.ready_to_start(now),
+                robot_state == Some("HOLDING"),
+                "{robot_state:?}"
+            );
+        }
+        model.robot = Some((state(GateState::Leased, GatePhase::Follow), now));
+        assert!(!model.ready_to_start(now));
+    }
+
+    #[test]
+    fn stale_follow_state_blocks_start() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        model.capabilities = Some(generic_caps());
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        assert!(model.ready_to_start(now));
+        // XR tracking stays fresh, so only the robot.state age differs.
+        model.tracking.as_mut().unwrap().1 = now + Duration::from_secs(3);
+        assert!(!model.ready_to_start(now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn approach_phase_blocks_start_and_reads_approaching() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.model.capabilities = Some(generic_caps());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        panel.control_status = "unitree_g1_23dof_dex1 · Teleop enabled".into();
+        assert!(!panel.model.ready_to_start(now));
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.label(&cx, ids!(control_status)).text(),
+            "unitree_g1_23dof_dex1 · Teleop enabled · Approaching (对位中)"
+        );
+
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        assert!(panel.model.ready_to_start(now));
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.label(&cx, ids!(control_status)).text(),
+            "unitree_g1_23dof_dex1 · Teleop enabled · Following"
+        );
+    }
+
+    #[test]
+    fn control_updates_settle_the_gate_state_and_carry_capabilities() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        let update = |action: Option<ControlAction>, state, result, capabilities| ControlUpdate {
+            connected: matches!(action, Some(ControlAction::Connect)),
+            action,
+            generation: 0,
+            state,
+            stopping: false,
+            result,
+            capabilities,
+        };
+        let connect = update(
+            Some(ControlAction::Connect),
+            ArpState::Connected,
+            Ok(()),
+            Some(generic_caps()),
+        );
+        assert!(!panel.apply_control_update(connect, now));
+        assert_eq!(panel.model.capabilities, Some(generic_caps()));
+        assert!(panel.model.follow_gate());
+        assert_eq!(panel.model.control_settled_at, Some(now));
+
+        // A failed lease heartbeat (no action) settles nothing and keeps the advert.
+        let later = now + Duration::from_secs(1);
+        let failed = update(None, ArpState::Connected, Err("lost".into()), None);
+        assert!(!panel.apply_control_update(failed, later));
+        assert_eq!(panel.model.control_settled_at, Some(now));
+        let claim = update(
+            Some(ControlAction::Claim),
+            ArpState::LeaseHeld,
+            Ok(()),
+            None,
+        );
+        panel.apply_control_update(claim, later);
+        assert_eq!(panel.model.control_settled_at, Some(later));
+        assert_eq!(panel.model.capabilities, Some(generic_caps()));
+
+        // A Claim that had to reconnect brings the advert of the robot that answered.
+        let mut arm = generic_caps();
+        arm.model = "fake_arm".into();
+        let reconnected = ControlUpdate {
+            connected: true,
+            ..update(
+                Some(ControlAction::Claim),
+                ArpState::LeaseHeld,
+                Ok(()),
+                Some(arm.clone()),
+            )
+        };
+        panel.apply_control_update(reconnected, later);
+        assert_eq!(panel.model.capabilities, Some(arm));
+        assert_eq!(panel.control_status, "fake_arm · Exclusive lease held");
+
+        // A Connect without an advert is the G1 fallback.
+        let g1 = update(
+            Some(ControlAction::Connect),
+            ArpState::Connected,
+            Ok(()),
+            None,
+        );
+        panel.apply_control_update(g1, later);
+        assert_eq!(panel.model.capabilities, None);
+        assert!(!panel.model.follow_gate());
+    }
+
+    #[test]
+    fn fresh_approach_or_estopped_state_blocks_start_without_capabilities() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        // No advert (G1 fallback), yet the gate's robot.state still speaks for the robot.
+        assert!(!model.follow_gate());
+        model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        assert!(!model.ready_to_start(now));
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), now));
+        assert!(!model.ready_to_start(now));
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        assert!(model.ready_to_start(now));
+        // Without a fresh robot.state such a robot starts as before.
+        let later = now + Duration::from_secs(3);
+        model.tracking.as_mut().unwrap().1 = later;
+        model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        assert!(model.ready_to_start(later));
+        // M9-3: a latch inside the settle window is not yet a gate latch, but Start is refused.
+        model.control_settled_at = Some(later);
+        let inside = later + Duration::from_millis(500);
+        model.tracking.as_mut().unwrap().1 = inside;
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), inside));
+        assert!(!model.gate_latched(inside));
+        assert!(!model.ready_to_start(inside));
+    }
+
+    #[test]
+    fn start_refusals_name_the_robot_state() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        model.capabilities = Some(generic_caps());
+        let refusal = |model: &ScreenModel, at| {
+            model
+                .prepare(EpisodeAction::Start(false), at)
+                .err()
+                .unwrap()
+        };
+        let missing = refusal(&model, now);
+        assert!(missing.contains("No robot.state"), "{missing}");
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), now));
+        let later = now + Duration::from_secs(3);
+        model.tracking.as_mut().unwrap().1 = later;
+        let stale = refusal(&model, later);
+        assert!(stale.contains("stale"), "{stale}");
+        model.robot = Some((state(GateState::Teleop, GatePhase::Approach), later));
+        let approach = refusal(&model, later);
+        assert!(
+            approach.contains("approaching") && approach.contains("FOLLOW"),
+            "{approach}"
+        );
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), later));
+        let estopped = refusal(&model, later);
+        assert!(estopped.contains("E-stop"), "{estopped}");
+        // With the robot following, the XR refusal is unchanged.
+        model.robot = Some((state(GateState::Teleop, GatePhase::Follow), later));
+        model.tracking = None;
+        let xr = refusal(&model, later);
+        assert!(xr.contains("XR calibration"), "{xr}");
+
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.model.capabilities = Some(generic_caps());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        let error = panel
+            .send_episode(EpisodeAction::Start(false), now)
+            .unwrap_err();
+        assert!(error.contains("FOLLOW"), "{error}");
+    }
+
+    #[test]
+    fn stale_estopped_state_right_after_reset_is_ignored() {
+        let now = Instant::now();
+        let mut model = loaded(now);
+        model.control_settled_at = Some(now);
+        let half = now + Duration::from_millis(500);
+        let later = now + Duration::from_millis(1200);
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), half));
+        assert!(!model.gate_latched(half));
+        model.robot = Some((state(GateState::Estopped, GatePhase::None), later));
+        assert!(model.gate_latched(later));
+    }
+
+    #[test]
+    fn gate_latch_while_recording_stops_episode_and_requires_reset() {
+        use zenoh::Wait;
+
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let commands = session
+            .declare_subscriber(recorder_command_topic("g1-lab-01"))
+            .wait()
+            .unwrap();
+        panel.recorder = Some(RecorderLink::from_session(session, "g1-lab-01".into()).unwrap());
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        panel.model.commit(start, now);
+        panel.model.control_settled_at = Some(now);
+
+        let later = now + Duration::from_millis(1200);
+        panel.apply_robot_state(&mut cx, state(GateState::Estopped, GatePhase::None), later);
+        assert!(panel.model.estopped);
+        assert_eq!(panel.model.arp, ArpState::Estopped);
+        assert_eq!(
+            panel.message,
+            "The robot gate latched an E-stop (lease, deadman or VR stop). \
+             Confirm the robot is safe, then use Stand / Reset"
+        );
+        let command = commands
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        let command: serde_json::Value =
+            serde_json::from_slice(&command.payload().to_bytes()).unwrap();
+        assert_eq!(command["cmd"], "stop_episode");
+        assert_eq!(command["episode_uuid"], uuid.as_str());
+        let Err(refusal) = panel.model.prepare(EpisodeAction::Start(false), later) else {
+            panic!("start must be refused while the gate latch is active")
+        };
+        assert!(refusal.contains("Stand / Reset"), "{refusal}");
+
+        // The recorder confirms the stop; Stand / Reset recovers without reconnecting.
+        panel.apply_recorder_status(episode_status(RecorderState::ReviewReady, &uuid), later);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        panel.render(&mut cx, later);
+        assert!(panel
+            .root
+            .button(&cx, ids!(reset))
+            .borrow()
+            .is_some_and(|reset| reset.enabled()));
+        assert!(!panel
+            .root
+            .button(&cx, ids!(start))
+            .borrow()
+            .is_some_and(|start| start.enabled()));
+    }
+
+    fn enabled(cx: &Cx, panel: &OrchestrationPanel, button: &[LiveId]) -> bool {
+        panel
+            .root
+            .button(cx, button)
+            .borrow()
+            .is_some_and(|button| button.enabled())
+    }
+
+    #[test]
+    fn a_gateway_link_lost_without_a_lease_reads_disconnected_and_claim_reconnects() {
+        use zenoh::Wait;
+
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        panel.recorder =
+            Some(RecorderLink::from_session(session.clone(), "g1-lab-01".into()).unwrap());
+        // Never asked to connect, so it opens no socket.
+        let client = ArpWsClient::new("ws://127.0.0.1:9", "token", "g1-lab-01", session).unwrap();
+        panel.control = Some(ControlLink::start(client).unwrap());
+        panel.model.arp = ArpState::Connected;
+        let generation = panel.control.as_ref().unwrap().generation();
+        let lost = ControlUpdate {
+            action: None,
+            generation,
+            state: ArpState::Disconnected,
+            stopping: false,
+            result: Err("The robot gateway closed the connection".into()),
+            connected: false,
+            capabilities: None,
+        };
+        panel.apply_control_update(lost, now);
+        panel.render(&mut cx, now);
+        assert_eq!(panel.model.arp, ArpState::Disconnected);
+        assert!(
+            !panel.control_status.contains("Connected"),
+            "{}",
+            panel.control_status
+        );
+        assert!(enabled(&cx, &panel, ids!(lease)));
+        assert!(enabled(&cx, &panel, ids!(arp_connect)));
+    }
+
+    #[test]
+    fn a_claim_after_a_failed_connect_shows_the_robot_that_answered() {
+        use crate::test_robot::{FakeGateway, FakeRobot};
+        use zenoh::Wait;
+
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        panel.recorder =
+            Some(RecorderLink::from_session(session.clone(), "g1-lab-01".into()).unwrap());
+        // Studio started before the gate: nothing listens on the gateway port yet.
+        let gateway = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let endpoint = format!("ws://{gateway}");
+        panel
+            .root
+            .text_input(&cx, ids!(gateway_url))
+            .set_text(&mut cx, &endpoint);
+        panel
+            .root
+            .text_input(&cx, ids!(gateway_token))
+            .set_text(&mut cx, "token");
+        let settle = |panel: &mut OrchestrationPanel| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while panel.control_busy && Instant::now() < deadline {
+                panel.poll_arp(Instant::now());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!panel.control_busy, "{}", panel.control_status);
+        };
+        panel.connect_arp(&mut cx).unwrap();
+        settle(&mut panel);
+        assert_eq!(panel.model.arp, ArpState::Disconnected);
+        panel.render(&mut cx, now);
+        assert!(enabled(&cx, &panel, ids!(lease)));
+        assert!(!enabled(&cx, &panel, ids!(live_view)));
+
+        // The gate comes up; Claim connects and reads which robot answered.
+        let _gateway = FakeGateway::start(gateway);
+        let advert = serde_json::json!({
+            "model": "fake_arm",
+            "commands": [{"verb": GENERIC_ENABLE}, {"verb": GENERIC_DISABLE},
+                         {"verb": GENERIC_RESET}],
+            "robot": {"cameras": ["wrist_rgb"], "teleop_modes": ["follow"]},
+        });
+        let _robot = FakeRobot::start(&session, "g1-lab-01", advert);
+        panel.control_request(ControlAction::Claim).unwrap();
+        settle(&mut panel);
+        assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+        assert_eq!(panel.control_status, "fake_arm · Exclusive lease held");
+        assert_eq!(panel.model.verb_set(), VerbSet::Generic);
+        let modes: Vec<String> = panel
+            .model
+            .mode_choices()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(modes, ["follow"]);
+        panel.render(&mut cx, now);
+        assert!(enabled(&cx, &panel, ids!(live_view)));
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn a_vr_stop_gesture_estop_recovers_with_stand_reset_without_reconnecting() {
+        use zenoh::Wait;
+
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        panel.recorder =
+            Some(RecorderLink::from_session(session.clone(), "g1-lab-01".into()).unwrap());
+        let mut tracking = panel.model.tracking.clone().unwrap().0;
+        tracking.safety_state = SafetyState::Estopped;
+        session
+            .put(
+                tracking_status_topic("g1-lab-01"),
+                serde_json::to_vec(&tracking).unwrap(),
+            )
+            .wait()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !panel.model.estopped && Instant::now() < deadline {
+            panel.poll_io(&mut cx, Instant::now());
+        }
+        assert!(panel.model.estopped);
+        assert_eq!(panel.model.arp, ArpState::Estopped);
+        assert!(panel.message.contains("Stand / Reset"), "{}", panel.message);
+        panel.render(&mut cx, now);
+        assert!(enabled(&cx, &panel, ids!(reset)));
+
+        // A Reset that fails while E-stopped says so, not that the E-stop is unconfirmed.
+        let update = |state, result| ControlUpdate {
+            action: Some(ControlAction::Reset),
+            generation: 0,
+            state,
+            stopping: false,
+            result,
+            connected: false,
+            capabilities: None,
+        };
+        let failed = update(
+            ArpState::Estopped,
+            Err("Robot release is unconfirmed. Retry Release Control or use E-stop".into()),
+        );
+        panel.apply_control_update(failed, now);
+        assert!(
+            panel
+                .control_status
+                .starts_with("Emergency stop still active."),
+            "{}",
+            panel.control_status
+        );
+        panel.render(&mut cx, now);
+        assert!(enabled(&cx, &panel, ids!(reset)));
+
+        // Stand / Reset rearms and reclaims: control again, with the same telemetry link.
+        panel.apply_control_update(update(ArpState::LeaseHeld, Ok(())), now);
+        assert!(!panel.model.estopped);
+        assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+        assert!(panel.model.reset_until.is_some());
+        assert!(panel.recorder.is_some());
+    }
+
+    fn panel_in(state: GuidedState, now: Instant) -> (Cx, OrchestrationPanel, String) {
+        let (cx, mut panel) = panel_fixture(now);
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let uuid = episode_uuid.clone();
+        if state == GuidedState::Idle {
+            return (cx, panel, uuid);
+        }
+        panel.model.commit(start, now);
+        let stop = |model: &mut ScreenModel| {
+            let stop = model.prepare(EpisodeAction::Stop, now).unwrap();
+            model.commit(stop, now);
+        };
+        match state {
+            GuidedState::Recording => {}
+            GuidedState::Stopping => stop(&mut panel.model),
+            GuidedState::ReviewReady | GuidedState::Uploading | GuidedState::Uploaded => {
+                stop(&mut panel.model);
+                review(&mut panel.model, &uuid);
+                if state != GuidedState::ReviewReady {
+                    let upload = panel.model.prepare(EpisodeAction::Upload, now).unwrap();
+                    panel.model.commit(upload, now);
+                }
+                if state == GuidedState::Uploaded {
+                    panel
+                        .model
+                        .recorder_status(episode_status(RecorderState::Uploaded, &uuid));
+                }
+            }
+            GuidedState::Error => panel
+                .model
+                .recorder_status(episode_status(RecorderState::Error, &uuid)),
+            GuidedState::Idle => unreachable!(),
+        }
+        assert_eq!(panel.model.state(), state);
+        (cx, panel, uuid)
+    }
+
+    #[test]
+    fn gesture_table_matches_spec() {
+        use GestureCommand::*;
+        use GuidedState as S;
+        let now = Instant::now();
+        let rows = [
+            (S::Idle, Some(Start), None),
+            (S::Uploaded, Some(Start), None),
+            (S::Recording, Some(Stop), Some(StopThenDiscard)),
+            (S::ReviewReady, Some(Upload), Some(Discard)),
+            (S::Stopping, None, None),
+            (S::Uploading, None, None),
+            (S::Error, None, Some(Discard)),
+        ];
+        for (state, toggle, skip) in rows {
+            let (_cx, panel, _) = panel_in(state, now);
+            assert_eq!(
+                panel.gesture_command("RECORD_TOGGLE", now),
+                toggle,
+                "{state:?}"
+            );
+            assert_eq!(
+                panel.gesture_command("SKIP_EPISODE", now),
+                skip,
+                "{state:?}"
+            );
+            assert_eq!(panel.gesture_command("SOMETHING_ELSE", now), None);
+        }
+        // Idle only starts when the capture page could start by button.
+        let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
+        panel.model.tracking = None;
+        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
+        let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
+        panel.model.capabilities = Some(generic_caps());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
+    }
+
+    #[test]
+    fn gestures_ignored_while_a_command_is_pending() {
+        let now = Instant::now();
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.pending_episode = Some(
+            panel
+                .model
+                .prepare(EpisodeAction::Start(false), now)
+                .unwrap(),
+        );
+        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
+        assert_eq!(panel.gesture_command("SKIP_EPISODE", now), None);
+        assert!(panel.apply_gesture("RECORD_TOGGLE", now).is_ok());
+        assert!(panel.sending.is_none());
+    }
+
+    #[test]
+    fn gestures_older_than_a_second_are_dropped() {
+        use zenoh::Wait;
+
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let commands = panel_with_commands(&mut panel);
+        let session = panel.recorder.as_ref().unwrap().session();
+        let toggle = |session: &zenoh::Session| {
+            session
+                .put(
+                    xr_gesture_topic("g1-lab-01"),
+                    r#"{"gesture":"RECORD_TOGGLE","target_type":"recorder"}"#,
+                )
+                .wait()
+                .unwrap();
+        };
+        // Made while another page was selected: the capture page polls it 1.5 s later.
+        toggle(&session);
+        panel.poll_io(&mut cx, Instant::now() + Duration::from_millis(1500));
+        assert!(next_command(&commands).is_none());
+        assert_eq!(panel.model.state(), GuidedState::Recording);
+
+        // A fresh gesture still acts.
+        toggle(&session);
+        panel.poll_io(&mut cx, Instant::now());
+        let stop = next_command(&commands).unwrap();
+        assert_eq!(stop["cmd"], "stop_episode");
+        assert_eq!(stop["episode_uuid"], uuid.as_str());
+    }
+
+    fn panel_with_commands(
+        panel: &mut OrchestrationPanel,
+    ) -> zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>> {
+        use zenoh::Wait;
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let commands = session
+            .declare_subscriber(recorder_command_topic("g1-lab-01"))
+            .wait()
+            .unwrap();
+        panel.recorder = Some(RecorderLink::from_session(session, "g1-lab-01".into()).unwrap());
+        commands
+    }
+
+    fn next_command(
+        commands: &zenoh::pubsub::Subscriber<
+            zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>,
+        >,
+    ) -> Option<serde_json::Value> {
+        let sample = commands.recv_timeout(Duration::from_millis(400)).ok()??;
+        serde_json::from_slice(&sample.payload().to_bytes()).ok()
+    }
+
+    #[test]
+    fn skip_discards_only_its_own_episode_once() {
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let commands = panel_with_commands(&mut panel);
+
+        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        assert_eq!(panel.discard_after_review.as_deref(), Some(uuid.as_str()));
+        let stop = next_command(&commands).unwrap();
+        assert_eq!(stop["cmd"], "stop_episode");
+        assert_eq!(stop["episode_uuid"], uuid.as_str());
+
+        // Another episode's REVIEW_READY is not ours: no discard, flag stays.
+        panel.apply_recorder_status(episode_status(RecorderState::ReviewReady, "ep-b"), now);
+        panel.poll_io(&mut cx, now);
+        assert!(next_command(&commands).is_none());
+        assert_eq!(panel.discard_after_review.as_deref(), Some(uuid.as_str()));
+
+        // Our own REVIEW_READY triggers exactly one discard and clears the flag.
+        panel.apply_recorder_status(episode_status(RecorderState::ReviewReady, &uuid), now);
+        panel.poll_io(&mut cx, now);
+        let discard = next_command(&commands).unwrap();
+        assert_eq!(discard["cmd"], "discard_episode");
+        assert_eq!(discard["episode_uuid"], uuid.as_str());
+        assert_eq!(panel.discard_after_review, None);
+        panel.poll_io(&mut cx, now);
+        assert!(next_command(&commands).is_none());
+    }
+
+    #[test]
+    fn skipped_episode_that_errors_is_not_auto_discarded() {
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let commands = panel_with_commands(&mut panel);
+        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        assert_eq!(next_command(&commands).unwrap()["cmd"], "stop_episode");
+        panel.apply_recorder_status(episode_status(RecorderState::Error, &uuid), now);
+        panel.poll_io(&mut cx, now);
+        assert_eq!(panel.model.state(), GuidedState::Error);
+        assert_eq!(panel.discard_after_review, None);
+        assert!(next_command(&commands).is_none());
+        assert_eq!(
+            panel.gesture_command("SKIP_EPISODE", now),
+            Some(GestureCommand::Discard)
+        );
+    }
+
+    #[test]
+    fn skip_in_error_discards() {
+        let now = Instant::now();
+        let (_cx, mut panel, uuid) = panel_in(GuidedState::Error, now);
+        let commands = panel_with_commands(&mut panel);
+        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        let discard = next_command(&commands).unwrap();
+        assert_eq!(discard["cmd"], "discard_episode");
+        assert_eq!(discard["episode_uuid"], uuid.as_str());
+        assert!(panel.pending_episode.is_some());
+    }
+
+    #[test]
+    fn record_toggle_starts_with_the_abnormal_checkbox_value() {
+        let now = Instant::now();
+        let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
+        let commands = panel_with_commands(&mut panel);
+        panel.abnormal_checked = true;
+        panel.apply_gesture("RECORD_TOGGLE", now).unwrap();
+        let start = next_command(&commands).unwrap();
+        assert_eq!(start["cmd"], "start_episode");
+        assert_eq!(start["abnormal"], true);
+    }
+}

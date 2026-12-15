@@ -1,0 +1,259 @@
+{
+  "schema": "dorobot.g1-assembly.v1",
+  "body_sha256": "c0ae739c640c3e2c00d1bdd8810b5d6e59601487bd1a3995859f9543269ee5c8",
+  "cameras": {
+    "left_wrist": {
+      "parent": "left_wrist_yaw_link",
+      "position": [
+        0.0711285842870421,
+        0.0,
+        0.057978
+      ],
+      "rotation": [
+        [
+          0.0,
+          -0.5,
+          0.8660254037844386
+        ],
+        [
+          -1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          -0.8660254037844386,
+          -0.5
+        ]
+      ],
+      "width": 640,
+      "height": 480,
+      "hfov": 87.0,
+      "vfov": 58.0,
+      "near": 0.07,
+      "far": 0.5,
+      "source": "Unitree Dex1 D405 STEP seating plane, 30-degree mount; ring centered on URDF Dex1 flange seam, optical origin approximated at front housing center",
+      "bracket_position": [
+        0.0415,
+        0.0,
+        0.0
+      ],
+      "bracket_rotation": [
+        [
+          0.0,
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ]
+      ],
+      "intrinsics": [
+        [
+          337.20964008990796,
+          0,
+          320.0
+        ],
+        [
+          0,
+          432.97146126514167,
+          240.0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ]
+    },
+    "right_wrist": {
+      "parent": "right_wrist_yaw_link",
+      "position": [
+        0.0711285842870421,
+        0.0,
+        0.057978
+      ],
+      "rotation": [
+        [
+          0.0,
+          -0.5,
+          0.8660254037844386
+        ],
+        [
+          -1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          -0.8660254037844386,
+          -0.5
+        ]
+      ],
+      "width": 640,
+      "height": 480,
+      "hfov": 87.0,
+      "vfov": 58.0,
+      "near": 0.07,
+      "far": 0.5,
+      "source": "Unitree Dex1 D405 STEP seating plane, 30-degree mount; ring centered on URDF Dex1 flange seam, optical origin approximated at front housing center",
+      "bracket_position": [
+        0.0415,
+        0.0,
+        0.0
+      ],
+      "bracket_rotation": [
+        [
+          0.0,
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ]
+      ],
+      "intrinsics": [
+        [
+          337.20964008990796,
+          0,
+          320.0
+        ],
+        [
+          0,
+          432.97146126514167,
+          240.0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ]
+    },
+    "head": {
+      "parent": "d435_link",
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        [
+          0.0,
+          0.0,
+          1.0
+        ],
+        [
+          -1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          -1.0,
+          0.0
+        ]
+      ],
+      "width": 640,
+      "height": 480,
+      "hfov": 87.0,
+      "vfov": 58.0,
+      "near": 0.1,
+      "far": 10.0,
+      "source": "Existing G1 d435_link and Unitree head optical-frame convention; pinhole approximation",
+      "intrinsics": [
+        [
+          337.20964008990796,
+          0,
+          320.0
+        ],
+        [
+          0,
+          432.97146126514167,
+          240.0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ]
+    }
+  },
+  "models": [
+    {
+      "base_mode": "fixed",
+      "file": "data/g1_workbench/g1_workbench.urdf",
+      "sha256": "ad2471748c26a38c4910ae9340f663bb29d8b60b78d4610fc523b785fcdee7ff",
+      "urdf_sha256": "743eea7602274a61392fdd15820fcc733e28c387fe1782878828f2aa2b30e547",
+      "physics_contract": {
+        "engine": {
+          "id": "dimforge.nexus",
+          "version": "0.7.0"
+        },
+        "controller": "nexus.position-slew.v1",
+        "timestep": 0.0025,
+        "base_mode": "fixed"
+      },
+      "actuators": 33,
+      "cameras": 3,
+      "self_contacts": "disabled by current Nexus Python URDF loader"
+    },
+    {
+      "base_mode": "floating",
+      "file": "data/g1_workbench/g1_workbench.urdf",
+      "sha256": "077cd19d7d8184b1d626f244c7c45dbac4d5e04d258eadef88cdc6b5401e76c2",
+      "urdf_sha256": "743eea7602274a61392fdd15820fcc733e28c387fe1782878828f2aa2b30e547",
+      "physics_contract": {
+        "engine": {
+          "id": "dimforge.nexus",
+          "version": "0.7.0"
+        },
+        "controller": "nexus.native-pd.v1",
+        "timestep": 0.0025,
+        "base_mode": "floating"
+      },
+      "actuators": 33,
+      "cameras": 3,
+      "self_contacts": "disabled by current Nexus Python URDF loader"
+    }
+  ],
+  "legacy_models": [
+    {
+      "file": "data/g1_workbench/flat_fixed.xml",
+      "sha256": "c925d1fde1ce5af72cf54bd8d84c90783f1de355b2f18b71a76d395d7719e7dc",
+      "joints": 33,
+      "actuators": 33,
+      "cameras": 3,
+      "geoms": 90
+    },
+    {
+      "file": "data/g1_workbench/flat_floating.xml",
+      "sha256": "476b93c602a84ed181c39af2eb73d15b01b45273adb7216e5de5c73b9cba99db",
+      "joints": 34,
+      "actuators": 33,
+      "cameras": 3,
+      "geoms": 90
+    }
+  ],
+  "assumptions": [
+    "D405 housing is a 42x42x23 mm proxy with assumed 60 g mass. Bracket geometry comes from the official STEP; its 20 g mass/inertia remains an estimate.",
+    "Official URDF gripper inertias retained; its modeled mass differs from current 550 g product specification.",
+    "Camera mounts use the official physical STEP seating plane and URDF flange seam. Optical center and ring registration are mechanical approximations, not measured hand-eye calibration. Isaac Lab mount differs and is not mixed in.",
+    "RGB-D is simulated pinhole geometry, not a measured hardware distortion/noise calibration."
+  ]
+}

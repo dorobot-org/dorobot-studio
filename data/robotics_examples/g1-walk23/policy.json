@@ -1,0 +1,406 @@
+{
+  "backend": "zealot-nexus",
+  "checkpoint_sha256": "738f713dc8d244fa66d1c00a9bd42e775c159f850a31362d522d710b41e7264d",
+  "command": [
+    0.3,
+    0.0,
+    0.0
+  ],
+  "contract": "dorobot.zealot-g1-walk23.v2",
+  "inference_only": true,
+  "normalizer_tensor_sha256": {
+    "critic_norm.count": "315090b62b58ea8b49556daaf79ea86073eb4997a1c5e8869a643e7ed9031a68",
+    "critic_norm.m2": "13f463b38d21f11819974d228500039a9591b15e5938c8e50cb822acb4a62961",
+    "critic_norm.mean": "e6042ebc1e9c98d32d726be394736d01fb675a20c07185a65eb6b74bf926a024",
+    "obs_norm.count": "315090b62b58ea8b49556daaf79ea86073eb4997a1c5e8869a643e7ed9031a68",
+    "obs_norm.m2": "ce858c16712f736ac06ed6f77a54ec544aff0b0b891f44bba56594904341b315",
+    "obs_norm.mean": "b615fda8b76d4b6d861575acd788efb2dd8bfe7b6b3b8fbeebfdf0a39ab50fb0"
+  },
+  "optimizer_sha256": null,
+  "qualification": {
+    "checkpoint_sha256": "738f713dc8d244fa66d1c00a9bd42e775c159f850a31362d522d710b41e7264d",
+    "checkpoint_tag": "3ee77c6fda109be122a921ce4087e090047b5331e485de4c939f51ee98188bb0",
+    "completed_updates": 500,
+    "evaluation": [
+      {
+        "actual_seconds": 10.0,
+        "alternating_touchdowns": 24,
+        "clipped_leg_samples": 0,
+        "final_heading_error_rad": -0.3531882081825256,
+        "heading_tracking_rmse_rad": 0.19292545068761696,
+        "initial_body_displacement_xy_m": [
+          2.8061659219837987,
+          -0.7066145922740672
+        ],
+        "inverse_dynamics_max_error_nm": 0.00011754035949707031,
+        "max_abs_root_applied": 0,
+        "maximum_tilt_degrees": 5.35373667632219,
+        "planar_velocity_rmse_m_s": 0.08199539495504608,
+        "seed": 120701,
+        "strict_pass": true,
+        "yaw_rate_rmse_rad_s": 0.08093992999734695,
+        "zero_resets": true
+      },
+      {
+        "actual_seconds": 10.0,
+        "alternating_touchdowns": 24,
+        "clipped_leg_samples": 0,
+        "final_heading_error_rad": -0.34817021307167245,
+        "heading_tracking_rmse_rad": 0.18966382113189204,
+        "initial_body_displacement_xy_m": [
+          2.813767579286695,
+          -0.6921859223456269
+        ],
+        "inverse_dynamics_max_error_nm": 9.834766387939453e-05,
+        "max_abs_root_applied": 0,
+        "maximum_tilt_degrees": 5.344501463722488,
+        "planar_velocity_rmse_m_s": 0.08179152110931294,
+        "seed": 120907,
+        "strict_pass": true,
+        "yaw_rate_rmse_rad_s": 0.08092076848526954,
+        "zero_resets": true
+      }
+    ],
+    "experiment_report_sha256": "0a2c0392a8ec83ce9f5f4390fbe875de7f5fa6ceafb16796a39cfb51da7fa856",
+    "native_training_binary_sha256": "768a51ea2829bb66622ed350cf4b456e1839525740079e9bfbd4961f00628c4d",
+    "native_training_source_sha256": "9a26eed75aac1364aff8a9cb240618470ffbf3d48cb1a4628aa1db2cf6fbafe4",
+    "original_eval_binary_sha256": "ec33d56cabeb5f78539d7243e18e18bd3e8a7d40f4a11daf1e411ca75296627d",
+    "schema": "dorobot.zealot-qualified-checkpoint.v1",
+    "scope": "Bare 23-hinge, level ground, fixed 0.3 m/s forward body command; heading and lateral displacement are diagnostics. No running, variable commands or hardware qualification.",
+    "training_seed": 231129,
+    "transitions": 3072000
+  },
+  "reference": {
+    "actions": 12,
+    "backend": "zealot-nexus",
+    "capabilities": [
+      "fixed-forward-0.3m-s-flat"
+    ],
+    "checkpoint_tag": "3ee77c6fda109be122a921ce4087e090047b5331e485de4c939f51ee98188bb0",
+    "collision": {
+      "asset": "source-foot-spheres.json",
+      "feet": 2,
+      "ground": "flat",
+      "radius_m": 0.005,
+      "sha256": "9d4c56620b8de727d6d8b6a2954993a4bc32ce241976e48559e1a8e5b62cb2bf",
+      "spheres_per_foot": 4
+    },
+    "command": [
+      0.3,
+      0.0,
+      0.0
+    ],
+    "controller": {
+      "control_dt": 0.02,
+      "cycle_frames": 160,
+      "decimation": 4,
+      "frequency_hz": 200,
+      "id": "walk23.inverse-dynamics-position-velocity-pd.v2",
+      "leg_order": [
+        "left_hip_pitch_joint",
+        "left_hip_roll_joint",
+        "left_hip_yaw_joint",
+        "left_knee_joint",
+        "left_ankle_pitch_joint",
+        "left_ankle_roll_joint",
+        "right_hip_pitch_joint",
+        "right_hip_roll_joint",
+        "right_hip_yaw_joint",
+        "right_knee_joint",
+        "right_ankle_pitch_joint",
+        "right_ankle_roll_joint"
+      ],
+      "mechanical_faults": {
+        "axes": "same 12 policy leg joints as previous mechanical guard, mapped by name. All 23 effort limits checked each sample.",
+        "debounce": "one raw vote per control step, original 4-step grace/2-step persistence/3 forgiven events",
+        "envelope_multiplier": 0,
+        "instantaneous": "sum absolute signed mechanical powers, peak individual absolute power, positive-motoring torque envelope only. Same motor tick qdot. For each 20ms control step compare max of four instantaneous total/individual samples and OR of envelope hits; no temporal averaging or per-joint nonsimultaneous summing.",
+        "source": "native-capped-hinge-effort-pre-integration-qdot-200hz-v2",
+        "thresholds_w": [
+          3000,
+          1500
+        ]
+      },
+      "physics_dt": 0.005,
+      "profile": {
+        "BIPED_CONTACT_SENSE": "1",
+        "BIPED_DECIMATION": "4",
+        "BIPED_ENVELOPE_TERM": "0",
+        "BIPED_EVAL_CMD": "0.3,0.0,0.0",
+        "BIPED_FAULT_FORGIVE": "3",
+        "BIPED_FAULT_GRACE_STEPS": "4",
+        "BIPED_FAULT_MODE": "terminate",
+        "BIPED_FAULT_PERSIST": "2",
+        "BIPED_GPU_OBS": "0",
+        "BIPED_GPU_REWARD": "0",
+        "BIPED_JOINT_POWER_TERM": "1500",
+        "BIPED_KL_PROBE": "1",
+        "BIPED_MINIBATCHES": "4",
+        "BIPED_MIRROR_AUG": "0",
+        "BIPED_MIRROR_LOSS": "0",
+        "BIPED_MOTOR_DELAY": "0,0",
+        "BIPED_NORM_FREEZE": "1",
+        "BIPED_OBS_HISTORY": "1",
+        "BIPED_OBS_NOISE": "0",
+        "BIPED_POWER_TERM": "3000",
+        "BIPED_PUSH_ANGVEL": "0",
+        "BIPED_PUSH_VEL": "0",
+        "BIPED_ROBOT": "g1_29dof_agile",
+        "BIPED_SOLVER_ITERS": "8",
+        "BIPED_TERRAIN": "0",
+        "DOROBOT_23_EFFORT_TRACE": "0",
+        "DOROBOT_23_TORQUE_TASK": "walk",
+        "DOROBOT_GPU_DIAGNOSTICS": "1",
+        "DOROBOT_TRAIN_PROGRESS": "1",
+        "DOROBOT_TRAIN_SEED": "231129",
+        "KHAL_BACKEND": "webgpu",
+        "NEXUS_SMALL_SORT": "1",
+        "NEXUS_SUBSTEP_REFRESH": "0"
+      },
+      "reference_sha256": "2576942a3c28ca77001a673befa2fa6421fa6cdc273f7f97f1e1d735bab8a7ce",
+      "residual_clip": [
+        -3,
+        3
+      ],
+      "residual_scale_rad": 0.3,
+      "root_dofs_unactuated": 6,
+      "solver_iterations": 8,
+      "torque_sha256": "78a45cbe7bbe1fa232e3e8965d7549b548ed93e6103546bbbdaeaf528200505d",
+      "upper_nominal": 11
+    },
+    "critic_observation_dim": 90,
+    "engine": {
+      "backend": "webgpu",
+      "commit": "a84c8d5834c4a63af91e6f3ad33dd1c6e6fc85fa",
+      "id": "haixuanTao.nexus",
+      "refresh": 0,
+      "solver_iterations": 8,
+      "time_substep_s": 0.000625
+    },
+    "generation": {
+      "fitted_gait_parameters_sha256": "9721722638869abfdcbce9943bb0cd2af9771fb7e14c937642a10b491a1909e4",
+      "sources": {
+        "asset_generator.py": "4f325379408051c9deb78fa4b2d7ca41d67c65ffb39bf5dedf7ec525980a5114",
+        "gait_generator.py": "0d7f4d7074d1a91fc91bd81d65f41850e6a3251e009ce56526229c1067be36a9",
+        "requirements.txt": "07e6228f1676df490f52efa65da3f2c23105b303de9dd2b1623fc97d985d2b87",
+        "sole_generator.py": "910f204947c35e5bb353a82fc2946e680b77637d19fc52ea1ea6ed31c7071ad1",
+        "torque_generator.py": "c2c6d6864e33344318255879a657771c824e00eaa581559e577101e98867aaca",
+        "zealot_walk23_generate.py": "15d30289e9e2c07c51044dbb1fe354d93b1a8cfe971564bdc83a7f6070467ebd"
+      }
+    },
+    "observation_dim": 79,
+    "observations": {
+      "actor": [
+        "last_applied_residual12",
+        "body_command4",
+        "leg_angle12",
+        "leg_rate12",
+        "projected_gravity3",
+        "phase_sin_cos2",
+        "body_gyro3",
+        "flat_step_cue5",
+        "reference_leg_angle12",
+        "reference_leg_rate_x0.1_12",
+        "reference_support2"
+      ],
+      "critic_append": [
+        "body_linear_velocity3",
+        "body_angular_velocity3",
+        "flat_clean_step_cue5"
+      ],
+      "history": 1,
+      "normalization": "Zealot saved Welford mean/m2/count",
+      "normalizers": [
+        "obs_norm",
+        "critic_norm"
+      ]
+    },
+    "physics_sha256": "dca656f7a8a2d6949fa0762ba091fc98d59a9c70aeab3ece2e461a48eadd3fbe",
+    "robot": {
+      "assembled": false,
+      "asset": "g1-23-zealot.xml",
+      "body": "g1_23dof_rev_1_0",
+      "cameras": [
+        "head"
+      ],
+      "generalized_dofs": 29,
+      "gripper_count": 0,
+      "id": "zealot-g1-walk23",
+      "joint_order": [
+        "left_hip_pitch_joint",
+        "left_hip_roll_joint",
+        "left_hip_yaw_joint",
+        "left_knee_joint",
+        "left_ankle_pitch_joint",
+        "left_ankle_roll_joint",
+        "right_hip_pitch_joint",
+        "right_hip_roll_joint",
+        "right_hip_yaw_joint",
+        "right_knee_joint",
+        "right_ankle_pitch_joint",
+        "right_ankle_roll_joint",
+        "waist_yaw_joint",
+        "left_shoulder_pitch_joint",
+        "left_shoulder_roll_joint",
+        "left_shoulder_yaw_joint",
+        "left_elbow_joint",
+        "left_wrist_roll_joint",
+        "right_shoulder_pitch_joint",
+        "right_shoulder_roll_joint",
+        "right_shoulder_yaw_joint",
+        "right_elbow_joint",
+        "right_wrist_roll_joint"
+      ],
+      "observer": {
+        "calibration": {
+          "far": 10.0,
+          "height": 480,
+          "hfov": 87.0,
+          "intrinsics": [
+            [
+              337.20964008990796,
+              0,
+              320.0
+            ],
+            [
+              0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ],
+          "near": 0.1,
+          "parent": "d435_link",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            [
+              0.0,
+              0.0,
+              1.0
+            ],
+            [
+              -1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              -1.0,
+              0.0
+            ]
+          ],
+          "source": "Existing G1 d435_link and Unitree head optical-frame convention; pinhole approximation",
+          "vfov": 58.0,
+          "width": 640
+        },
+        "camera": "head",
+        "mount": "d435_link",
+        "policy_input": false
+      },
+      "presentation_assets": {
+        "UNITREE-LICENSE": "84aac59fd3246e3ddc49d1387644e8fcf43b0def4f0b9fe687f372e90446df2d",
+        "g1_23dof_rev_1_0.urdf": "7a16cc8fc1cd053ba8ee7b03057585959336c9aee2bad720bb4d2fa980034efb",
+        "meshes/head_link.STL": "005fb67fbd3eff94aa8bf4a6e83238174e9f91b6721f7111594322f223724411",
+        "meshes/left_ankle_pitch_link.STL": "d49e3abc6f5b12e532062cd575b87b5ef40cd2a3fc18f54a1ca5bba4f773d51d",
+        "meshes/left_ankle_roll_link.STL": "c4092af943141d4d9f74232f3cfa345afc6565f46a077793b8ae0e68b39dc33f",
+        "meshes/left_elbow_link.STL": "fa752198accd104d5c4c3a01382e45165b944fbbc5acce085059223324e5bed3",
+        "meshes/left_hip_pitch_link.STL": "4725168105ee768ee31638ef22b53f6be2d7641bfd7cfefe803488d884776fa4",
+        "meshes/left_hip_roll_link.STL": "91f25922ee8a7c3152790051bebad17b4d9cd243569c38fe340285ff93a97acf",
+        "meshes/left_hip_yaw_link.STL": "a16d88aa6ddac8083aa7ad55ed317bea44b1fa003d314fba88965b7ed0f3b55b",
+        "meshes/left_knee_link.STL": "8d92b9e3d3a636761150bb8025e32514c4602b91c7028d523ee42b3e632de477",
+        "meshes/left_shoulder_pitch_link.STL": "f0d1cfd02fcf0d42f95e678eeca33da3afbcc366ffba5c052847773ec4f31d52",
+        "meshes/left_shoulder_roll_link.STL": "fb9df21687773522598dc384f1a2945c7519f11cbc8bd372a49170316d6eee88",
+        "meshes/left_shoulder_yaw_link.STL": "1aa97e9748e924336567992181f78c7cd0652fd52a4afcca3df6b2ef6f9e712e",
+        "meshes/left_wrist_roll_rubber_hand.STL": "e81030abd023bd9e4a308ef376d814a2c12d684d8a7670c335bbd5cd7809c909",
+        "meshes/logo_link.STL": "8571a0a19bc4916fa55f91449f51d5fdefd751000054865a842449429d5f155b",
+        "meshes/pelvis.STL": "5ba6bbc888e630550140d3c26763f10206da8c8bd30ed886b8ede41c61f57a31",
+        "meshes/pelvis_contour_link.STL": "5cc5c2c7a312329e3feeb2b03d3fc09fc29705bd01864f6767e51be959662420",
+        "meshes/right_ankle_pitch_link.STL": "15be426539ec1be70246d4d82a168806db64a41301af8b35c197a33348c787a9",
+        "meshes/right_ankle_roll_link.STL": "4b66222ea56653e627711b56d0a8949b4920da5df091da0ceb343f54e884e3a5",
+        "meshes/right_elbow_link.STL": "1be925d7aa268bb8fddf5362b9173066890c7d32092c05638608126e59d1e2ab",
+        "meshes/right_hip_pitch_link.STL": "e4f3c99d7f4a7d34eadbef9461fc66e3486cb5442db1ec50c86317d459f1a9c6",
+        "meshes/right_hip_roll_link.STL": "4c254ef66a356f492947f360dd931965477b631e3fcc841f91ccc46d945d54f6",
+        "meshes/right_hip_yaw_link.STL": "e479c2936ca2057e9eb2f7dff6c189b7419d7b8484dea0b298cbb36a2a6aa668",
+        "meshes/right_knee_link.STL": "63c4008449c9bbe701a6e2b557b7a252e90cf3a5abcf54cee46862b9a69f8ec8",
+        "meshes/right_shoulder_pitch_link.STL": "24cdb387e0128dfe602770a81c56cdce3a0181d34d039a11d1aaf8819b7b8c02",
+        "meshes/right_shoulder_roll_link.STL": "962b97c48f9ce9e8399f45dd9522e0865d19aa9fd299406b2d475a8fc4a53e81",
+        "meshes/right_shoulder_yaw_link.STL": "a0b76489271da0c72461a344c9ffb0f0c6e64f019ea5014c1624886c442a2fe5",
+        "meshes/right_wrist_roll_rubber_hand.STL": "0729aff1ac4356f9314de13a46906267642e58bc47f0d8a7f17f6590a6242ccf",
+        "meshes/torso_link_23dof_rev_1_0.STL": "3cd0d56fde14b73c1623304684805029971c4f84b596f9914e823ca70a107fd2"
+      },
+      "rigid_bodies": 24,
+      "scalar_joints": 23,
+      "sha256": "e5cd03d8a82c64b036ac003043621ac5e67388633f8dcfbefef56f8d9de9e8db",
+      "source_revision": "157ff950351e5f535e03c5d85a16b7d594b3dbcc",
+      "urdf_sha256": "7a16cc8fc1cd053ba8ee7b03057585959336c9aee2bad720bb4d2fa980034efb"
+    },
+    "source_lock": {
+      "assets": {
+        "g1-23-import.json": "5025e5507d1208a3c9562730b0e0dc8fa379fa00eaf8f874c32472bb24a9f46c",
+        "g1-23-zealot.xml": "e5cd03d8a82c64b036ac003043621ac5e67388633f8dcfbefef56f8d9de9e8db",
+        "profile.json": "9af8072ad306e320c62ffb951423cc965b005959b360db59d55232f42c265308",
+        "source-foot-spheres.json": "9d4c56620b8de727d6d8b6a2954993a4bc32ce241976e48559e1a8e5b62cb2bf",
+        "torque-contract.json": "78a45cbe7bbe1fa232e3e8965d7549b548ed93e6103546bbbdaeaf528200505d",
+        "walk23-reference.json": "2576942a3c28ca77001a673befa2fa6421fa6cdc273f7f97f1e1d735bab8a7ce"
+      },
+      "features": [
+        "gpu",
+        "biped_gpu"
+      ],
+      "files": {
+        "tools/g1_workbench/zealot-patches/eval-command-reset.patch": "f5b4c5040e861ddbd11135988119002c25674e81243955f36257c9d80772e42e",
+        "tools/g1_workbench/zealot-patches/gpu-adapter-info.patch": "0c6ee13613432f1be5c6be5d453ba0d763822f00d0f9aae85885cb9ffd114c4d",
+        "tools/g1_workbench/zealot-patches/json-adapter-dependency.patch": "eb1070ad556a6fc38bf629073438c5a235ad1441a9ac7d829e72d19859b8f5c0",
+        "tools/g1_workbench/zealot-patches/training-lifecycle.patch": "d258fcda94f943b87341e99ad757fe6642a68ff2e7203ead32e67a17428ea7bf",
+        "tools/g1_workbench/zealot-stack.json": "b08bf0db59c93eddcdba1cf79112515b93e3b3903b4db75e81d435b44ca2d823",
+        "tools/g1_workbench/zealot-walk23/checkpoint_contract.rs": "8eaeb18a6d96f8bca15be275e2e73eab035bb411de06638e98c465081f763f5a",
+        "tools/g1_workbench/zealot-walk23/eval.rs": "4fc4705ba5390450ff0311d9ddec668742a55ba515f9fda7c7caf1df86199d1e",
+        "tools/g1_workbench/zealot-walk23/four_sphere_readback.rs": "1e8384661b96d981c073cc3bf3aabb393a622a262421e3df74d733c395fc656c",
+        "tools/g1_workbench/zealot-walk23/patches/nexus-host.patch": "4d9f2d3faffb1d7a7b6c94a12e81460786aa1904e04c106a4a08d61c07bc3509",
+        "tools/g1_workbench/zealot-walk23/patches/zealot-task.patch": "9039072fc3aea79bd7875bfd4c596475e7259e8d59fde33fc9752005b5172ded",
+        "tools/g1_workbench/zealot-walk23/pilot_optimizer.rs": "b2f8c0f1bdc8367eeb1003b8a0a1d921bc3cbe15c8a088df643c24da26baa885",
+        "tools/g1_workbench/zealot-walk23/torque_inverse.rs": "f4ca6d042c6c4d345ae823de70ef4b301a627e014676098c9869b14d3b97f0db",
+        "tools/g1_workbench/zealot-walk23/torque_members.rs": "c2c69b050088aba559b8d4a2f82cac93d2f1a996e703ae301c71ee1711b4f80b",
+        "tools/g1_workbench/zealot-walk23/walk_contract.rs": "0f2caac20dc8754325b49ec9c9aa31e215806413c48d33f8670731ac3b7d324b",
+        "tools/g1_workbench/zealot-walk23/walk_contract_checks.rs": "c93f3e542c844f48ba70ef59ec336c806bec73b5a74134ba3e672eada6281d8e",
+        "tools/g1_workbench/zealot-walk23/walk_members.rs": "a5f199ede5c41a96cb9509871f797617398ca0e9838c6b199a8f56dda74d3c31",
+        "tools/g1_workbench/zealot-walk23/worker.rs": "1321884f6096c34199b8e37176f6164dbbd1390190d2d74beb8f1294dd91fdc8",
+        "tools/g1_workbench/zealot_walk23_stack.py": "403da9960402d95dcfe59f337b0476c8c66ab9efc6167b8df2e713618a2084dc"
+      },
+      "repos": {
+        "cutile-rs": "de6c5cd2790bb424ede1b459021ca6e2aa18ff31",
+        "khal-unified": "1afd85c30716d5d217c104831fcf30fed7a69502",
+        "naga-fixed": "a8be6406f539d95a9d1e4b1854d405e9d3e048fa",
+        "nexus": "a84c8d5834c4a63af91e6f3ad33dd1c6e6fc85fa",
+        "parry": "8436f7c21875f8225bc1af4c84190aeefa1ae672",
+        "vortx-unified": "a8efbac6e1748814742a98449735fe21e63856a1",
+        "zealot": "cddb7be7164839a6d100a7bda18d203adbef92bf"
+      }
+    },
+    "threshold": {
+      "also_require": "existing motion_tracking_pass including forward progress and no falls or resets, no bypass",
+      "commands": [
+        0.3,
+        0,
+        0
+      ],
+      "max_tilt_deg": 30,
+      "min_alternating_touchdowns": 4,
+      "planar_rmse": 0.15,
+      "seconds": 10,
+      "yaw_rmse": 0.15
+    }
+  },
+  "resume_modes": [],
+  "runner": "zealot-g1-walk23",
+  "worker_protocol": "dorobot.zealot-walk23-worker.v2",
+  "supports_resume": false
+}

@@ -1,0 +1,1691 @@
+{
+  "task": {
+    "id": "studio-00c1a6c1976a6eff06f09096b5902f78",
+    "title": "Fixed woodblock single-case / 固定木块单案例",
+    "instruction": "Put the woodblock in the target zone. Single-case model scope; generalization remains unknown.",
+    "workflow": {
+      "schema": "dorobot.g1-task-workflow.v1",
+      "template_id": "pick-place-left",
+      "goal": "Left arm contact pick and place",
+      "success": {
+        "kind": "pick-place",
+        "side": "left",
+        "object_id": "block",
+        "target_id": "placement-target",
+        "min_lift_m": 0.035,
+        "max_penetration_m": 0.002,
+        "tolerance_m": 0.03,
+        "hold_seconds": 0.3,
+        "timeout_seconds": 30.0
+      },
+      "collection": {
+        "method": "agent",
+        "target_episodes": 15,
+        "seed": 98105,
+        "variation": {
+          "object_positions_m": [
+            [
+              0.3,
+              0.14,
+              0.74
+            ],
+            [
+              0.3,
+              0.17,
+              0.74
+            ],
+            [
+              0.3,
+              0.2,
+              0.74
+            ],
+            [
+              0.29,
+              0.23,
+              0.74
+            ],
+            [
+              0.28,
+              0.26,
+              0.74
+            ]
+          ],
+          "position_jitter_m": 0.0,
+          "yaw_jitter_rad": 0.0
+        }
+      },
+      "posture_profile": "g1-23.custom-dex1-inclined-jaw-y.v3"
+    },
+    "robot_contract": {
+      "schema": "dorobot.manipulation-robot.v1",
+      "profile_id": "g1-23dof-rev-1-0-dex1-3cam-candidate-v1",
+      "model_sha256": "f8f52258bf54c4f47fbb5c3605f84ace151a845e51fafa5deb60df2206986383",
+      "action_names": [
+        "left_shoulder_pitch_joint",
+        "left_shoulder_roll_joint",
+        "left_shoulder_yaw_joint",
+        "left_elbow_joint",
+        "left_wrist_roll_joint",
+        "right_shoulder_pitch_joint",
+        "right_shoulder_roll_joint",
+        "right_shoulder_yaw_joint",
+        "right_elbow_joint",
+        "right_wrist_roll_joint",
+        "left_gripper",
+        "right_gripper"
+      ],
+      "action_units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "m",
+        "m"
+      ],
+      "state_dimension": 12,
+      "camera_channels": [
+        "head",
+        "left_wrist",
+        "right_wrist"
+      ],
+      "model_contract": {
+        "schema": "dorobot.g1-23-custom-physics.v1",
+        "profile": "g1-23dof-rev-1-0-dex1-3cam-candidate-v1",
+        "assembly_identity": "g1-23-rev1-custom-plug-dex1-standalone-v1",
+        "assembly_sha256": "d25553986e318d84baab5f946de8639b99ace04c0726f10a2e934a0a3c38bf15",
+        "action_names": [
+          "left_shoulder_pitch_joint",
+          "left_shoulder_roll_joint",
+          "left_shoulder_yaw_joint",
+          "left_elbow_joint",
+          "left_wrist_roll_joint",
+          "right_shoulder_pitch_joint",
+          "right_shoulder_roll_joint",
+          "right_shoulder_yaw_joint",
+          "right_elbow_joint",
+          "right_wrist_roll_joint",
+          "left_gripper",
+          "right_gripper"
+        ],
+        "action_units": [
+          "rad",
+          "rad",
+          "rad",
+          "rad",
+          "rad",
+          "rad",
+          "rad",
+          "rad",
+          "rad",
+          "rad",
+          "m",
+          "m"
+        ],
+        "action_dimension": 12,
+        "state_dimension": 12,
+        "aperture": {
+          "reference_x_m": 0.142,
+          "tcp_y_m": 0.0,
+          "zero_slide_gap_m": -0.0019552468007644733,
+          "slide_bounds_m": [
+            0.0,
+            0.041
+          ],
+          "width_bounds_m": [
+            0.0,
+            0.08004475319923553
+          ],
+          "width_semantics": "signed pad-plane gap at the specified transverse section"
+        },
+        "base_mode": "fixed",
+        "base_height": 0.79,
+        "controller": [
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 88.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_hip_pitch_joint",
+            "home": -0.1,
+            "lower": -2.5307,
+            "upper": 2.8798
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 100.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_hip_roll_joint",
+            "home": 0.0,
+            "lower": -0.5236,
+            "upper": 2.9671
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 88.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_hip_yaw_joint",
+            "home": 0.0,
+            "lower": -2.7576,
+            "upper": 2.7576
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 100.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_knee_joint",
+            "home": 0.3,
+            "lower": -0.087267,
+            "upper": 2.8798
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 35.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_ankle_pitch_joint",
+            "home": -0.2,
+            "lower": -0.87267,
+            "upper": 0.5236
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 35.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_ankle_roll_joint",
+            "home": 0.0,
+            "lower": -0.2618,
+            "upper": 0.2618
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 88.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_hip_pitch_joint",
+            "home": -0.1,
+            "lower": -2.5307,
+            "upper": 2.8798
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 100.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_hip_roll_joint",
+            "home": 0.0,
+            "lower": -2.9671,
+            "upper": 0.5236
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 88.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_hip_yaw_joint",
+            "home": 0.0,
+            "lower": -2.7576,
+            "upper": 2.7576
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 100.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_knee_joint",
+            "home": 0.3,
+            "lower": -0.087267,
+            "upper": 2.8798
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 35.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_ankle_pitch_joint",
+            "home": -0.2,
+            "lower": -0.87267,
+            "upper": 0.5236
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 35.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_ankle_roll_joint",
+            "home": 0.0,
+            "lower": -0.2618,
+            "upper": 0.2618
+          },
+          {
+            "kp": 250.0,
+            "kd": 4.0,
+            "effort": 88.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "waist_yaw_joint",
+            "home": 0.0,
+            "lower": -2.618,
+            "upper": 2.618
+          },
+          {
+            "kp": 80.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_shoulder_pitch_joint",
+            "home": 0.778064,
+            "lower": -3.0892,
+            "upper": 2.6704
+          },
+          {
+            "kp": 80.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_shoulder_roll_joint",
+            "home": 0.39785,
+            "lower": -1.5882,
+            "upper": 2.2515
+          },
+          {
+            "kp": 80.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_shoulder_yaw_joint",
+            "home": -0.02483,
+            "lower": -2.618,
+            "upper": 2.618
+          },
+          {
+            "kp": 80.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_elbow_joint",
+            "home": -0.503868,
+            "lower": -1.0472,
+            "upper": 2.0944
+          },
+          {
+            "kp": 25.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "left_wrist_roll_joint",
+            "home": -0.36042,
+            "lower": -1.972222054,
+            "upper": 1.972222054
+          },
+          {
+            "kp": 80.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_shoulder_pitch_joint",
+            "home": 0.778064,
+            "lower": -3.0892,
+            "upper": 2.6704
+          },
+          {
+            "kp": 80.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_shoulder_roll_joint",
+            "home": -0.39785,
+            "lower": -2.2515,
+            "upper": 1.5882
+          },
+          {
+            "kp": 80.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_shoulder_yaw_joint",
+            "home": 0.02483,
+            "lower": -2.618,
+            "upper": 2.618
+          },
+          {
+            "kp": 80.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_elbow_joint",
+            "home": -0.503868,
+            "lower": -1.0472,
+            "upper": 2.0944
+          },
+          {
+            "kp": 25.0,
+            "kd": 4.0,
+            "effort": 25.0,
+            "damping": 0.5,
+            "armature": 0.005,
+            "speed": 1.0,
+            "name": "right_wrist_roll_joint",
+            "home": 0.36042,
+            "lower": -1.972222054,
+            "upper": 1.972222054
+          },
+          {
+            "kp": 200.0,
+            "kd": 4.0,
+            "effort": 20.0,
+            "damping": 1.0,
+            "armature": 0.005,
+            "speed": 0.04,
+            "name": "left_dex1_finger_joint_1",
+            "home": 0.03847762340038224,
+            "lower": 0.0,
+            "upper": 0.041
+          },
+          {
+            "kp": 200.0,
+            "kd": 4.0,
+            "effort": 20.0,
+            "damping": 1.0,
+            "armature": 0.005,
+            "speed": 0.04,
+            "name": "left_dex1_finger_joint_2",
+            "home": 0.03847762340038224,
+            "lower": 0.0,
+            "upper": 0.041
+          },
+          {
+            "kp": 200.0,
+            "kd": 4.0,
+            "effort": 20.0,
+            "damping": 1.0,
+            "armature": 0.005,
+            "speed": 0.04,
+            "name": "right_dex1_finger_joint_1",
+            "home": 0.03847762340038224,
+            "lower": 0.0,
+            "upper": 0.041
+          },
+          {
+            "kp": 200.0,
+            "kd": 4.0,
+            "effort": 20.0,
+            "damping": 1.0,
+            "armature": 0.005,
+            "speed": 0.04,
+            "name": "right_dex1_finger_joint_2",
+            "home": 0.03847762340038224,
+            "lower": 0.0,
+            "upper": 0.041
+          }
+        ],
+        "cameras": {
+          "head": {
+            "parent": "d435_link",
+            "position": [
+              0,
+              0,
+              0
+            ],
+            "rotation": [
+              [
+                0.0,
+                0.0,
+                1.0
+              ],
+              [
+                -1.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                -1.0,
+                0.0
+              ]
+            ],
+            "width": 640,
+            "height": 480,
+            "hfov": 87.0,
+            "vfov": 58.0,
+            "near": 0.1,
+            "far": 10.0,
+            "source": "Mode-4 d435_link with ideal simulated RGB-D pinhole",
+            "intrinsics": [
+              [
+                337.20964008990796,
+                0,
+                320.0
+              ],
+              [
+                0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0,
+                0,
+                1
+              ]
+            ]
+          },
+          "left_wrist": {
+            "parent": "left_camera",
+            "position": [
+              0,
+              0,
+              0
+            ],
+            "rotation": [
+              [
+                0.0,
+                0.0,
+                1.0
+              ],
+              [
+                -1.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                -1.0,
+                0.0
+              ]
+            ],
+            "width": 640,
+            "height": 480,
+            "hfov": 87.0,
+            "vfov": 58.0,
+            "near": 0.07,
+            "far": 0.5,
+            "source": "Ideal simulated RGB-D pinhole at standalone Camera link origin; +X housing boresight",
+            "intrinsics": [
+              [
+                337.20964008990796,
+                0,
+                320.0
+              ],
+              [
+                0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0,
+                0,
+                1
+              ]
+            ]
+          },
+          "right_wrist": {
+            "parent": "right_camera",
+            "position": [
+              0,
+              0,
+              0
+            ],
+            "rotation": [
+              [
+                0.0,
+                0.0,
+                1.0
+              ],
+              [
+                -1.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                -1.0,
+                0.0
+              ]
+            ],
+            "width": 640,
+            "height": 480,
+            "hfov": 87.0,
+            "vfov": 58.0,
+            "near": 0.07,
+            "far": 0.5,
+            "source": "Ideal simulated RGB-D pinhole at standalone Camera link origin; +X housing boresight",
+            "intrinsics": [
+              [
+                337.20964008990796,
+                0,
+                320.0
+              ],
+              [
+                0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0,
+                0,
+                1
+              ]
+            ]
+          }
+        },
+        "tcp": {
+          "left": "left_grasp_tcp",
+          "right": "right_grasp_tcp"
+        },
+        "qualifications": {
+          "custom_simulation_design": true,
+          "factory_equivalent": false,
+          "device_fit_verified": false,
+          "socket_clocking_insertion_verified": false,
+          "split_inertial_measured": false,
+          "sensor_hand_eye_measured": false,
+          "native_contact_qualified": false,
+          "capture_training_qualified": false
+        },
+        "self_contacts": "Native multibody self-contacts disabled; nonadjacent separation must be qualified separately"
+      },
+      "sensor_sampling_contract": {
+        "schema": "dorobot.custom-23-sensor-sampling.v1",
+        "cameras": {
+          "head": {
+            "intrinsics": [
+              [
+                337.20964008990796,
+                0.0,
+                320.0
+              ],
+              [
+                0.0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0.0,
+                0.0,
+                1.0
+              ]
+            ],
+            "width": 640,
+            "height": 480,
+            "native_width": 822,
+            "native_height": 480,
+            "native_intrinsics": [
+              [
+                432.97146126514167,
+                0,
+                411.0
+              ],
+              [
+                0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0,
+                0,
+                1
+              ]
+            ],
+            "mapping": "pinhole-ray-remap; RGB bilinear, depth/segmentation nearest",
+            "depth_units": "meters",
+            "depth_axis": "optical +Z",
+            "image_origin": "top-left"
+          },
+          "left_wrist": {
+            "intrinsics": [
+              [
+                337.20964008990796,
+                0.0,
+                320.0
+              ],
+              [
+                0.0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0.0,
+                0.0,
+                1.0
+              ]
+            ],
+            "width": 640,
+            "height": 480,
+            "native_width": 822,
+            "native_height": 480,
+            "native_intrinsics": [
+              [
+                432.97146126514167,
+                0,
+                411.0
+              ],
+              [
+                0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0,
+                0,
+                1
+              ]
+            ],
+            "mapping": "pinhole-ray-remap; RGB bilinear, depth/segmentation nearest",
+            "depth_units": "meters",
+            "depth_axis": "optical +Z",
+            "image_origin": "top-left"
+          },
+          "right_wrist": {
+            "intrinsics": [
+              [
+                337.20964008990796,
+                0.0,
+                320.0
+              ],
+              [
+                0.0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0.0,
+                0.0,
+                1.0
+              ]
+            ],
+            "width": 640,
+            "height": 480,
+            "native_width": 822,
+            "native_height": 480,
+            "native_intrinsics": [
+              [
+                432.97146126514167,
+                0,
+                411.0
+              ],
+              [
+                0,
+                432.97146126514167,
+                240.0
+              ],
+              [
+                0,
+                0,
+                1
+              ]
+            ],
+            "mapping": "pinhole-ray-remap; RGB bilinear, depth/segmentation nearest",
+            "depth_units": "meters",
+            "depth_axis": "optical +Z",
+            "image_origin": "top-left"
+          }
+        },
+        "pixel_convention": "Top-left origin; integer indices have centers at (u+0.5,v+0.5).",
+        "depth_ray": "Optical Z at the nearest native pixel center; RGB is bilinearly remapped.",
+        "near_far_m": {
+          "head": [
+            0.1,
+            10.0
+          ],
+          "left_wrist": [
+            0.07,
+            0.5
+          ],
+          "right_wrist": [
+            0.07,
+            0.5
+          ]
+        },
+        "sha256": "475592213b8b6a90110210e154f8df76e6503bfd7a595f8e2ed2281e389764c0"
+      }
+    },
+    "environment_contract": {
+      "id": "g1-nearbench-blocks",
+      "version": 2,
+      "sha256": "2e0fe352b2c3d6cd4596725df07a5afac8ef607776df7a613ad5e0af87d0f1e6"
+    },
+    "observation_profile": {
+      "id": "nexus-balanced-rgbd-v3",
+      "visual_revision": "77bdcb8f40a1d47b5e5dbdf8e80e150f587de45c6824b1c227e93853dde51b79"
+    },
+    "physics_contract": {
+      "engine": {
+        "id": "dimforge.nexus",
+        "version": "0.7.0"
+      },
+      "controller": "nexus.position-slew.v1",
+      "timestep": 0.0025,
+      "base_mode": "fixed"
+    },
+    "studio_source_ref": {
+      "id": "g1-woodblock-task",
+      "version": 1
+    },
+    "studio_source_kind": "immutable-resource-store-task"
+  },
+  "robot_contract": {
+    "schema": "dorobot.manipulation-robot.v1",
+    "profile_id": "g1-23dof-rev-1-0-dex1-3cam-candidate-v1",
+    "model_sha256": "f8f52258bf54c4f47fbb5c3605f84ace151a845e51fafa5deb60df2206986383",
+    "action_names": [
+      "left_shoulder_pitch_joint",
+      "left_shoulder_roll_joint",
+      "left_shoulder_yaw_joint",
+      "left_elbow_joint",
+      "left_wrist_roll_joint",
+      "right_shoulder_pitch_joint",
+      "right_shoulder_roll_joint",
+      "right_shoulder_yaw_joint",
+      "right_elbow_joint",
+      "right_wrist_roll_joint",
+      "left_gripper",
+      "right_gripper"
+    ],
+    "action_units": [
+      "rad",
+      "rad",
+      "rad",
+      "rad",
+      "rad",
+      "rad",
+      "rad",
+      "rad",
+      "rad",
+      "rad",
+      "m",
+      "m"
+    ],
+    "state_dimension": 12,
+    "camera_channels": [
+      "head",
+      "left_wrist",
+      "right_wrist"
+    ],
+    "model_contract": {
+      "schema": "dorobot.g1-23-custom-physics.v1",
+      "profile": "g1-23dof-rev-1-0-dex1-3cam-candidate-v1",
+      "assembly_identity": "g1-23-rev1-custom-plug-dex1-standalone-v1",
+      "assembly_sha256": "d25553986e318d84baab5f946de8639b99ace04c0726f10a2e934a0a3c38bf15",
+      "action_names": [
+        "left_shoulder_pitch_joint",
+        "left_shoulder_roll_joint",
+        "left_shoulder_yaw_joint",
+        "left_elbow_joint",
+        "left_wrist_roll_joint",
+        "right_shoulder_pitch_joint",
+        "right_shoulder_roll_joint",
+        "right_shoulder_yaw_joint",
+        "right_elbow_joint",
+        "right_wrist_roll_joint",
+        "left_gripper",
+        "right_gripper"
+      ],
+      "action_units": [
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "rad",
+        "m",
+        "m"
+      ],
+      "action_dimension": 12,
+      "state_dimension": 12,
+      "aperture": {
+        "reference_x_m": 0.142,
+        "tcp_y_m": 0.0,
+        "zero_slide_gap_m": -0.0019552468007644733,
+        "slide_bounds_m": [
+          0.0,
+          0.041
+        ],
+        "width_bounds_m": [
+          0.0,
+          0.08004475319923553
+        ],
+        "width_semantics": "signed pad-plane gap at the specified transverse section"
+      },
+      "base_mode": "fixed",
+      "base_height": 0.79,
+      "controller": [
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 88.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_hip_pitch_joint",
+          "home": -0.1,
+          "lower": -2.5307,
+          "upper": 2.8798
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 100.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_hip_roll_joint",
+          "home": 0.0,
+          "lower": -0.5236,
+          "upper": 2.9671
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 88.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_hip_yaw_joint",
+          "home": 0.0,
+          "lower": -2.7576,
+          "upper": 2.7576
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 100.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_knee_joint",
+          "home": 0.3,
+          "lower": -0.087267,
+          "upper": 2.8798
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 35.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_ankle_pitch_joint",
+          "home": -0.2,
+          "lower": -0.87267,
+          "upper": 0.5236
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 35.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_ankle_roll_joint",
+          "home": 0.0,
+          "lower": -0.2618,
+          "upper": 0.2618
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 88.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_hip_pitch_joint",
+          "home": -0.1,
+          "lower": -2.5307,
+          "upper": 2.8798
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 100.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_hip_roll_joint",
+          "home": 0.0,
+          "lower": -2.9671,
+          "upper": 0.5236
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 88.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_hip_yaw_joint",
+          "home": 0.0,
+          "lower": -2.7576,
+          "upper": 2.7576
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 100.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_knee_joint",
+          "home": 0.3,
+          "lower": -0.087267,
+          "upper": 2.8798
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 35.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_ankle_pitch_joint",
+          "home": -0.2,
+          "lower": -0.87267,
+          "upper": 0.5236
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 35.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_ankle_roll_joint",
+          "home": 0.0,
+          "lower": -0.2618,
+          "upper": 0.2618
+        },
+        {
+          "kp": 250.0,
+          "kd": 4.0,
+          "effort": 88.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "waist_yaw_joint",
+          "home": 0.0,
+          "lower": -2.618,
+          "upper": 2.618
+        },
+        {
+          "kp": 80.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_shoulder_pitch_joint",
+          "home": 0.778064,
+          "lower": -3.0892,
+          "upper": 2.6704
+        },
+        {
+          "kp": 80.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_shoulder_roll_joint",
+          "home": 0.39785,
+          "lower": -1.5882,
+          "upper": 2.2515
+        },
+        {
+          "kp": 80.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_shoulder_yaw_joint",
+          "home": -0.02483,
+          "lower": -2.618,
+          "upper": 2.618
+        },
+        {
+          "kp": 80.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_elbow_joint",
+          "home": -0.503868,
+          "lower": -1.0472,
+          "upper": 2.0944
+        },
+        {
+          "kp": 25.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "left_wrist_roll_joint",
+          "home": -0.36042,
+          "lower": -1.972222054,
+          "upper": 1.972222054
+        },
+        {
+          "kp": 80.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_shoulder_pitch_joint",
+          "home": 0.778064,
+          "lower": -3.0892,
+          "upper": 2.6704
+        },
+        {
+          "kp": 80.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_shoulder_roll_joint",
+          "home": -0.39785,
+          "lower": -2.2515,
+          "upper": 1.5882
+        },
+        {
+          "kp": 80.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_shoulder_yaw_joint",
+          "home": 0.02483,
+          "lower": -2.618,
+          "upper": 2.618
+        },
+        {
+          "kp": 80.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_elbow_joint",
+          "home": -0.503868,
+          "lower": -1.0472,
+          "upper": 2.0944
+        },
+        {
+          "kp": 25.0,
+          "kd": 4.0,
+          "effort": 25.0,
+          "damping": 0.5,
+          "armature": 0.005,
+          "speed": 1.0,
+          "name": "right_wrist_roll_joint",
+          "home": 0.36042,
+          "lower": -1.972222054,
+          "upper": 1.972222054
+        },
+        {
+          "kp": 200.0,
+          "kd": 4.0,
+          "effort": 20.0,
+          "damping": 1.0,
+          "armature": 0.005,
+          "speed": 0.04,
+          "name": "left_dex1_finger_joint_1",
+          "home": 0.03847762340038224,
+          "lower": 0.0,
+          "upper": 0.041
+        },
+        {
+          "kp": 200.0,
+          "kd": 4.0,
+          "effort": 20.0,
+          "damping": 1.0,
+          "armature": 0.005,
+          "speed": 0.04,
+          "name": "left_dex1_finger_joint_2",
+          "home": 0.03847762340038224,
+          "lower": 0.0,
+          "upper": 0.041
+        },
+        {
+          "kp": 200.0,
+          "kd": 4.0,
+          "effort": 20.0,
+          "damping": 1.0,
+          "armature": 0.005,
+          "speed": 0.04,
+          "name": "right_dex1_finger_joint_1",
+          "home": 0.03847762340038224,
+          "lower": 0.0,
+          "upper": 0.041
+        },
+        {
+          "kp": 200.0,
+          "kd": 4.0,
+          "effort": 20.0,
+          "damping": 1.0,
+          "armature": 0.005,
+          "speed": 0.04,
+          "name": "right_dex1_finger_joint_2",
+          "home": 0.03847762340038224,
+          "lower": 0.0,
+          "upper": 0.041
+        }
+      ],
+      "cameras": {
+        "head": {
+          "parent": "d435_link",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            [
+              0.0,
+              0.0,
+              1.0
+            ],
+            [
+              -1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              -1.0,
+              0.0
+            ]
+          ],
+          "width": 640,
+          "height": 480,
+          "hfov": 87.0,
+          "vfov": 58.0,
+          "near": 0.1,
+          "far": 10.0,
+          "source": "Mode-4 d435_link with ideal simulated RGB-D pinhole",
+          "intrinsics": [
+            [
+              337.20964008990796,
+              0,
+              320.0
+            ],
+            [
+              0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ]
+        },
+        "left_wrist": {
+          "parent": "left_camera",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            [
+              0.0,
+              0.0,
+              1.0
+            ],
+            [
+              -1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              -1.0,
+              0.0
+            ]
+          ],
+          "width": 640,
+          "height": 480,
+          "hfov": 87.0,
+          "vfov": 58.0,
+          "near": 0.07,
+          "far": 0.5,
+          "source": "Ideal simulated RGB-D pinhole at standalone Camera link origin; +X housing boresight",
+          "intrinsics": [
+            [
+              337.20964008990796,
+              0,
+              320.0
+            ],
+            [
+              0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ]
+        },
+        "right_wrist": {
+          "parent": "right_camera",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            [
+              0.0,
+              0.0,
+              1.0
+            ],
+            [
+              -1.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              -1.0,
+              0.0
+            ]
+          ],
+          "width": 640,
+          "height": 480,
+          "hfov": 87.0,
+          "vfov": 58.0,
+          "near": 0.07,
+          "far": 0.5,
+          "source": "Ideal simulated RGB-D pinhole at standalone Camera link origin; +X housing boresight",
+          "intrinsics": [
+            [
+              337.20964008990796,
+              0,
+              320.0
+            ],
+            [
+              0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ]
+        }
+      },
+      "tcp": {
+        "left": "left_grasp_tcp",
+        "right": "right_grasp_tcp"
+      },
+      "qualifications": {
+        "custom_simulation_design": true,
+        "factory_equivalent": false,
+        "device_fit_verified": false,
+        "socket_clocking_insertion_verified": false,
+        "split_inertial_measured": false,
+        "sensor_hand_eye_measured": false,
+        "native_contact_qualified": false,
+        "capture_training_qualified": false
+      },
+      "self_contacts": "Native multibody self-contacts disabled; nonadjacent separation must be qualified separately"
+    },
+    "sensor_sampling_contract": {
+      "schema": "dorobot.custom-23-sensor-sampling.v1",
+      "cameras": {
+        "head": {
+          "intrinsics": [
+            [
+              337.20964008990796,
+              0.0,
+              320.0
+            ],
+            [
+              0.0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "width": 640,
+          "height": 480,
+          "native_width": 822,
+          "native_height": 480,
+          "native_intrinsics": [
+            [
+              432.97146126514167,
+              0,
+              411.0
+            ],
+            [
+              0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ],
+          "mapping": "pinhole-ray-remap; RGB bilinear, depth/segmentation nearest",
+          "depth_units": "meters",
+          "depth_axis": "optical +Z",
+          "image_origin": "top-left"
+        },
+        "left_wrist": {
+          "intrinsics": [
+            [
+              337.20964008990796,
+              0.0,
+              320.0
+            ],
+            [
+              0.0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "width": 640,
+          "height": 480,
+          "native_width": 822,
+          "native_height": 480,
+          "native_intrinsics": [
+            [
+              432.97146126514167,
+              0,
+              411.0
+            ],
+            [
+              0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ],
+          "mapping": "pinhole-ray-remap; RGB bilinear, depth/segmentation nearest",
+          "depth_units": "meters",
+          "depth_axis": "optical +Z",
+          "image_origin": "top-left"
+        },
+        "right_wrist": {
+          "intrinsics": [
+            [
+              337.20964008990796,
+              0.0,
+              320.0
+            ],
+            [
+              0.0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0.0,
+              0.0,
+              1.0
+            ]
+          ],
+          "width": 640,
+          "height": 480,
+          "native_width": 822,
+          "native_height": 480,
+          "native_intrinsics": [
+            [
+              432.97146126514167,
+              0,
+              411.0
+            ],
+            [
+              0,
+              432.97146126514167,
+              240.0
+            ],
+            [
+              0,
+              0,
+              1
+            ]
+          ],
+          "mapping": "pinhole-ray-remap; RGB bilinear, depth/segmentation nearest",
+          "depth_units": "meters",
+          "depth_axis": "optical +Z",
+          "image_origin": "top-left"
+        }
+      },
+      "pixel_convention": "Top-left origin; integer indices have centers at (u+0.5,v+0.5).",
+      "depth_ray": "Optical Z at the nearest native pixel center; RGB is bilinearly remapped.",
+      "near_far_m": {
+        "head": [
+          0.1,
+          10.0
+        ],
+        "left_wrist": [
+          0.07,
+          0.5
+        ],
+        "right_wrist": [
+          0.07,
+          0.5
+        ]
+      },
+      "sha256": "475592213b8b6a90110210e154f8df76e6503bfd7a595f8e2ed2281e389764c0"
+    }
+  },
+  "action_names": [
+    "left_shoulder_pitch_joint",
+    "left_shoulder_roll_joint",
+    "left_shoulder_yaw_joint",
+    "left_elbow_joint",
+    "left_wrist_roll_joint",
+    "right_shoulder_pitch_joint",
+    "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",
+    "right_elbow_joint",
+    "right_wrist_roll_joint",
+    "left_gripper",
+    "right_gripper"
+  ],
+  "model_sha256": "f8f52258bf54c4f47fbb5c3605f84ace151a845e51fafa5deb60df2206986383",
+  "observation_profile": {
+    "id": "nexus-balanced-rgbd-v3",
+    "visual_revision": "77bdcb8f40a1d47b5e5dbdf8e80e150f587de45c6824b1c227e93853dde51b79"
+  },
+  "physics_contract": {
+    "engine": {
+      "id": "dimforge.nexus",
+      "version": "0.7.0"
+    },
+    "controller": "nexus.position-slew.v1",
+    "timestep": 0.0025,
+    "base_mode": "fixed"
+  },
+  "environment_contract": {
+    "id": "g1-nearbench-blocks",
+    "version": 2,
+    "sha256": "2e0fe352b2c3d6cd4596725df07a5afac8ef607776df7a613ad5e0af87d0f1e6"
+  },
+  "schema": "dorobot.studio-act.v1",
+  "policy": "ACT",
+  "language_conditioned": false,
+  "action_label_source": "requested_target",
+  "cameras": [
+    "head",
+    "left_wrist",
+    "right_wrist"
+  ],
+  "input_cameras": {
+    "head": "observation.images.camera1",
+    "left_wrist": "observation.images.camera2",
+    "right_wrist": "observation.images.camera3"
+  },
+  "fps": 10,
+  "image_shape": [
+    3,
+    480,
+    640
+  ],
+  "dataset_release_id": "20261201-094749-d1c40f3e",
+  "dataset_release_sha256": "af50d77a71693553d302b59dfd704d2a5065b019121450b58d7606e6eb7afc4d",
+  "dataset_sha256": "384878ebf8d4fe666abfe5aef8793a7c67b52cba8848233011bc77f19df4b720",
+  "splits": {
+    "validation": [],
+    "test": [],
+    "train": [
+      "20261201-094424-9b08a481"
+    ]
+  },
+  "training_only_normalization": true,
+  "input_schema": {
+    "state_dimension": 12,
+    "cameras": [
+      "head",
+      "left_wrist",
+      "right_wrist"
+    ]
+  },
+  "output_schema": {
+    "action_names": [
+      "left_shoulder_pitch_joint",
+      "left_shoulder_roll_joint",
+      "left_shoulder_yaw_joint",
+      "left_elbow_joint",
+      "left_wrist_roll_joint",
+      "right_shoulder_pitch_joint",
+      "right_shoulder_roll_joint",
+      "right_shoulder_yaw_joint",
+      "right_elbow_joint",
+      "right_wrist_roll_joint",
+      "left_gripper",
+      "right_gripper"
+    ],
+    "action_dimension": 12
+  },
+  "verified_bundle_files": 1011,
+  "training_recipe": {
+    "action_label_source": "requested_target",
+    "chunk_size": 10,
+    "n_action_steps": 2,
+    "image_augmentation": "none",
+    "sampling_strategy": "uniform",
+    "temporal_ensemble_coeff": null,
+    "batch_size": 4,
+    "microbatch_size": 1,
+    "learning_rate": 1e-05,
+    "backbone_learning_rate": 1e-05,
+    "weight_decay": 0.0001,
+    "scheduler": "none",
+    "loss": "upstream ACT masked L1 + 10*KL; per-sample accumulation"
+  },
+  "initialization": {
+    "backbone": "ResNet18_Weights.IMAGENET1K_V1",
+    "backbone_sha256": "f37072fd47e89c5e827621c5baffa7500819f7896bbacec160b1a16c560e07ec",
+    "transformer": "fresh random seed 42"
+  },
+  "continuation": {
+    "source_training_step": 4001,
+    "mode": "full",
+    "source_contract_sha256": "31837612d4825381bad813f7af2c27f9825a4120e02b4e13e2b57a52bc7d2b19"
+  },
+  "training_device": "cuda",
+  "quality_assessed": false,
+  "simulator_evaluated": false,
+  "source": {
+    "adapter_sha256": "7190470c0e9e276ad04fc293ed5e72fb5cd2d5635c65b96c0ce66d2bf9529189",
+    "torch": "2.9.1+cu128",
+    "lerobot": "0.6.0"
+  },
+  "training_step": 4002,
+  "completed_steps": 1,
+  "cancelled": false,
+  "recovery": false,
+  "inference_only": true,
+  "supports_resume": false,
+  "resume_modes": [],
+  "diagnostic_only": true,
+  "sampling_scope": {
+    "kind": "single-training-episode-overfit",
+    "episode_ids": [
+      "20261201-094424-9b08a481"
+    ],
+    "generalization": "unverified"
+  }
+}

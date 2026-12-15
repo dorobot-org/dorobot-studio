@@ -80,7 +80,7 @@ impl Drop for Session {
     }
 }
 #[test]
-#[ignore = "requires native dora-cli 1.0.1 on PATH or DOROBOT_DORA"]
+#[ignore = "requires native dora-cli 1.1.0 on PATH or DOROBOT_DORA"]
 fn native_dora_base_directions_and_graceful_stop() {
     let mut s = Session::start();
     s.wait(
@@ -116,7 +116,7 @@ fn native_dora_base_directions_and_graceful_stop() {
     s.stop();
 }
 #[test]
-#[ignore = "requires native dora-cli 1.0.1 on PATH or DOROBOT_DORA"]
+#[ignore = "requires native dora-cli 1.1.0 on PATH or DOROBOT_DORA"]
 fn stopped_input_process_triggers_independent_motor_watchdog() {
     let mut s = Session::start();
     s.wait(|v| v["enabled"] == true, 15);
