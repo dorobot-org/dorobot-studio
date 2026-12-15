@@ -74,6 +74,7 @@ script_mod! {
         Row{
             task_picker := DropDown{width:Fill height:32.0 labels:["Load Cloud tasks"]}
             device_id := Field{empty_text:"Device ID"}
+            device_change := Action{text:"Change" visible:false}
             claim := Action{text:"Claim / Resume Task"}
         }
         Row{
@@ -1104,6 +1105,39 @@ impl OrchestrationPanel {
         self.handback_confirm_until.is_some()
     }
 
+    /// A task with a device fills in its Device ID read-only, with Change to edit it.
+    fn select_task(&mut self, cx: &mut Cx, selected: usize) {
+        self.selected = selected;
+        let Some(device) = self
+            .tasks
+            .get(selected)
+            .and_then(|task| task.device_id.clone())
+        else {
+            return;
+        };
+        let input = self.root.text_input(cx, ids!(device_id));
+        input.set_text(cx, &device);
+        if let Some(mut input) = input.borrow_mut() {
+            input.set_is_read_only(cx, true);
+        }
+        self.root
+            .button(cx, ids!(device_change))
+            .set_visible(cx, true);
+    }
+
+    /// Change: clear the auto-filled Device ID and make it editable again.
+    fn change_device_id(&mut self, cx: &mut Cx) {
+        let input = self.root.text_input(cx, ids!(device_id));
+        input.set_text(cx, "");
+        if let Some(mut input) = input.borrow_mut() {
+            input.set_is_read_only(cx, false);
+        }
+        input.set_key_focus(cx);
+        self.root
+            .button(cx, ids!(device_change))
+            .set_visible(cx, false);
+    }
+
     /// The gate already stopped the robot; latch Studio and stop the episode too.
     fn follow_gate_latch(&mut self, cx: &mut Cx) {
         self.message = match self.emergency_stop(cx) {
@@ -1716,7 +1750,12 @@ impl OrchestrationPanel {
                     self.command_sent_at = None;
                     self.message = format!("Recorder rejected the request. {error}");
                 } else if status.state == RecorderState::Uploading {
-                    self.message = "Uploading from the robot…".into();
+                    self.message = if self.model.local {
+                        "Saving locally…"
+                    } else {
+                        "Uploading from the robot…"
+                    }
+                    .into();
                     // Keep the committed review state available if upload never finishes.
                     return;
                 }
@@ -2199,16 +2238,7 @@ impl OrchestrationPanel {
             return Some(self.operator_stop(cx));
         }
         if let Some(selected) = self.root.drop_down(cx, ids!(task_picker)).selected(actions) {
-            self.selected = selected;
-            if let Some(device) = self
-                .tasks
-                .get(selected)
-                .and_then(|task| task.device_id.as_ref())
-            {
-                self.root
-                    .text_input(cx, ids!(device_id))
-                    .set_text(cx, device);
-            }
+            self.select_task(cx, selected);
             return Some(Ok(()));
         }
         if let Some(camera) = self.root.drop_down(cx, ids!(camera)).selected(actions) {
@@ -2223,6 +2253,9 @@ impl OrchestrationPanel {
         }
         let result = if clicked(cx, ids!(load)) {
             self.load_tasks(cx)
+        } else if clicked(cx, ids!(device_change)) {
+            self.change_device_id(cx);
+            Ok(())
         } else if clicked(cx, ids!(handback)) {
             self.return_arm(now)
         } else if clicked(cx, ids!(claim)) {
@@ -4556,5 +4589,56 @@ mod tests {
             "{}",
             panel.control_status
         );
+    }
+
+    #[test]
+    fn autofilled_device_id_is_read_only_until_change() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let read_only = |cx: &Cx, panel: &OrchestrationPanel| {
+            panel
+                .root
+                .text_input(cx, ids!(device_id))
+                .borrow()
+                .unwrap()
+                .is_read_only()
+        };
+        assert!(!read_only(&cx, &panel));
+        assert!(!visible(&cx, &panel, ids!(device_change)));
+        let mut assigned = panel.model.task.clone().unwrap();
+        assigned.device_id = Some("g1-lab-01".into());
+        let mut open = assigned.clone();
+        open.device_id = None;
+        panel.tasks = vec![open, assigned];
+        // A task without a device leaves the field as it is.
+        panel.select_task(&mut cx, 0);
+        assert!(!read_only(&cx, &panel));
+        panel.select_task(&mut cx, 1);
+        assert_eq!(panel.read(&mut cx, ids!(device_id)), "g1-lab-01");
+        assert!(read_only(&cx, &panel));
+        assert!(visible(&cx, &panel, ids!(device_change)));
+        panel.change_device_id(&mut cx);
+        assert_eq!(panel.read(&mut cx, ids!(device_id)), "");
+        assert!(!read_only(&cx, &panel));
+        assert!(!visible(&cx, &panel, ids!(device_change)));
+    }
+
+    #[test]
+    fn local_save_status_text_says_saving_locally() {
+        for (local, expected) in [
+            (true, "Saving locally…"),
+            (false, "Uploading from the robot…"),
+        ] {
+            let now = Instant::now();
+            let (_cx, mut panel, uuid) = panel_in(GuidedState::ReviewReady, now);
+            if local {
+                let task = panel.model.task.clone().unwrap();
+                panel.model.local = true;
+                assert_eq!(panel.model.task.as_ref(), Some(&task));
+            }
+            panel.pending_episode = Some(panel.model.prepare(EpisodeAction::Upload, now).unwrap());
+            panel.apply_recorder_status(episode_status(RecorderState::Uploading, &uuid), now);
+            assert_eq!(panel.message, expected, "local={local}");
+        }
     }
 }
