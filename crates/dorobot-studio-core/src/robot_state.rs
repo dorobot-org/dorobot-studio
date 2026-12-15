@@ -1,8 +1,10 @@
 //! The robot gate's `robot.state` stream: lease, teleop phase and robot state as the gate sees them.
 
 use serde::Deserialize;
+use serde_json::Value;
 
 const STATE_STREAM: &str = "robot.state";
+const SAFETY_STREAM: &str = "robot.safety_event";
 // The gate's schema; the G1 node's lowstate shares the stream name on the same port.
 const STATE_SCHEMA: &str = "robot.state.v1";
 const MAX_STATE_BYTES: usize = 4 * 1024;
@@ -28,11 +30,66 @@ pub enum GatePhase {
     Follow,
 }
 
+/// The gate's Enable bookkeeping (`mode`, RNC/1 profiles only): the mode request waiting for the
+/// robot's receipt, and the one whose receipt started forwarding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GateMode {
+    pub pending: Option<String>,
+    pub granted: Option<String>,
+}
+
+/// The gate's latest arm hand-back (`handback`): `status` is `pending`, `done`, `failed` or
+/// `interrupted`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandbackReport {
+    pub id: String,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+/// What the gate relays of the robot driver (`robot`, RNC/1 profiles only).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RobotReport {
+    /// `confirmed`, `unconfirmed` or none.
+    pub freeze: Option<String>,
+    /// The driver's fault reason; none without a fault.
+    pub fault: Option<String>,
+    pub recoverable: bool,
+    /// The id of the gate's open recovery prompt: a Stop that carries it re-confirms the fault.
+    pub recover_prompt: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RobotStateMsg {
     pub gate_state: GateState,
     pub phase: GatePhase,
     pub robot_state: Option<String>,
+    /// The driver's arm overlay (`arm_sdk`, `releasing`, …); none when handed back or unknown.
+    pub arm_mode: Option<String>,
+    pub mode: GateMode,
+    pub handback: Option<HandbackReport>,
+    /// `None` for a gate without the RNC/1 additions.
+    pub robot: Option<RobotReport>,
+}
+
+impl RobotStateMsg {
+    /// A message with only the fields every gate sends.
+    pub fn new(gate_state: GateState, phase: GatePhase, robot_state: Option<String>) -> Self {
+        Self {
+            gate_state,
+            phase,
+            robot_state,
+            arm_mode: None,
+            mode: GateMode::default(),
+            handback: None,
+            robot: None,
+        }
+    }
+
+    /// The open recovery prompt's id, if the gate publishes one.
+    pub fn recover_prompt(&self) -> Option<&str> {
+        self.robot.as_ref()?.recover_prompt.as_deref()
+    }
 }
 
 #[derive(Deserialize)]
@@ -48,6 +105,50 @@ struct Payload {
     gate_state: GateState,
     phase: GatePhase,
     robot_state: Option<String>,
+    // The RNC/1 additions are read leniently: a malformed one is dropped, not the message.
+    #[serde(default)]
+    arm_mode: Value,
+    #[serde(default)]
+    mode: Value,
+    #[serde(default)]
+    handback: Value,
+    #[serde(default)]
+    robot: Value,
+}
+
+/// A non-empty string.
+fn text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+impl Payload {
+    fn handback(&self) -> Option<HandbackReport> {
+        Some(HandbackReport {
+            id: text(&self.handback["id"])?,
+            status: text(&self.handback["status"])?,
+            reason: text(&self.handback["reason"]),
+        })
+    }
+
+    fn robot(&self) -> Option<RobotReport> {
+        let robot = self.robot.as_object()?;
+        let field = |key: &str| robot.get(key).unwrap_or(&Value::Null);
+        // Any other truthy fault value still names a fault.
+        let fault = match field("fault") {
+            Value::Null | Value::Bool(false) => None,
+            Value::String(reason) => (!reason.is_empty()).then(|| reason.clone()),
+            other => Some(other.to_string()),
+        };
+        Some(RobotReport {
+            freeze: text(field("freeze")),
+            fault,
+            recoverable: field("recoverable") == &Value::Bool(true),
+            recover_prompt: text(&field("recover_prompt")["id"]),
+        })
+    }
 }
 
 /// Read the gate's `robot.state` stream envelope (schema `robot.state.v1`); anything else, or
@@ -57,10 +158,50 @@ pub fn parse_robot_state(payload: &[u8]) -> Option<RobotStateMsg> {
         return None;
     }
     let envelope: Envelope = serde_json::from_slice(payload).ok()?;
-    (envelope.stream == STATE_STREAM && envelope.schema == STATE_SCHEMA).then_some(RobotStateMsg {
-        gate_state: envelope.payload.gate_state,
-        phase: envelope.payload.phase,
-        robot_state: envelope.payload.robot_state,
+    if envelope.stream != STATE_STREAM || envelope.schema != STATE_SCHEMA {
+        return None;
+    }
+    let payload = envelope.payload;
+    Some(RobotStateMsg {
+        arm_mode: text(&payload.arm_mode),
+        mode: GateMode {
+            pending: text(&payload.mode["pending"]),
+            granted: text(&payload.mode["granted"]),
+        },
+        handback: payload.handback(),
+        robot: payload.robot(),
+        gate_state: payload.gate_state,
+        phase: payload.phase,
+        robot_state: payload.robot_state,
+    })
+}
+
+pub fn robot_safety_event_topic(robot_id: &str) -> String {
+    format!("robot/{robot_id}/safety_event")
+}
+
+/// The gate's `enable_refused` safety event: it cancelled the pending Enable `mode_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnableRefused {
+    pub mode_id: String,
+    pub reason: String,
+}
+
+/// Read an `enable_refused` event from the gate's `robot.safety_event` stream; any other event,
+/// or anything malformed, is `None`.
+pub fn parse_enable_refused(payload: &[u8]) -> Option<EnableRefused> {
+    if payload.len() > MAX_STATE_BYTES {
+        return None;
+    }
+    let envelope: Value = serde_json::from_slice(payload).ok()?;
+    let event = &envelope["payload"];
+    if envelope["stream"] != SAFETY_STREAM || event["event"] != "enable_refused" {
+        return None;
+    }
+    let details = &event["details"];
+    Some(EnableRefused {
+        mode_id: text(&details["mode_id"])?,
+        reason: text(&details["reason"]).unwrap_or_else(|| "unknown".into()),
     })
 }
 
@@ -91,21 +232,17 @@ mod tests {
         });
         assert_eq!(
             parse_robot_state(&envelope("robot.state", &payload)),
-            Some(RobotStateMsg {
-                gate_state: GateState::Teleop,
-                phase: GatePhase::Approach,
-                robot_state: Some("RUNNING".into()),
-            })
+            Some(RobotStateMsg::new(
+                GateState::Teleop,
+                GatePhase::Approach,
+                Some("RUNNING".into())
+            ))
         );
         // Before the robot reports, the gate sends a null robot_state.
         let idle = json!({"gate_state": "IDLE", "phase": "NONE", "robot_state": null, "lease_holder": null});
         assert_eq!(
             parse_robot_state(&envelope("robot.state", &idle)),
-            Some(RobotStateMsg {
-                gate_state: GateState::Idle,
-                phase: GatePhase::None,
-                robot_state: None,
-            })
+            Some(RobotStateMsg::new(GateState::Idle, GatePhase::None, None))
         );
 
         assert_eq!(
@@ -141,6 +278,126 @@ mod tests {
         assert_eq!(
             robot_state_topic("g1-shelf-sim"),
             "robot/g1-shelf-sim/state"
+        );
+    }
+
+    /// A `robot.state` payload as the gate sends it with `gate.mode_port` (rnc1.py `_rnc1_state`).
+    fn rnc1_payload() -> Value {
+        json!({
+            "gate_state": "LEASED", "phase": "NONE", "robot_state": "FAULT", "lease_holder": "studio",
+            "arm_mode": "arm_sdk",
+            "handback": {"id": "hb-1", "status": "pending", "reason": null},
+            "mode": {"pending": "m-2", "granted": null},
+            "robot": {
+                "backend": "arm_sdk", "device_id": "g1-mac:aa:bb:cc:dd:ee:ff", "device_age_ms": 12,
+                "boot_id": "boot-1", "epoch": 7,
+                "limits": {"max_delta_rad": 0.08, "fsm_allowlist": [], "clamp_ticks": 0},
+                "freeze": "unconfirmed", "fault": "telemetry_lost", "recoverable": true,
+                "claimed": true, "recover_prompt": {"id": "prompt-1"},
+            },
+        })
+    }
+
+    #[test]
+    fn parses_rnc1_mode_handback_and_robot_blocks() {
+        let msg = parse_robot_state(&envelope("robot.state", &rnc1_payload())).unwrap();
+        assert_eq!(msg.gate_state, GateState::Leased);
+        assert_eq!(msg.arm_mode.as_deref(), Some("arm_sdk"));
+        assert_eq!(
+            msg.mode,
+            GateMode {
+                pending: Some("m-2".into()),
+                granted: None
+            }
+        );
+        assert_eq!(
+            msg.handback,
+            Some(HandbackReport {
+                id: "hb-1".into(),
+                status: "pending".into(),
+                reason: None
+            })
+        );
+        assert_eq!(
+            msg.robot,
+            Some(RobotReport {
+                freeze: Some("unconfirmed".into()),
+                fault: Some("telemetry_lost".into()),
+                recoverable: true,
+                recover_prompt: Some("prompt-1".into()),
+            })
+        );
+        assert_eq!(msg.recover_prompt(), Some("prompt-1"));
+
+        // Consumed or no window: the gate sends null; the hand-back block is absent until used.
+        let mut quiet = rnc1_payload();
+        quiet["robot"]["recover_prompt"] = Value::Null;
+        quiet["robot"]["fault"] = Value::Null;
+        quiet["robot"]["freeze"] = Value::Null;
+        quiet["handback"] = Value::Null;
+        quiet["mode"] = json!({"pending": null, "granted": "m-2"});
+        let msg = parse_robot_state(&envelope("robot.state", &quiet)).unwrap();
+        assert_eq!(msg.recover_prompt(), None);
+        assert_eq!(msg.handback, None);
+        assert_eq!(msg.mode.granted.as_deref(), Some("m-2"));
+        let robot = msg.robot.unwrap();
+        assert_eq!((robot.fault, robot.freeze), (None, None));
+
+        // A malformed addition drops only itself, never the gate state.
+        let mut odd = rnc1_payload();
+        odd["handback"] = json!({"id": 5, "status": "done"});
+        odd["mode"] = json!("granted");
+        odd["robot"]["recover_prompt"] = json!("prompt-1");
+        odd["robot"]["fault"] = json!({"code": 3});
+        let msg = parse_robot_state(&envelope("robot.state", &odd)).unwrap();
+        assert_eq!(msg.gate_state, GateState::Leased);
+        assert_eq!(msg.handback, None);
+        assert_eq!(msg.mode, GateMode::default());
+        assert_eq!(msg.recover_prompt(), None);
+        assert_eq!(msg.robot.unwrap().fault.as_deref(), Some(r#"{"code":3}"#));
+
+        // A gate without mode_port sends none of them.
+        let legacy = json!({"gate_state": "TELEOP", "phase": "FOLLOW", "robot_state": "RUNNING"});
+        let msg = parse_robot_state(&envelope("robot.state", &legacy)).unwrap();
+        assert_eq!(
+            msg,
+            RobotStateMsg::new(GateState::Teleop, GatePhase::Follow, Some("RUNNING".into()))
+        );
+    }
+
+    #[test]
+    fn reads_only_enable_refused_safety_events() {
+        let event = |payload: Value| {
+            serde_json::to_vec(&json!({
+                "stream": "robot.safety_event", "schema": "robot.safety_event.v1",
+                "seq": 3, "payload": payload,
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            parse_enable_refused(&event(json!({
+                "event": "enable_refused", "details": {"reason": "mode_timeout", "mode_id": "m-1"}
+            }))),
+            Some(EnableRefused {
+                mode_id: "m-1".into(),
+                reason: "mode_timeout".into()
+            })
+        );
+        assert_eq!(
+            parse_enable_refused(&event(json!({
+                "event": "mode_lost", "details": {"reason": "x", "mode_id": "m-1"}
+            }))),
+            None
+        );
+        assert_eq!(
+            parse_enable_refused(&event(json!({
+                "event": "enable_refused", "details": {"reason": "mode_timeout"}
+            }))),
+            None
+        );
+        assert_eq!(
+            robot_safety_event_topic("g1-shelf-sim"),
+            "robot/g1-shelf-sim/safety_event"
         );
     }
 }

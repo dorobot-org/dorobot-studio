@@ -1,5 +1,5 @@
 use crate::connection::{
-    background, poll, ControlAction, ControlLink, ControlUpdate, RecorderLink,
+    background, poll, ArrivedGesture, ControlAction, ControlLink, ControlUpdate, RecorderLink,
 };
 use crate::live_preview::{LiveThumbnails, THUMB_SLOTS};
 use crate::live_view::{LiveView, LiveViewConfig, LiveViewStatus};
@@ -8,10 +8,10 @@ use dorobot_studio_core::{
     arp_backend::{ArpState, ArpWsClient, RobotCapabilities, TeleopMode, VerbSet},
     collection_task_client::{build_reviewer_url, CloudTaskClient, CollectionTask, TaskFilters},
     guided_session::{
-        GuidedCollectionSession, GuidedState, RecorderCmd, RecorderState, RecorderStatus,
-        SafetyState, TrackingState, TrackingStatus,
+        GestureContext, GuidedCollectionSession, GuidedState, RecorderCmd, RecorderState,
+        RecorderStatus, SafetyState, TrackingState, TrackingStatus, XrGestureEvent,
     },
-    robot_state::{GatePhase, GateState, RobotStateMsg},
+    robot_state::{EnableRefused, GatePhase, GateState, HandbackReport, RobotStateMsg},
 };
 use dorobot_studio_plugin::*;
 use std::{
@@ -29,6 +29,13 @@ const GESTURE_MAX_AGE: Duration = Duration::from_secs(1);
 const GATE_STATE_SETTLE: Duration = Duration::from_secs(1);
 const GATE_LATCH_MESSAGE: &str = "The robot gate latched an E-stop (lease, deadman or VR stop). \
      Confirm the robot is safe, then use Stand / Reset";
+// The gate's own mode receipt timeout is 2 s; Studio withdraws an Enable still pending after 3 s.
+const ENABLE_GRANT_TIMEOUT: Duration = Duration::from_secs(3);
+// Return arm sends only when Confirm return arm follows within this window.
+const HANDBACK_CONFIRM_WINDOW: Duration = Duration::from_secs(5);
+// xr_teleop fires a DISCARD_EPISODE on the same laptop; an older one is not acted on.
+const DISCARD_MAX_AGE_NS: u64 = 2_000_000_000;
+const RECOVER_HINT: &str = "Feedback recovered — press Stop to re-confirm, then Rearm";
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -49,6 +56,10 @@ script_mod! {
                 return sdf.result
             }
         }
+    }
+
+    mod.widgets.OrchestrationRecoverHint = #(RecoverHint::register_widget(vm)) {
+        width:Fill height:Fit flow:Down
     }
 
     mod.widgets.OrchestrationPage = ScrollYView{
@@ -92,10 +103,17 @@ script_mod! {
             mode := DropDown{width:Fit height:32.0 labels:["Simulation", "G1 arm SDK"]}
             enable := Action{text:"Enable Teleop"}
             release := Action{text:"Release Control"}
+            handback := Action{text:"Return arm" visible:false}
             estop := ButtonDanger{text:"E-Stop"}
         }
         release_warning := Detail{text:"Release Control puts the robot into damped mode." visible:false}
         control_status := Detail{}
+        arm_status := Detail{visible:false}
+        robot_fault := Detail{visible:false}
+        recover_hint := mod.widgets.OrchestrationRecoverHint{
+            visible:false
+            recover_hint_text := Detail{}
+        }
         Row{
             tracking_lamp := Lamp{}
             tracking_text := Detail{text:"Waiting for XR tracking"}
@@ -148,6 +166,48 @@ script_mod! {
     }
 }
 
+/// The recovery hint. Its draw pass records the prompt it showed: the operator's Stop names a
+/// prompt only when a draw pass before the click showed that same prompt (P0-C).
+#[derive(Script, ScriptHook, Widget)]
+pub struct RecoverHint {
+    #[deref]
+    view: View,
+    /// The prompt id the hint stands for while shown.
+    #[rust]
+    prompt: Option<String>,
+    /// The prompt id the last draw pass showed: `shown_prompt`.
+    #[rust]
+    drawn: Option<String>,
+}
+
+impl Widget for RecoverHint {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.mark_drawn();
+        self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+impl RecoverHint {
+    /// Called by every draw pass of the hint (a hidden one records nothing).
+    fn mark_drawn(&mut self) {
+        if self.view.visible {
+            self.drawn.clone_from(&self.prompt);
+        }
+    }
+
+    /// Show the hint for `prompt`, or hide it and forget what was drawn.
+    fn show(&mut self, prompt: Option<&str>) {
+        if prompt.is_none() {
+            self.drawn = None;
+        }
+        self.prompt = prompt.map(str::to_owned);
+    }
+}
+
 /// What a VR gesture does in the current state (spec 7.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GestureCommand {
@@ -175,6 +235,8 @@ struct ScreenModel {
     control_settled_at: Option<Instant>,
     /// The task was created locally: episodes are saved to a local dataset, not Cloud.
     local: bool,
+    /// The Enable the gate holds pending (its `mode_id`) and when Studio learned of it.
+    pending_enable: Option<(String, Instant)>,
 }
 
 #[derive(Clone, Copy)]
@@ -433,6 +495,65 @@ impl ScreenModel {
         self.reset_until = None;
     }
 
+    /// The robot advertises `robot.teleop.handback`.
+    fn supports_handback(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(RobotCapabilities::supports_handback)
+    }
+
+    /// `robot.state` reports the pending Enable's own mode id granted, with the gate in TELEOP.
+    fn enable_granted(&self, now: Instant) -> bool {
+        let Some((mode_id, _)) = &self.pending_enable else {
+            return false;
+        };
+        self.fresh_robot(now).is_some_and(|robot| {
+            robot.gate_state == GateState::Teleop
+                && robot.mode.granted.as_deref() == Some(mode_id.as_str())
+        })
+    }
+
+    /// The robot driver's fault, from a fresh `robot.state`.
+    fn robot_fault(&self, now: Instant) -> Option<&str> {
+        self.fresh_robot(now)?.robot.as_ref()?.fault.as_deref()
+    }
+
+    /// The open recovery prompt the hint shows, from a fresh `robot.state`.
+    fn shown_prompt(&self, now: Instant) -> Option<&str> {
+        self.fresh_robot(now)?.recover_prompt()
+    }
+
+    /// The recorder state Studio's own guided state stands for; none while a Stop is unconfirmed.
+    fn recorder_view(&self) -> Option<RecorderState> {
+        Some(match self.state() {
+            GuidedState::Idle => RecorderState::Idle,
+            GuidedState::Recording => RecorderState::Recording,
+            GuidedState::Stopping => return None,
+            GuidedState::ReviewReady => RecorderState::ReviewReady,
+            GuidedState::Uploading => RecorderState::Uploading,
+            GuidedState::Uploaded => RecorderState::Uploaded,
+            GuidedState::Error => RecorderState::Error,
+        })
+    }
+
+    /// A recorder gesture's context names Studio's current recorder state and episode. Idle has
+    /// no episode of Studio's own, so there only the state counts.
+    fn context_matches(&self, context: &GestureContext) -> bool {
+        let Some(state) = self.recorder_view() else {
+            return false;
+        };
+        let state_matches = serde_json::to_value(state)
+            .ok()
+            .is_some_and(|wire| context.recorder_state.as_deref() == wire.as_str());
+        let episode = self
+            .session
+            .as_ref()
+            .map_or("", GuidedCollectionSession::episode_uuid);
+        state_matches
+            && (state == RecorderState::Idle
+                || (!episode.is_empty() && context.episode_uuid.as_deref() == Some(episode)))
+    }
+
     fn prepare(&self, action: EpisodeAction, now: Instant) -> Result<PendingEpisode, String> {
         if self.estopped
             && matches!(
@@ -536,6 +657,13 @@ pub struct OrchestrationPanel {
     last_recorder_status_at: Option<Instant>,
     telemetry_stop: Option<Receiver<Result<(), String>>>,
     browser: Option<Receiver<Result<(), String>>>,
+    /// The gate's refusal of the pending Enable, to settle with the robot control worker.
+    enable_refusal: Option<EnableRefused>,
+    /// Return arm was clicked once: Confirm return arm sends it until this deadline.
+    handback_confirm_until: Option<Instant>,
+    /// The id the gate returned for this Studio's hand-back; only its progress is shown.
+    handback_id: Option<String>,
+    handback_progress: Option<HandbackReport>,
 }
 
 impl OrchestrationPanel {
@@ -572,6 +700,10 @@ impl OrchestrationPanel {
             last_recorder_status_at: None,
             telemetry_stop: None,
             browser: None,
+            enable_refusal: None,
+            handback_confirm_until: None,
+            handback_id: None,
+            handback_progress: None,
         }
     }
 
@@ -814,13 +946,41 @@ impl OrchestrationPanel {
         Ok(())
     }
 
+    /// Studio's own stop (a gate latch it follows): never names a recovery prompt.
     fn emergency_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
+        self.stop_robot(cx, None)
+    }
+
+    /// The E-Stop button. It names the recovery prompt only when a draw pass before this click
+    /// showed the hint for it and it is still the gate's current prompt; otherwise it is the
+    /// plain E-stop.
+    fn operator_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let drawn = self
+            .root
+            .widget(cx, ids!(recover_hint))
+            .borrow::<RecoverHint>()
+            .and_then(|hint| hint.drawn.clone());
+        let current = self
+            .model
+            .robot
+            .as_ref()
+            .and_then(|(robot, _)| robot.recover_prompt());
+        let prompt = drawn.filter(|drawn| Some(drawn.as_str()) == current);
+        self.stop_robot(cx, Some(prompt))
+    }
+
+    /// `operator` is `Some` for the operator's Stop, with the prompt it may name.
+    fn stop_robot(&mut self, cx: &mut Cx, operator: Option<Option<String>>) -> Result<(), String> {
         self.model.latch_stop();
+        self.handback_confirm_until = None;
         if self.model.arp != ArpState::Disconnected {
             self.model.arp = ArpState::Estopped;
         }
         let result = if let Some(control) = &self.control {
-            control.stop();
+            match operator {
+                Some(prompt) => control.operator_stop(prompt),
+                None => control.stop(),
+            }
             self.control_busy = true;
             self.control_status = "E-stop requested. Waiting for the robot to confirm…".into();
             Ok(())
@@ -837,10 +997,111 @@ impl OrchestrationPanel {
     }
 
     fn apply_robot_state(&mut self, cx: &mut Cx, msg: RobotStateMsg, now: Instant) {
+        // Only this Studio's hand-back id counts; another id's report is ignored.
+        if let (Some(id), Some(report)) = (&self.handback_id, &msg.handback) {
+            if &report.id == id {
+                self.handback_progress = Some(report.clone());
+            }
+        }
         self.model.robot = Some((msg, now));
         if self.model.gate_latched(now) {
             self.follow_gate_latch(cx);
         }
+    }
+
+    /// Keep the gate's refusal of the pending Enable; another Enable's refusal is ignored.
+    fn apply_enable_refusal(&mut self, refusal: EnableRefused) {
+        if self
+            .model
+            .pending_enable
+            .as_ref()
+            .is_some_and(|(mode_id, _)| *mode_id == refusal.mode_id)
+        {
+            self.enable_refusal = Some(refusal);
+        }
+    }
+
+    /// Settle the pending Enable with the robot control worker: granted, refused, or withdrawn
+    /// after `ENABLE_GRANT_TIMEOUT`. Waits while another robot request is in flight.
+    fn settle_pending_enable(&mut self, now: Instant) {
+        let Some((mode_id, since)) = self.model.pending_enable.clone() else {
+            self.enable_refusal = None;
+            return;
+        };
+        if self.control_busy {
+            return;
+        }
+        let refusal = self
+            .enable_refusal
+            .as_ref()
+            .filter(|refusal| refusal.mode_id == mode_id)
+            .map(|refusal| refusal.reason.clone());
+        let action = if self.model.enable_granted(now) {
+            ControlAction::ConfirmEnable(mode_id)
+        } else if let Some(reason) = refusal {
+            ControlAction::RefuseEnable { mode_id, reason }
+        } else if now.saturating_duration_since(since) >= ENABLE_GRANT_TIMEOUT {
+            ControlAction::CancelEnable(mode_id)
+        } else {
+            return;
+        };
+        // A full request queue: settle on the next poll.
+        let _ = self.control_request(action);
+    }
+
+    /// Return arm may be sent: the lease held with teleop stopped and nothing pending, no E-stop,
+    /// and a fresh `robot.state` with the arm in `arm_sdk` and its freeze not unconfirmed.
+    fn can_handback(&self, now: Instant) -> bool {
+        self.control.is_some()
+            && !self.control_busy
+            && self.model.supports_handback()
+            && self.model.arp == ArpState::LeaseHeld
+            && !self.model.estopped
+            && self.model.pending_enable.is_none()
+            && self.model.fresh_robot(now).is_some_and(|robot| {
+                robot.gate_state == GateState::Leased
+                    && robot.arm_mode.as_deref() == Some("arm_sdk")
+                    && robot
+                        .robot
+                        .as_ref()
+                        .is_none_or(|report| report.freeze.as_deref() != Some("unconfirmed"))
+            })
+    }
+
+    /// Return arm: the first click asks for confirmation; only Confirm return arm within
+    /// `HANDBACK_CONFIRM_WINDOW` sends the hand-back.
+    fn return_arm(&mut self, now: Instant) -> Result<(), String> {
+        let confirming = self.handback_confirm_until.take();
+        if !self.can_handback(now) {
+            return Err(
+                "Return arm needs the lease with teleop stopped (Stand / Reset), \
+                 no E-stop and the arm in arm_sdk"
+                    .into(),
+            );
+        }
+        match confirming {
+            Some(deadline) if now < deadline => {
+                self.control_request(ControlAction::Handback)?;
+                self.handback_id = None;
+                self.handback_progress = None;
+                Ok(())
+            }
+            _ => {
+                self.handback_confirm_until = Some(now + HANDBACK_CONFIRM_WINDOW);
+                Ok(())
+            }
+        }
+    }
+
+    /// The Return arm confirmation, unless it lapsed or Return arm is no longer possible.
+    fn handback_confirming(&mut self, now: Instant) -> bool {
+        if self
+            .handback_confirm_until
+            .is_some_and(|deadline| now >= deadline || !self.can_handback(now))
+        {
+            self.handback_confirm_until = None;
+        }
+        self.handback_confirm_until.is_some()
     }
 
     /// The gate already stopped the robot; latch Studio and stop the episode too.
@@ -861,17 +1122,46 @@ impl OrchestrationPanel {
             || (self.model.arp == ArpState::Disconnected && self.model.estopped)
     }
 
-    /// Map a VR gesture to a recorder action (spec 7.6). Only `RECORD_TOGGLE` and
-    /// `SKIP_EPISODE` count, and nothing is accepted while a command is unconfirmed.
-    fn gesture_command(&self, gesture: &str, now: Instant) -> Option<GestureCommand> {
+    /// Map a VR gesture to a recorder action (spec 7.6). Only `RECORD_TOGGLE`, `SKIP_EPISODE`
+    /// and `DISCARD_EPISODE` count, and nothing is accepted while a command is unconfirmed. A
+    /// gesture with a `context` acts only on the recorder state and episode it was pressed on.
+    /// `received_ns` is the arrival on the clock of the event's `fired_ns`.
+    fn gesture_command(
+        &self,
+        event: &XrGestureEvent,
+        received_ns: Option<u64>,
+        now: Instant,
+    ) -> Option<GestureCommand> {
         if self.sending.is_some() || self.pending_episode.is_some() {
             return None;
         }
-        let toggle = match gesture {
+        if event.gesture == "DISCARD_EPISODE" {
+            // The hold-to-discard: only the episode under review, as pressed, and fresh.
+            let fresh = matches!(
+                (event.fired_ns, received_ns),
+                (Some(fired), Some(received))
+                    if received >= fired && received - fired <= DISCARD_MAX_AGE_NS
+            );
+            return (self.model.state() == GuidedState::ReviewReady
+                && fresh
+                && event.context.as_ref().is_some_and(|context| {
+                    context.recorder_state.as_deref() == Some("REVIEW_READY")
+                        && self.model.context_matches(context)
+                }))
+            .then_some(GestureCommand::Discard);
+        }
+        let toggle = match event.gesture.as_str() {
             "RECORD_TOGGLE" => true,
             "SKIP_EPISODE" => false,
             _ => return None,
         };
+        if event
+            .context
+            .as_ref()
+            .is_some_and(|context| !self.model.context_matches(context))
+        {
+            return None;
+        }
         match (self.model.state(), toggle) {
             (GuidedState::Idle | GuidedState::Uploaded, true) => {
                 self.can_start(now).then_some(GestureCommand::Start)
@@ -884,8 +1174,13 @@ impl OrchestrationPanel {
         }
     }
 
-    fn apply_gesture(&mut self, gesture: &str, now: Instant) -> Result<(), String> {
-        let Some(command) = self.gesture_command(gesture, now) else {
+    fn apply_gesture(
+        &mut self,
+        event: &XrGestureEvent,
+        received_ns: Option<u64>,
+        now: Instant,
+    ) -> Result<(), String> {
+        let Some(command) = self.gesture_command(event, received_ns, now) else {
             return Ok(());
         };
         match command {
@@ -1191,6 +1486,46 @@ impl OrchestrationPanel {
         if update.connected {
             self.model.capabilities = update.capabilities;
         }
+        // The worker's pending Enable is the one Studio settles; its timer starts when first seen.
+        self.model.pending_enable = match (update.pending_enable, self.model.pending_enable.take())
+        {
+            (Some(mode_id), Some(known)) if known.0 == mode_id => Some(known),
+            (Some(mode_id), _) => Some((mode_id, now)),
+            (None, _) => None,
+        };
+        if self.model.pending_enable.is_none() {
+            self.enable_refusal = None;
+        }
+        if let Some(started) = update.handback {
+            self.handback_id = started.handback_id;
+            self.handback_progress = None;
+        }
+        let in_fault = self.model.robot_fault(now).is_some()
+            || self
+                .model
+                .fresh_robot(now)
+                .is_some_and(|robot| robot.robot_state.as_deref() == Some("FAULT"));
+        let note = match (&update.result, &update.action) {
+            (Ok(()), _) if self.model.pending_enable.is_some() => Some("Arm mode pending…".into()),
+            (Ok(()), Some(ControlAction::RefuseEnable { reason, .. })) => {
+                Some(format!("Arm mode refused ({reason})"))
+            }
+            (Ok(()), Some(ControlAction::CancelEnable(_))) => Some("Arm mode timed out".into()),
+            (Err(error), Some(ControlAction::CancelEnable(_))) => {
+                Some(format!("Arm mode timed out. {error}"))
+            }
+            (Ok(()), Some(ControlAction::Handback)) => Some(if self.handback_id.is_some() {
+                "Returning the arm to the robot's controller…".into()
+            } else {
+                "The arm is already with the robot's controller".into()
+            }),
+            // A reconfirm Stop in FAULT: latched, but ESTOPPED follows only once the robot
+            // re-confirms. Expected, not a lost link; the hint stays while the gate shows it.
+            (Err(_), _) if update.stop_unconfirmed && in_fault && !update.stopping => Some(
+                "Stop sent. The robot is in a fault and has not confirmed the E-stop yet".into(),
+            ),
+            _ => None,
+        };
         self.control_status = match update.result {
             Ok(()) => {
                 if update.action.is_some() {
@@ -1223,6 +1558,9 @@ impl OrchestrationPanel {
             }
             Err(error) => error,
         };
+        if let Some(note) = note {
+            self.control_status = note;
+        }
         newly_estopped
     }
 
@@ -1299,6 +1637,15 @@ impl OrchestrationPanel {
         if let Some(robot) = self.recorder.as_ref().and_then(RecorderLink::robot_state) {
             self.apply_robot_state(cx, robot, now);
         }
+        let refusals = self
+            .recorder
+            .as_ref()
+            .map(RecorderLink::enable_refusals)
+            .unwrap_or_default();
+        for refusal in refusals {
+            self.apply_enable_refusal(refusal);
+        }
+        self.settle_pending_enable(now);
         let statuses = self
             .recorder
             .as_ref()
@@ -1315,11 +1662,16 @@ impl OrchestrationPanel {
             .as_ref()
             .map(RecorderLink::gestures)
             .unwrap_or_default();
-        for (gesture, received) in gestures {
+        for ArrivedGesture {
+            event,
+            received,
+            received_ns,
+        } in gestures
+        {
             if now.saturating_duration_since(received) > GESTURE_MAX_AGE {
                 continue;
             }
-            if let Err(error) = self.apply_gesture(&gesture.gesture, now) {
+            if let Err(error) = self.apply_gesture(&event, received_ns, now) {
                 self.message = error;
             }
         }
@@ -1488,6 +1840,7 @@ impl OrchestrationPanel {
             cx,
             &format!("{}{}", self.control_status, self.model.phase_note(now)),
         );
+        self.render_robot_notes(cx, now);
         let modes = self
             .model
             .mode_choices()
@@ -1697,12 +2050,14 @@ impl OrchestrationPanel {
                 can_reset
                     && self.model.arp == ArpState::LeaseHeld
                     && !estopped
+                    && self.model.pending_enable.is_none()
                     && self
                         .model
                         .reset_until
                         .is_some_and(|deadline| now >= deadline),
             ),
             (ids!(release), can_release),
+            (ids!(handback), self.can_handback(now)),
             (ids!(estop), self.control.is_some() || link),
             (
                 ids!(calibrate),
@@ -1761,6 +2116,49 @@ impl OrchestrationPanel {
         self.render_thumbnails(cx, now);
     }
 
+    /// Return arm, its progress, the robot's fault and the recovery hint. Studio never stops
+    /// the robot on its own here: the hint asks the operator to.
+    fn render_robot_notes(&mut self, cx: &mut Cx, now: Instant) {
+        let confirming = self.handback_confirming(now);
+        let handback = self.root.button(cx, ids!(handback));
+        handback.set_visible(cx, self.model.supports_handback());
+        handback.set_text(
+            cx,
+            if confirming {
+                "Confirm return arm"
+            } else {
+                "Return arm"
+            },
+        );
+        let progress = self.handback_progress.as_ref().map(|report| {
+            let reason = report
+                .reason
+                .as_ref()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            format!("Return arm: {}{reason}", report.status)
+        });
+        let arm_status = self.root.label(cx, ids!(arm_status));
+        arm_status.set_visible(cx, progress.is_some());
+        arm_status.set_text(cx, progress.as_deref().unwrap_or_default());
+        let fault = self
+            .model
+            .robot_fault(now)
+            .map(|fault| format!("Robot fault: {fault}"));
+        let fault_label = self.root.label(cx, ids!(robot_fault));
+        fault_label.set_visible(cx, fault.is_some());
+        fault_label.set_text(cx, fault.as_deref().unwrap_or_default());
+        let prompt = self.model.shown_prompt(now).map(str::to_owned);
+        let hint = self.root.widget(cx, ids!(recover_hint));
+        if let Some(mut hint) = hint.borrow_mut::<RecoverHint>() {
+            hint.show(prompt.as_deref());
+        }
+        hint.set_visible(cx, prompt.is_some());
+        self.root
+            .label(cx, ids!(recover_hint_text))
+            .set_text(cx, RECOVER_HINT);
+    }
+
     fn render_thumbnails(&mut self, cx: &mut Cx, now: Instant) {
         const IMAGES: [&[LiveId]; THUMB_SLOTS] =
             [ids!(thumb0), ids!(thumb1), ids!(thumb2), ids!(thumb3)];
@@ -1798,7 +2196,7 @@ impl OrchestrationPanel {
     ) -> Option<Result<(), String>> {
         let clicked = |cx: &mut Cx, path| self.root.button(cx, path).clicked(actions);
         if clicked(cx, ids!(estop)) {
-            return Some(self.emergency_stop(cx));
+            return Some(self.operator_stop(cx));
         }
         if let Some(selected) = self.root.drop_down(cx, ids!(task_picker)).selected(actions) {
             self.selected = selected;
@@ -1825,6 +2223,8 @@ impl OrchestrationPanel {
         }
         let result = if clicked(cx, ids!(load)) {
             self.load_tasks(cx)
+        } else if clicked(cx, ids!(handback)) {
+            self.return_arm(now)
         } else if clicked(cx, ids!(claim)) {
             self.claim_task(cx)
         } else if clicked(cx, ids!(local_create)) {
@@ -2443,11 +2843,12 @@ mod tests {
     }
 
     fn state(gate_state: GateState, phase: GatePhase) -> RobotStateMsg {
-        RobotStateMsg {
-            gate_state,
-            phase,
-            robot_state: Some("RUNNING".into()),
-        }
+        RobotStateMsg::new(gate_state, phase, Some("RUNNING".into()))
+    }
+
+    /// A gesture from a profile without recorder context.
+    fn gesture(name: &str) -> XrGestureEvent {
+        serde_json::from_value(serde_json::json!({"gesture": name})).unwrap()
     }
 
     fn review(model: &mut ScreenModel, uuid: &str) {
@@ -2742,6 +3143,9 @@ mod tests {
             stopping: false,
             result,
             capabilities,
+            pending_enable: None,
+            handback: None,
+            stop_unconfirmed: false,
         };
         let connect = update(
             Some(ControlAction::Connect),
@@ -2977,6 +3381,9 @@ mod tests {
             result: Err("The robot gateway closed the connection".into()),
             connected: false,
             capabilities: None,
+            pending_enable: None,
+            handback: None,
+            stop_unconfirmed: false,
         };
         panel.apply_control_update(lost, now);
         panel.render(&mut cx, now);
@@ -3100,6 +3507,9 @@ mod tests {
             result,
             connected: false,
             capabilities: None,
+            pending_enable: None,
+            handback: None,
+            stop_unconfirmed: false,
         };
         let failed = update(
             ArpState::Estopped,
@@ -3184,25 +3594,34 @@ mod tests {
         for (state, toggle, skip) in rows {
             let (_cx, panel, _) = panel_in(state, now);
             assert_eq!(
-                panel.gesture_command("RECORD_TOGGLE", now),
+                panel.gesture_command(&gesture("RECORD_TOGGLE"), None, now),
                 toggle,
                 "{state:?}"
             );
             assert_eq!(
-                panel.gesture_command("SKIP_EPISODE", now),
+                panel.gesture_command(&gesture("SKIP_EPISODE"), None, now),
                 skip,
                 "{state:?}"
             );
-            assert_eq!(panel.gesture_command("SOMETHING_ELSE", now), None);
+            assert_eq!(
+                panel.gesture_command(&gesture("SOMETHING_ELSE"), None, now),
+                None
+            );
         }
         // Idle only starts when the capture page could start by button.
         let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
         panel.model.tracking = None;
-        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
+        assert_eq!(
+            panel.gesture_command(&gesture("RECORD_TOGGLE"), None, now),
+            None
+        );
         let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
         panel.model.capabilities = Some(generic_caps());
         panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
-        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
+        assert_eq!(
+            panel.gesture_command(&gesture("RECORD_TOGGLE"), None, now),
+            None
+        );
     }
 
     #[test]
@@ -3215,9 +3634,17 @@ mod tests {
                 .prepare(EpisodeAction::Start(false), now)
                 .unwrap(),
         );
-        assert_eq!(panel.gesture_command("RECORD_TOGGLE", now), None);
-        assert_eq!(panel.gesture_command("SKIP_EPISODE", now), None);
-        assert!(panel.apply_gesture("RECORD_TOGGLE", now).is_ok());
+        assert_eq!(
+            panel.gesture_command(&gesture("RECORD_TOGGLE"), None, now),
+            None
+        );
+        assert_eq!(
+            panel.gesture_command(&gesture("SKIP_EPISODE"), None, now),
+            None
+        );
+        assert!(panel
+            .apply_gesture(&gesture("RECORD_TOGGLE"), None, now)
+            .is_ok());
         assert!(panel.sending.is_none());
     }
 
@@ -3284,7 +3711,9 @@ mod tests {
         let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
         let commands = panel_with_commands(&mut panel);
 
-        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        panel
+            .apply_gesture(&gesture("SKIP_EPISODE"), None, now)
+            .unwrap();
         assert_eq!(panel.discard_after_review.as_deref(), Some(uuid.as_str()));
         let stop = next_command(&commands).unwrap();
         assert_eq!(stop["cmd"], "stop_episode");
@@ -3312,7 +3741,9 @@ mod tests {
         let now = Instant::now();
         let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
         let commands = panel_with_commands(&mut panel);
-        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        panel
+            .apply_gesture(&gesture("SKIP_EPISODE"), None, now)
+            .unwrap();
         assert_eq!(next_command(&commands).unwrap()["cmd"], "stop_episode");
         panel.apply_recorder_status(episode_status(RecorderState::Error, &uuid), now);
         panel.poll_io(&mut cx, now);
@@ -3320,7 +3751,7 @@ mod tests {
         assert_eq!(panel.discard_after_review, None);
         assert!(next_command(&commands).is_none());
         assert_eq!(
-            panel.gesture_command("SKIP_EPISODE", now),
+            panel.gesture_command(&gesture("SKIP_EPISODE"), None, now),
             Some(GestureCommand::Discard)
         );
     }
@@ -3330,7 +3761,9 @@ mod tests {
         let now = Instant::now();
         let (_cx, mut panel, uuid) = panel_in(GuidedState::Error, now);
         let commands = panel_with_commands(&mut panel);
-        panel.apply_gesture("SKIP_EPISODE", now).unwrap();
+        panel
+            .apply_gesture(&gesture("SKIP_EPISODE"), None, now)
+            .unwrap();
         let discard = next_command(&commands).unwrap();
         assert_eq!(discard["cmd"], "discard_episode");
         assert_eq!(discard["episode_uuid"], uuid.as_str());
@@ -3343,9 +3776,785 @@ mod tests {
         let (_cx, mut panel, _) = panel_in(GuidedState::Idle, now);
         let commands = panel_with_commands(&mut panel);
         panel.abnormal_checked = true;
-        panel.apply_gesture("RECORD_TOGGLE", now).unwrap();
+        panel
+            .apply_gesture(&gesture("RECORD_TOGGLE"), None, now)
+            .unwrap();
         let start = next_command(&commands).unwrap();
         assert_eq!(start["cmd"], "start_episode");
         assert_eq!(start["abnormal"], true);
+    }
+
+    // ---- P5 Task 15: Return arm, id-checked Enable, recovery prompt, hold-to-discard ----
+
+    use crate::test_robot::{FakeGateway, FakeRobot};
+    use dorobot_studio_core::{
+        arp_backend::{HandbackStarted, GENERIC_HANDBACK},
+        robot_state::{robot_safety_event_topic, GateMode, RobotReport},
+    };
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+
+    fn handback_caps() -> RobotCapabilities {
+        let mut caps = generic_caps();
+        caps.teleop_modes = vec!["arm_sdk".into()];
+        caps.verbs.push(GENERIC_HANDBACK.into());
+        caps
+    }
+
+    /// The gate with the lease held and teleop stopped: LEASED, the arm still in arm_sdk.
+    fn leased_arm(freeze: Option<&str>) -> RobotStateMsg {
+        RobotStateMsg {
+            arm_mode: Some("arm_sdk".into()),
+            robot: Some(RobotReport {
+                freeze: freeze.map(Into::into),
+                ..RobotReport::default()
+            }),
+            ..RobotStateMsg::new(GateState::Leased, GatePhase::None, Some("HOLDING".into()))
+        }
+    }
+
+    /// The gate reports a fault; `prompt` is its open recovery prompt.
+    fn faulted(prompt: Option<&str>) -> RobotStateMsg {
+        RobotStateMsg {
+            robot: Some(RobotReport {
+                fault: Some("telemetry_lost".into()),
+                recoverable: prompt.is_some(),
+                recover_prompt: prompt.map(Into::into),
+                freeze: Some("confirmed".into()),
+            }),
+            ..RobotStateMsg::new(GateState::Leased, GatePhase::None, Some("FAULT".into()))
+        }
+    }
+
+    fn visible(cx: &Cx, panel: &OrchestrationPanel, path: &[LiveId]) -> bool {
+        panel.root.widget(cx, path).visible()
+    }
+
+    /// What a draw pass of the panel does to the recovery hint (`RecoverHint::draw_walk`).
+    fn draw_pass(cx: &Cx, panel: &OrchestrationPanel) {
+        panel
+            .root
+            .widget(cx, ids!(recover_hint))
+            .borrow_mut::<RecoverHint>()
+            .unwrap()
+            .mark_drawn();
+    }
+
+    fn settle(panel: &mut OrchestrationPanel) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while panel.control_busy && Instant::now() < deadline {
+            panel.poll_arp(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!panel.control_busy, "{}", panel.control_status);
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A panel holding the lease of a fake RNC/1 gate (recording its calls) and robot.
+    struct Live {
+        cx: Cx,
+        panel: OrchestrationPanel,
+        session: zenoh::Session,
+        gateway: FakeGateway,
+        robot: FakeRobot,
+    }
+
+    fn live(replies: HashMap<&'static str, Value>) -> Live {
+        use zenoh::Wait;
+
+        let (mut cx, mut panel) = panel_fixture(Instant::now());
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        panel.recorder =
+            Some(RecorderLink::from_session(session.clone(), "g1-lab-01".into()).unwrap());
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let gateway = FakeGateway::start(addr);
+        let advert = json!({
+            "model": "unitree_g1_23dof_dex1",
+            "commands": [{"verb": GENERIC_ENABLE}, {"verb": GENERIC_DISABLE},
+                         {"verb": GENERIC_RESET}, {"verb": GENERIC_HANDBACK}],
+            "robot": {"cameras": ["head_rgb"], "teleop_modes": ["arm_sdk"]},
+        });
+        let robot = FakeRobot::start_with(&session, "g1-lab-01", advert, replies);
+        panel
+            .root
+            .text_input(&cx, ids!(gateway_url))
+            .set_text(&mut cx, &format!("ws://{addr}"));
+        panel
+            .root
+            .text_input(&cx, ids!(gateway_token))
+            .set_text(&mut cx, "token");
+        panel.connect_arp(&mut cx).unwrap();
+        settle(&mut panel);
+        panel.control_request(ControlAction::Claim).unwrap();
+        settle(&mut panel);
+        assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+        assert!(panel.model.supports_handback());
+        Live {
+            cx,
+            panel,
+            session,
+            gateway,
+            robot,
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            if let Some(control) = self.panel.control.take() {
+                control.shutdown();
+            }
+        }
+    }
+
+    /// Without a gateway behind it: enough for `can_handback`, never sends.
+    fn idle_control(panel: &mut OrchestrationPanel) {
+        use zenoh::Wait;
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let client = ArpWsClient::new("ws://127.0.0.1:9", "token", "g1-lab-01", session).unwrap();
+        panel.control = Some(ControlLink::start(client).unwrap());
+    }
+
+    fn handback_ready(now: Instant) -> (Cx, OrchestrationPanel) {
+        let (cx, mut panel) = panel_fixture(now);
+        idle_control(&mut panel);
+        panel.model.capabilities = Some(handback_caps());
+        panel.model.arp = ArpState::LeaseHeld;
+        panel.model.robot = Some((leased_arm(Some("confirmed")), now));
+        assert!(panel.can_handback(now));
+        (cx, panel)
+    }
+
+    #[test]
+    fn handback_hidden_without_capability() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = handback_ready(now);
+        panel.render(&mut cx, now);
+        assert!(visible(&cx, &panel, ids!(handback)));
+        assert!(enabled(&cx, &panel, ids!(handback)));
+        for caps in [None, Some(generic_caps())] {
+            panel.model.capabilities = caps;
+            panel.render(&mut cx, now);
+            assert!(!visible(&cx, &panel, ids!(handback)));
+            assert!(!enabled(&cx, &panel, ids!(handback)));
+            assert!(panel.return_arm(now).is_err());
+            assert_eq!(panel.handback_confirm_until, None);
+        }
+    }
+
+    #[test]
+    fn handback_requires_confirm_within_5s_and_sends_confirm_param() {
+        let replies = HashMap::from([(
+            GENERIC_HANDBACK,
+            json!({"applied": true, "handback_id": "hb-1"}),
+        )]);
+        let mut live = live(replies);
+        let (cx, panel) = (&mut live.cx, &mut live.panel);
+        let t0 = Instant::now();
+        let at = |seconds: f64| t0 + Duration::from_secs_f64(seconds);
+        // A fresh robot.state at every click.
+        panel.apply_robot_state(cx, leased_arm(None), at(0.0));
+        panel.return_arm(at(0.0)).unwrap();
+        panel.render(cx, at(0.0));
+        assert_eq!(
+            panel.root.button(cx, ids!(handback)).text(),
+            "Confirm return arm"
+        );
+        // The confirmation lapses after 5 s: back to Return arm, nothing sent.
+        panel.apply_robot_state(cx, leased_arm(None), at(5.0));
+        panel.render(cx, at(5.0));
+        assert_eq!(panel.root.button(cx, ids!(handback)).text(), "Return arm");
+        panel.return_arm(at(5.0)).unwrap();
+        assert!(!panel.control_busy);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(live.robot.params(GENERIC_HANDBACK).is_empty());
+        // Confirm return arm within 5 s of the click sends {"confirm": true} once.
+        let (cx, panel) = (&mut live.cx, &mut live.panel);
+        panel.apply_robot_state(cx, leased_arm(None), at(9.9));
+        panel.return_arm(at(9.9)).unwrap();
+        settle(panel);
+        assert_eq!(
+            live.robot.params(GENERIC_HANDBACK),
+            [json!({"confirm": true})]
+        );
+        let panel = &mut live.panel;
+        assert_eq!(panel.handback_id.as_deref(), Some("hb-1"));
+        assert_eq!(panel.handback_confirm_until, None);
+        assert!(
+            panel.control_status.starts_with("Returning the arm"),
+            "{}",
+            panel.control_status
+        );
+    }
+
+    #[test]
+    fn handback_disabled_while_teleop_estopped_pending_or_not_arm_sdk() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3);
+        type Change = fn(&mut OrchestrationPanel, Instant);
+        let cases: [(&str, Change); 11] = [
+            ("teleop", |panel, _| {
+                panel.model.arp = ArpState::TeleopEnabled
+            }),
+            ("estopped", |panel, _| panel.model.latch_stop()),
+            ("arp_estopped", |panel, _| {
+                panel.model.arp = ArpState::Estopped
+            }),
+            ("pending_enable", |panel, now| {
+                panel.model.pending_enable = Some(("m-1".into(), now))
+            }),
+            ("not_arm_sdk", |panel, now| {
+                let mut robot = leased_arm(None);
+                robot.arm_mode = Some("releasing".into());
+                panel.model.robot = Some((robot, now));
+            }),
+            ("handed_back", |panel, now| {
+                let mut robot = leased_arm(None);
+                robot.arm_mode = None;
+                panel.model.robot = Some((robot, now));
+            }),
+            ("freeze_unconfirmed", |panel, now| {
+                panel.model.robot = Some((leased_arm(Some("unconfirmed")), now))
+            }),
+            ("gate_teleop", |panel, now| {
+                let mut robot = leased_arm(None);
+                robot.gate_state = GateState::Teleop;
+                panel.model.robot = Some((robot, now));
+            }),
+            ("gate_estopped", |panel, now| {
+                let mut robot = leased_arm(None);
+                robot.gate_state = GateState::Estopped;
+                panel.model.robot = Some((robot, now));
+            }),
+            ("busy", |panel, _| panel.control_busy = true),
+            ("stale_state", |panel, now| {
+                panel.model.robot = Some((leased_arm(None), now - Duration::from_secs(3)))
+            }),
+        ];
+        for (name, change) in cases {
+            let (mut cx, mut panel) = handback_ready(later);
+            panel.return_arm(later).unwrap();
+            change(&mut panel, later);
+            assert!(!panel.can_handback(later), "{name}");
+            panel.render(&mut cx, later);
+            assert!(!enabled(&cx, &panel, ids!(handback)), "{name}");
+            // A confirmation in progress is dropped and nothing is sent.
+            assert_eq!(panel.handback_confirm_until, None, "{name}");
+            assert!(panel.return_arm(later).is_err(), "{name}");
+            assert!(!panel.control_busy || name == "busy", "{name}");
+        }
+    }
+
+    #[test]
+    fn handback_progress_only_from_own_id() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = handback_ready(now);
+        let started = ControlUpdate {
+            action: Some(ControlAction::Handback),
+            generation: 0,
+            state: ArpState::LeaseHeld,
+            stopping: false,
+            result: Ok(()),
+            connected: false,
+            capabilities: None,
+            pending_enable: None,
+            handback: Some(HandbackStarted {
+                handback_id: Some("hb-1".into()),
+            }),
+            stop_unconfirmed: false,
+        };
+        panel.apply_control_update(started, now);
+        let report = |id: &str, status: &str, reason: Option<&str>| RobotStateMsg {
+            handback: Some(HandbackReport {
+                id: id.into(),
+                status: status.into(),
+                reason: reason.map(Into::into),
+            }),
+            ..leased_arm(None)
+        };
+        let shown = |cx: &mut Cx, panel: &mut OrchestrationPanel| {
+            panel.render(cx, now);
+            visible(cx, panel, ids!(arm_status))
+                .then(|| panel.root.label(cx, ids!(arm_status)).text())
+        };
+        // An earlier or another hand-back's report is never ours.
+        panel.apply_robot_state(&mut cx, report("hb-0", "done", None), now);
+        assert_eq!(shown(&mut cx, &mut panel), None);
+        panel.apply_robot_state(&mut cx, report("hb-1", "pending", None), now);
+        assert_eq!(
+            shown(&mut cx, &mut panel).as_deref(),
+            Some("Return arm: pending")
+        );
+        panel.apply_robot_state(
+            &mut cx,
+            report("hb-2", "failed", Some("handback_timeout")),
+            now,
+        );
+        // No report at all is not an outcome either.
+        panel.apply_robot_state(&mut cx, leased_arm(None), now);
+        assert_eq!(
+            shown(&mut cx, &mut panel).as_deref(),
+            Some("Return arm: pending")
+        );
+        panel.apply_robot_state(
+            &mut cx,
+            report("hb-1", "interrupted", Some("interrupted:ws_stop")),
+            now,
+        );
+        assert_eq!(
+            shown(&mut cx, &mut panel).as_deref(),
+            Some("Return arm: interrupted (interrupted:ws_stop)")
+        );
+    }
+
+    fn pending_enable_replies() -> HashMap<&'static str, Value> {
+        HashMap::from([(
+            GENERIC_ENABLE,
+            json!({"applied": true, "pending": true, "mode_id": "m-1"}),
+        )])
+    }
+
+    /// Enable on the live panel: the gate holds `m-1` pending.
+    fn enable_pending(live: &mut Live) -> Instant {
+        let panel = &mut live.panel;
+        panel
+            .control_request(ControlAction::Enable(TeleopMode::Named("arm_sdk".into())))
+            .unwrap();
+        settle(panel);
+        assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+        assert_eq!(panel.control_status, "Arm mode pending…");
+        let (mode_id, since) = panel.model.pending_enable.clone().unwrap();
+        assert_eq!(mode_id, "m-1");
+        panel.render(&mut live.cx, since);
+        assert!(!enabled(&live.cx, &live.panel, ids!(enable)));
+        since
+    }
+
+    fn granted(gate_state: GateState, mode_id: &str) -> RobotStateMsg {
+        RobotStateMsg {
+            mode: GateMode {
+                pending: None,
+                granted: Some(mode_id.into()),
+            },
+            ..RobotStateMsg::new(gate_state, GatePhase::Approach, Some("RUNNING".into()))
+        }
+    }
+
+    #[test]
+    fn enable_pending_succeeds_only_on_own_mode_id() {
+        let mut live = live(pending_enable_replies());
+        let since = enable_pending(&mut live);
+        let (cx, panel) = (&mut live.cx, &mut live.panel);
+        let now = since + Duration::from_millis(500);
+        for robot in [
+            granted(GateState::Teleop, "m-2"),
+            granted(GateState::Leased, "m-1"),
+        ] {
+            panel.apply_robot_state(cx, robot, now);
+            panel.settle_pending_enable(now);
+            assert!(!panel.control_busy);
+            assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+            assert!(!panel.model.ready_to_start(now));
+        }
+        panel.apply_robot_state(cx, granted(GateState::Teleop, "m-1"), now);
+        panel.settle_pending_enable(now);
+        settle(panel);
+        assert_eq!(panel.model.arp, ArpState::TeleopEnabled);
+        assert_eq!(panel.model.pending_enable, None);
+        assert_eq!(
+            panel.control_status,
+            "unitree_g1_23dof_dex1 · Teleop enabled"
+        );
+        assert!(live.robot.params(GENERIC_DISABLE).is_empty());
+    }
+
+    #[test]
+    fn enable_refusal_for_other_id_ignored() {
+        use zenoh::Wait;
+
+        let mut live = live(pending_enable_replies());
+        enable_pending(&mut live);
+        let refuse = |session: &zenoh::Session, mode_id: &str| {
+            let event = json!({
+                "stream": "robot.safety_event", "schema": "robot.safety_event.v1",
+                "payload": {"event": "enable_refused",
+                            "details": {"reason": "robot_not_ready", "mode_id": mode_id}},
+            });
+            session
+                .put(robot_safety_event_topic("g1-lab-01"), event.to_string())
+                .wait()
+                .unwrap();
+        };
+        refuse(&live.session, "m-0");
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            live.panel.poll_io(&mut live.cx, Instant::now());
+            assert!(!live.panel.control_busy);
+        }
+        assert!(live.panel.model.pending_enable.is_some());
+        assert_eq!(live.panel.control_status, "Arm mode pending…");
+
+        refuse(&live.session, "m-1");
+        let (cx, panel) = (&mut live.cx, &mut live.panel);
+        wait_for("the refusal", || {
+            panel.poll_io(cx, Instant::now());
+            panel.control_busy || panel.model.pending_enable.is_none()
+        });
+        settle(panel);
+        assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+        assert_eq!(panel.model.pending_enable, None);
+        assert_eq!(panel.control_status, "Arm mode refused (robot_not_ready)");
+        // The gate already cancelled it: nothing is sent to withdraw it.
+        assert!(live.robot.params(GENERIC_DISABLE).is_empty());
+    }
+
+    #[test]
+    fn enable_timeout_sends_disable_and_reverts() {
+        let mut live = live(pending_enable_replies());
+        let since = enable_pending(&mut live);
+        let panel = &mut live.panel;
+        panel.settle_pending_enable(since + Duration::from_millis(2900));
+        assert!(!panel.control_busy);
+        assert!(live.robot.params(GENERIC_DISABLE).is_empty());
+        let panel = &mut live.panel;
+        panel.settle_pending_enable(since + ENABLE_GRANT_TIMEOUT);
+        settle(panel);
+        assert_eq!(live.robot.params(GENERIC_DISABLE), [json!({})]);
+        let panel = &mut live.panel;
+        assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+        assert_eq!(panel.model.pending_enable, None);
+        assert_eq!(panel.control_status, "Arm mode timed out");
+        // A late grant of the withdrawn Enable does nothing.
+        let late = since + Duration::from_secs(4);
+        panel.apply_robot_state(&mut live.cx, granted(GateState::Teleop, "m-1"), late);
+        panel.settle_pending_enable(late);
+        assert!(!panel.control_busy);
+        assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+    }
+
+    /// A DISCARD_EPISODE as xr_teleop sends it, `age_ns` before it arrives at `RECEIVED_NS`.
+    const RECEIVED_NS: u64 = 50_000_000_000;
+
+    fn discard(context: Option<(&str, &str)>, age_ns: u64) -> XrGestureEvent {
+        let mut event = json!({
+            "gesture": "DISCARD_EPISODE", "target_type": "recorder", "origin": "button",
+            "pressed_ns": RECEIVED_NS - age_ns - 1_000_000_000, "fired_ns": RECEIVED_NS - age_ns,
+        });
+        if let Some((state, uuid)) = context {
+            event["context"] = json!({"recorder_state": state, "episode_uuid": uuid});
+        }
+        serde_json::from_value(event).unwrap()
+    }
+
+    #[test]
+    fn discard_only_in_review_ready_with_matching_episode() {
+        let now = Instant::now();
+        let ms = |millis: u64| millis * 1_000_000;
+        let (_cx, panel, uuid) = panel_in(GuidedState::ReviewReady, now);
+        let ok = discard(Some(("REVIEW_READY", &uuid)), ms(300));
+        assert_eq!(
+            panel.gesture_command(&ok, Some(RECEIVED_NS), now),
+            Some(GestureCommand::Discard)
+        );
+        // Exactly 2 s old still counts.
+        let edge = discard(Some(("REVIEW_READY", &uuid)), ms(2000));
+        assert_eq!(
+            panel.gesture_command(&edge, Some(RECEIVED_NS), now),
+            Some(GestureCommand::Discard)
+        );
+        let refused = [
+            (
+                "other_episode",
+                discard(Some(("REVIEW_READY", "older")), ms(300)),
+            ),
+            ("no_context", discard(None, ms(300))),
+            (
+                "pressed_while_uploading",
+                discard(Some(("UPLOADING", &uuid)), ms(300)),
+            ),
+            (
+                "older_than_2s",
+                discard(Some(("REVIEW_READY", &uuid)), ms(2000) + 1),
+            ),
+        ];
+        for (name, event) in &refused {
+            assert_eq!(
+                panel.gesture_command(event, Some(RECEIVED_NS), now),
+                None,
+                "{name}"
+            );
+        }
+        // Fired after it arrived, or no arrival clock: not fresh.
+        let mut future = ok.clone();
+        future.fired_ns = Some(RECEIVED_NS + 1);
+        assert_eq!(panel.gesture_command(&future, Some(RECEIVED_NS), now), None);
+        assert_eq!(panel.gesture_command(&ok, None, now), None);
+        let mut unstamped = ok.clone();
+        unstamped.fired_ns = None;
+        assert_eq!(
+            panel.gesture_command(&unstamped, Some(RECEIVED_NS), now),
+            None
+        );
+        // Only Studio's own ReviewReady: never Error, Recording or any other state.
+        for state in [
+            GuidedState::Error,
+            GuidedState::Recording,
+            GuidedState::Stopping,
+            GuidedState::Uploading,
+            GuidedState::Uploaded,
+            GuidedState::Idle,
+        ] {
+            let (_cx, panel, uuid) = panel_in(state, now);
+            for recorder_state in ["REVIEW_READY", "ERROR", "RECORDING"] {
+                let event = discard(Some((recorder_state, &uuid)), ms(300));
+                assert_eq!(
+                    panel.gesture_command(&event, Some(RECEIVED_NS), now),
+                    None,
+                    "{state:?} {recorder_state}"
+                );
+            }
+        }
+    }
+
+    fn with_context(name: &str, state: &str, uuid: &str) -> XrGestureEvent {
+        serde_json::from_value(json!({
+            "gesture": name, "context": {"recorder_state": state, "episode_uuid": uuid},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn record_toggle_with_mismatched_context_ignored() {
+        use GestureCommand::*;
+        let now = Instant::now();
+        let (_cx, panel, uuid) = panel_in(GuidedState::Recording, now);
+        let command = |event: &XrGestureEvent| panel.gesture_command(event, None, now);
+        assert_eq!(
+            command(&with_context("RECORD_TOGGLE", "RECORDING", &uuid)),
+            Some(Stop)
+        );
+        assert_eq!(
+            command(&with_context("RECORD_TOGGLE", "RECORDING", "older")),
+            None
+        );
+        assert_eq!(
+            command(&with_context("RECORD_TOGGLE", "REVIEW_READY", &uuid)),
+            None
+        );
+        assert_eq!(
+            command(&with_context("SKIP_EPISODE", "RECORDING", &uuid)),
+            Some(StopThenDiscard)
+        );
+        assert_eq!(command(&with_context("SKIP_EPISODE", "IDLE", "")), None);
+        // Without a context (older profiles) nothing changes.
+        assert_eq!(command(&gesture("RECORD_TOGGLE")), Some(Stop));
+
+        let (_cx, panel, uuid) = panel_in(GuidedState::ReviewReady, now);
+        let command = |event: &XrGestureEvent| panel.gesture_command(event, None, now);
+        assert_eq!(
+            command(&with_context("SKIP_EPISODE", "REVIEW_READY", &uuid)),
+            Some(Discard)
+        );
+        assert_eq!(
+            command(&with_context("SKIP_EPISODE", "REVIEW_READY", "older")),
+            None
+        );
+        assert_eq!(
+            command(&with_context("RECORD_TOGGLE", "UPLOADING", &uuid)),
+            None
+        );
+        // Idle has no episode of Studio's own: the recorder's last one does not matter.
+        let (_cx, panel, _) = panel_in(GuidedState::Idle, now);
+        let command = |event: &XrGestureEvent| panel.gesture_command(event, None, now);
+        assert_eq!(
+            command(&with_context("RECORD_TOGGLE", "IDLE", "discarded")),
+            Some(Start)
+        );
+        assert_eq!(
+            command(&with_context("RECORD_TOGGLE", "REVIEW_READY", "discarded")),
+            None
+        );
+    }
+
+    #[test]
+    fn fault_shows_reconfirm_hint_only_when_recoverable_and_never_auto_stops() {
+        let mut live = live(HashMap::new());
+        let (cx, panel) = (&mut live.cx, &mut live.panel);
+        let now = Instant::now();
+        let hint = |cx: &Cx, panel: &OrchestrationPanel| {
+            visible(cx, panel, ids!(recover_hint))
+                .then(|| panel.root.label(cx, ids!(recover_hint_text)).text())
+        };
+        panel.render(cx, now);
+        assert!(!visible(cx, panel, ids!(robot_fault)));
+        assert_eq!(hint(cx, panel), None);
+        // A fault that is not recoverable: its reason only.
+        panel.apply_robot_state(cx, faulted(None), now);
+        panel.render(cx, now);
+        assert!(visible(cx, panel, ids!(robot_fault)));
+        assert_eq!(
+            panel.root.label(cx, ids!(robot_fault)).text(),
+            "Robot fault: telemetry_lost"
+        );
+        assert_eq!(hint(cx, panel), None);
+        // Feedback recovered: the gate opens a prompt and Studio asks the operator.
+        for _ in 0..5 {
+            panel.apply_robot_state(cx, faulted(Some("prompt-1")), now);
+            panel.poll_io(cx, Instant::now());
+            panel.render(cx, now);
+            draw_pass(cx, panel);
+        }
+        assert_eq!(
+            hint(cx, panel).as_deref(),
+            Some("Feedback recovered — press Stop to re-confirm, then Rearm")
+        );
+        // The prompt consumed or the window gone: the hint goes, the fault stays.
+        panel.apply_robot_state(cx, faulted(None), now);
+        panel.render(cx, now);
+        assert_eq!(hint(cx, panel), None);
+        assert!(visible(cx, panel, ids!(robot_fault)));
+        // Studio never stopped the robot on its own.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(live.gateway.params("stop").is_empty());
+        assert!(live.robot.params("robot.estop").is_empty());
+        assert!(!live.panel.model.estopped);
+        assert_eq!(live.panel.model.arp, ArpState::LeaseHeld);
+    }
+
+    /// Click E-Stop and wait for its gateway `stop`; its params without `stop_request_id`.
+    fn click_stop(live: &mut Live) -> Value {
+        let before = live.gateway.params("stop").len();
+        live.panel.operator_stop(&mut live.cx).unwrap();
+        settle(&mut live.panel);
+        let stops = live.gateway.params("stop");
+        assert_eq!(stops.len(), before + 1, "{stops:?}");
+        let mut stop = stops[before].clone();
+        stop.as_object_mut().unwrap().remove("stop_request_id");
+        stop
+    }
+
+    #[test]
+    fn stop_click_carries_prompt_only_after_hint_rendered() {
+        let mut live = live(HashMap::new());
+        let now = Instant::now();
+        let show = |live: &mut Live, prompt: Option<&str>| {
+            live.panel
+                .apply_robot_state(&mut live.cx, faulted(prompt), now);
+            live.panel.render(&mut live.cx, now);
+        };
+        let plain = json!({"resource": "base"});
+        // The hint and the click in the same frame: no draw pass showed it yet.
+        show(&mut live, Some("prompt-1"));
+        assert_eq!(click_stop(&mut live), plain);
+        // Drawn in an earlier frame: the click names the current prompt.
+        draw_pass(&live.cx, &live.panel);
+        assert_eq!(
+            click_stop(&mut live),
+            json!({"resource": "base", "recover_prompt": "prompt-1"})
+        );
+        // The gate opened a new window: its prompt was not drawn yet.
+        show(&mut live, Some("prompt-2"));
+        assert_eq!(click_stop(&mut live), plain);
+        // A newer robot.state than the last frame, not yet rendered.
+        draw_pass(&live.cx, &live.panel);
+        live.panel
+            .apply_robot_state(&mut live.cx, faulted(Some("prompt-3")), now);
+        assert_eq!(click_stop(&mut live), plain);
+        // Drawn, then gone.
+        show(&mut live, Some("prompt-3"));
+        draw_pass(&live.cx, &live.panel);
+        show(&mut live, None);
+        draw_pass(&live.cx, &live.panel);
+        assert_eq!(click_stop(&mut live), plain);
+        // The robot override never carries the prompt.
+        let estops = live.robot.params("robot.estop");
+        assert!(estops.len() >= 5, "{estops:?}");
+        assert!(
+            estops.iter().all(|params| params == &json!({})),
+            "{estops:?}"
+        );
+    }
+
+    #[test]
+    fn heartbeat_failure_and_reset_stops_never_carry_prompt_through_the_control_link() {
+        let mut live = live(HashMap::new());
+        let now = Instant::now();
+        live.panel
+            .apply_robot_state(&mut live.cx, faulted(Some("prompt-1")), now);
+        live.panel.render(&mut live.cx, now);
+        draw_pass(&live.cx, &live.panel);
+        // `stop()` (heartbeat failure, gate latch, Studio's own stops) never names the prompt,
+        // even with the hint drawn.
+        live.panel.control.as_ref().unwrap().stop();
+        wait_for("the stop", || !live.gateway.params("stop").is_empty());
+        // The gate latching on its own: Studio follows with stop(), not the operator's Stop.
+        let later = now + Duration::from_millis(1500);
+        let latched = RobotStateMsg {
+            gate_state: GateState::Estopped,
+            ..faulted(Some("prompt-1"))
+        };
+        live.panel.model.estopped = false;
+        live.panel.model.arp = ArpState::LeaseHeld;
+        live.panel.model.control_settled_at = Some(now);
+        live.panel.apply_robot_state(&mut live.cx, latched, later);
+        assert!(live.panel.model.estopped);
+        wait_for("the second stop", || live.gateway.params("stop").len() >= 2);
+        settle(&mut live.panel);
+        for stop in live.gateway.params("stop") {
+            assert!(stop.get("recover_prompt").is_none(), "{stop}");
+        }
+    }
+
+    #[test]
+    fn stop_unconfirmed_in_fault_is_expected_and_keeps_the_hint() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let stop = |stop_unconfirmed| ControlUpdate {
+            action: Some(ControlAction::Estop),
+            generation: 0,
+            state: ArpState::Estopped,
+            stopping: false,
+            result: Err("The gateway stop was unconfirmed".into()),
+            connected: false,
+            capabilities: None,
+            pending_enable: None,
+            handback: None,
+            stop_unconfirmed,
+        };
+        panel.apply_robot_state(&mut cx, faulted(Some("prompt-1")), now);
+        panel.apply_control_update(stop(true), now);
+        assert_eq!(
+            panel.control_status,
+            "Stop sent. The robot is in a fault and has not confirmed the E-stop yet"
+        );
+        panel.render(&mut cx, now);
+        assert!(visible(&cx, &panel, ids!(recover_hint)));
+        // Outside a fault it is still an incomplete E-stop confirmation.
+        let (_cx, mut panel) = panel_fixture(now);
+        panel.apply_control_update(stop(true), now);
+        assert!(
+            panel
+                .control_status
+                .starts_with("E-stop confirmation incomplete."),
+            "{}",
+            panel.control_status
+        );
     }
 }

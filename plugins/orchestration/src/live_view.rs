@@ -924,11 +924,7 @@ mod tests {
         }
 
         fn gate(phase: GatePhase) -> RobotStateMsg {
-            RobotStateMsg {
-                gate_state: GateState::Teleop,
-                phase,
-                robot_state: Some("RUNNING".into()),
-            }
+            RobotStateMsg::new(GateState::Teleop, phase, Some("RUNNING".into()))
         }
 
         #[test]

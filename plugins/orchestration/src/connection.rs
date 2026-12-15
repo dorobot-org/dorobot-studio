@@ -1,14 +1,17 @@
 use dorobot_studio_core::{
     arp_backend::{
-        send_emergency_stop, ArpMotionFence, ArpRemoteBackend, ArpRemoteControl, ArpState,
-        ArpWsClient, RobotCapabilities, TeleopMode,
+        send_emergency_stop, ArpError, ArpMotionFence, ArpRemoteBackend, ArpRemoteControl,
+        ArpState, ArpWsClient, HandbackStarted, RobotCapabilities, TeleopMode,
     },
     guided_session::{
-        preview_topic, recorder_command_topic, recorder_status_topic, tracking_status_topic,
-        xr_gesture_topic, PreviewFrame, RecorderCmd, RecorderStatus, TrackingStatus,
-        XrGestureEvent,
+        monotonic_ns, preview_topic, recorder_command_topic, recorder_status_topic,
+        tracking_status_topic, xr_gesture_topic, PreviewFrame, RecorderCmd, RecorderStatus,
+        TrackingStatus, XrGestureEvent,
     },
-    robot_state::{parse_robot_state, robot_state_topic, RobotStateMsg},
+    robot_state::{
+        parse_enable_refused, parse_robot_state, robot_safety_event_topic, robot_state_topic,
+        EnableRefused, RobotStateMsg,
+    },
 };
 use std::{
     collections::VecDeque,
@@ -52,9 +55,18 @@ pub fn poll<T>(pending: &mut Option<Receiver<Result<T, String>>>) -> Option<Resu
 }
 
 type Subscription = Subscriber<RingChannelHandler<Sample>>;
-/// VR gestures, oldest first, each with the `Instant` it reached Studio.
-type GestureQueue = Arc<Mutex<VecDeque<(XrGestureEvent, Instant)>>>;
+/// VR gestures, oldest first.
+type GestureQueue = Arc<Mutex<VecDeque<ArrivedGesture>>>;
 const GESTURE_QUEUE: usize = 16;
+
+/// A VR gesture and when it reached Studio.
+#[derive(Clone, Debug)]
+pub struct ArrivedGesture {
+    pub event: XrGestureEvent,
+    pub received: Instant,
+    /// The arrival on `CLOCK_MONOTONIC`, the clock of the event's `fired_ns` (same laptop).
+    pub received_ns: Option<u64>,
+}
 
 /// IDs become Zenoh key segments, so they must not carry separators or wildcards.
 pub(crate) fn valid_key_id(id: &str) -> bool {
@@ -73,6 +85,7 @@ pub struct RecorderLink {
     _gesture: Subscriber<()>,
     gestures: GestureQueue,
     robot: Option<Subscription>,
+    safety: Option<Subscription>,
 }
 
 impl RecorderLink {
@@ -117,6 +130,7 @@ impl RecorderLink {
             .callback(move |sample| {
                 // Stamp the arrival: the panel polls only while it is shown.
                 let received = Instant::now();
+                let received_ns = monotonic_ns();
                 let Some(event) = read_json(&sample, 4096) else {
                     return;
                 };
@@ -124,7 +138,11 @@ impl RecorderLink {
                 if queue.len() == GESTURE_QUEUE {
                     queue.pop_front();
                 }
-                queue.push_back((event, received));
+                queue.push_back(ArrivedGesture {
+                    event,
+                    received,
+                    received_ns,
+                });
             })
             .wait()
             .map_err(|_| "Could not subscribe to recorder telemetry".to_string())?;
@@ -135,6 +153,7 @@ impl RecorderLink {
             _gesture: gesture,
             gestures,
             robot: None,
+            safety: None,
             session,
             device_id,
         })
@@ -189,8 +208,8 @@ impl RecorderLink {
         read_json(&self.tracking.try_recv().ok().flatten()?, 4096)
     }
 
-    /// Drain the queued VR gestures, oldest first, each with the `Instant` it arrived.
-    pub fn gestures(&self) -> Vec<(XrGestureEvent, Instant)> {
+    /// Drain the queued VR gestures, oldest first.
+    pub fn gestures(&self) -> Vec<ArrivedGesture> {
         self.gestures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -198,21 +217,37 @@ impl RecorderLink {
             .collect()
     }
 
-    /// Follow the robot gate's `robot.state` stream, replacing any earlier robot.
+    /// Follow the robot gate's `robot.state` and `robot.safety_event` streams, replacing any
+    /// earlier robot.
     pub fn watch_robot(&mut self, robot_id: &str) -> Result<(), String> {
         if !valid_key_id(robot_id) {
             return Err(
                 "Enter a robot ID using letters, numbers, dots, hyphens or underscores".into(),
             );
         }
-        self.robot = Some(
+        let declare = |key: String, depth| {
             self.session
-                .declare_subscriber(robot_state_topic(robot_id))
-                .with(RingChannel::new(8))
+                .declare_subscriber(key)
+                .with(RingChannel::new(depth))
                 .wait()
-                .map_err(|_| "Could not subscribe to the robot state".to_string())?,
-        );
+                .map_err(|_| "Could not subscribe to the robot state".to_string())
+        };
+        let robot = declare(robot_state_topic(robot_id), 8)?;
+        let safety = declare(robot_safety_event_topic(robot_id), 16)?;
+        self.robot = Some(robot);
+        self.safety = Some(safety);
         Ok(())
+    }
+
+    /// Drain the queued `robot.safety_event` messages and return the `enable_refused` ones.
+    pub fn enable_refusals(&self) -> Vec<EnableRefused> {
+        let Some(safety) = self.safety.as_ref() else {
+            return Vec::new();
+        };
+        std::iter::from_fn(|| safety.try_recv().ok().flatten())
+            .take(16)
+            .filter_map(|sample| parse_enable_refused(&sample.payload().to_bytes()))
+            .collect()
     }
 
     /// Drain the queued `robot.state` messages and return the newest valid one.
@@ -282,6 +317,17 @@ pub enum ControlAction {
     Claim,
     Reset,
     Enable(TeleopMode),
+    /// `robot.state` reports this pending Enable granted with the gate in TELEOP.
+    ConfirmEnable(String),
+    /// The gate refused this pending Enable; `reason` is shown, nothing is sent.
+    RefuseEnable {
+        mode_id: String,
+        reason: String,
+    },
+    /// This pending Enable was not granted in time: withdraw it with a disable.
+    CancelEnable(String),
+    /// The operator confirmed Return arm.
+    Handback,
     Release,
     Estop,
 }
@@ -296,6 +342,12 @@ pub struct ControlUpdate {
     pub connected: bool,
     /// The advert the link read when `connected`; `None` for a robot without one (G1).
     pub capabilities: Option<RobotCapabilities>,
+    /// The Enable the gate still holds pending after this update.
+    pub pending_enable: Option<String>,
+    /// What a `Handback` started.
+    pub handback: Option<HandbackStarted>,
+    /// A stop latched, but the robot did not confirm ESTOPPED (`STOP_UNCONFIRMED`).
+    pub stop_unconfirmed: bool,
 }
 
 pub struct ControlLink {
@@ -303,6 +355,8 @@ pub struct ControlLink {
     fence: ArpMotionFence,
     priority_stop: SyncSender<()>,
     estop: Arc<AtomicBool>,
+    /// The recovery prompt of the operator's Stop; written only by `operator_stop`.
+    recover_prompt: Arc<Mutex<Option<String>>>,
     shutting_down: Arc<AtomicBool>,
     worker: thread::JoinHandle<()>,
     pub updates: Receiver<ControlUpdate>,
@@ -342,19 +396,30 @@ impl ControlLink {
                     result: Err(format!("Robot heartbeat failed. {error}")),
                     connected: false,
                     capabilities: None,
+                    pending_enable: None,
+                    handback: None,
+                    stop_unconfirmed: false,
                 });
                 heartbeat_stop.store(true, Ordering::Release);
                 let _ = heartbeat_priority_stop.try_send(());
             }
         });
+        let recover_prompt = Arc::new(Mutex::new(None::<String>));
+        let stop_prompt = Arc::clone(&recover_prompt);
         let worker = thread::Builder::new()
             .name("orchestration-arp".into())
             .spawn(move || {
                 let mut arp = ArpRemoteBackend::new(client);
                 loop {
                     let mut generation = worker_fence.generation();
+                    let mut prompt = None;
                     let action = if stop_requested.swap(false, Ordering::AcqRel) {
                         generation = worker_fence.generation();
+                        // Taken with the flag: a later stop() never inherits this prompt.
+                        prompt = stop_prompt
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
                         let _ = commands.try_recv();
                         Some(ControlAction::Estop)
                     } else {
@@ -378,15 +443,30 @@ impl ControlLink {
                     }
                     arp.set_motion_generation(generation);
                     let reconnecting = arp.state() == ArpState::Disconnected;
+                    let mut handback = None;
                     let result = match &action {
                         Some(ControlAction::Connect) => arp.connect(),
                         Some(ControlAction::Claim) => arp.open_and_claim_lease(),
                         Some(ControlAction::Reset) => arp.stand_up_reset(),
                         Some(ControlAction::Enable(mode)) => arp.enable_teleop(mode.clone()),
+                        Some(ControlAction::ConfirmEnable(mode_id)) => arp.confirm_enable(mode_id),
+                        Some(ControlAction::RefuseEnable { mode_id, .. }) => {
+                            arp.refuse_enable(mode_id);
+                            Ok(())
+                        }
+                        Some(ControlAction::CancelEnable(mode_id)) => arp.cancel_enable(mode_id),
+                        Some(ControlAction::Handback) => {
+                            arp.handback_arm().map(|started| handback = Some(started))
+                        }
                         Some(ControlAction::Release) => arp.release_lease(),
-                        Some(ControlAction::Estop) => arp.emergency_stop(),
+                        Some(ControlAction::Estop) => match prompt {
+                            Some(prompt) => arp.operator_stop(Some(prompt)),
+                            None => arp.emergency_stop(),
+                        },
                         None => arp.maintain_lease(),
                     };
+                    let stop_unconfirmed = matches!(action, Some(ControlAction::Estop))
+                        && matches!(result, Err(ArpError::StopUnconfirmed));
                     // Opening the link reads the robot's advert again, e.g. when Studio
                     // started before the gate or the gate closed an idle link.
                     let connected = arp.state() != ArpState::Disconnected
@@ -406,6 +486,9 @@ impl ControlLink {
                                 result: result.map_err(|error| error.to_string()),
                                 connected,
                                 capabilities,
+                                pending_enable: arp.pending_enable().map(str::to_owned),
+                                handback,
+                                stop_unconfirmed,
                             })
                             .is_err()
                     {
@@ -419,6 +502,7 @@ impl ControlLink {
             fence,
             priority_stop,
             estop,
+            recover_prompt,
             shutting_down,
             worker,
             updates: events,
@@ -435,10 +519,22 @@ impl ControlLink {
         self.fence.generation()
     }
 
+    /// Stop the robot: the vendor override at once, then the worker's E-stop. Heartbeat
+    /// failures, gate latches and Studio's own stops come here and never name a prompt.
     pub fn stop(&self) {
         self.fence.stop();
         self.estop.store(true, Ordering::Release);
         let _ = self.priority_stop.try_send(());
+    }
+
+    /// The operator's Stop: `stop()`, whose gateway `stop` names `recover_prompt` when the
+    /// operator saw it. Only this writes the prompt slot; the worker takes it with the flag.
+    pub fn operator_stop(&self, recover_prompt: Option<String>) {
+        *self
+            .recover_prompt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = recover_prompt;
+        self.stop();
     }
 
     pub fn shutdown(self) {

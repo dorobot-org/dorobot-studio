@@ -27,6 +27,8 @@ pub const GET_CAPABILITIES: &str = "robot.get_capabilities";
 pub const GENERIC_ENABLE: &str = "robot.teleop.enable";
 pub const GENERIC_DISABLE: &str = "robot.teleop.disable";
 pub const GENERIC_RESET: &str = "robot.reset";
+/// Hands the arms back to the robot's own controller; advertised only by RNC/1 gates.
+pub const GENERIC_HANDBACK: &str = "robot.teleop.handback";
 // G1 compatibility verbs, used when the robot does not advertise the generic set.
 const G1_ENABLE: &str = "vendor.unitree.g1.teleop.enable";
 const G1_DISABLE: &str = "vendor.unitree.g1.teleop.disable";
@@ -149,6 +151,11 @@ impl RobotCapabilities {
         })
     }
 
+    /// The advert lists `robot.teleop.handback`.
+    pub fn supports_handback(&self) -> bool {
+        self.verbs.iter().any(|verb| verb == GENERIC_HANDBACK)
+    }
+
     pub fn verb_set(&self) -> VerbSet {
         if self.verbs.iter().any(|verb| verb == GENERIC_ENABLE) {
             VerbSet::Generic
@@ -184,6 +191,8 @@ pub enum ArpError {
     GatewayClosed,
     #[error("The robot returned an invalid or mismatched control response")]
     InvalidResponse,
+    #[error("Teleop is still enabled or pending. Use Stand / Reset to stop it first")]
+    TeleopActive,
     #[error("Robot heartbeat timed out")]
     HeartbeatLost,
     #[error("The robot deadman tripped and the robot stopped")]
@@ -197,6 +206,8 @@ impl ArpError {
         match code {
             "LEASE_CONFLICT" | "RESOURCE_BUSY" => Self::LeaseConflict,
             "CONTROLLER_BUSY" => Self::ControllerBusy,
+            // A stop that latched but the robot did not confirm ESTOPPED in time.
+            "STOP_UNCONFIRMED" => Self::StopUnconfirmed,
             "SESSION_EXPIRED" | "SESSION_UNAVAILABLE" => Self::LeaseRequired,
             _ => Self::Rejected(
                 code.chars()
@@ -213,6 +224,13 @@ impl ArpError {
     }
 }
 
+/// `robot.teleop.handback` accepted. Its progress is the `robot.state` `handback` block with this
+/// id; `None` when the robot had already handed the arms back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandbackStarted {
+    pub handback_id: Option<String>,
+}
+
 pub trait ArpRemoteControl {
     fn state(&self) -> ArpState;
     fn connect(&mut self) -> Result<(), ArpError>;
@@ -223,6 +241,20 @@ pub trait ArpRemoteControl {
     fn emergency_stop(&mut self) -> Result<(), ArpError>;
     fn release_lease(&mut self) -> Result<(), ArpError>;
     fn maintain_lease(&mut self) -> Result<(), ArpError>;
+    /// The Enable the gate accepted and holds pending until the robot grants the arm mode.
+    fn pending_enable(&self) -> Option<&str>;
+    /// `robot.state` reports `mode_id` granted and the gate in TELEOP: teleop is enabled.
+    fn confirm_enable(&mut self, mode_id: &str) -> Result<(), ArpError>;
+    /// The gate refused the pending Enable `mode_id` (`enable_refused`); nothing is sent.
+    fn refuse_enable(&mut self, mode_id: &str);
+    /// No grant in time: withdraw the pending Enable `mode_id` with `robot.teleop.disable`.
+    fn cancel_enable(&mut self, mode_id: &str) -> Result<(), ArpError>;
+    /// Hand the arms back to the robot's own controller: `robot.teleop.handback`
+    /// `{"confirm": true}`, sent only after the operator confirmed it.
+    fn handback_arm(&mut self) -> Result<HandbackStarted, ArpError>;
+    /// The operator's Stop: `emergency_stop`, whose gateway `stop` also names the recovery prompt
+    /// the operator saw. The vendor `robot.estop` never carries it.
+    fn operator_stop(&mut self, recover_prompt: Option<String>) -> Result<(), ArpError>;
 
     fn teleop_enabled(&self) -> bool {
         self.state() == ArpState::TeleopEnabled
@@ -277,6 +309,8 @@ pub struct ArpRemoteBackend<T = ArpWsClient> {
     rearm_epoch: Option<String>,
     vendor_active: bool,
     teleop_may_be_enabled: bool,
+    /// The `mode_id` of an Enable the gate holds pending until the robot grants the arm mode.
+    pending_mode: Option<String>,
     capabilities: Option<RobotCapabilities>,
     verb_set: VerbSet,
 }
@@ -292,6 +326,7 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
             rearm_epoch: None,
             vendor_active: false,
             teleop_may_be_enabled: false,
+            pending_mode: None,
             capabilities: None,
             verb_set: VerbSet::G1,
         }
@@ -349,16 +384,46 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
     /// The gateway `stop`: the control epoch once the robot confirmed ESTOPPED. When the gate is
     /// already latched it latches nothing new and only confirms again.
     fn gateway_stop(&mut self) -> Result<String, ArpError> {
-        let handle = self.transport.execution(
-            "stop",
-            json!({
-                "resource":"base","stop_request_id":Uuid::new_v4().to_string()
-            }),
-        )?;
+        self.gateway_stop_naming(None)
+    }
+
+    /// The gateway `stop`, naming the recovery prompt only for the operator's Stop.
+    fn gateway_stop_naming(&mut self, recover_prompt: Option<&str>) -> Result<String, ArpError> {
+        let mut params = json!({
+            "resource":"base","stop_request_id":Uuid::new_v4().to_string()
+        });
+        if let Some(prompt) = recover_prompt {
+            params["recover_prompt"] = json!(prompt);
+        }
+        let handle = self.transport.execution("stop", params)?;
         handle["control_epoch"]
             .as_str()
             .map(str::to_owned)
             .ok_or(ArpError::InvalidResponse)
+    }
+
+    /// The robot override first, then the gateway stop. Only `operator_stop` names a prompt.
+    fn stop_robot(&mut self, recover_prompt: Option<&str>) -> Result<(), ArpError> {
+        let session_id = self.lease.as_ref().map(|lease| lease.session_id.clone());
+        self.state = ArpState::Estopped;
+        self.rearm_epoch = None;
+        self.vendor_active = false;
+        self.pending_mode = None;
+        self.transport.stop_vendor_heartbeat();
+        // This verb is an unconditional override and disables streaming on the
+        // node. Send it first so a stalled gateway cannot delay the robot stop.
+        let robot = self
+            .transport
+            .vendor("robot.estop", json!({}), session_id.as_deref());
+        if robot.is_ok() {
+            self.teleop_may_be_enabled = false;
+        }
+        let gateway = self.gateway_stop_naming(recover_prompt).map(|epoch| {
+            if robot.is_ok() {
+                self.rearm_epoch = Some(epoch);
+            }
+        });
+        robot.and(gateway)
     }
 
     /// Stand / Reset after a stop: give the old session back, rearm and claim a new lease. A
@@ -393,14 +458,13 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
         Ok(())
     }
 
-    fn vendor_with_lease(&mut self, verb: &str, params: Value) -> Result<(), ArpError> {
+    fn vendor_with_lease(&mut self, verb: &str, params: Value) -> Result<Value, ArpError> {
         let session_id = self.session_id()?.to_owned();
-        self.transport
-            .vendor(verb, params, Some(&session_id))
-            .map(|_| ())
+        self.transport.vendor(verb, params, Some(&session_id))
     }
 
-    fn motion_with_lease(&mut self, verb: &str, params: Value) -> Result<(), ArpError> {
+    /// Starts the vendor heartbeat under the lease (never without one), then sends `verb`.
+    fn motion_with_lease(&mut self, verb: &str, params: Value) -> Result<Value, ArpError> {
         let lease = self.lease.as_ref().ok_or(ArpError::LeaseRequired)?;
         self.transport
             .start_vendor_heartbeat(&lease.session_id, lease.heartbeat_interval()?)?;
@@ -505,23 +569,37 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
             self.disable_teleop()?;
         }
         self.motion_with_lease(self.reset_verb(), json!({}))
+            .map(|_| ())
     }
 
     fn enable_teleop(&mut self, mode: TeleopMode) -> Result<(), ArpError> {
         self.require_control()?;
         self.teleop_may_be_enabled = true;
-        self.motion_with_lease(
+        let reply = self.motion_with_lease(
             self.enable_verb(),
             json!({
                 "mode":mode.as_str(),"watchdog_timeout_ms":100,"max_delta_rad_per_tick":0.08
             }),
         )?;
+        // An RNC/1 gate holds the Enable pending until the robot grants the arm mode; only the
+        // `robot.state` grant of this mode_id enables teleop (confirm_enable).
+        if reply["pending"] == true {
+            let mode_id = reply["mode_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(ArpError::InvalidResponse)?;
+            self.pending_mode = Some(mode_id.to_owned());
+            return Ok(());
+        }
+        self.pending_mode = None;
         self.state = ArpState::TeleopEnabled;
         Ok(())
     }
 
     fn disable_teleop(&mut self) -> Result<(), ArpError> {
         self.vendor_with_lease(self.disable_verb(), json!({}))?;
+        // The gate cancels a pending Enable on disable.
+        self.pending_mode = None;
         self.teleop_may_be_enabled = false;
         if self.state == ArpState::TeleopEnabled {
             self.state = ArpState::LeaseHeld;
@@ -530,25 +608,7 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
     }
 
     fn emergency_stop(&mut self) -> Result<(), ArpError> {
-        let session_id = self.lease.as_ref().map(|lease| lease.session_id.clone());
-        self.state = ArpState::Estopped;
-        self.rearm_epoch = None;
-        self.vendor_active = false;
-        self.transport.stop_vendor_heartbeat();
-        // This verb is an unconditional override and disables streaming on the
-        // node. Send it first so a stalled gateway cannot delay the robot stop.
-        let robot = self
-            .transport
-            .vendor("robot.estop", json!({}), session_id.as_deref());
-        if robot.is_ok() {
-            self.teleop_may_be_enabled = false;
-        }
-        let gateway = self.gateway_stop().map(|epoch| {
-            if robot.is_ok() {
-                self.rearm_epoch = Some(epoch);
-            }
-        });
-        robot.and(gateway)
+        self.stop_robot(None)
     }
 
     fn release_lease(&mut self) -> Result<(), ArpError> {
@@ -566,6 +626,7 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         self.transport.stop_vendor_heartbeat();
         let vendor = if self.vendor_active || self.teleop_may_be_enabled {
             self.vendor_with_lease("robot.release_control", json!({}))
+                .map(|_| ())
         } else {
             Ok(())
         };
@@ -588,10 +649,60 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         self.lease = None;
         self.vendor_active = false;
         self.teleop_may_be_enabled = false;
+        self.pending_mode = None;
         if self.state != ArpState::Estopped {
             self.state = ArpState::Connected;
         }
         disable.and(vendor).and(gateway)
+    }
+
+    fn pending_enable(&self) -> Option<&str> {
+        self.pending_mode.as_deref()
+    }
+
+    fn confirm_enable(&mut self, mode_id: &str) -> Result<(), ArpError> {
+        self.require_control()?;
+        if self.pending_mode.as_deref() != Some(mode_id) {
+            return Err(ArpError::InvalidResponse);
+        }
+        self.pending_mode = None;
+        self.state = ArpState::TeleopEnabled;
+        Ok(())
+    }
+
+    fn refuse_enable(&mut self, mode_id: &str) {
+        if self.pending_mode.as_deref() == Some(mode_id) {
+            self.pending_mode = None;
+        }
+    }
+
+    fn cancel_enable(&mut self, mode_id: &str) -> Result<(), ArpError> {
+        if self.pending_mode.as_deref() != Some(mode_id) {
+            // Already granted, refused or ended by a stop, Reset or Release.
+            return Ok(());
+        }
+        self.disable_teleop()
+    }
+
+    fn handback_arm(&mut self) -> Result<HandbackStarted, ArpError> {
+        match self.state() {
+            ArpState::LeaseHeld if self.pending_mode.is_none() => {}
+            ArpState::LeaseHeld | ArpState::TeleopEnabled => return Err(ArpError::TeleopActive),
+            ArpState::Estopped => return Err(ArpError::Estopped),
+            _ => return Err(ArpError::LeaseRequired),
+        }
+        let reply = self.motion_with_lease(GENERIC_HANDBACK, json!({"confirm": true}))?;
+        match &reply["handback_id"] {
+            Value::String(id) if !id.is_empty() => Ok(HandbackStarted {
+                handback_id: Some(id.clone()),
+            }),
+            Value::Null if reply["already"] == true => Ok(HandbackStarted { handback_id: None }),
+            _ => Err(ArpError::InvalidResponse),
+        }
+    }
+
+    fn operator_stop(&mut self, recover_prompt: Option<String>) -> Result<(), ArpError> {
+        self.stop_robot(recover_prompt.as_deref())
     }
 
     fn maintain_lease(&mut self) -> Result<(), ArpError> {
@@ -1099,8 +1210,11 @@ impl ArpTransport for ArpWsClient {
         session_id: Option<&str>,
     ) -> Result<Value, ArpError> {
         let replies = self.vendor_replies.as_ref().ok_or(ArpError::Disconnected)?;
-        let motion = matches!(verb, G1_STAND | G1_ENABLE | GENERIC_ENABLE | GENERIC_RESET)
-            .then_some(self.motion_generation);
+        let motion = matches!(
+            verb,
+            G1_STAND | G1_ENABLE | GENERIC_ENABLE | GENERIC_RESET | GENERIC_HANDBACK
+        )
+        .then_some(self.motion_generation);
         let request_id = send_vendor(
             &self.zenoh,
             &self.robot_id,
@@ -1237,6 +1351,14 @@ mod tests {
         heartbeat_stops: Vec<usize>,
         /// The next `keep_alive` finds the link closed.
         link_closed: bool,
+        /// Vendor replies by verb; `null` otherwise.
+        replies: std::collections::HashMap<&'static str, Value>,
+        /// The vendor heartbeat loop runs.
+        beating: bool,
+        /// `calls.len()` at each start of the vendor heartbeat loop.
+        heartbeat_starts: Vec<usize>,
+        /// The calls made while the vendor heartbeat loop ran.
+        beating_calls: Vec<String>,
     }
 
     type MockArpBackend = ArpRemoteBackend<MockArpTransport>;
@@ -1249,6 +1371,9 @@ mod tests {
 
     impl MockArpTransport {
         fn record(&mut self, which: &str, params: Value) -> Result<(), ArpError> {
+            if self.beating {
+                self.beating_calls.push(which.into());
+            }
             self.calls.push((which.into(), params));
             if self
                 .fail
@@ -1291,7 +1416,8 @@ mod tests {
                 }
                 return self.advert.clone().ok_or(ArpError::Unavailable);
             }
-            self.record(verb, params).map(|()| Value::Null)
+            self.record(verb, params)?;
+            Ok(self.replies.get(verb).cloned().unwrap_or(Value::Null))
         }
 
         fn start_vendor_heartbeat(
@@ -1299,10 +1425,15 @@ mod tests {
             _session_id: &str,
             _interval: Duration,
         ) -> Result<(), ArpError> {
+            if !self.beating {
+                self.heartbeat_starts.push(self.calls.len());
+            }
+            self.beating = true;
             Ok(())
         }
 
         fn stop_vendor_heartbeat(&mut self) {
+            self.beating = false;
             self.heartbeat_stops.push(self.calls.len());
         }
 
@@ -1595,6 +1726,371 @@ mod tests {
         });
         let client = ArpWsClient::new(&endpoint, "sample-token", "g1-test", zenoh.clone()).unwrap();
         (client, zenoh, requests, gateway)
+    }
+
+    // ---- P5 Task 15: id-checked Enable, hand-back, operator-only recovery prompt ----
+
+    fn generic_leased() -> MockArpBackend {
+        let mut backend = MockArpBackend::default();
+        backend.transport.advert = Some(json!({
+            "model":"unitree_g1_23dof_dex1",
+            "commands":[{"verb":GENERIC_ENABLE},{"verb":GENERIC_DISABLE},{"verb":GENERIC_RESET},
+                        {"verb":GENERIC_HANDBACK}],
+            "robot":{"teleop_modes":["arm_sdk"]}
+        }));
+        backend.connect().unwrap();
+        backend.open_and_claim_lease().unwrap();
+        backend
+    }
+
+    fn pending_enable_reply(backend: &mut MockArpBackend, mode_id: &str) {
+        backend.transport.replies.insert(
+            GENERIC_ENABLE,
+            json!({"applied":true,"pending":true,"mode_id":mode_id}),
+        );
+    }
+
+    fn ops(backend: &MockArpBackend, from: usize) -> Vec<&str> {
+        backend.transport.calls[from..]
+            .iter()
+            .map(|(op, _)| op.as_str())
+            .collect()
+    }
+
+    /// The gateway `stop` calls without their random `stop_request_id`.
+    fn stops(backend: &MockArpBackend) -> Vec<Value> {
+        backend
+            .transport
+            .calls
+            .iter()
+            .filter(|(op, _)| op == "stop")
+            .map(|(_, params)| {
+                let mut params = params.clone();
+                assert!(params["stop_request_id"].is_string(), "{params}");
+                params.as_object_mut().unwrap().remove("stop_request_id");
+                params
+            })
+            .collect()
+    }
+
+    #[test]
+    fn advert_lists_handback_only_when_the_gate_has_it() {
+        let backend = generic_leased();
+        assert!(backend.capabilities().unwrap().supports_handback());
+        assert!(!RobotCapabilities::from_advert(&gate_advert())
+            .unwrap()
+            .supports_handback());
+    }
+
+    #[test]
+    fn enable_pending_succeeds_only_on_own_mode_id() {
+        let mut backend = generic_leased();
+        pending_enable_reply(&mut backend, "m-1");
+        backend
+            .enable_teleop(TeleopMode::Named("arm_sdk".into()))
+            .unwrap();
+        // The gate holds it pending until the robot grants the arm mode.
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        assert_eq!(backend.pending_enable(), Some("m-1"));
+        assert!(!backend.teleop_enabled());
+        // Another Enable's grant is not ours.
+        assert!(backend.confirm_enable("m-2").is_err());
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        assert_eq!(backend.pending_enable(), Some("m-1"));
+        backend.confirm_enable("m-1").unwrap();
+        assert_eq!(backend.state(), ArpState::TeleopEnabled);
+        assert_eq!(backend.pending_enable(), None);
+        // A gate that grants at once (pending false) or a robot without RNC/1 replies enabled.
+        for reply in [
+            json!({"applied":true,"pending":false,"mode_id":"m-9"}),
+            json!({"applied":true}),
+        ] {
+            let mut backend = generic_leased();
+            backend.transport.replies.insert(GENERIC_ENABLE, reply);
+            backend
+                .enable_teleop(TeleopMode::Named("arm_sdk".into()))
+                .unwrap();
+            assert_eq!(backend.state(), ArpState::TeleopEnabled);
+            assert_eq!(backend.pending_enable(), None);
+        }
+        // A pending reply without an id cannot be checked.
+        let mut backend = generic_leased();
+        backend
+            .transport
+            .replies
+            .insert(GENERIC_ENABLE, json!({"applied":true,"pending":true}));
+        assert!(matches!(
+            backend.enable_teleop(TeleopMode::Named("arm_sdk".into())),
+            Err(ArpError::InvalidResponse)
+        ));
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+    }
+
+    #[test]
+    fn enable_refusal_for_other_id_ignored() {
+        let mut backend = generic_leased();
+        pending_enable_reply(&mut backend, "m-1");
+        backend
+            .enable_teleop(TeleopMode::Named("arm_sdk".into()))
+            .unwrap();
+        let before = backend.transport.calls.len();
+        backend.refuse_enable("m-2");
+        assert_eq!(backend.pending_enable(), Some("m-1"));
+        backend.refuse_enable("m-1");
+        assert_eq!(backend.pending_enable(), None);
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        // The gate already cancelled it: nothing to send.
+        assert_eq!(backend.transport.calls.len(), before);
+        assert!(backend.confirm_enable("m-1").is_err());
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+    }
+
+    #[test]
+    fn enable_timeout_sends_disable_and_reverts() {
+        let mut backend = generic_leased();
+        pending_enable_reply(&mut backend, "m-1");
+        backend
+            .enable_teleop(TeleopMode::Named("arm_sdk".into()))
+            .unwrap();
+        let before = backend.transport.calls.len();
+        backend.cancel_enable("m-1").unwrap();
+        assert_eq!(ops(&backend, before), [GENERIC_DISABLE]);
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        assert_eq!(backend.pending_enable(), None);
+        assert!(backend.confirm_enable("m-1").is_err());
+        // A stop, Reset or Release also ends a pending Enable.
+        for end in ["estop", "reset", "release"] {
+            let mut backend = generic_leased();
+            pending_enable_reply(&mut backend, "m-1");
+            backend
+                .enable_teleop(TeleopMode::Named("arm_sdk".into()))
+                .unwrap();
+            match end {
+                "estop" => backend.emergency_stop().unwrap(),
+                "reset" => backend.stand_up_reset().unwrap(),
+                _ => backend.release_lease().unwrap(),
+            }
+            assert_eq!(backend.pending_enable(), None, "{end}");
+        }
+    }
+
+    #[test]
+    fn handback_arm_sends_confirm_and_reads_its_id() {
+        let mut backend = generic_leased();
+        backend.stand_up_reset().unwrap();
+        backend.transport.replies.insert(
+            GENERIC_HANDBACK,
+            json!({"applied":true,"handback_id":"hb-1"}),
+        );
+        let started = backend.handback_arm().unwrap();
+        assert_eq!(started.handback_id.as_deref(), Some("hb-1"));
+        assert_eq!(
+            backend.transport.calls.last().unwrap(),
+            &(GENERIC_HANDBACK.to_string(), json!({"confirm":true}))
+        );
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        backend.transport.replies.insert(
+            GENERIC_HANDBACK,
+            json!({"applied":true,"handback_id":null,"already":true}),
+        );
+        assert_eq!(backend.handback_arm().unwrap().handback_id, None);
+        backend
+            .transport
+            .replies
+            .insert(GENERIC_HANDBACK, json!({"applied":true}));
+        assert!(matches!(
+            backend.handback_arm(),
+            Err(ArpError::InvalidResponse)
+        ));
+    }
+
+    #[test]
+    fn handback_arm_needs_the_lease_and_teleop_stopped() {
+        let mut backend = MockArpBackend::default();
+        backend.connect().unwrap();
+        assert!(matches!(
+            backend.handback_arm(),
+            Err(ArpError::LeaseRequired)
+        ));
+        let mut backend = generic_leased();
+        backend
+            .enable_teleop(TeleopMode::Named("arm_sdk".into()))
+            .unwrap();
+        assert!(matches!(
+            backend.handback_arm(),
+            Err(ArpError::TeleopActive)
+        ));
+        let mut backend = generic_leased();
+        pending_enable_reply(&mut backend, "m-1");
+        backend
+            .enable_teleop(TeleopMode::Named("arm_sdk".into()))
+            .unwrap();
+        assert!(matches!(
+            backend.handback_arm(),
+            Err(ArpError::TeleopActive)
+        ));
+        backend.emergency_stop().unwrap();
+        assert!(matches!(backend.handback_arm(), Err(ArpError::Estopped)));
+        assert!(!backend
+            .transport
+            .calls
+            .iter()
+            .any(|(op, _)| op == GENERIC_HANDBACK));
+    }
+
+    #[test]
+    fn operator_stop_names_the_prompt_only_on_the_gateway_stop() {
+        let mut backend = generic_leased();
+        let before = backend.transport.calls.len();
+        backend.operator_stop(Some("prompt-1".into())).unwrap();
+        assert_eq!(ops(&backend, before), ["robot.estop", "stop"]);
+        assert_eq!(backend.transport.calls[before].1, json!({}));
+        assert_eq!(
+            stops(&backend),
+            [json!({"resource":"base","recover_prompt":"prompt-1"})]
+        );
+        assert_eq!(backend.state(), ArpState::Estopped);
+        // The epoch it confirmed rearms, as after any E-stop.
+        backend.stand_up_reset().unwrap();
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+    }
+
+    #[test]
+    fn a_stop_the_robot_did_not_confirm_reads_stop_unconfirmed() {
+        // In FAULT the gate answers a reconfirm Stop STOP_UNCONFIRMED until the robot reports
+        // ESTOPPED: the stop latched, and Stand / Reset reads the epoch back later.
+        let mut backend = generic_leased();
+        backend.transport.fail = Some(("stop", ArpError::rejected("STOP_UNCONFIRMED")));
+        assert!(matches!(
+            backend.operator_stop(Some("prompt-1".into())),
+            Err(ArpError::StopUnconfirmed)
+        ));
+        assert_eq!(backend.state(), ArpState::Estopped);
+        let before = backend.transport.calls.len();
+        backend.stand_up_reset().unwrap();
+        assert_eq!(
+            ops(&backend, before),
+            [
+                "release_session",
+                "stop",
+                "rearm",
+                "open_session",
+                "claim",
+                GENERIC_RESET
+            ]
+        );
+    }
+
+    #[test]
+    fn heartbeat_failure_and_reset_stops_never_carry_prompt() {
+        // A lease heartbeat the gateway refuses stops the robot without a prompt.
+        let mut backend = generic_leased();
+        backend.transport.fail = Some(("heartbeat", ArpError::rejected("SESSION_EXPIRED")));
+        assert!(backend.maintain_lease().is_err());
+        assert_eq!(backend.state(), ArpState::Estopped);
+        // Stand / Reset after a stop without an epoch reads it back with its own stop.
+        let mut reset = generic_leased();
+        reset.transport.fail = Some(("stop", ArpError::Unavailable));
+        assert!(reset.operator_stop(None).is_err());
+        reset.stand_up_reset().unwrap();
+        assert_eq!(reset.state(), ArpState::LeaseHeld);
+        for backend in [&backend, &reset] {
+            let stops = stops(backend);
+            assert!(!stops.is_empty());
+            assert!(
+                stops.iter().all(|stop| stop == &json!({"resource":"base"})),
+                "{stops:?}"
+            );
+        }
+        // Without a prompt the operator's Stop is exactly the E-stop.
+        let sent = |stop: &dyn Fn(&mut MockArpBackend) -> Result<(), ArpError>| {
+            let mut backend = generic_leased();
+            backend.stand_up_reset().unwrap();
+            let before = backend.transport.calls.len();
+            stop(&mut backend).unwrap();
+            let mut calls = backend.transport.calls[before..].to_vec();
+            for (_, params) in &mut calls {
+                if let Some(params) = params.as_object_mut() {
+                    params.remove("stop_request_id");
+                }
+            }
+            (
+                calls,
+                backend.state(),
+                backend.transport.heartbeat_stops.clone(),
+            )
+        };
+        assert_eq!(
+            sent(&|backend| backend.operator_stop(None)),
+            sent(&|backend| backend.emergency_stop())
+        );
+    }
+
+    #[test]
+    fn release_never_sends_a_vendor_heartbeat_after_release_session() {
+        // Ruling T7: on a mode_port gate a vendor heartbeat without a lease re-arms the vendor
+        // watchdog, which only a new lease disarms: a deadman E-stop follows ~500 ms later.
+        let flows: [(&str, fn(&mut MockArpBackend)); 4] = [
+            ("enable_release", |backend| {
+                backend
+                    .enable_teleop(TeleopMode::Named("arm_sdk".into()))
+                    .unwrap();
+                backend.release_lease().unwrap();
+            }),
+            ("handback_release", |backend| {
+                backend.stand_up_reset().unwrap();
+                backend.transport.replies.insert(
+                    GENERIC_HANDBACK,
+                    json!({"applied":true,"handback_id":"hb-1"}),
+                );
+                backend.handback_arm().unwrap();
+                backend.release_lease().unwrap();
+            }),
+            ("unconfirmed_release_retried", |backend| {
+                backend.stand_up_reset().unwrap();
+                backend.transport.fail = Some(("release_session", ArpError::Unavailable));
+                assert!(backend.release_lease().is_err());
+                backend.next_heartbeat = Instant::now();
+                backend.maintain_lease().unwrap();
+                backend.release_lease().unwrap();
+            }),
+            ("estop_reset_reclaim", |backend| {
+                backend.stand_up_reset().unwrap();
+                backend.emergency_stop().unwrap();
+                backend.stand_up_reset().unwrap();
+                backend.release_lease().unwrap();
+            }),
+        ];
+        for (name, flow) in flows {
+            let mut backend = generic_leased();
+            flow(&mut backend);
+            let transport = &backend.transport;
+            assert!(!transport.beating, "{name}: still beating");
+            assert!(
+                !transport
+                    .beating_calls
+                    .iter()
+                    .any(|op| op == "release_session"),
+                "{name}: release_session while beating: {:?}",
+                transport.beating_calls
+            );
+            // Every beat loop starts under a lease: after a claim, before the next release.
+            let last_release = transport
+                .calls
+                .iter()
+                .rposition(|(op, _)| op == "release_session")
+                .unwrap();
+            assert!(
+                transport
+                    .heartbeat_starts
+                    .iter()
+                    .all(|&at| at <= last_release),
+                "{name}: heartbeat started after release_session: {:?} {:?}",
+                transport.heartbeat_starts,
+                transport.calls
+            );
+            assert!(!transport.heartbeat_starts.is_empty(), "{name}");
+        }
     }
 
     #[test]

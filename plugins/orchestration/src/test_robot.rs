@@ -3,11 +3,12 @@
 use dorobot_studio_core::arp_backend::GET_CAPABILITIES;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::ErrorKind,
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -15,9 +16,14 @@ use std::{
 use tungstenite::Message;
 use zenoh::{handlers::RingChannel, Wait};
 
+/// The calls a fake received, oldest first: (op or verb, params).
+pub type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
 /// Answers robot-exec/1 calls on `addr` until dropped: sessions, claims, heartbeats, releases.
 pub struct FakeGateway {
     stop: Arc<AtomicBool>,
+    /// Every call, in order.
+    pub calls: Calls,
 }
 
 impl FakeGateway {
@@ -26,19 +32,37 @@ impl FakeGateway {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let calls = Calls::default();
+        let recorded = calls.clone();
         thread::spawn(move || {
             while !stopped.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let stopped = stopped.clone();
-                        thread::spawn(move || serve(stream, &stopped));
+                        let recorded = recorded.clone();
+                        thread::spawn(move || serve(stream, &stopped, &recorded));
                     }
                     Err(_) => thread::sleep(Duration::from_millis(5)),
                 }
             }
         });
-        Self { stop }
+        Self { stop, calls }
     }
+
+    /// The params of every `op` call so far.
+    pub fn params(&self, op: &str) -> Vec<Value> {
+        params(&self.calls, op)
+    }
+}
+
+fn params(calls: &Calls, which: &str) -> Vec<Value> {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name == which)
+        .map(|(_, params)| params.clone())
+        .collect()
 }
 
 impl Drop for FakeGateway {
@@ -47,7 +71,7 @@ impl Drop for FakeGateway {
     }
 }
 
-fn serve(stream: TcpStream, stop: &AtomicBool) {
+fn serve(stream: TcpStream, stop: &AtomicBool, calls: &Calls) {
     stream.set_nonblocking(false).unwrap();
     let Ok(mut socket) = tungstenite::accept(stream) else {
         return;
@@ -71,6 +95,10 @@ fn serve(stream: TcpStream, stop: &AtomicBool) {
         };
         let request: Value = serde_json::from_str(&request).unwrap();
         let operation = &request["operation"];
+        calls.lock().unwrap().push((
+            operation["op"].as_str().unwrap().into(),
+            operation["params"].clone(),
+        ));
         let value = match operation["op"].as_str().unwrap() {
             "open_session" => {
                 sessions += 1;
@@ -98,10 +126,22 @@ fn serve(stream: TcpStream, stop: &AtomicBool) {
 pub struct FakeRobot {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    /// Every request but the capability reads, in order: (verb, params).
+    pub requests: Calls,
 }
 
 impl FakeRobot {
     pub fn start(zenoh: &zenoh::Session, robot_id: &str, advert: Value) -> Self {
+        Self::start_with(zenoh, robot_id, advert, HashMap::new())
+    }
+
+    /// Like `start`, answering the verbs in `replies` with their data.
+    pub fn start_with(
+        zenoh: &zenoh::Session,
+        robot_id: &str,
+        advert: Value,
+        replies: HashMap<&'static str, Value>,
+    ) -> Self {
         let requests = zenoh
             .declare_subscriber(format!("robot/{robot_id}/cmd/request"))
             .with(RingChannel::new(64))
@@ -111,6 +151,8 @@ impl FakeRobot {
         let responses = format!("robot/{robot_id}/cmd/response");
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let requests_seen = Calls::default();
+        let recorded = requests_seen.clone();
         let worker = thread::spawn(move || {
             while !stopped.load(Ordering::Acquire) {
                 let deadline = Instant::now() + Duration::from_millis(20);
@@ -118,10 +160,17 @@ impl FakeRobot {
                     continue;
                 };
                 let request: Value = serde_json::from_slice(&sample.payload().to_bytes()).unwrap();
-                let data = match request["verb"].as_str().unwrap() {
+                let verb = request["verb"].as_str().unwrap();
+                if verb != GET_CAPABILITIES {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push((verb.into(), request["params"].clone()));
+                }
+                let data = match verb {
                     GET_CAPABILITIES => advert.clone(),
                     "robot.heartbeat" => json!({"deadline_ms":500}),
-                    _ => json!({}),
+                    verb => replies.get(verb).cloned().unwrap_or_else(|| json!({})),
                 };
                 let response = json!({"request_id":request["request_id"],"ok":true,"data":data});
                 zenoh.put(&responses, response.to_string()).wait().unwrap();
@@ -130,7 +179,13 @@ impl FakeRobot {
         Self {
             stop,
             worker: Some(worker),
+            requests: requests_seen,
         }
+    }
+
+    /// The params of every `verb` request so far.
+    pub fn params(&self, verb: &str) -> Vec<Value> {
+        params(&self.requests, verb)
     }
 }
 
