@@ -13,7 +13,10 @@ use dorobot_studio_core::{
     },
     robot_state::{EnableRefused, GatePhase, GateState, HandbackReport, RobotStateMsg},
 };
-use dorobot_studio_plugin::{makepad_draw::event::TouchState, *};
+use dorobot_studio_plugin::{
+    makepad_draw::event::{DigitId, TouchState},
+    *,
+};
 use std::{
     collections::VecDeque,
     process::Command,
@@ -237,69 +240,106 @@ enum EstopPointer {
     Pressed,
     /// The pointer that pressed the button clicked it.
     Clicked,
-    /// The press ended without a click: let go beside the button, cancelled or replaced.
+    /// The press ended without a click, or something else touched the held button.
     Ended,
 }
 
+/// What holds the E-Stop button, until Makepad lets go of its capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum EstopHold {
+    #[default]
+    Free,
+    /// The one pointer that pressed it, with nothing else touching since.
+    By(DigitId),
+    /// The press ended, or something else came in: whatever it does now is the plain stop.
+    Spoiled,
+}
+
 /// The E-Stop button. Its own `ButtonAction`s pass through unchanged; `EstopPointer` comes with
-/// those a pointer made.
+/// those one pointer alone made.
+///
+/// While a pointer holds a button, Makepad reports every other pointer that lands anywhere as a
+/// press of it. So a press counts only if nothing held the button before it.
 #[derive(Script, ScriptHook, Widget)]
 pub struct EstopButton {
     #[deref]
     view: View,
-    /// One pointer press holds the button.
     #[rust]
-    pressed: bool,
+    hold: EstopHold,
+}
+
+impl EstopButton {
+    fn set_hold(&mut self, cx: &mut Cx, hold: EstopHold) {
+        if matches!(self.hold, EstopHold::By(_)) {
+            cx.widget_action(self.widget_uid(), EstopPointer::Ended);
+        }
+        self.hold = hold;
+    }
+
+    /// The pointer that just took the button, if this event is its landing inside the button.
+    fn landed(cx: &Cx, event: &Event, area: Area) -> Option<DigitId> {
+        let mut landings = match event {
+            Event::MouseDown(mouse) => vec![mouse.abs],
+            Event::TouchUpdate(update) => update
+                .touches
+                .iter()
+                .filter(|touch| touch.state == TouchState::Start)
+                .map(|touch| touch.abs)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let at = landings.pop().filter(|_| landings.is_empty())?;
+        area.clipped_rect(cx)
+            .contains(at)
+            .then(|| cx.fingers.find_digit_for_captured_area(area))
+            .flatten()
+    }
 }
 
 impl Widget for EstopButton {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let pointer = matches!(
-            event,
-            Event::MouseDown(_) | Event::MouseUp(_) | Event::TouchUpdate(_)
-        );
-        let lifted = match event {
-            Event::MouseUp(_) | Event::FingerCancel(_) => true,
-            Event::TouchUpdate(update) => update
-                .touches
-                .iter()
-                .any(|touch| matches!(touch.state, TouchState::Stop | TouchState::Cancel)),
-            _ => false,
-        };
-        // A mouse press whose release never came ends with the next one.
-        let held = self.pressed && !matches!(event, Event::MouseDown(_));
-        let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         let button = self.view.button(cx, ids!(estop));
-        let (pressed, clicked) = (button.pressed(&actions), button.clicked(&actions));
-        // Also how Makepad ends a press another widget or the host took away.
-        let ended = lifted || button.released(&actions);
-        cx.extend_actions(actions);
-        let uid = self.widget_uid();
-        if pressed {
-            // A second finger or a key on a held button: no longer one pointer's click.
-            self.pressed = pointer && !held;
-            cx.widget_action(
-                uid,
-                if self.pressed {
-                    EstopPointer::Pressed
-                } else {
-                    EstopPointer::Ended
-                },
-            );
-        } else if clicked || ended {
-            if self.pressed {
-                cx.widget_action(
-                    uid,
-                    if clicked && pointer {
-                        EstopPointer::Clicked
-                    } else {
-                        EstopPointer::Ended
-                    },
-                );
+        let area = button.area();
+        let captured = cx.fingers.is_area_captured(area);
+        if !captured {
+            self.set_hold(cx, EstopHold::Free);
+        } else if let EstopHold::By(digit) = self.hold {
+            let another = match event {
+                Event::MouseDown(_) => true,
+                // Makepad also ends another pointer's hold with the mouse.
+                Event::MouseUp(_) => digit != live_id!(mouse).into(),
+                Event::TouchUpdate(update) => update
+                    .touches
+                    .iter()
+                    .any(|touch| touch.state == TouchState::Start),
+                _ => false,
+            };
+            if another {
+                self.set_hold(cx, EstopHold::Spoiled);
             }
-            self.pressed = false;
-        } else {
-            self.pressed = held;
+        }
+        let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
+        let pressed = button.pressed(&actions);
+        let clicked = button.clicked(&actions);
+        let released = button.released(&actions);
+        cx.extend_actions(actions);
+        if pressed {
+            match Self::landed(cx, event, area).filter(|_| !captured) {
+                Some(digit) => {
+                    self.hold = EstopHold::By(digit);
+                    cx.widget_action(self.widget_uid(), EstopPointer::Pressed);
+                }
+                // A key, or another pointer on a held button.
+                None => self.set_hold(cx, EstopHold::Spoiled),
+            }
+        } else if clicked || released {
+            let by_pointer = matches!(event, Event::MouseUp(_) | Event::TouchUpdate(_));
+            if clicked && by_pointer && matches!(self.hold, EstopHold::By(_)) {
+                self.hold = EstopHold::Spoiled;
+                cx.widget_action(self.widget_uid(), EstopPointer::Clicked);
+            } else {
+                self.set_hold(cx, EstopHold::Spoiled);
+            }
         }
     }
 
@@ -733,6 +773,8 @@ pub struct OrchestrationPanel {
     command_sent_at: Option<Instant>,
     /// The recorder's newest status, for any episode, and when it arrived.
     last_recorder_status: Option<(RecorderStatus, Instant)>,
+    /// This connection already brought a status that says something about Studio's episode.
+    session_status_seen: bool,
     telemetry_stop: Option<Receiver<Result<(), String>>>,
     browser: Option<Receiver<Result<(), String>>>,
     /// The gate's newest refusals since the last Enable. One may arrive before the reply that
@@ -783,6 +825,7 @@ impl OrchestrationPanel {
             control_busy: false,
             command_sent_at: None,
             last_recorder_status: None,
+            session_status_seen: false,
             telemetry_stop: None,
             browser: None,
             enable_refusals: VecDeque::new(),
@@ -1957,12 +2000,28 @@ impl OrchestrationPanel {
         }
     }
 
+    /// `status` is about the episode Studio holds or has a command pending for. Without one,
+    /// any status is all there is to know.
+    fn concerns_session(&self, status: &RecorderStatus) -> bool {
+        let episode = self
+            .model
+            .session
+            .as_ref()
+            .map_or("", GuidedCollectionSession::episode_uuid);
+        match &self.pending_episode {
+            Some(pending) if pending.matches_episode(status) => true,
+            pending => episode == status.episode_uuid || (episode.is_empty() && pending.is_none()),
+        }
+    }
+
     fn apply_recorder_status(&mut self, status: RecorderStatus, now: Instant) {
-        let repeats_error = status.state == RecorderState::Error
-            && self.last_recorder_status.as_ref().is_some_and(|(last, _)| {
-                last.state == status.state && last.episode_uuid == status.episode_uuid
-            });
         self.last_recorder_status = Some((status.clone(), now));
+        // A repeat only says the recorder is still there. The first status about Studio's episode
+        // after a start or a reconnect counts either way: the change itself may have been missed.
+        if status.repeat && self.session_status_seen {
+            return;
+        }
+        self.session_status_seen |= self.concerns_session(&status);
         if let Some(pending) = &self.pending_episode {
             if pending.confirmed_by(&status) {
                 if let Some(pending) = self.pending_episode.take() {
@@ -2008,9 +2067,16 @@ impl OrchestrationPanel {
             return;
         }
         let before = self.model.state();
-        if repeats_error && before == GuidedState::ReviewReady {
-            // The failed upload already went back to review; the recorder only says so again.
-            return;
+        if status.state == RecorderState::Error && before == GuidedState::ReviewReady {
+            if let Some(failed) = self.model.recorder.as_mut().filter(|failed| {
+                failed.state == status.state && failed.episode_uuid == status.episode_uuid
+            }) {
+                // The failed upload already went back to review: only the reason may be new.
+                if status.error.is_some() {
+                    *failed = status;
+                }
+                return;
+            }
         }
         self.model.recorder_status(status);
         if self.model.state() == GuidedState::Uploading {
@@ -2519,6 +2585,7 @@ impl OrchestrationPanel {
             self.recorder = None;
             self.control_busy = false;
             self.last_recorder_status = None;
+            self.session_status_seen = false;
             self.forget_handback();
             self.model.arp = ArpState::Disconnected;
             self.model.tracking = None;
@@ -3165,6 +3232,7 @@ mod tests {
             record_id: None,
             dataset_id: None,
             error: None,
+            repeat: false,
         }
     }
 
@@ -3262,6 +3330,7 @@ mod tests {
             record_id: None,
             dataset_id: None,
             error: None,
+            repeat: false,
         };
         assert!(!start.confirmed_by(&status));
         status.episode_uuid.clone_from(episode_uuid);
@@ -4236,31 +4305,60 @@ mod tests {
             });
             self.send(cx, panel, &event);
             if let Some(event) = self.press.take() {
-                if let Event::MouseDown(down) = &event {
-                    event.unhandle(cx, &down.handled.get());
-                }
+                // The platform lets go by digit. The button's area is a new one after a redraw.
+                event.unhandle(cx, &panel.root.button(cx, ids!(estop)).area());
             }
             cx.fingers.first_mouse_button = None;
             self.focus(cx, panel);
         }
 
-        fn touch(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, state: TouchState) {
-            self.time += 0.1;
-            let event = Event::TouchUpdate(TouchUpdateEvent {
-                time: self.time,
-                window_id: WINDOW,
-                modifiers: KeyModifiers::default(),
-                touches: vec![TouchPoint {
-                    state,
-                    abs: self.estop_center(cx, panel),
+        /// One touch update: each finger's id and state, over E-Stop or far below it.
+        fn touch(
+            &mut self,
+            cx: &mut Cx,
+            panel: &mut OrchestrationPanel,
+            fingers: &[(u64, TouchState, bool)],
+        ) {
+            let estop = self.estop_center(cx, panel);
+            self.time += 0.5;
+            let touches = fingers
+                .iter()
+                .map(|(uid, state, over)| TouchPoint {
+                    state: *state,
+                    abs: if *over {
+                        estop
+                    } else {
+                        estop + dvec2(0.0, 1500.0)
+                    },
                     time: self.time,
-                    uid: 7,
+                    uid: *uid,
                     rotation_angle: 0.0,
                     force: 1.0,
                     radius: dvec2(1.0, 1.0),
                     handled: std::cell::Cell::new(Area::Empty),
                     sweep_lock: std::cell::Cell::new(Area::Empty),
-                }],
+                })
+                .collect::<Vec<_>>();
+            let event = Event::TouchUpdate(TouchUpdateEvent {
+                time: self.time,
+                window_id: WINDOW,
+                modifiers: KeyModifiers::default(),
+                touches: touches.clone(),
+            });
+            self.send(cx, panel, &event);
+            cx.fingers.process_touch_update_end(&touches);
+        }
+
+        /// The mouse pressed far below E-Stop.
+        fn mouse_down_elsewhere(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel) {
+            self.time += 0.5;
+            let event = Event::MouseDown(MouseDownEvent {
+                abs: self.estop_center(cx, panel) + dvec2(0.0, 1500.0),
+                button: MouseButton::PRIMARY,
+                window_id: WINDOW,
+                modifiers: KeyModifiers::default(),
+                handled: std::cell::Cell::new(Area::Empty),
+                time: self.time,
             });
             self.send(cx, panel, &event);
         }
@@ -4374,6 +4472,10 @@ mod tests {
 
         fn release(&mut self) {
             self.window.mouse_up(&mut self.cx, &mut self.panel, false);
+        }
+
+        fn touch(&mut self, fingers: &[(u64, TouchState, bool)]) {
+            self.window.touch(&mut self.cx, &mut self.panel, fingers);
         }
 
         fn key(&mut self, down: bool) {
@@ -5056,6 +5158,106 @@ mod tests {
             .starts_with("VR DISCARD_EPISODE ignored: "));
     }
 
+    /// `episode_status` as the recorder repeats it every 500 ms.
+    fn repeated(state: RecorderState, uuid: &str) -> RecorderStatus {
+        let mut status = serde_json::to_value(episode_status(state, uuid)).unwrap();
+        assert_eq!(status.get("repeat"), None);
+        status["repeat"] = true.into();
+        serde_json::from_value(status).unwrap()
+    }
+
+    #[test]
+    fn repeated_recorder_status_only_refreshes_freshness() {
+        let now = Instant::now();
+        let at = |millis| now + Duration::from_millis(millis);
+        // Fresh 3 s after the last change, because a repeat came in between.
+        let (_cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        let toggle = reported(&mut panel, RecorderState::Recording, &uuid, now)("RECORD_TOGGLE");
+        panel.apply_recorder_status(repeated(RecorderState::Recording, &uuid), at(1500));
+        assert_eq!(
+            command_of(&panel, &toggle, None, at(3000)),
+            Some(GestureCommand::Stop)
+        );
+        // Gestures compare with what it says, but Studio's own session does not move.
+        panel.apply_recorder_status(repeated(RecorderState::ReviewReady, &uuid), at(1600));
+        assert_eq!(command_of(&panel, &toggle, None, at(1600)), None);
+        assert_eq!(panel.model.state(), GuidedState::Recording);
+
+        // The old ERROR repeated right after a retry was sent does not fail the retry.
+        let (_cx, mut panel, uuid) = panel_in(GuidedState::Uploading, now);
+        panel.apply_recorder_status(episode_status(RecorderState::Error, &uuid), now);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        panel.pending_episode = Some(panel.model.prepare(EpisodeAction::Upload, now).unwrap());
+        panel.command_sent_at = Some(now);
+        panel.message = "Waiting for recorder confirmation…".into();
+        for state in [RecorderState::Error, RecorderState::Uploaded] {
+            panel.apply_recorder_status(repeated(state, &uuid), at(100));
+            assert!(panel.pending_episode.is_some(), "{state:?}");
+            assert_eq!(panel.command_sent_at, Some(now));
+            assert_eq!(panel.message, "Waiting for recorder confirmation…");
+            assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        }
+        panel.apply_recorder_status(episode_status(RecorderState::Uploaded, &uuid), at(200));
+        assert!(panel.pending_episode.is_none());
+        assert_eq!(panel.model.state(), GuidedState::Uploaded);
+    }
+
+    #[test]
+    fn first_recorder_status_for_the_session_counts_even_as_a_repeat() {
+        let now = Instant::now();
+        // Reconnected while the recorder finished the upload: only repeats tell.
+        let (_cx, mut panel, uuid) = panel_in(GuidedState::Uploading, now);
+        panel.apply_recorder_status(repeated(RecorderState::Idle, "another-episode"), now);
+        assert_eq!(panel.model.state(), GuidedState::Uploading);
+        panel.apply_recorder_status(repeated(RecorderState::Uploaded, &uuid), now);
+        assert_eq!(panel.model.state(), GuidedState::Uploaded);
+
+        let (_cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        panel.apply_recorder_status(repeated(RecorderState::ReviewReady, &uuid), now);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+        // Only the first one.
+        panel.apply_recorder_status(repeated(RecorderState::Error, &uuid), now);
+        assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+    }
+
+    #[test]
+    fn a_reconnect_lets_the_next_repeat_count_again() {
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Uploading, now);
+        panel.apply_recorder_status(episode_status(RecorderState::Uploading, &uuid), now);
+        panel.apply_recorder_status(repeated(RecorderState::Uploaded, &uuid), now);
+        assert_eq!(panel.model.state(), GuidedState::Uploading);
+        // An E-stop allows Disconnect with the upload unfinished.
+        let _commands = panel_with_commands(&mut panel);
+        panel.model.arp = ArpState::Estopped;
+        let disconnect = panel.root.button(&cx, ids!(unlink)).widget_uid();
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(disconnect, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        panel.action(&mut cx, &actions, now).unwrap().unwrap();
+        assert!(panel.recorder.is_none());
+        panel.apply_recorder_status(repeated(RecorderState::Uploaded, &uuid), now);
+        assert_eq!(panel.model.state(), GuidedState::Uploaded);
+    }
+
+    #[test]
+    fn another_error_under_review_refreshes_the_shown_error() {
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Uploading, now);
+        let mut shown = |panel: &mut OrchestrationPanel, error: Option<&str>| {
+            let mut status = episode_status(RecorderState::Error, &uuid);
+            status.error = error.map(Into::into);
+            panel.apply_recorder_status(status, now);
+            assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+            panel.render(&mut cx, now);
+            panel.root.label(&cx, ids!(recorder_status)).text()
+        };
+        assert!(shown(&mut panel, Some("disk full")).ends_with(" · disk full"));
+        assert!(shown(&mut panel, Some("no such folder")).ends_with(" · no such folder"));
+        // One without a reason keeps the last.
+        assert!(shown(&mut panel, None).ends_with(" · no such folder"));
+    }
+
     #[test]
     fn gesture_events_of_the_xr_node_parse() {
         // As dorobot/teleop/xr/node.py `_send_gesture` sends a timed recorder button.
@@ -5218,20 +5420,96 @@ mod tests {
         let mut live = live(HashMap::new());
         live.show(faulted(Some("prompt-1")));
         live.draw();
-        let touch = |live: &mut Live, state| {
-            live.window.touch(&mut live.cx, &mut live.panel, state);
-        };
-        touch(&mut live, TouchState::Start);
+        live.touch(&[(7, TouchState::Start, true)]);
         assert_eq!(live.panel.estop_press.as_deref(), Some("prompt-1"));
-        touch(&mut live, TouchState::Cancel);
+        live.touch(&[(7, TouchState::Cancel, true)]);
         assert_eq!(live.panel.estop_press, None);
         assert!(!live.panel.control_busy);
-        let stop = live.stop_of(|live| {
-            touch(live, TouchState::Start);
-            touch(live, TouchState::Stop);
-        });
-        assert_eq!(stop, named("prompt-1"));
+        assert_eq!(live.stop_of(tap), named("prompt-1"));
         assert_eq!(live.panel.estop_press, None);
+    }
+
+    /// One finger taps E-Stop.
+    fn tap(live: &mut Live) {
+        live.touch(&[(7, TouchState::Start, true)]);
+        live.touch(&[(7, TouchState::Stop, true)]);
+    }
+
+    #[test]
+    fn a_second_pointer_never_renews_a_press_from_before_the_hint() {
+        use TouchState::*;
+        type Interfere = fn(&mut Live);
+        let cases: [(&str, Interfere); 5] = [
+            ("a finger elsewhere", |live| {
+                live.touch(&[(1, Stable, true), (2, Start, false)]);
+                live.touch(&[(1, Stop, true), (2, Stable, false)]);
+            }),
+            ("a tap, then a finger elsewhere", |live| {
+                live.touch(&[(1, Stable, true), (2, Start, false)]);
+                live.touch(&[(1, Stable, true), (2, Stop, false)]);
+                live.touch(&[(1, Stable, true), (3, Start, false)]);
+                live.touch(&[(1, Stop, true), (3, Stable, false)]);
+            }),
+            ("two taps on the button", |live| {
+                live.touch(&[(1, Stable, true), (2, Start, true)]);
+                live.touch(&[(1, Stable, true), (2, Stop, true)]);
+                live.touch(&[(1, Stable, true), (3, Start, true)]);
+                live.touch(&[(1, Stop, true), (3, Stable, true)]);
+            }),
+            ("the mouse elsewhere", |live| {
+                live.window
+                    .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
+                live.touch(&[(1, Stop, true)]);
+            }),
+            ("two mouse presses elsewhere", |live| {
+                live.window
+                    .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
+                live.window
+                    .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
+                live.touch(&[(1, Stop, true)]);
+            }),
+        ];
+        let mut named_it = Vec::new();
+        for (name, interfere) in cases {
+            let mut live = live(HashMap::new());
+            live.show(faulted(None));
+            live.draw();
+            let stop = live.stop_of(|live| {
+                live.touch(&[(1, Start, true)]);
+                live.show(faulted(Some("prompt-1")));
+                live.draw();
+                interfere(live);
+            });
+            if stop != plain() {
+                named_it.push(name);
+            }
+            // Every pointer let go: one clean press names the prompt again.
+            live.touch(&[(2, Stop, false), (3, Stop, false)]);
+            live.draw();
+            assert_eq!(live.stop_of(tap), named("prompt-1"), "{name}");
+        }
+        assert!(named_it.is_empty(), "named the prompt: {named_it:?}");
+    }
+
+    #[test]
+    fn a_second_pointer_also_spoils_a_press_from_after_the_hint() {
+        use TouchState::*;
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        let stop = live.stop_of(|live| {
+            live.touch(&[(1, Start, true)]);
+            live.touch(&[(1, Stable, true), (2, Start, false)]);
+            live.touch(&[(1, Stable, true), (2, Stop, false)]);
+            live.touch(&[(1, Stop, true)]);
+        });
+        assert_eq!(stop, plain());
+        // A mouse dragged from elsewhere and let go over the button a finger holds.
+        live.touch(&[(1, Start, true)]);
+        assert_eq!(live.stop_of(Live::release), plain());
+        assert_eq!(live.stop_of(|live| live.touch(&[(1, Stop, true)])), plain());
+        assert_eq!(live.stop_of(tap), named("prompt-1"));
+        assert_eq!(live.click(), named("prompt-1"));
     }
 
     #[test]

@@ -920,6 +920,7 @@ mod tests {
                 record_id: None,
                 dataset_id: None,
                 error: None,
+                repeat: false,
             }
         }
 

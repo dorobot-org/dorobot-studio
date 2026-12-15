@@ -178,6 +178,9 @@ pub struct RecorderStatus {
     pub dataset_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The recorder says its last status again: it is still there, nothing happened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +499,7 @@ mod tests {
             record_id: None,
             dataset_id: None,
             error: None,
+            repeat: false,
         }
     }
 
