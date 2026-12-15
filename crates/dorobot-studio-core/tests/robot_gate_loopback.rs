@@ -6,7 +6,8 @@
 //!  --no-default-features --test robot_gate_loopback -- --ignored --test-threads=1`
 
 use dorobot_studio_core::arp_backend::{
-    ArpError, ArpRemoteBackend, ArpRemoteControl, ArpState, ArpWsClient, TeleopMode, VerbSet,
+    send_emergency_stop, ArpError, ArpRemoteBackend, ArpRemoteControl, ArpState, ArpWsClient,
+    TeleopMode, VerbSet,
 };
 use serde_json::Value;
 use std::{
@@ -175,6 +176,17 @@ fn open_session(endpoint: &str) -> zenoh::Session {
 
 const SECOND: Duration = Duration::from_secs(1);
 
+/// Idle the way Studio's control worker does: `maintain_lease` every 25 ms.
+fn idle(arp: &mut ArpRemoteBackend, duration: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < duration {
+        if let Err(error) = arp.maintain_lease() {
+            panic!("idle link reported {error:?} after {:?}", started.elapsed());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 #[ignore = "needs dorobot robot_gate: set DOROBOT_GATE_PYTHON"]
 fn generic_verbs_claim_reset_enable_release() {
@@ -302,6 +314,46 @@ fn release_leaves_the_gate_unlatched() {
     assert_eq!(arp.state(), ArpState::Connected);
     // A vendor heartbeat the gate accepts after the release re-arms its 500 ms watchdog.
     assert!(!gate.wait_state(|p| p["gate_state"] == "ESTOPPED", SECOND));
+}
+
+/// robot_gate's `websockets` server pings every 20 s and closes a link whose pong is 20 s
+/// late. Connected without a lease, Studio sends nothing on that link.
+#[test]
+#[ignore = "needs dorobot robot_gate: set DOROBOT_GATE_PYTHON"]
+fn an_idle_connection_survives_the_gate_keepalive() {
+    let gate = Gate::spawn("g1-loop-g");
+    let mut arp = gate.backend();
+    arp.connect().unwrap();
+    idle(&mut arp, 120 * SECOND);
+    assert_eq!(arp.state(), ArpState::Connected);
+    arp.open_and_claim_lease().unwrap();
+    assert!(gate.wait_state(|p| p["lease_holder"].is_string(), 2 * SECOND));
+}
+
+/// The gate latches on its own (a session-less robot.estop: the latch of the VR stop gesture)
+/// and drops the lease once Studio, told by tracking ESTOPPED, E-stops and stops its lease
+/// heartbeats. The operator puts the headset down before Stand / Reset.
+#[test]
+#[ignore = "needs dorobot robot_gate: set DOROBOT_GATE_PYTHON"]
+fn reset_recovers_from_a_gate_latched_stop_after_idling() {
+    let gate = Gate::spawn("g1-loop-h");
+    let mut arp = gate.backend();
+    arp.connect().unwrap();
+    arp.open_and_claim_lease().unwrap();
+    arp.stand_up_reset().unwrap();
+    arp.enable_teleop(TeleopMode::Named("sim".into())).unwrap();
+    send_emergency_stop(&gate.session, &gate.robot_id).unwrap();
+    assert!(gate.wait_state(|p| p["gate_state"] == "ESTOPPED", 2 * SECOND));
+    arp.emergency_stop().unwrap();
+    assert!(gate.wait_state(
+        |p| p["gate_state"] == "ESTOPPED" && p["lease_holder"].is_null(),
+        2 * SECOND
+    ));
+    idle(&mut arp, 60 * SECOND);
+    arp.stand_up_reset().unwrap();
+    assert_eq!(arp.state(), ArpState::LeaseHeld);
+    arp.enable_teleop(TeleopMode::Named("sim".into())).unwrap();
+    assert!(gate.wait_state(|p| p["gate_state"] == "TELEOP", 2 * SECOND));
 }
 
 #[test]

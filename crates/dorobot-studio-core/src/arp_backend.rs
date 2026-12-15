@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
+    io,
     net::{TcpStream, ToSocketAddrs},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -177,6 +178,10 @@ pub enum ArpError {
     Configuration,
     #[error("Robot control did not respond. Check the gateway and robot network before retrying")]
     Unavailable,
+    #[error(
+        "The robot gateway closed the connection. Claim Control or Connect again to reconnect"
+    )]
+    GatewayClosed,
     #[error("The robot returned an invalid or mismatched control response")]
     InvalidResponse,
     #[error("Robot heartbeat timed out")]
@@ -240,6 +245,9 @@ pub trait ArpTransport {
     ) -> Result<(), ArpError>;
     fn stop_vendor_heartbeat(&mut self);
     fn vendor_heartbeat_failed(&self) -> bool;
+    /// Serve the gateway link between calls, e.g. answer its keepalive pings. `GatewayClosed`
+    /// once the gateway closed it; the next call then opens a new connection.
+    fn keep_alive(&mut self) -> Result<(), ArpError>;
 }
 
 #[derive(Deserialize)]
@@ -338,6 +346,38 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
         }
     }
 
+    /// The gateway `stop`: the control epoch once the robot confirmed ESTOPPED. When the gate is
+    /// already latched it latches nothing new and only confirms again.
+    fn gateway_stop(&mut self) -> Result<String, ArpError> {
+        let handle = self.transport.execution(
+            "stop",
+            json!({
+                "resource":"base","stop_request_id":Uuid::new_v4().to_string()
+            }),
+        )?;
+        handle["control_epoch"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(ArpError::InvalidResponse)
+    }
+
+    /// Stand / Reset after a stop: give the old session back, rearm and claim a new lease. A
+    /// latch the gate raised itself (VR stop gesture, deadman, lease expiry) or an E-stop whose
+    /// confirmation was lost leaves no epoch; an idempotent `stop` reads it back.
+    fn rearm_and_reclaim(&mut self) -> Result<(), ArpError> {
+        self.release_lease()?;
+        if self.rearm_epoch.is_none() {
+            self.rearm_epoch = Some(self.gateway_stop()?);
+        }
+        if let Err(error) = self.rearm("Studio operator reset") {
+            // The gate may have been rearmed and latched again since: read the epoch next time.
+            self.rearm_epoch = None;
+            return Err(error);
+        }
+        self.state = ArpState::Connected;
+        self.open_and_claim_lease()
+    }
+
     fn rearm(&mut self, reason: &str) -> Result<(), ArpError> {
         let epoch = self
             .rearm_epoch
@@ -407,7 +447,8 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
 
     fn open_and_claim_lease(&mut self) -> Result<(), ArpError> {
         match self.state {
-            ArpState::Disconnected => return Err(ArpError::Disconnected),
+            // Also after the gateway closed an idle link.
+            ArpState::Disconnected => self.connect()?,
             ArpState::Estopped => return Err(ArpError::Estopped),
             ArpState::ReleasePending => return Err(ArpError::ReleaseUnconfirmed),
             ArpState::LeaseHeld | ArpState::TeleopEnabled => return Ok(()),
@@ -457,13 +498,7 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
 
     fn stand_up_reset(&mut self) -> Result<(), ArpError> {
         if self.state == ArpState::Estopped {
-            if self.rearm_epoch.is_none() {
-                return Err(ArpError::StopUnconfirmed);
-            }
-            self.release_lease()?;
-            self.rearm("Studio operator reset")?;
-            self.state = ArpState::Connected;
-            self.open_and_claim_lease()?;
+            self.rearm_and_reclaim()?;
         }
         self.require_control()?;
         if self.teleop_may_be_enabled {
@@ -508,20 +543,10 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         if robot.is_ok() {
             self.teleop_may_be_enabled = false;
         }
-        let gateway = self.transport.execution(
-            "stop",
-            json!({
-                "resource":"base","stop_request_id":Uuid::new_v4().to_string()
-            }),
-        );
-        let gateway = gateway.and_then(|handle| {
-            let epoch = handle["control_epoch"]
-                .as_str()
-                .ok_or(ArpError::InvalidResponse)?;
+        let gateway = self.gateway_stop().map(|epoch| {
             if robot.is_ok() {
-                self.rearm_epoch = Some(epoch.into());
+                self.rearm_epoch = Some(epoch);
             }
-            Ok(())
         });
         robot.and(gateway)
     }
@@ -573,6 +598,14 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         if self.transport.vendor_heartbeat_failed() {
             let _ = self.emergency_stop();
             return Err(ArpError::HeartbeatLost);
+        }
+        if let Err(error) = self.transport.keep_alive() {
+            // Without a lease nothing else uses the link: show it lost until Claim reconnects.
+            // Under a lease or a stop, the next gateway call reconnects.
+            if self.state == ArpState::Connected {
+                self.state = ArpState::Disconnected;
+                return Err(error);
+            }
         }
         let Some(lease) = &self.lease else {
             return Ok(());
@@ -804,6 +837,41 @@ impl ArpWsClient {
                 _ => ArpError::Unavailable,
             })
     }
+}
+
+/// The TCP stream under a plain or TLS gateway socket.
+fn tcp_stream(socket: &GatewaySocket) -> Option<&TcpStream> {
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => Some(stream),
+        MaybeTlsStream::Rustls(stream) => Some(stream.get_ref()),
+        _ => None,
+    }
+}
+
+/// Read what the gateway sent since the last call without blocking: tungstenite queues and
+/// writes a pong for every ping. False once the gateway closed the link.
+fn answer_pings(socket: &mut GatewaySocket) -> bool {
+    let would_block = |error: &tungstenite::Error| matches!(error, tungstenite::Error::Io(error) if error.kind() == io::ErrorKind::WouldBlock);
+    let Some(stream) = tcp_stream(socket) else {
+        // Not a stream type this build makes: nothing to serve.
+        return true;
+    };
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let open = loop {
+        match socket.read() {
+            Ok(Message::Close(_)) => break false,
+            // A reply nobody waits for: each call reads its own before it returns.
+            Ok(_) => {}
+            Err(error) => break would_block(&error),
+        }
+    };
+    let flushed = socket
+        .flush()
+        .map_or_else(|error| would_block(&error), |()| true);
+    open && flushed
+        && tcp_stream(socket).is_some_and(|stream| stream.set_nonblocking(false).is_ok())
 }
 
 fn valid_robot_id(robot_id: &str) -> bool {
@@ -1137,6 +1205,21 @@ impl ArpTransport for ArpWsClient {
             .as_ref()
             .is_some_and(|heartbeat| heartbeat.failed.load(Ordering::Acquire))
     }
+
+    /// The socket is read only while a call waits for its reply, so without this an idle link
+    /// (connected without a lease, or E-stopped) leaves the gateway's pings unanswered until it
+    /// closes the link: robot_gate's `websockets` server does after 20 s.
+    fn keep_alive(&mut self) -> Result<(), ArpError> {
+        let Some(socket) = self.socket.as_mut() else {
+            return Ok(());
+        };
+        if answer_pings(socket) {
+            Ok(())
+        } else {
+            self.socket = None;
+            Err(ArpError::GatewayClosed)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1152,6 +1235,8 @@ mod tests {
         capability_requests: usize,
         /// `calls.len()` at each `stop_vendor_heartbeat`, i.e. the call it preceded.
         heartbeat_stops: Vec<usize>,
+        /// The next `keep_alive` finds the link closed.
+        link_closed: bool,
     }
 
     type MockArpBackend = ArpRemoteBackend<MockArpTransport>;
@@ -1223,6 +1308,14 @@ mod tests {
 
         fn vendor_heartbeat_failed(&self) -> bool {
             false
+        }
+
+        fn keep_alive(&mut self) -> Result<(), ArpError> {
+            if std::mem::take(&mut self.link_closed) {
+                Err(ArpError::GatewayClosed)
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -1667,5 +1760,378 @@ mod tests {
         assert!(backend.release_lease().is_err());
         assert_eq!(backend.transport.calls.last().unwrap().0, "release_session");
         assert!(!backend.teleop_enabled());
+    }
+
+    #[test]
+    fn reset_after_a_stop_without_an_epoch_reads_it_back_rearms_and_reclaims() {
+        // The gate latched on its own (VR stop gesture) and took the lease back, so robot.estop
+        // with the old session fails; or the gateway stop reply was lost. Either way Studio's
+        // E-stop confirmed no control epoch, and Stand / Reset must still recover.
+        for (failure, cleanup) in [
+            (
+                "robot.estop",
+                &["vendor.unitree.g1.teleop.disable", "release_session"][..],
+            ),
+            ("stop", &["release_session"][..]),
+        ] {
+            let mut backend = MockArpBackend::default();
+            backend.connect().unwrap();
+            backend.open_and_claim_lease().unwrap();
+            backend.enable_teleop(TeleopMode::ArmSdk).unwrap();
+            let error = if failure == "stop" {
+                ArpError::Unavailable
+            } else {
+                ArpError::rejected("SESSION_EXPIRED")
+            };
+            backend.transport.fail = Some((failure, error));
+            assert!(backend.emergency_stop().is_err(), "{failure}");
+            assert_eq!(backend.state(), ArpState::Estopped);
+            let before = backend.transport.calls.len();
+            backend.stand_up_reset().unwrap();
+            assert_eq!(backend.state(), ArpState::LeaseHeld, "{failure}");
+            let calls = &backend.transport.calls[before..];
+            let ops = calls.iter().map(|(op, _)| op.as_str()).collect::<Vec<_>>();
+            let recovery = [
+                "stop",
+                "rearm",
+                "open_session",
+                "claim",
+                "vendor.unitree.g1.loco.stand_up",
+            ];
+            assert_eq!(ops, [cleanup, &recovery[..]].concat(), "{failure}");
+            assert_eq!(
+                calls[cleanup.len() + 1].1,
+                json!({"resource":"base","expected_epoch":"9","reason":"Studio operator reset"})
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_rearm_reads_the_epoch_again_on_the_next_reset() {
+        // E.g. another tool rearmed the gate, which then latched again under a new epoch.
+        let mut backend = MockArpBackend::default();
+        backend.connect().unwrap();
+        backend.open_and_claim_lease().unwrap();
+        backend.emergency_stop().unwrap();
+        backend.transport.fail = Some(("rearm", ArpError::rejected("EPOCH_MISMATCH")));
+        assert!(backend.stand_up_reset().is_err());
+        assert_eq!(backend.state(), ArpState::Estopped);
+        let before = backend.transport.calls.len();
+        backend.stand_up_reset().unwrap();
+        let ops = backend.transport.calls[before..]
+            .iter()
+            .map(|(op, _)| op.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ops,
+            [
+                "stop",
+                "rearm",
+                "open_session",
+                "claim",
+                "vendor.unitree.g1.loco.stand_up"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closed_link_reads_disconnected_only_without_a_lease() {
+        let mut backend = MockArpBackend::default();
+        backend.connect().unwrap();
+        backend.transport.link_closed = true;
+        assert!(matches!(
+            backend.maintain_lease(),
+            Err(ArpError::GatewayClosed)
+        ));
+        assert_eq!(backend.state(), ArpState::Disconnected);
+        backend.maintain_lease().unwrap();
+        backend.open_and_claim_lease().unwrap();
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        assert_eq!(backend.transport.capability_requests, 2);
+        // Under a lease or a stop, the next gateway call reconnects: nothing to show.
+        backend.transport.link_closed = true;
+        backend.maintain_lease().unwrap();
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        backend.emergency_stop().unwrap();
+        backend.transport.link_closed = true;
+        backend.maintain_lease().unwrap();
+        assert_eq!(backend.state(), ArpState::Estopped);
+    }
+
+    /// Idle the way Studio's control worker does: `maintain_lease` every 25 ms.
+    fn idle(backend: &mut impl ArpRemoteControl, duration: Duration) -> Vec<ArpError> {
+        let until = Instant::now() + duration;
+        let mut errors = Vec::new();
+        while Instant::now() < until {
+            if let Err(error) = backend.maintain_lease() {
+                errors.push(error);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        errors
+    }
+
+    #[test]
+    fn an_idle_link_answers_the_gateway_keepalive_while_connected_and_estopped() {
+        // robot_gate's `websockets` server pings every 20 s and closes the link when a pong is
+        // 20 s late; scaled down here. Neither state sends lease heartbeats.
+        let gateway = KeepaliveGateway::start(ms(100), ms(400), None);
+        let (mut backend, _robot) = gateway.backend("ws-keepalive");
+        backend.connect().unwrap();
+        assert!(idle(&mut backend, Duration::from_secs(1)).is_empty());
+        assert_eq!(backend.state(), ArpState::Connected);
+        backend.open_and_claim_lease().unwrap();
+        backend.emergency_stop().unwrap();
+        assert!(idle(&mut backend, Duration::from_secs(1)).is_empty());
+        backend.stand_up_reset().unwrap();
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        assert_eq!(gateway.keepalive_closes.load(Ordering::Acquire), 0);
+        assert_eq!(gateway.connections.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn a_link_the_gateway_closes_reads_disconnected_and_claim_reconnects() {
+        let gateway = KeepaliveGateway::start(
+            Duration::from_secs(20),
+            Duration::from_secs(20),
+            Some(ms(100)),
+        );
+        let (mut backend, _robot) = gateway.backend("ws-closed");
+        backend.connect().unwrap();
+        // Reported once and not shown as Connected, rather than a Connected link whose next
+        // call times out.
+        let errors = idle(&mut backend, ms(600));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].to_string().contains("closed the connection"),
+            "{}",
+            errors[0]
+        );
+        assert_eq!(backend.state(), ArpState::Disconnected);
+        backend.open_and_claim_lease().unwrap();
+        assert_eq!(backend.state(), ArpState::LeaseHeld);
+        assert_eq!(gateway.connections.load(Ordering::Acquire), 2);
+        assert_eq!(gateway.ops(), ["open_session", "claim"]);
+    }
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    /// A robot-exec/1 gateway with the keepalive of Python `websockets`, robot_gate's server: a
+    /// ping every `ping_interval`, the link closed with 1011 when the pong is `ping_timeout` late.
+    struct KeepaliveGateway {
+        endpoint: String,
+        ops: Arc<Mutex<Vec<String>>>,
+        connections: Arc<std::sync::atomic::AtomicUsize>,
+        keepalive_closes: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for KeepaliveGateway {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+
+    impl KeepaliveGateway {
+        /// `close_first_after` also closes the first connection, as a restarted gateway does.
+        fn start(
+            ping_interval: Duration,
+            ping_timeout: Duration,
+            close_first_after: Option<Duration>,
+        ) -> Self {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let gateway = Self {
+                endpoint: format!("ws://{}", listener.local_addr().unwrap()),
+                ops: Arc::default(),
+                connections: Arc::default(),
+                keepalive_closes: Arc::default(),
+                stop: Arc::default(),
+            };
+            let ops = gateway.ops.clone();
+            let connections = gateway.connections.clone();
+            let closes = gateway.keepalive_closes.clone();
+            let stop = gateway.stop.clone();
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        thread::sleep(ms(5));
+                        continue;
+                    };
+                    let first = connections.fetch_add(1, Ordering::AcqRel) == 0;
+                    let close_after = close_first_after.filter(|_| first);
+                    let (ops, closes, stop) = (ops.clone(), closes.clone(), stop.clone());
+                    thread::spawn(move || {
+                        serve_with_keepalive(
+                            stream,
+                            (ping_interval, ping_timeout),
+                            close_after,
+                            &ops,
+                            &closes,
+                            &stop,
+                        )
+                    });
+                }
+            });
+            gateway
+        }
+
+        fn ops(&self) -> Vec<String> {
+            self.ops.lock().unwrap().clone()
+        }
+
+        /// A backend on this gateway; Zenoh vendor verbs go to the returned responder.
+        fn backend(&self, robot_id: &str) -> (ArpRemoteBackend, VendorResponder) {
+            let mut config = zenoh::Config::default();
+            config
+                .insert_json5("scouting/multicast/enabled", "false")
+                .unwrap();
+            let zenoh = zenoh::open(config).wait().unwrap();
+            let robot = VendorResponder::start(&zenoh, robot_id);
+            let client = ArpWsClient::new(&self.endpoint, "sample-token", robot_id, zenoh).unwrap();
+            (ArpRemoteBackend::new(client), robot)
+        }
+    }
+
+    fn serve_with_keepalive(
+        stream: TcpStream,
+        (ping_interval, ping_timeout): (Duration, Duration),
+        close_after: Option<Duration>,
+        ops: &Mutex<Vec<String>>,
+        keepalive_closes: &std::sync::atomic::AtomicUsize,
+        stop: &AtomicBool,
+    ) {
+        use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+        stream.set_nonblocking(false).unwrap();
+        let Ok(mut socket) = tungstenite::accept(stream) else {
+            return;
+        };
+        socket.get_ref().set_read_timeout(Some(ms(5))).unwrap();
+        let close = |socket: &mut WebSocket<TcpStream>, reason: &'static str| {
+            let frame = CloseFrame {
+                code: CloseCode::Error,
+                reason: reason.into(),
+            };
+            let _ = socket.close(Some(frame));
+            let _ = socket.flush();
+        };
+        let opened = Instant::now();
+        let mut next_ping = opened + ping_interval;
+        let mut ping_sent = None;
+        let mut sessions = 0;
+        while !stop.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if close_after.is_some_and(|after| now >= opened + after) {
+                return close(&mut socket, "going away");
+            }
+            match ping_sent {
+                Some(sent) if now >= sent + ping_timeout => {
+                    keepalive_closes.fetch_add(1, Ordering::AcqRel);
+                    return close(&mut socket, "keepalive ping timeout");
+                }
+                None if now >= next_ping => {
+                    if socket.send(Message::Ping(b"keepalive".to_vec())).is_err() {
+                        return;
+                    }
+                    ping_sent = Some(now);
+                }
+                _ => {}
+            }
+            let request = match socket.read() {
+                Ok(Message::Text(request)) => request,
+                Ok(Message::Pong(_)) => {
+                    ping_sent = None;
+                    next_ping = Instant::now() + ping_interval;
+                    continue;
+                }
+                Ok(Message::Close(_)) => return,
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(_) => return,
+            };
+            let request: Value = serde_json::from_str(&request).unwrap();
+            let op = request["operation"]["op"].as_str().unwrap().to_owned();
+            let value = match op.as_str() {
+                "open_session" => {
+                    sessions += 1;
+                    json!({"session_id":format!("lease-{sessions}"),"claimed":false,
+                           "heartbeat_interval_ns":"200000000"})
+                }
+                "claim" => json!({"session_id":request["operation"]["params"]["session_id"],
+                                  "claimed":true,"heartbeat_interval_ns":"200000000"}),
+                "heartbeat" => json!({"released":false,"session":{"claimed":true}}),
+                "stop" | "rearm" => json!({"control_epoch":"7"}),
+                _ => json!({"released":true}),
+            };
+            ops.lock().unwrap().push(op);
+            let reply = json!({
+                "schema":"robot-exec/1","call_id":request["call_id"],
+                "outcome":{"status":"ok","value":value}
+            });
+            if socket.send(Message::Text(reply.to_string())).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Answers every Zenoh vendor verb: a generic advert, heartbeat deadlines, `{}` otherwise.
+    struct VendorResponder {
+        stop: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl VendorResponder {
+        fn start(zenoh: &zenoh::Session, robot_id: &str) -> Self {
+            let requests = zenoh
+                .declare_subscriber(format!("robot/{robot_id}/cmd/request"))
+                .with(RingChannel::new(64))
+                .wait()
+                .unwrap();
+            let zenoh = zenoh.clone();
+            let responses = format!("robot/{robot_id}/cmd/response");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let worker = thread::spawn(move || {
+                while !stopped.load(Ordering::Acquire) {
+                    let Ok(Some(sample)) = requests.recv_deadline(Instant::now() + ms(20)) else {
+                        continue;
+                    };
+                    let request: Value =
+                        serde_json::from_slice(&sample.payload().to_bytes()).unwrap();
+                    let data = match request["verb"].as_str().unwrap() {
+                        GET_CAPABILITIES => json!({"model":"fake_robot",
+                            "commands":[{"verb":GENERIC_ENABLE},{"verb":GENERIC_RESET}]}),
+                        "robot.heartbeat" => json!({"deadline_ms":500}),
+                        _ => json!({}),
+                    };
+                    let response =
+                        json!({"request_id":request["request_id"],"ok":true,"data":data});
+                    zenoh.put(&responses, response.to_string()).wait().unwrap();
+                }
+            });
+            Self {
+                stop,
+                worker: Some(worker),
+            }
+        }
+    }
+
+    impl Drop for VendorResponder {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
     }
 }
