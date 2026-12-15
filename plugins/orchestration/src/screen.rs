@@ -1101,7 +1101,8 @@ impl OrchestrationPanel {
     }
 
     /// Apply one current-generation result of the robot control worker; true if it newly
-    /// E-stopped. A completed action settles the gate state; a `Connect` brings the advert.
+    /// E-stopped. A completed action settles the gate state; one that opened the link (a
+    /// `Connect`, or a `Claim` that reconnected) brings the advert of the robot that answered.
     fn apply_control_update(&mut self, update: ControlUpdate, now: Instant) -> bool {
         self.control_busy = update.stopping;
         let newly_estopped = update.state == ArpState::Estopped && !self.model.estopped;
@@ -1109,13 +1110,13 @@ impl OrchestrationPanel {
         if update.state == ArpState::Estopped {
             self.model.latch_stop();
         }
+        if update.connected {
+            self.model.capabilities = update.capabilities;
+        }
         self.control_status = match update.result {
             Ok(()) => {
                 if update.action.is_some() {
                     self.model.control_settled_at = Some(now);
-                }
-                if matches!(update.action, Some(ControlAction::Connect)) {
-                    self.model.capabilities = update.capabilities;
                 }
                 if matches!(update.action, Some(ControlAction::Reset))
                     && update.state == ArpState::LeaseHeld
@@ -2434,7 +2435,8 @@ mod tests {
     fn control_updates_settle_the_gate_state_and_carry_capabilities() {
         let now = Instant::now();
         let (_cx, mut panel) = panel_fixture(now);
-        let update = |action, state, result: Result<(), String>, capabilities| ControlUpdate {
+        let update = |action: Option<ControlAction>, state, result, capabilities| ControlUpdate {
+            connected: matches!(action, Some(ControlAction::Connect)),
             action,
             generation: 0,
             state,
@@ -2467,6 +2469,22 @@ mod tests {
         panel.apply_control_update(claim, later);
         assert_eq!(panel.model.control_settled_at, Some(later));
         assert_eq!(panel.model.capabilities, Some(generic_caps()));
+
+        // A Claim that had to reconnect brings the advert of the robot that answered.
+        let mut arm = generic_caps();
+        arm.model = "fake_arm".into();
+        let reconnected = ControlUpdate {
+            connected: true,
+            ..update(
+                Some(ControlAction::Claim),
+                ArpState::LeaseHeld,
+                Ok(()),
+                Some(arm.clone()),
+            )
+        };
+        panel.apply_control_update(reconnected, later);
+        assert_eq!(panel.model.capabilities, Some(arm));
+        assert_eq!(panel.control_status, "fake_arm · Exclusive lease held");
 
         // A Connect without an advert is the G1 fallback.
         let g1 = update(
@@ -2658,6 +2676,7 @@ mod tests {
             state: ArpState::Disconnected,
             stopping: false,
             result: Err("The robot gateway closed the connection".into()),
+            connected: false,
             capabilities: None,
         };
         panel.apply_control_update(lost, now);
@@ -2670,6 +2689,75 @@ mod tests {
         );
         assert!(enabled(&cx, &panel, ids!(lease)));
         assert!(enabled(&cx, &panel, ids!(arp_connect)));
+    }
+
+    #[test]
+    fn a_claim_after_a_failed_connect_shows_the_robot_that_answered() {
+        use crate::test_robot::{FakeGateway, FakeRobot};
+        use zenoh::Wait;
+
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        panel.recorder =
+            Some(RecorderLink::from_session(session.clone(), "g1-lab-01".into()).unwrap());
+        // Studio started before the gate: nothing listens on the gateway port yet.
+        let gateway = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let endpoint = format!("ws://{gateway}");
+        panel
+            .root
+            .text_input(&cx, ids!(gateway_url))
+            .set_text(&mut cx, &endpoint);
+        panel
+            .root
+            .text_input(&cx, ids!(gateway_token))
+            .set_text(&mut cx, "token");
+        let settle = |panel: &mut OrchestrationPanel| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while panel.control_busy && Instant::now() < deadline {
+                panel.poll_arp(Instant::now());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!panel.control_busy, "{}", panel.control_status);
+        };
+        panel.connect_arp(&mut cx).unwrap();
+        settle(&mut panel);
+        assert_eq!(panel.model.arp, ArpState::Disconnected);
+        panel.render(&mut cx, now);
+        assert!(enabled(&cx, &panel, ids!(lease)));
+        assert!(!enabled(&cx, &panel, ids!(live_view)));
+
+        // The gate comes up; Claim connects and reads which robot answered.
+        let _gateway = FakeGateway::start(gateway);
+        let advert = serde_json::json!({
+            "model": "fake_arm",
+            "commands": [{"verb": GENERIC_ENABLE}, {"verb": GENERIC_DISABLE},
+                         {"verb": GENERIC_RESET}],
+            "robot": {"cameras": ["wrist_rgb"], "teleop_modes": ["follow"]},
+        });
+        let _robot = FakeRobot::start(&session, "g1-lab-01", advert);
+        panel.control_request(ControlAction::Claim).unwrap();
+        settle(&mut panel);
+        assert_eq!(panel.model.arp, ArpState::LeaseHeld);
+        assert_eq!(panel.control_status, "fake_arm · Exclusive lease held");
+        assert_eq!(panel.model.verb_set(), VerbSet::Generic);
+        let modes: Vec<String> = panel
+            .model
+            .mode_choices()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(modes, ["follow"]);
+        panel.render(&mut cx, now);
+        assert!(enabled(&cx, &panel, ids!(live_view)));
+        panel.control.take().unwrap().shutdown();
     }
 
     #[test]
@@ -2711,6 +2799,7 @@ mod tests {
             state,
             stopping: false,
             result,
+            connected: false,
             capabilities: None,
         };
         let failed = update(
