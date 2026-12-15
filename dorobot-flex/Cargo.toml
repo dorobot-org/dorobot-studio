@@ -20,6 +20,7 @@ dorobot-plugin-dviz = { path = "../plugins/dviz" }
 dorobot-plugin-slam-nav-console = { path = "../plugins/slam_nav_console" }
 dorobot-plugin-diagnostics = { path = "../plugins/diagnostics" }
 dorobot-plugin-node-status = { path = "../plugins/node_status" }
+dorobot-plugin-dora-cli = { path = "../plugins/dora-cli" }
 dorobot-ux = { workspace = true }
 makepad-widgets = { workspace = true }
 makepad-urdf-player = { git = "https://github.com/dorobot-org/makepad-urdf-viewer", rev = "283d303df6d3e158bac2c281a190ac1f749b5bd5" }

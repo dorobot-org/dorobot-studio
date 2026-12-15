@@ -31,4 +31,7 @@ pub fn builtin_plugins() -> PluginRegistry {
         .register(Box::new(dorobot_plugin_node_status::NodeStatusPlugin))
         .expect("节点状态插件注册失败");
     registry
+        .register(Box::new(dorobot_plugin_dora_cli::DoraCliPlugin))
+        .expect("dora-cli debug plugin registration");
+    registry
 }

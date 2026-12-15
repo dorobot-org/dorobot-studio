@@ -1,0 +1,21 @@
+Node: sender
+Dataflow: d03-fixture
+Path: nodes/target/debug/sender
+
+Restart Policy:
+  Policy: Never
+  Max restarts: 0
+
+Inputs:
+  tick  <- dora/timer/millis/100
+
+Outputs:
+  message -> counter/message
+
+Runtime Metrics:
+  Status:        Running
+  PID:           12353
+  CPU:           0.5%
+  Memory:        40 MB
+  Restarts:      0
+  Pending msgs:  0

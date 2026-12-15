@@ -1,0 +1,3 @@
+topic	avg_ms	avg_hz	min_ms	max_ms	std_ms	samples
+ALL	1000.31	1.00	999.74	1000.64	0.40	4
+sender/message	1000.31	1.00	999.74	1000.64	0.40	4

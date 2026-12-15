@@ -23,6 +23,7 @@ members = [
     "plugins/training-lab",
     "plugins/assembly-lab",
     "plugins/robot-manager",
+    "plugins/dora-cli",
 ]
 
 [workspace.package]

@@ -1702,11 +1702,15 @@ impl MatchEvent for App {
             self.sync(cx);
         } else if self.plugins.wants_periodic_sync() {
             self.sync_periodic_plugins(cx);
-        } else if self.plugins.selected() == Some("hardware_live_mirror")
-            || self.plugins.wants_frame()
+        } else if matches!(
+            self.plugins.selected(),
+            Some("hardware_live_mirror" | "page_dora_cli")
+        ) || self.plugins.wants_frame()
         {
-            // `wants_frame` 让自带后台读取的插件（如 node_status 的实时订阅）
-            // 只在真读到新内容时被 sync 一次，空闲时不额外调用。
+            // The dora debug panel polls a background CLI worker and a stream
+            // ring; timer-driven sync keeps Echo/Hz output and one-shot results
+            // flowing without waiting for another UI event. `wants_frame` lets
+            // background-subscribed plugins (like node_status) sync on demand.
             self.sync_plugins(cx);
         } else {
             let nexus_panel = match self.plugins.selected() {
@@ -2653,6 +2657,19 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        let closes_main_window = match event {
+            Event::Shutdown => true,
+            Event::WindowClosed(e) => {
+                Some(e.window_id) == self.ui.window(cx, ids!(main_window)).window_id()
+            }
+            _ => false,
+        };
+        if closes_main_window {
+            // Panel Drop does not run on every shutdown path, so kill the
+            // tracked stream groups explicitly. Limit this to the main window:
+            // closing an auxiliary window must not stop a running Echo.
+            dorobot_plugin_dora_cli::shutdown_streams();
+        }
         if matches!(event, Event::Shutdown) {
             self.plugins.shutdown();
             self.backend.shutdown();
