@@ -2105,6 +2105,11 @@ mod tests {
             assert!(memory.stop_unconfirmed(), "from before");
             memory.see(&state, at(101));
             assert!(!memory.stop_unconfirmed());
+            // An alarm that is kept when the page drops a message is no newer for it.
+            let mut memory = unconfirmed();
+            memory.keep_alarm(at(50));
+            memory.see(&state, at(101));
+            assert!(!memory.stop_unconfirmed());
         }
         let confirmed = stopped(Some("confirmed"));
         let broken = [
