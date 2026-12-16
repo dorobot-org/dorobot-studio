@@ -14,7 +14,10 @@ use dorobot_studio_core::{
     robot_state::{EnableRefused, GatePhase, GateState, HandbackReport, RobotStateMsg},
 };
 use dorobot_studio_plugin::{
-    makepad_draw::event::{DigitId, TouchState, TAP_COUNT_DISTANCE, TAP_COUNT_TIME},
+    makepad_draw::{
+        a11y_tree,
+        event::{DigitId, TouchPoint, TouchState},
+    },
     *,
 };
 use std::{
@@ -75,20 +78,14 @@ script_mod! {
         width:Fill height:Fit flow:Down
     }
 
-    mod.widgets.OrchestrationEstop = #(EstopButton::register_widget(vm)) {
-        width:Fit height:Fit
-        estop := ButtonDanger{text:"E-Stop"}
-    }
-
-    // E-Stop and its recovery hint are outside the scroll view: never scrolled away, and no fling
-    // takes their press. E-Stop comes first, so the hint beside it never moves it.
-    // It also sees each event first, so a list opened in the same touch update cannot lock it out.
+    // E-Stop and its recovery hint are outside the scroll view: never scrolled away. E-Stop comes
+    // first, so the hint beside it never moves it.
     mod.widgets.OrchestrationPage = #(OrchestrationPage::register_widget(vm)) {
-        width:Fill height:Fill flow:Down event_order:EventOrder.Down
+        width:Fill height:Fill flow:Down
         estop_bar := View{
             width:Fill height:Fit flow:Right spacing:8.0
             padding:Inset{left:18.0 right:18.0 top:11.0 bottom:11.0}
-            estop_press := mod.widgets.OrchestrationEstop{}
+            estop := ButtonDanger{text:"E-Stop"}
             recover_hint := mod.widgets.OrchestrationRecoverHint{
                 visible:false
                 recover_hint_text := Detail{}
@@ -196,8 +193,8 @@ script_mod! {
     }
 }
 
-/// The recovery hint. Its draw pass records the prompt it showed: the operator's Stop names a
-/// prompt only when a draw pass before the click showed that same prompt (P0-C).
+/// The recovery hint. Its draw pass records the prompt it showed: a click on E-Stop confirms a
+/// prompt only when a draw pass before its press showed that same prompt (P0-C).
 #[derive(Script, ScriptHook, Widget)]
 pub struct RecoverHint {
     #[deref]
@@ -242,240 +239,24 @@ impl RecoverHint {
     }
 }
 
-/// How the pointer took part in an E-Stop button action. Makepad reports a Space or Enter
-/// activation with the same `ButtonAction`s as a mouse or touch one.
+/// What an event did to E-Stop.
 #[derive(Clone, Debug, Default)]
-enum EstopPointer {
+enum EstopAction {
     #[default]
     None,
-    /// A pointer pressed the button.
-    Pressed,
-    /// The pointer that pressed the button clicked it.
-    Clicked,
-    /// The press ended without a click, or something else touched the held button.
-    Ended,
-    /// A press was let go on the button and Makepad reported no click for it.
-    Missed,
+    /// It was pressed: stop, whatever comes next.
+    Stop,
+    /// A clean click, begun with the hint for this recovery prompt on screen, ended on it.
+    Confirm(String),
 }
 
-/// What holds the E-Stop button, until Makepad lets go of its capture.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum EstopHold {
-    #[default]
-    Free,
-    /// The one pointer that pressed it, with nothing else touching since.
-    By(DigitId),
-    /// The press ended, or something else came in: whatever it does now is the plain stop.
-    Spoiled,
-}
-
-/// A pointer that pressed the E-Stop button and has not lifted yet.
-#[derive(Clone, Copy, Debug)]
-struct EstopPress {
+/// A mouse button or finger that is down.
+struct Pointer {
     digit: DigitId,
-    at: Vec2d,
-    time: f64,
-}
-
-/// The E-Stop button. Its own `ButtonAction`s pass through unchanged; `EstopPointer` comes with
-/// those one pointer alone made, and with a click Makepad missed.
-///
-/// While a pointer holds a button, Makepad reports every other pointer that lands anywhere as a
-/// press of it. So a press counts only if nothing held the button before it.
-///
-/// Makepad also gives a button one pointer at a time and one hit per event: a finger that lands
-/// in the same touch update can hide the lift of the one holding the button, and a second finger
-/// on the button never clicks it. So the button follows every pointer that pressed it itself: one
-/// that is let go on it always stops.
-#[derive(Script, ScriptHook, Widget)]
-pub struct EstopButton {
-    #[deref]
-    view: View,
-    #[rust]
-    hold: EstopHold,
-    #[rust]
-    presses: Vec<EstopPress>,
-}
-
-impl EstopButton {
-    fn set_hold(&mut self, cx: &mut Cx, hold: EstopHold) {
-        if matches!(self.hold, EstopHold::By(_)) {
-            cx.widget_action(self.widget_uid(), EstopPointer::Ended);
-        }
-        self.hold = hold;
-    }
-
-    /// Where this event's pointers land.
-    fn landings(event: &Event) -> Vec<Vec2d> {
-        match event {
-            Event::MouseDown(mouse) => vec![mouse.abs],
-            Event::TouchUpdate(update) => update
-                .touches
-                .iter()
-                .filter(|touch| touch.state == TouchState::Start)
-                .map(|touch| touch.abs)
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// The pointer that just took the button, if this event is its landing inside the button.
-    fn landed(cx: &Cx, event: &Event, area: Area) -> Option<DigitId> {
-        let mut landings = Self::landings(event);
-        let at = landings.pop().filter(|_| landings.is_empty())?;
-        area.clipped_rect(cx)
-            .contains(at)
-            .then(|| cx.fingers.find_digit_for_captured_area(area))
-            .flatten()
-    }
-
-    /// Whether another pointer is still on the button as this event's pointer lands. A touch
-    /// update lists the fingers that are down, so one it leaves out lifted unseen.
-    fn is_shared(&self, event: &Event) -> bool {
-        let Event::TouchUpdate(update) = event else {
-            return !self.presses.is_empty();
-        };
-        self.presses.iter().any(|press| {
-            press.digit == live_id!(mouse).into()
-                || update.touches.iter().any(|touch| {
-                    touch.state != TouchState::Start
-                        && press.digit == live_id_num!(touch, touch.uid).into()
-                })
-        })
-    }
-
-    /// Follow the pointers that press the button, after Makepad handled the event. Returns whether
-    /// one of them was let go on it.
-    fn follow(&mut self, cx: &Cx, event: &Event, area: Area) -> bool {
-        let rect = if area.is_valid(cx) {
-            area.clipped_rect(cx)
-        } else {
-            Rect::default()
-        };
-        // Not through a menu of another page or the shell, nor when another widget took the press.
-        let locked = cx.fingers.sweep_lock_area().is_some();
-        let lands = |at: Vec2d, taken: Area| {
-            !locked && rect.contains(at) && (taken.is_empty() || taken == area)
-        };
-        let mouse = live_id!(mouse).into();
-        match event {
-            Event::MouseDown(down) if down.button.is_primary() => {
-                self.take(mouse);
-                if lands(down.abs, down.handled.get()) {
-                    self.presses.push(EstopPress {
-                        digit: mouse,
-                        at: down.abs,
-                        time: down.time,
-                    });
-                }
-                false
-            }
-            Event::MouseUp(up) if up.button.is_primary() => {
-                self.take(mouse).is_some() && rect.contains(up.abs)
-            }
-            Event::TouchUpdate(update) => {
-                let mut stop = false;
-                for touch in &update.touches {
-                    let digit = live_id_num!(touch, touch.uid).into();
-                    match touch.state {
-                        TouchState::Start => {
-                            self.take(digit);
-                            if lands(touch.abs, touch.handled.get()) {
-                                self.presses.push(EstopPress {
-                                    digit,
-                                    at: touch.abs,
-                                    time: update.time,
-                                });
-                            }
-                        }
-                        TouchState::Stop => {
-                            stop |= self.take(digit).is_some_and(|press| {
-                                // As Makepad does: a tap that kept still counts, though the
-                                // button moved away under it.
-                                rect.contains(touch.abs)
-                                    || (update.time - press.time < TAP_COUNT_TIME
-                                        && (touch.abs - press.at).length() < TAP_COUNT_DISTANCE)
-                            });
-                        }
-                        TouchState::Cancel => {
-                            self.take(digit);
-                        }
-                        TouchState::Move | TouchState::Stable => {}
-                    }
-                }
-                stop
-            }
-            // Another widget that takes the press over sends one too, with the finger still down.
-            Event::FingerCancel(cancel) if cx.fingers.press_taken_away(cancel.digit_id) => {
-                self.take(cancel.digit_id);
-                false
-            }
-            _ => false,
-        }
-    }
-
-    fn take(&mut self, digit: DigitId) -> Option<EstopPress> {
-        let index = self.presses.iter().position(|press| press.digit == digit)?;
-        Some(self.presses.swap_remove(index))
-    }
-}
-
-impl Widget for EstopButton {
-    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let button = self.view.button(cx, ids!(estop));
-        let area = button.area();
-        let captured = cx.fingers.is_area_captured(area);
-        let shared = self.is_shared(event);
-        if !captured {
-            self.set_hold(cx, EstopHold::Free);
-        } else if let EstopHold::By(digit) = self.hold {
-            let another = match event {
-                Event::MouseDown(_) => true,
-                // Makepad also ends another pointer's hold with the mouse.
-                Event::MouseUp(_) => digit != live_id!(mouse).into(),
-                Event::TouchUpdate(update) => update
-                    .touches
-                    .iter()
-                    .any(|touch| touch.state == TouchState::Start),
-                _ => false,
-            };
-            if another {
-                self.set_hold(cx, EstopHold::Spoiled);
-            }
-        }
-        let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
-        let pressed = button.pressed(&actions);
-        let clicked = button.clicked(&actions);
-        let released = button.released(&actions);
-        cx.extend_actions(actions);
-        if pressed {
-            match Self::landed(cx, event, area).filter(|_| !captured && !shared) {
-                Some(digit) => {
-                    self.hold = EstopHold::By(digit);
-                    cx.widget_action(self.widget_uid(), EstopPointer::Pressed);
-                }
-                // A key, or another pointer on a held button.
-                None => self.set_hold(cx, EstopHold::Spoiled),
-            }
-        } else if clicked || released {
-            let by_pointer = matches!(event, Event::MouseUp(_) | Event::TouchUpdate(_));
-            if clicked && by_pointer && matches!(self.hold, EstopHold::By(_)) {
-                self.hold = EstopHold::Spoiled;
-                cx.widget_action(self.widget_uid(), EstopPointer::Clicked);
-            } else {
-                self.set_hold(cx, EstopHold::Spoiled);
-            }
-        }
-        let let_go = self.follow(cx, event, area);
-        let enabled = button.borrow().is_some_and(|button| button.enabled());
-        if let_go && !clicked && enabled {
-            cx.widget_action(self.widget_uid(), EstopPointer::Missed);
-        }
-    }
-
-    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.view.draw_walk(cx, scope, walk)
-    }
+    /// It pressed E-Stop, and nothing has ended that press since.
+    on_estop: bool,
+    /// The recovery prompt it confirms if it is let go on E-Stop with nothing in between.
+    confirms: Option<String>,
 }
 
 /// Every drop-down of the page.
@@ -483,13 +264,20 @@ const LISTS: [&[LiveId]; 3] = [ids!(task_picker), ids!(mode), ids!(camera)];
 // Makepad keeps an open list this far from the window's edges.
 const LIST_MARGIN: f64 = 4.0;
 
-/// The page. While a drop-down's list is open, Makepad gives every press to that list: a press on
-/// E-Stop would at most close it, or choose a row drawn over the button. Here it belongs to
-/// E-Stop: the page closes the list before any widget sees the press.
+/// The page. It looks at every event before its widgets do, and keeps two rules:
+/// - A pointer that lands on E-Stop stops the robot in that very event. Makepad would give the
+///   press to an open list, a coasting page or a widget that another finger holds, and tells of a
+///   click only at the release. So the page reads the raw event and leaves nothing to the button
+///   but its looks and its keys.
+/// - At most one list is open, the one that opened last, and none while a pointer holds E-Stop or
+///   the page is hidden. Makepad tells a drop-down that a finger holds of every other pointer that
+///   lands, wherever that is, and it opens. One menu draws all the lists: two in a frame can panic.
 #[derive(Script, ScriptHook, Widget)]
 pub struct OrchestrationPage {
     #[deref]
     view: View,
+    #[rust]
+    pointers: Vec<Pointer>,
     /// The height of the window the page was last drawn in.
     #[rust]
     window_height: f64,
@@ -499,27 +287,170 @@ pub struct OrchestrationPage {
 }
 
 impl OrchestrationPage {
-    /// The drop-down whose list is open.
-    fn open_list(&self, cx: &Cx) -> Option<WidgetRef> {
-        let lock = cx.fingers.sweep_lock_area()?;
+    /// Drop the pointers that lifted without an event for it.
+    fn drop_lifted_unseen(&mut self, event: &Event) {
+        let mouse: DigitId = live_id!(mouse).into();
+        match event {
+            // It is pressed again.
+            Event::MouseDown(down) if down.button.is_primary() => {
+                self.pointers.retain(|pointer| pointer.digit != mouse);
+            }
+            // An update lists every finger that is down.
+            Event::TouchUpdate(update) => self.pointers.retain(|pointer| {
+                let is_it = |touch: &TouchPoint| {
+                    pointer.digit == live_id_num!(touch, touch.uid).into()
+                        && touch.state != TouchState::Start
+                };
+                pointer.digit == mouse || update.touches.iter().any(is_it)
+            }),
+            _ => {}
+        }
+    }
+
+    /// Follow the pointers through an event. Returns whether one landed on E-Stop, drawn at
+    /// `estop`, and the recovery prompt that one let go on it confirms.
+    fn follow(&mut self, cx: &Cx, event: &Event, estop: Option<Rect>) -> (bool, Option<String>) {
+        let over = |at: Vec2d| estop.is_some_and(|rect| rect.contains(at));
+        let mouse: DigitId = live_id!(mouse).into();
+        // Where pointers land, and whether the platform said so.
+        let mut landed: Vec<(DigitId, Vec2d, bool)> = Vec::new();
+        let mut lifted: Vec<(DigitId, Option<Vec2d>)> = Vec::new();
+        // An open menu, of this page or another, may hide the hint: nothing is confirmed then.
+        let is_covered = cx.fingers.sweep_lock_area().is_some();
+        if is_covered {
+            self.spoil(|_| true);
+        }
+        match event {
+            Event::MouseDown(down) => {
+                self.spoil(|_| true);
+                if down.button.is_primary() {
+                    landed.push((mouse, down.abs, true));
+                }
+            }
+            Event::MouseUp(up) => {
+                self.spoil(|digit| digit != mouse);
+                if up.button.is_primary() {
+                    lifted.push((mouse, Some(up.abs)));
+                }
+            }
+            Event::FingerCancel(cancel) => {
+                self.spoil(|digit| digit == cancel.digit_id);
+                // Another widget that takes a press over sends one too, with the pointer still down.
+                if cx.fingers.press_taken_away(cancel.digit_id) {
+                    self.forget(|digit| digit == cancel.digit_id);
+                }
+            }
+            Event::TouchUpdate(update) => {
+                for touch in &update.touches {
+                    let digit = live_id_num!(touch, touch.uid).into();
+                    let known = self.pointers.iter().any(|pointer| pointer.digit == digit);
+                    match touch.state {
+                        TouchState::Start => landed.push((digit, touch.abs, true)),
+                        // It landed where the page gets no events.
+                        TouchState::Stable if !known => self.pointers.push(Pointer {
+                            digit,
+                            on_estop: false,
+                            confirms: None,
+                        }),
+                        // Of all that a finger does within a frame, only the last is reported: a tap
+                        // comes as its end alone, and a finger that lands and moves as a move.
+                        _ if !known => landed.push((digit, touch.abs, false)),
+                        _ => {}
+                    }
+                    match touch.state {
+                        TouchState::Stop => lifted.push((digit, Some(touch.abs))),
+                        TouchState::Cancel => lifted.push((digit, None)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !landed.is_empty() {
+            self.spoil(|_| true);
+        }
+        let is_clean = landed.len() == 1 && !is_covered && !self.holds_estop();
+        let mut pressed = false;
+        for (digit, at, seen) in landed {
+            let on_estop = over(at);
+            pressed |= on_estop;
+            let confirms = if on_estop && seen && is_clean {
+                self.drawn_prompt(cx)
+            } else {
+                None
+            };
+            self.pointers.push(Pointer {
+                digit,
+                on_estop,
+                confirms,
+            });
+        }
+        let mut confirmed = None;
+        for (digit, at) in lifted {
+            let index = self.pointers.iter().position(|it| it.digit == digit);
+            let pointer = index.map(|index| self.pointers.swap_remove(index));
+            if at.is_some_and(over) {
+                confirmed = confirmed.or(pointer.and_then(|pointer| pointer.confirms));
+            }
+        }
+        (pressed, confirmed)
+    }
+
+    /// The presses of these pointers confirm nothing any more.
+    fn spoil(&mut self, which: impl Fn(DigitId) -> bool) {
+        for pointer in self.pointers.iter_mut().filter(|it| which(it.digit)) {
+            pointer.confirms = None;
+        }
+    }
+
+    /// These pointers do not hold E-Stop any more, though they may still be down.
+    fn forget(&mut self, which: impl Fn(DigitId) -> bool) {
+        self.spoil(&which);
+        for pointer in self.pointers.iter_mut().filter(|it| which(it.digit)) {
+            pointer.on_estop = false;
+        }
+    }
+
+    fn holds_estop(&self) -> bool {
+        self.pointers.iter().any(|pointer| pointer.on_estop)
+    }
+
+    /// The recovery prompt the last draw pass showed.
+    fn drawn_prompt(&self, cx: &Cx) -> Option<String> {
+        self.view
+            .widget(cx, ids!(recover_hint))
+            .borrow::<RecoverHint>()
+            .and_then(|hint| hint.drawn.clone())
+    }
+
+    /// The drop-downs whose list is open.
+    fn open_lists(&self, cx: &Cx) -> Vec<WidgetRef> {
         LISTS
             .into_iter()
             .map(|path| self.view.widget(cx, path))
-            .find(|list| list.area() == lock)
+            .filter(|list| {
+                let mut node = a11y_tree::Node::default();
+                if let Some(list) = list.borrow::<DropDown>() {
+                    list.semantics(cx, &mut node);
+                }
+                node.states.contains(a11y_tree::States::EXPANDED)
+            })
+            .collect()
     }
 
-    /// Close the open list, if there is one. Returns its drop-down's area.
-    fn close_list(&self, cx: &mut Cx) -> Option<Area> {
-        let list = self.open_list(cx)?;
-        list.borrow_mut::<DropDown>()?.set_closed(cx);
-        Some(list.area())
+    fn close_lists(cx: &mut Cx, lists: &[WidgetRef]) {
+        for list in lists {
+            if let Some(mut list) = list.borrow_mut::<DropDown>() {
+                list.set_closed(cx);
+            }
+        }
     }
 
     /// Keep the open list clear of the E-Stop bar. It hangs under its drop-down, or over it where
     /// there is more room; Makepad counts the room above up to the window's edge, but the bar ends
     /// it earlier. Called between frames, when every rect is final.
-    fn limit_list(&mut self, cx: &mut Cx) {
-        let Some(mut list) = self.open_list(cx) else {
+    fn limit_list(&mut self, cx: &mut Cx, open: Option<WidgetRef>) {
+        let Some(mut list) = open else {
             self.limited = None;
             return;
         };
@@ -535,66 +466,71 @@ impl OrchestrationPage {
             script_apply_eval!(cx, list, { popup_max_height: #(limit) });
         }
     }
-
-    /// Where E-Stop is in view.
-    fn estop_rect(&self, cx: &Cx) -> Option<Rect> {
-        let area = self.view.button(cx, ids!(estop)).area();
-        (self.view.visible() && area.is_valid(cx)).then(|| area.clipped_rect(cx))
-    }
-
-    /// How many pointers hold E-Stop.
-    fn estop_presses(&self, cx: &Cx) -> usize {
-        self.view
-            .widget(cx, ids!(estop_press))
-            .borrow::<EstopButton>()
-            .map_or(0, |estop| estop.presses.len())
-    }
 }
 
 impl Widget for OrchestrationPage {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let estop = self.estop_rect(cx);
-        let on_estop = |at: Vec2d| estop.is_some_and(|rect| rect.contains(at));
-        let presses = self.estop_presses(cx);
-        let mut closed = None;
-        if EstopButton::landings(event).into_iter().any(on_estop) {
-            closed = self.close_list(cx);
+        let uid = self.widget_uid();
+        let shown = self.view.visible();
+        let button = self.view.button(cx, ids!(estop));
+        let area = button.area();
+        let estop = (shown && area.is_valid(cx)).then(|| area.clipped_rect(cx));
+        self.drop_lifted_unseen(event);
+        let was_held = self.holds_estop();
+        let (pressed, confirmed) = self.follow(cx, event, estop);
+        if !shown {
+            self.forget(|_| true);
         }
-        if let (Some(list), Event::TouchUpdate(update)) = (closed, event) {
-            // The other fingers that land now meant the list, not what it uncovers.
-            for touch in &update.touches {
-                if touch.state == TouchState::Start && !on_estop(touch.abs) {
-                    touch.handled.set(list);
+        if pressed {
+            let open = self.open_lists(cx);
+            if let Some(list) = open.first() {
+                if let Event::TouchUpdate(update) = event {
+                    // The other fingers that land now meant the list, not what it uncovers.
+                    for touch in &update.touches {
+                        let on_estop = estop.is_some_and(|rect| rect.contains(touch.abs));
+                        if touch.state == TouchState::Start && !on_estop {
+                            touch.handled.set(list.area());
+                        }
+                    }
                 }
+                Self::close_lists(cx, &open);
+            }
+            if button.borrow().is_some_and(|button| button.enabled()) {
+                cx.widget_action(uid, EstopAction::Stop);
             }
         }
-        self.view.handle_event(cx, event, scope);
-        if closed.is_some() {
-            // The list hid part of the page: this press confirms nothing, it only stops.
-            let estop = self.view.widget(cx, ids!(estop_press));
-            if let Some(mut estop) = estop.borrow_mut::<EstopButton>() {
-                estop.set_hold(cx, EstopHold::Spoiled);
-            };
+        if let Some(prompt) = confirmed {
+            cx.widget_action(uid, EstopAction::Confirm(prompt));
         }
-        if self.estop_presses(cx) < presses {
-            // A list that another finger opened during the press.
-            self.close_list(cx);
+
+        let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
+        let by_pointer = matches!(
+            event,
+            Event::MouseDown(_) | Event::MouseUp(_) | Event::TouchUpdate(_)
+        );
+        // The button itself tells of a key or a screen reader.
+        if !by_pointer && (button.pressed(&actions) || button.clicked(&actions)) {
+            self.spoil(|_| true);
+            if button.clicked(&actions) {
+                cx.widget_action(uid, EstopAction::Stop);
+            }
         }
-        self.limit_list(cx);
+        cx.extend_actions(actions);
+
+        let held = was_held || pressed || self.holds_estop();
+        // The list that opened last has the sweep lock.
+        let last = cx.fingers.sweep_lock_area();
+        let may_stay = |list: &WidgetRef| shown && !held && Some(list.area()) == last;
+        let (mut open, close): (Vec<_>, Vec<_>) =
+            self.open_lists(cx).into_iter().partition(may_stay);
+        Self::close_lists(cx, &close);
+        self.limit_list(cx, open.pop());
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         self.window_height = cx.current_pass_size().y;
         self.view.draw_walk(cx, scope, walk)
     }
-}
-
-/// Who stops the robot.
-enum StopBy {
-    /// Studio itself, following a gate latch: never names a recovery prompt.
-    Studio,
-    /// The operator's E-Stop click, with the prompt it may name.
-    Operator(Option<String>),
 }
 
 /// What a VR gesture does in the current state (spec 7.6).
@@ -1028,8 +964,6 @@ pub struct OrchestrationPanel {
     /// The id the gate returned for this Studio's hand-back; only its progress is shown.
     handback_id: Option<String>,
     handback_progress: Option<HandbackReport>,
-    /// The recovery prompt drawn before the pointer press that now holds the E-Stop button.
-    estop_press: Option<String>,
     /// Why the last VR gesture was refused, and when.
     gesture_refusal: Option<(String, Instant)>,
 }
@@ -1074,7 +1008,6 @@ impl OrchestrationPanel {
             handback_confirm_until: None,
             handback_id: None,
             handback_progress: None,
-            estop_press: None,
             gesture_refusal: None,
         }
     }
@@ -1332,61 +1265,43 @@ impl OrchestrationPanel {
         self.handback_progress = None;
     }
 
-    /// Studio's own stop (a gate latch it follows): never names a recovery prompt.
-    fn emergency_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
-        self.stop_robot(cx, StopBy::Studio)
-    }
-
-    /// Follow the pointer on the E-Stop button, and stop the robot when it is clicked: once for
-    /// one event, also when several pointers let go of the button in it.
-    ///
-    /// The stop names the recovery prompt only when the click began with a pointer press, a draw
-    /// pass before that press had shown the hint for it (P0-C), and it is still the gate's
-    /// current prompt. Every other click, every keyboard one, and every one Makepad missed, is the
-    /// plain E-stop.
+    /// Stop the robot when E-Stop is pressed. A confirming click stops it once more when it ends, if
+    /// the prompt it names is still the gate's current one.
     fn estop_actions(&mut self, cx: &mut Cx, actions: &Actions) -> Option<Result<(), String>> {
-        let uid = self.root.widget(cx, ids!(estop_press)).widget_uid();
-        let mut pressed = None;
-        let mut missed = false;
-        for pointer in actions.filter_widget_actions_cast::<EstopPointer>(uid) {
-            match pointer {
-                EstopPointer::Pressed => self.estop_press = self.drawn_prompt(cx),
-                EstopPointer::Clicked => pressed = self.estop_press.take(),
-                EstopPointer::Ended => self.estop_press = None,
-                EstopPointer::Missed => missed = true,
-                EstopPointer::None => {}
+        let mut stopped = None;
+        for action in actions.filter_widget_actions_cast::<EstopAction>(self.root.widget_uid()) {
+            match action {
+                EstopAction::Stop => stopped = Some(self.emergency_stop(cx)),
+                EstopAction::Confirm(prompt) => {
+                    let robot = self.model.robot.as_ref();
+                    let current = robot.and_then(|(robot, _)| robot.recover_prompt());
+                    // Only the gateway's stop can name a prompt.
+                    if current == Some(prompt.as_str()) && self.control.is_some() {
+                        stopped = Some(self.stop_robot(cx, Some(prompt)));
+                    }
+                }
+                EstopAction::None => {}
             }
         }
-        if !missed && !self.root.button(cx, ids!(estop)).clicked(actions) {
-            return None;
-        }
-        let current = self
-            .model
-            .robot
-            .as_ref()
-            .and_then(|(robot, _)| robot.recover_prompt());
-        let prompt = pressed.filter(|pressed| Some(pressed.as_str()) == current);
-        Some(self.stop_robot(cx, StopBy::Operator(prompt)))
+        stopped
     }
 
-    /// The recovery prompt the last draw pass showed.
-    fn drawn_prompt(&self, cx: &Cx) -> Option<String> {
-        self.root
-            .widget(cx, ids!(recover_hint))
-            .borrow::<RecoverHint>()
-            .and_then(|hint| hint.drawn.clone())
+    /// The plain stop: E-Stop pressed, or a gate latch that Studio follows.
+    fn emergency_stop(&mut self, cx: &mut Cx) -> Result<(), String> {
+        self.stop_robot(cx, None)
     }
 
-    fn stop_robot(&mut self, cx: &mut Cx, by: StopBy) -> Result<(), String> {
+    /// `confirms` is the recovery prompt this stop names.
+    fn stop_robot(&mut self, cx: &mut Cx, confirms: Option<String>) -> Result<(), String> {
         self.model.latch_stop();
         self.handback_confirm_until = None;
         if self.model.arp != ArpState::Disconnected {
             self.model.arp = ArpState::Estopped;
         }
         let result = if let Some(control) = &self.control {
-            match by {
-                StopBy::Operator(prompt) => control.operator_stop(prompt),
-                StopBy::Studio => control.stop(),
+            match confirms {
+                Some(prompt) => control.confirm_stop(prompt),
+                None => control.stop(),
             }
             self.control_busy = true;
             self.control_status = "E-stop requested. Waiting for the robot to confirm…".into();
@@ -2983,7 +2898,10 @@ mod tests {
         collection_task_client::AtomicStep,
         guided_session::{recorder_command_topic, tracking_status_topic, xr_gesture_topic},
     };
-    use dorobot_studio_plugin::makepad_draw::event::{FingerCancelEvent, ScrollEvent, ScrollPhase};
+    use dorobot_studio_plugin::makepad_draw::{
+        event::{FingerCancelEvent, ScrollEvent, ScrollPhase},
+        studio::{RemoteKeyModifiers, RemoteMouseMove, RemoteMouseUp, StudioToApp},
+    };
 
     fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -4411,7 +4329,7 @@ mod tests {
         event::{TouchPoint, TouchUpdateEvent},
     };
     use serde_json::{json, Value};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     fn handback_caps() -> RobotCapabilities {
         let mut caps = generic_caps();
@@ -4455,13 +4373,37 @@ mod tests {
     };
     const WINDOW: WindowId = WindowId(1, 1);
 
+    /// Stops in the order they were asked for: `None` for a plain one, or the prompt it names.
+    type Stops = Vec<Option<String>>;
+
+    fn plain() -> Stops {
+        vec![None]
+    }
+
+    /// A confirming click: the plain stop of its press, then the one that names the prompt.
+    fn confirms(prompt: &str) -> Stops {
+        vec![None, Some(prompt.into())]
+    }
+
+    /// The prompt that the stop these actions ask for names, read as the panel reads it.
+    fn named_by(panel: &OrchestrationPanel, actions: &Actions) -> Option<String> {
+        let robot = panel.model.robot.as_ref();
+        let current = robot.and_then(|(robot, _)| robot.recover_prompt());
+        actions
+            .filter_widget_actions_cast::<EstopAction>(panel.root.widget_uid())
+            .find_map(|action| match action {
+                EstopAction::Confirm(prompt) => Some(prompt),
+                _ => None,
+            })
+            .filter(|prompt| Some(prompt.as_str()) == current && panel.control.is_some())
+    }
+
     /// The page in a window without a screen: real draw passes, and the events a window sends.
     struct Window {
         pass: DrawPass,
         list: DrawList2d,
         /// Where open lists are drawn.
         overlay: Overlay,
-        press: Option<Event>,
         time: f64,
         /// Seconds from one touch update to the next.
         step: f64,
@@ -4470,6 +4412,11 @@ mod tests {
         size: Vec2d,
         /// The area that took each touch before the page saw it.
         taken: Area,
+        /// The stops the page's events asked for and no test took yet, each with the prompt it names.
+        stops: Stops,
+        /// Only E-Stop's actions reach the panel. For presses all over the page: its other buttons
+        /// open a browser and connect to hosts.
+        only_estop: bool,
     }
 
     impl Window {
@@ -4478,12 +4425,13 @@ mod tests {
                 pass: DrawPass::new(cx),
                 list: DrawList2d::new(cx),
                 overlay: cx.with_vm(Overlay::script_new),
-                press: None,
                 time: 0.0,
                 step: 0.5,
                 top: 0.0,
                 size: PAGE,
                 taken: Area::Empty,
+                stops: Vec::new(),
+                only_estop: false,
             }
         }
 
@@ -4515,7 +4463,23 @@ mod tests {
             let root = panel.root.clone();
             let actions =
                 cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
-            panel.handle_actions(cx, &actions, &mut MockBackend::new());
+            let named = named_by(panel, &actions);
+            let requests = |panel: &OrchestrationPanel| {
+                panel.control.as_ref().map_or(0, ControlLink::generation)
+            };
+            let before = requests(panel);
+            if self.only_estop {
+                panel.estop_actions(cx, &actions);
+            } else {
+                panel.handle_actions(cx, &actions, &mut MockBackend::new());
+            }
+            let plain = (requests(panel) - before) as usize - usize::from(named.is_some());
+            self.stops.extend(vec![None; plain]);
+            self.stops.extend(named.map(Some));
+        }
+
+        fn take_stops(&mut self) -> Stops {
+            std::mem::take(&mut self.stops)
         }
 
         /// Deliver the key focus a press moved.
@@ -4543,19 +4507,8 @@ mod tests {
 
         fn mouse_down(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel) {
             let abs = self.estop_center(cx, panel);
-            self.time += 1.0;
-            cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
-            let event = Event::MouseDown(MouseDownEvent {
-                abs,
-                button: MouseButton::PRIMARY,
-                window_id: WINDOW,
-                modifiers: KeyModifiers::default(),
-                handled: std::cell::Cell::new(Area::Empty),
-                time: self.time,
-            });
-            self.send(cx, panel, &event);
-            self.press = Some(event);
-            self.focus(cx, panel);
+            self.time += 0.5;
+            self.mouse_down_at(cx, panel, abs);
         }
 
         /// Let go of the button, over it or (`away`) beside it.
@@ -4564,6 +4517,10 @@ mod tests {
             if away {
                 abs.y += 500.0;
             }
+            self.mouse_up_at(cx, panel, abs);
+        }
+
+        fn mouse_up_at(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, abs: Vec2d) {
             self.time += 0.1;
             let event = Event::MouseUp(MouseUpEvent {
                 abs,
@@ -4573,15 +4530,36 @@ mod tests {
                 time: self.time,
             });
             self.send(cx, panel, &event);
-            if let Some(event) = self.press.take() {
-                // The platform lets go by digit. The button's area is a new one after a redraw.
-                let area = panel.root.button(cx, ids!(estop)).area();
-                if cx.fingers.find_digit_for_captured_area(area) == Some(live_id!(mouse).into()) {
-                    event.unhandle(cx, &area);
-                }
-            }
-            cx.fingers.first_mouse_button = None;
+            // The platform's own part: the mouse lets go of what it holds.
+            let release = StudioToApp::MouseUp(RemoteMouseUp {
+                time: self.time,
+                button_raw_bits: MouseButton::PRIMARY.bits(),
+                x: abs.x,
+                y: abs.y,
+                modifiers: RemoteKeyModifiers::default(),
+            });
+            cx.dispatch_studio_msg(release, WINDOW, Vec2d::default());
             self.focus(cx, panel);
+        }
+
+        fn mouse_move_at(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, abs: Vec2d) {
+            self.time += 0.01;
+            let event = Event::MouseMove(MouseMoveEvent {
+                abs,
+                window_id: WINDOW,
+                modifiers: KeyModifiers::default(),
+                time: self.time,
+                lock_delta: Vec2d::default(),
+                handled: std::cell::Cell::new(Area::Empty),
+            });
+            self.send(cx, panel, &event);
+            let moved = StudioToApp::MouseMove(RemoteMouseMove {
+                time: self.time,
+                x: abs.x,
+                y: abs.y,
+                modifiers: RemoteKeyModifiers::default(),
+            });
+            cx.dispatch_studio_msg(moved, WINDOW, Vec2d::default());
         }
 
         /// One touch update: each finger's id and state, over E-Stop or far below it.
@@ -4664,12 +4642,7 @@ mod tests {
             self.mouse_down_at(cx, panel, abs);
         }
 
-        fn mouse_down_at(
-            &mut self,
-            cx: &mut Cx,
-            panel: &mut OrchestrationPanel,
-            abs: Vec2d,
-        ) -> Event {
+        fn mouse_down_at(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, abs: Vec2d) {
             self.time += 0.5;
             cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
             let event = Event::MouseDown(MouseDownEvent {
@@ -4681,25 +4654,13 @@ mod tests {
                 time: self.time,
             });
             self.send(cx, panel, &event);
-            event
+            self.focus(cx, panel);
         }
 
         /// The mouse pressed and let go at one point beside E-Stop.
         fn click_at(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, abs: Vec2d) {
-            let press = self.mouse_down_at(cx, panel, abs);
-            self.focus(cx, panel);
-            self.time += 0.1;
-            let event = Event::MouseUp(MouseUpEvent {
-                abs,
-                button: MouseButton::PRIMARY,
-                window_id: WINDOW,
-                modifiers: KeyModifiers::default(),
-                time: self.time,
-            });
-            self.send(cx, panel, &event);
-            press.unhandle(cx, &press.pointer_claimed_area());
-            cx.fingers.first_mouse_button = None;
-            self.focus(cx, panel);
+            self.mouse_down_at(cx, panel, abs);
+            self.mouse_up_at(cx, panel, abs);
         }
 
         fn key(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, down: bool) {
@@ -4821,21 +4782,37 @@ mod tests {
             self.window.key(&mut self.cx, &mut self.panel, down);
         }
 
-        /// Run one E-Stop activation: the gateway `stop` it sent, without `stop_request_id`.
-        fn stop_of(&mut self, activate: impl FnOnce(&mut Self)) -> Value {
-            let before = self.gateway.params("stop").len();
-            activate(self);
-            assert!(self.panel.control_busy, "the activation did not stop");
-            settle(&mut self.panel);
-            let stops = self.gateway.params("stop");
-            assert_eq!(stops.len(), before + 1, "{stops:?}");
-            let mut stop = stops[before].clone();
-            stop.as_object_mut().unwrap().remove("stop_request_id");
-            stop
+        /// The stops the gateway got, but for the first few.
+        fn sent_after(&self, first: usize) -> Stops {
+            let mut sent = Vec::new();
+            for mut stop in self.gateway.params("stop").split_off(first) {
+                let fields = stop.as_object_mut().unwrap();
+                fields.remove("stop_request_id");
+                let prompt = fields.remove("recover_prompt");
+                assert_eq!(stop, json!({"resource": "base"}));
+                sent.push(prompt.map(|prompt| prompt.as_str().unwrap().into()));
+            }
+            sent
         }
 
-        fn click(&mut self) -> Value {
-            self.stop_of(|live| {
+        /// Run something: the stops it asked for. The gateway got the same ones in the same order,
+        /// except that plain ones waiting together go out as one.
+        fn stops_of(&mut self, activate: impl FnOnce(&mut Self)) -> Stops {
+            let before = self.gateway.params("stop").len();
+            self.window.take_stops();
+            activate(self);
+            settle(&mut self.panel);
+            let asked = self.window.take_stops();
+            let mut sent = self.sent_after(before);
+            sent.dedup();
+            let mut expected = asked.clone();
+            expected.dedup();
+            assert_eq!(sent, expected, "the gateway got something else");
+            asked
+        }
+
+        fn click(&mut self) -> Stops {
+            self.stops_of(|live| {
                 live.press();
                 live.release();
             })
@@ -5658,25 +5635,17 @@ mod tests {
         assert_eq!(live.panel.model.arp, ArpState::LeaseHeld);
     }
 
-    fn plain() -> Value {
-        json!({"resource": "base"})
-    }
-
-    fn named(prompt: &str) -> Value {
-        json!({"resource": "base", "recover_prompt": prompt})
-    }
-
     #[test]
-    fn stop_click_carries_prompt_only_after_hint_rendered() {
+    fn a_click_confirms_the_prompt_only_after_the_hint_was_drawn() {
         let mut live = live(HashMap::new());
         live.show(faulted(None));
         live.draw();
         // The gate opened a prompt, but no draw pass showed its hint yet.
         live.show(faulted(Some("prompt-1")));
         assert_eq!(live.click(), plain());
-        // Drawn before the press: the click names it.
+        // Drawn before the press: the click confirms it.
         live.draw();
-        assert_eq!(live.click(), named("prompt-1"));
+        assert_eq!(live.click(), confirms("prompt-1"));
         // A new prompt looks the same but has not been drawn.
         live.show(faulted(Some("prompt-2")));
         assert_eq!(live.click(), plain());
@@ -5687,7 +5656,7 @@ mod tests {
         assert_eq!(live.click(), plain());
         // The robot override never carries the prompt.
         let estops = live.robot.params("robot.estop");
-        assert!(estops.len() >= 4, "{estops:?}");
+        assert!(estops.len() >= 5, "{estops:?}");
         assert!(
             estops.iter().all(|params| params == &json!({})),
             "{estops:?}"
@@ -5695,77 +5664,73 @@ mod tests {
     }
 
     #[test]
-    fn stop_pressed_before_the_hint_was_drawn_is_plain() {
+    fn a_press_from_before_the_hint_was_drawn_confirms_nothing() {
         let mut live = live(HashMap::new());
         live.show(faulted(None));
         live.draw();
-        let stop = live.stop_of(|live| {
-            live.press();
-            live.show(faulted(Some("prompt-1")));
-            live.draw();
-            assert!(!live.panel.control_busy, "stopped before the click");
-            live.release();
-        });
-        assert_eq!(stop, plain());
-    }
-
-    #[test]
-    fn stop_is_plain_when_the_prompt_changes_between_press_and_release() {
-        let mut live = live(HashMap::new());
+        assert_eq!(live.stops_of(Live::press), plain());
         live.show(faulted(Some("prompt-1")));
         live.draw();
-        let stop = live.stop_of(|live| {
-            live.press();
-            live.show(faulted(Some("prompt-2")));
-            live.draw();
-            live.release();
-        });
-        assert_eq!(stop, plain());
-        // The next click starts over, with the prompt now on screen.
-        assert_eq!(live.click(), named("prompt-2"));
+        assert_eq!(live.stops_of(Live::release), []);
+        // The prompt known, but its hint not drawn yet.
+        live.show(faulted(Some("prompt-2")));
+        assert_eq!(live.stops_of(Live::press), plain());
+        live.draw();
+        assert_eq!(live.stops_of(Live::release), []);
+        assert_eq!(live.click(), confirms("prompt-2"));
     }
 
     #[test]
-    fn keyboard_stop_never_names_the_prompt() {
+    fn a_click_confirms_nothing_when_the_prompt_changes_before_its_release() {
+        let mut live = live(HashMap::new());
+        for next in [Some("prompt-2"), None] {
+            live.show(faulted(Some("prompt-1")));
+            live.draw();
+            assert_eq!(live.stops_of(Live::press), plain());
+            live.show(faulted(next));
+            live.draw();
+            assert_eq!(live.stops_of(Live::release), [], "{next:?}");
+        }
+        // The next click starts over, with the prompt now on screen.
+        live.show(faulted(Some("prompt-3")));
+        live.draw();
+        assert_eq!(live.click(), confirms("prompt-3"));
+    }
+
+    #[test]
+    fn a_key_stops_once_and_never_confirms() {
         let mut live = live(HashMap::new());
         live.show(faulted(Some("prompt-1")));
         live.draw();
         // The mouse click leaves the key focus on E-Stop.
-        assert_eq!(live.click(), named("prompt-1"));
+        assert_eq!(live.click(), confirms("prompt-1"));
         live.draw();
-        let by_key = |live: &mut Live| {
-            live.key(true);
-            live.key(false);
-        };
-        assert_eq!(live.stop_of(by_key), plain());
-        // A press let go beside the button stops nothing and leaves nothing to a later key.
-        live.press();
-        live.window.mouse_up(&mut live.cx, &mut live.panel, true);
-        assert!(!live.panel.control_busy);
-        assert_eq!(live.stop_of(by_key), plain());
-        // Nor does a press still held when the key is used.
-        live.press();
-        assert_eq!(live.stop_of(by_key), plain());
-        assert_eq!(live.stop_of(Live::release), plain());
-        // Nor does a key pressed elsewhere and let go on the held button.
-        live.press();
-        assert_eq!(live.stop_of(|live| live.key(false)), plain());
-        assert_eq!(live.stop_of(Live::release), plain());
-        assert_eq!(live.click(), named("prompt-1"));
+        assert_eq!(live.stops_of(|live| live.key(true)), []);
+        assert_eq!(live.stops_of(|live| live.key(false)), plain());
+        // Nor does a press still held when a key is used: pressed and let go, or one of the two.
+        for keys in [&[true, false][..], &[true], &[false]] {
+            assert_eq!(live.stops_of(Live::press), plain());
+            for down in keys {
+                let stops = live.stops_of(|live| live.key(*down));
+                assert_eq!(stops.len(), usize::from(!down), "{keys:?}");
+                assert!(!stops.contains(&Some("prompt-1".into())));
+            }
+            assert_eq!(live.stops_of(Live::release), [], "{keys:?}");
+        }
+        live.key(false);
+        assert_eq!(live.click(), confirms("prompt-1"));
     }
 
     #[test]
-    fn touch_stop_names_the_prompt_and_a_cancelled_touch_leaves_nothing() {
+    fn a_tap_confirms_the_prompt_and_a_cancelled_touch_leaves_nothing() {
+        use TouchState::*;
         let mut live = live(HashMap::new());
         live.show(faulted(Some("prompt-1")));
         live.draw();
-        live.touch(&[(7, TouchState::Start, true)]);
-        assert_eq!(live.panel.estop_press.as_deref(), Some("prompt-1"));
-        live.touch(&[(7, TouchState::Cancel, true)]);
-        assert_eq!(live.panel.estop_press, None);
-        assert!(!live.panel.control_busy);
-        assert_eq!(live.stop_of(tap), named("prompt-1"));
-        assert_eq!(live.panel.estop_press, None);
+        let press = |live: &mut Live| live.touch(&[(7, Start, true)]);
+        assert_eq!(live.stops_of(press), plain());
+        assert_eq!(live.stops_of(|live| live.touch(&[(7, Cancel, true)])), []);
+        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
     }
 
     /// One finger taps E-Stop.
@@ -5778,56 +5743,76 @@ mod tests {
     fn a_second_pointer_never_renews_a_press_from_before_the_hint() {
         use TouchState::*;
         type Interfere = fn(&mut Live);
-        let cases: [(&str, Interfere); 5] = [
-            ("a finger elsewhere", |live| {
-                live.touch(&[(1, Stable, true), (2, Start, false)]);
-                live.touch(&[(1, Stop, true), (2, Stable, false)]);
-            }),
-            ("a tap, then a finger elsewhere", |live| {
-                live.touch(&[(1, Stable, true), (2, Start, false)]);
-                live.touch(&[(1, Stable, true), (2, Stop, false)]);
-                live.touch(&[(1, Stable, true), (3, Start, false)]);
-                live.touch(&[(1, Stop, true), (3, Stable, false)]);
-            }),
-            ("two taps on the button", |live| {
-                live.touch(&[(1, Stable, true), (2, Start, true)]);
-                live.touch(&[(1, Stable, true), (2, Stop, true)]);
-                live.touch(&[(1, Stable, true), (3, Start, true)]);
-                live.touch(&[(1, Stop, true), (3, Stable, true)]);
-            }),
-            ("the mouse elsewhere", |live| {
-                live.window
-                    .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
-                live.touch(&[(1, Stop, true)]);
-            }),
-            ("two mouse presses elsewhere", |live| {
-                live.window
-                    .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
-                live.window
-                    .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
-                live.touch(&[(1, Stop, true)]);
-            }),
+        // What the other pointers do, and how many of them press E-Stop.
+        let cases: [(&str, Interfere, usize); 5] = [
+            (
+                "a finger elsewhere",
+                |live| {
+                    live.touch(&[(1, Stable, true), (2, Start, false)]);
+                    live.touch(&[(1, Stop, true), (2, Stable, false)]);
+                },
+                0,
+            ),
+            (
+                "a tap, then a finger elsewhere",
+                |live| {
+                    live.touch(&[(1, Stable, true), (2, Start, false)]);
+                    live.touch(&[(1, Stable, true), (2, Stop, false)]);
+                    live.touch(&[(1, Stable, true), (3, Start, false)]);
+                    live.touch(&[(1, Stop, true), (3, Stable, false)]);
+                },
+                0,
+            ),
+            (
+                "two taps on the button",
+                |live| {
+                    live.touch(&[(1, Stable, true), (2, Start, true)]);
+                    live.touch(&[(1, Stable, true), (2, Stop, true)]);
+                    live.touch(&[(1, Stable, true), (3, Start, true)]);
+                    live.touch(&[(1, Stop, true), (3, Stable, true)]);
+                },
+                2,
+            ),
+            (
+                "the mouse elsewhere",
+                |live| {
+                    live.window
+                        .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
+                    live.touch(&[(1, Stop, true)]);
+                },
+                0,
+            ),
+            (
+                "two mouse presses elsewhere",
+                |live| {
+                    live.window
+                        .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
+                    live.window
+                        .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
+                    live.touch(&[(1, Stop, true)]);
+                },
+                0,
+            ),
         ];
-        let mut named_it = Vec::new();
-        for (name, interfere) in cases {
+        let mut wrong = Vec::new();
+        for (name, interfere, presses) in cases {
             let mut live = live(HashMap::new());
             live.show(faulted(None));
             live.draw();
-            let stop = live.stop_of(|live| {
-                live.touch(&[(1, Start, true)]);
-                live.show(faulted(Some("prompt-1")));
-                live.draw();
-                interfere(live);
-            });
-            if stop != plain() {
-                named_it.push(name);
+            let press = |live: &mut Live| live.touch(&[(1, Start, true)]);
+            let mut stops = vec![live.stops_of(press)];
+            live.show(faulted(Some("prompt-1")));
+            live.draw();
+            stops.push(live.stops_of(interfere));
+            if stops != [plain(), vec![None; presses]] {
+                wrong.push(format!("{name}: {stops:?}"));
             }
-            // Every pointer let go: one clean press names the prompt again.
+            // Every finger let go: one clean press confirms the prompt.
             live.touch(&[(2, Stop, false), (3, Stop, false)]);
             live.draw();
-            assert_eq!(live.stop_of(tap), named("prompt-1"), "{name}");
+            assert_eq!(live.stops_of(tap), confirms("prompt-1"), "{name}");
         }
-        assert!(named_it.is_empty(), "named the prompt: {named_it:?}");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -5836,35 +5821,40 @@ mod tests {
         let mut live = live(HashMap::new());
         live.show(faulted(Some("prompt-1")));
         live.draw();
-        let stop = live.stop_of(|live| {
+        let stops = live.stops_of(|live| {
             live.touch(&[(1, Start, true)]);
             live.touch(&[(1, Stable, true), (2, Start, false)]);
             live.touch(&[(1, Stable, true), (2, Stop, false)]);
             live.touch(&[(1, Stop, true)]);
         });
-        assert_eq!(stop, plain());
+        assert_eq!(stops, plain());
         // A mouse dragged from elsewhere and let go over the button a finger holds.
-        live.touch(&[(1, Start, true)]);
-        assert_eq!(live.stop_of(Live::release), plain());
-        assert_eq!(live.stop_of(|live| live.touch(&[(1, Stop, true)])), plain());
-        assert_eq!(live.stop_of(tap), named("prompt-1"));
-        assert_eq!(live.click(), named("prompt-1"));
+        live.window
+            .mouse_down_elsewhere(&mut live.cx, &mut live.panel);
+        let press = |live: &mut Live| live.touch(&[(1, Start, true)]);
+        assert_eq!(live.stops_of(press), plain());
+        assert_eq!(live.stops_of(Live::release), []);
+        assert_eq!(live.stops_of(|live| live.touch(&[(1, Stop, true)])), []);
+        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
+        assert_eq!(live.click(), confirms("prompt-1"));
     }
 
     #[test]
-    fn a_second_finger_listed_before_the_first_ones_lift_never_loses_the_stop() {
+    fn a_finger_that_lands_as_the_first_one_lifts_spoils_its_click() {
         use TouchState::*;
         let mut live = live(HashMap::new());
         live.show(faulted(Some("prompt-1")));
         live.draw();
-        let stop = live.stop_of(|live| {
-            live.touch(&[(1, Start, true)]);
-            live.touch(&[(2, Start, false), (1, Stop, true)]);
-        });
-        assert_eq!(stop, plain());
-        live.touch(&[(2, Stop, false)]);
-        assert!(!live.panel.control_busy, "stopped twice");
-        assert_eq!(live.stop_of(tap), named("prompt-1"));
+        for fingers in [
+            [(2, Start, false), (1, Stop, true)],
+            [(1, Stop, true), (2, Start, false)],
+        ] {
+            let press = |live: &mut Live| live.touch(&[(1, Start, true)]);
+            assert_eq!(live.stops_of(press), plain());
+            assert_eq!(live.stops_of(|live| live.touch(&fingers)), []);
+            assert_eq!(live.stops_of(|live| live.touch(&[(2, Stop, false)])), []);
+        }
+        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
     }
 
     /// What the pointers do next; `true` is over E-Stop.
@@ -5875,10 +5865,6 @@ mod tests {
         MouseUp(bool),
         /// The page is drawn again, this far down.
         Draw(f64),
-        /// A finger taps this drop-down: its list opens.
-        OpenList(usize),
-        /// A finger taps this row of the open list.
-        TapRow(usize, usize),
     }
 
     impl Window {
@@ -5890,13 +5876,6 @@ mod tests {
                 Step::MouseUp(over) => self.mouse_up(cx, panel, !over),
                 Step::Draw(top) => {
                     self.top = *top;
-                    self.draw(cx, panel);
-                }
-                Step::OpenList(list) => self.open_list(cx, panel, LISTS[*list]),
-                Step::TapRow(list, row) => {
-                    let rows = rows(cx, panel, LISTS[*list]);
-                    let at = rows.iter().find(|(at, _)| at == row).unwrap().1.center();
-                    self.tap_at(cx, panel, at);
                     self.draw(cx, panel);
                 }
             }
@@ -5920,6 +5899,17 @@ mod tests {
     fn is_open(cx: &Cx, panel: &OrchestrationPanel, list: &[LiveId]) -> bool {
         let area = panel.root.widget(cx, list).area();
         cx.fingers.sweep_lock_area() == Some(area)
+    }
+
+    /// Every open list, as it tells a screen reader. The lock names only the one opened last.
+    fn open_lists(cx: &Cx, panel: &OrchestrationPanel) -> Vec<usize> {
+        let is_open = |list: &usize| {
+            let mut node = a11y_tree::Node::default();
+            let list = panel.root.widget(cx, LISTS[*list]);
+            list.borrow::<DropDown>().unwrap().semantics(cx, &mut node);
+            node.states.contains(a11y_tree::States::EXPANDED)
+        };
+        (0..LISTS.len()).filter(is_open).collect()
     }
 
     /// The rows of an open list that are in view, each with its index.
@@ -5947,13 +5937,11 @@ mod tests {
     }
 
     #[test]
-    fn every_press_let_go_on_estop_stops_once_whatever_the_other_pointers_do() {
+    fn every_press_on_estop_stops_at_once_whatever_the_other_pointers_do() {
         use Step::{Draw, MouseDown, MouseUp};
         use TouchState::*;
         let touch = |fingers: &[(u64, TouchState, bool)]| Step::Touch(fingers.to_vec());
-        // Each step, and whether it is the one that stops.
-        type Case = (String, Vec<(Step, bool)>);
-        let mut cases: Vec<Case> = Vec::new();
+        let mut cases: Vec<(String, Vec<Step>)> = Vec::new();
         for first in [true, false] {
             // The second finger listed after the first, or before it.
             let both = |one, two| {
@@ -5965,111 +5953,110 @@ mod tests {
             };
             for over in [true, false] {
                 let name = |what: &str| format!("{what}; first listed {first}; second over {over}");
-                let mut case =
-                    |what: &str, steps: Vec<(Step, bool)>| cases.push((name(what), steps));
+                let mut case = |what: &str, steps: Vec<Step>| cases.push((name(what), steps));
                 case(
                     "the second lands as the first lifts",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stop, true), (2, Start, over)), true),
-                        (touch(&[(2, Stop, over)]), over),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stop, true), (2, Start, over)),
+                        touch(&[(2, Stop, over)]),
                     ],
                 );
                 case(
                     "the second stays as the first lifts",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stable, true), (2, Start, over)), false),
-                        (both((1, Stop, true), (2, Stable, over)), true),
-                        (touch(&[(2, Stop, over)]), over),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stable, true), (2, Start, over)),
+                        both((1, Stop, true), (2, Stable, over)),
+                        touch(&[(2, Stop, over)]),
                     ],
                 );
                 case(
                     "the second moves as the first lifts",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stable, true), (2, Start, over)), false),
-                        (both((1, Stop, true), (2, Move, over)), true),
-                        (touch(&[(2, Stop, over)]), over),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stable, true), (2, Start, over)),
+                        both((1, Stop, true), (2, Move, over)),
+                        touch(&[(2, Stop, over)]),
                     ],
                 );
                 case(
                     "the second lifts first",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stable, true), (2, Start, over)), false),
-                        (both((1, Stable, true), (2, Stop, over)), over),
-                        (touch(&[(1, Stop, true)]), true),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stable, true), (2, Start, over)),
+                        both((1, Stable, true), (2, Stop, over)),
+                        touch(&[(1, Stop, true)]),
                     ],
                 );
                 case(
                     "both lift at once",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stable, true), (2, Start, over)), false),
-                        (both((1, Stop, true), (2, Stop, over)), true),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stable, true), (2, Start, over)),
+                        both((1, Stop, true), (2, Stop, over)),
                     ],
                 );
                 case(
                     "both land at once",
                     vec![
-                        (both((1, Start, true), (2, Start, over)), false),
-                        (both((1, Stop, true), (2, Stable, over)), true),
-                        (touch(&[(2, Stop, over)]), over),
+                        both((1, Start, true), (2, Start, over)),
+                        both((1, Stop, true), (2, Stable, over)),
+                        touch(&[(2, Stop, over)]),
                     ],
                 );
                 case(
                     "the first slides off as the second lifts",
                     vec![
-                        (both((1, Start, true), (2, Start, over)), false),
-                        (both((1, Stop, false), (2, Stop, over)), over),
+                        both((1, Start, true), (2, Start, over)),
+                        both((1, Stop, false), (2, Stop, over)),
                     ],
                 );
                 case(
                     "the second is cancelled as the first lifts",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stable, true), (2, Start, over)), false),
-                        (both((1, Stop, true), (2, Cancel, over)), true),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stable, true), (2, Start, over)),
+                        both((1, Stop, true), (2, Cancel, over)),
                     ],
                 );
                 case(
                     "the first is cancelled as the second lands",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Cancel, true), (2, Start, over)), false),
-                        (touch(&[(2, Stop, over)]), over),
+                        touch(&[(1, Start, true)]),
+                        both((1, Cancel, true), (2, Start, over)),
+                        touch(&[(2, Stop, over)]),
                     ],
                 );
                 case(
                     "the first is cancelled as the second lifts",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stable, true), (2, Start, over)), false),
-                        (both((1, Cancel, true), (2, Stop, over)), over),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stable, true), (2, Start, over)),
+                        both((1, Cancel, true), (2, Stop, over)),
                     ],
                 );
                 case(
                     "both are cancelled",
                     vec![
-                        (both((1, Start, true), (2, Start, over)), false),
-                        (both((1, Cancel, true), (2, Cancel, over)), false),
+                        both((1, Start, true), (2, Start, over)),
+                        both((1, Cancel, true), (2, Cancel, over)),
                     ],
                 );
                 case(
                     "the first slides off as the second lands",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stop, false), (2, Start, over)), false),
-                        (touch(&[(2, Stop, over)]), over),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stop, false), (2, Start, over)),
+                        touch(&[(2, Stop, over)]),
                     ],
                 );
                 case(
                     "the second slides to the other side",
                     vec![
-                        (touch(&[(1, Start, true)]), false),
-                        (both((1, Stop, true), (2, Start, over)), true),
-                        (touch(&[(2, Stop, !over)]), false),
+                        touch(&[(1, Start, true)]),
+                        both((1, Stop, true), (2, Start, over)),
+                        touch(&[(2, Stop, !over)]),
                     ],
                 );
             }
@@ -6082,93 +6069,95 @@ mod tests {
             [3, 1, 2],
             [3, 2, 1],
         ] {
-            let lift = |id| (touch(&[(id, Stop, true)]), true);
+            // An update lists every finger that is down.
+            let lift = |first: usize| {
+                let state = |index| if index == first { Stop } else { Stable };
+                let fingers = (first..3).map(|index| (order[index], state(index), true));
+                Step::Touch(fingers.collect())
+            };
             let mut steps = vec![
-                (touch(&[(1, Start, true)]), false),
-                (touch(&[(1, Stable, true), (2, Start, true)]), false),
-                (touch(&[(3, Start, true), (1, Move, true)]), false),
+                touch(&[(1, Start, true)]),
+                touch(&[(1, Stable, true), (2, Start, true)]),
+                touch(&[(3, Start, true), (1, Move, true), (2, Stable, true)]),
             ];
-            steps.extend(order.map(lift));
+            steps.extend([0, 1, 2].map(lift));
             cases.push((format!("three fingers lift in the order {order:?}"), steps));
         }
         for (name, steps) in [
             (
                 "a third finger taps after the first one's lift, the second still down",
                 vec![
-                    (touch(&[(1, Start, true)]), false),
-                    (touch(&[(2, Start, true), (1, Stop, true)]), true),
-                    (touch(&[(2, Stable, true), (3, Start, true)]), false),
-                    (touch(&[(2, Stable, true), (3, Stop, true)]), true),
-                    (touch(&[(2, Stop, true)]), true),
+                    touch(&[(1, Start, true)]),
+                    touch(&[(2, Start, true), (1, Stop, true)]),
+                    touch(&[(2, Stable, true), (3, Start, true)]),
+                    touch(&[(2, Stable, true), (3, Stop, true)]),
+                    touch(&[(2, Stop, true)]),
                 ],
             ),
             (
                 "the third lands as the first two lift",
                 vec![
-                    (touch(&[(1, Start, true), (2, Start, true)]), false),
-                    (
-                        touch(&[(3, Start, false), (2, Stop, true), (1, Stop, true)]),
-                        true,
-                    ),
-                    (touch(&[(3, Stop, true)]), false),
+                    touch(&[(1, Start, true), (2, Start, true)]),
+                    touch(&[(3, Start, false), (2, Stop, true), (1, Stop, true)]),
+                    touch(&[(3, Stop, true)]),
                 ],
             ),
             (
                 "the page is drawn again, and moves, under the held finger",
                 vec![
-                    (touch(&[(1, Start, true)]), false),
-                    (Draw(0.0), false),
-                    (Draw(200.0), false),
-                    (touch(&[(2, Start, false), (1, Stop, true)]), true),
-                    (touch(&[(2, Stop, true)]), false),
-                    (Draw(0.0), false),
+                    touch(&[(1, Start, true)]),
+                    Draw(0.0),
+                    Draw(200.0),
+                    touch(&[(2, Start, false), (1, Stop, true)]),
+                    touch(&[(2, Stop, true)]),
+                    Draw(0.0),
                 ],
             ),
             (
                 "the mouse clicks while a finger holds it",
                 vec![
-                    (touch(&[(1, Start, true)]), false),
-                    (MouseDown(true), false),
-                    (MouseUp(true), true),
-                    (touch(&[(1, Stop, true)]), true),
+                    touch(&[(1, Start, true)]),
+                    MouseDown(true),
+                    MouseUp(true),
+                    touch(&[(1, Stop, true)]),
                 ],
             ),
             (
                 "a finger lifts while the mouse holds it",
                 vec![
-                    (MouseDown(true), false),
-                    (touch(&[(1, Start, true)]), false),
-                    (touch(&[(1, Stop, true)]), true),
-                    (MouseUp(true), true),
+                    MouseDown(true),
+                    touch(&[(1, Start, true)]),
+                    touch(&[(1, Stop, true)]),
+                    MouseUp(true),
                 ],
             ),
             (
                 "a finger holds it first, then the mouse outlasts the finger",
                 vec![
-                    (touch(&[(1, Start, true)]), false),
-                    (MouseDown(true), false),
-                    (touch(&[(1, Stop, true)]), true),
-                    (MouseUp(true), true),
+                    touch(&[(1, Start, true)]),
+                    MouseDown(true),
+                    touch(&[(1, Stop, true)]),
+                    MouseUp(true),
                 ],
             ),
             (
                 "the mouse slides off while a finger holds it",
                 vec![
-                    (touch(&[(1, Start, true)]), false),
-                    (MouseDown(true), false),
-                    (MouseUp(false), false),
-                    (touch(&[(2, Start, false), (1, Stop, true)]), true),
-                    (touch(&[(2, Stop, false)]), false),
+                    touch(&[(1, Start, true)]),
+                    MouseDown(true),
+                    MouseUp(false),
+                    touch(&[(2, Start, false), (1, Stop, true)]),
+                    touch(&[(2, Stop, false)]),
                 ],
             ),
             (
                 "the mouse is pressed while the second finger, left alone, holds it",
                 vec![
-                    (touch(&[(1, Start, true)]), false),
-                    (touch(&[(2, Start, true), (1, Stop, true)]), true),
-                    (MouseDown(true), false),
-                    (MouseUp(true), true),
-                    (touch(&[(2, Stop, true)]), true),
+                    touch(&[(1, Start, true)]),
+                    touch(&[(2, Start, true), (1, Stop, true)]),
+                    MouseDown(true),
+                    MouseUp(true),
+                    touch(&[(2, Stop, true)]),
                 ],
             ),
         ] {
@@ -6183,31 +6172,29 @@ mod tests {
             // A fresh robot.state keeps the hint on screen.
             live.show(faulted(Some("prompt-1")));
             live.draw();
-            for (index, (step, stops)) in steps.iter().enumerate() {
-                let before = live.gateway.params("stop").len();
-                live.window.step(&mut live.cx, &mut live.panel, step);
-                let stopped = live.panel.control_busy;
-                settle(&mut live.panel);
-                let sent = live.gateway.params("stop").split_off(before);
-                assert_eq!(sent.len(), usize::from(stopped), "{name}: {step:?}");
-                if stopped != *stops {
-                    wrong.push(format!("{name}: step {index} stopped {stopped}"));
-                } else if sent.iter().any(|stop| stop.get("recover_prompt").is_some()) {
-                    wrong.push(format!("{name}: step {index} named the prompt"));
+            for (index, step) in steps.iter().enumerate() {
+                let presses = match step {
+                    Step::Touch(fingers) => fingers
+                        .iter()
+                        .any(|(_, state, over)| *state == Start && *over),
+                    MouseDown(over) => *over,
+                    _ => false,
+                };
+                let stops = live.stops_of(|live| {
+                    live.window.step(&mut live.cx, &mut live.panel, step);
+                });
+                // Two pointers that press in one event stop once. None of these clicks is clean.
+                if stops != vec![None; usize::from(presses)] {
+                    wrong.push(format!("{name}: step {index} asked for {stops:?}"));
                 }
             }
-            // Nothing is left over: the next clean press names the prompt.
-            live.press();
-            if live.panel.estop_press.as_deref() != Some("prompt-1") {
-                wrong.push(format!("{name}: the next mouse press is not clean"));
+            // Nothing is left over: the next clean press confirms the prompt.
+            live.draw();
+            for (by, stops) in [("click", live.click()), ("tap", live.stops_of(tap))] {
+                if stops != confirms("prompt-1") {
+                    wrong.push(format!("{name}: the next {by} asked for {stops:?}"));
+                }
             }
-            live.window.mouse_up(&mut live.cx, &mut live.panel, true);
-            live.touch(&[(7, Start, true)]);
-            if live.panel.estop_press.as_deref() != Some("prompt-1") {
-                wrong.push(format!("{name}: the next touch is not clean"));
-            }
-            live.touch(&[(7, Cancel, true)]);
-            assert!(!live.panel.control_busy, "{name}");
         }
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
@@ -6218,56 +6205,301 @@ mod tests {
         let mut live = live(HashMap::new());
         live.show(faulted(Some("prompt-1")));
         live.draw();
-        live.touch(&[(1, Start, true)]);
-        let stop = live.stop_of(|live| live.touch(&[(2, Start, true), (1, Stop, true)]));
-        assert_eq!(stop, plain());
-        // Finger 2 lifts while the page is hidden. The next update does not list it.
-        assert_eq!(live.stop_of(tap), named("prompt-1"));
-        // Its id comes back with a finger that lands beside the button.
-        live.touch(&[(2, Start, false)]);
-        live.touch(&[(2, Stop, true)]);
-        assert!(!live.panel.control_busy);
+        let first = |live: &mut Live| live.touch(&[(1, Start, true)]);
+        let second = |live: &mut Live| live.touch(&[(2, Start, true), (1, Stop, true)]);
+        assert_eq!(live.stops_of(first), plain());
+        assert_eq!(live.stops_of(second), plain());
+        // The next update does not list finger 2: it lifted unseen.
+        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
+        // Its id comes back with a finger that lands beside the button, or on it.
+        assert_eq!(live.stops_of(|live| live.touch(&[(2, Start, false)])), []);
+        assert_eq!(live.stops_of(|live| live.touch(&[(2, Stop, true)])), []);
+        assert_eq!(live.stops_of(first), plain());
+        assert_eq!(live.stops_of(first), plain());
+        assert_eq!(
+            live.stops_of(|live| live.touch(&[(1, Stop, true)])),
+            [Some("prompt-1".into())]
+        );
     }
 
     #[test]
-    fn a_menu_opened_during_the_press_does_not_swallow_the_stop() {
+    fn a_menu_of_another_page_takes_no_press_from_estop_but_spoils_the_click() {
         use TouchState::*;
         let mut live = live(HashMap::new());
         live.show(faulted(Some("prompt-1")));
         live.draw();
         let menu = live.panel.root.button(&live.cx, ids!(load)).area();
-        let stop = live.stop_of(|live| {
-            live.touch(&[(1, Start, true)]);
-            live.cx.fingers.sweep_lock(menu);
-            live.touch(&[(1, Stop, true)]);
-        });
-        assert_eq!(stop, plain());
-        live.cx.fingers.sweep_unlock(menu);
-        assert_eq!(live.stop_of(tap), named("prompt-1"));
+        for open_before in [true, false] {
+            if open_before {
+                live.cx.fingers.sweep_lock(menu);
+            }
+            let press = |live: &mut Live| live.touch(&[(1, Start, true)]);
+            assert_eq!(live.stops_of(press), plain(), "open before {open_before}");
+            if !open_before {
+                live.cx.fingers.sweep_lock(menu);
+            }
+            let release = |live: &mut Live| live.touch(&[(1, Stop, true)]);
+            assert_eq!(live.stops_of(release), [], "open before {open_before}");
+            live.cx.fingers.sweep_unlock(menu);
+        }
+        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
     }
 
     #[test]
-    fn a_mouse_press_the_host_cancels_neither_stops_nor_blocks_a_later_press() {
+    fn a_mouse_press_the_host_cancels_confirms_nothing_and_blocks_no_later_press() {
         let mut live = live(HashMap::new());
         live.show(faulted(Some("prompt-1")));
         live.draw();
+        assert_eq!(live.stops_of(Live::press), plain());
+        let cancel = |live: &mut Live| {
+            let digit_id = live_id!(mouse).into();
+            live.cx.fingers.cancel_digit(digit_id);
+            let cancel = Event::FingerCancel(FingerCancelEvent {
+                window_id: WINDOW,
+                digit_id,
+                device: DigitDevice::Mouse {
+                    button: MouseButton::PRIMARY,
+                },
+                abs: Vec2d::default(),
+                time: live.window.time,
+                modifiers: KeyModifiers::default(),
+            });
+            live.window.send(&mut live.cx, &mut live.panel, &cancel);
+        };
+        assert_eq!(live.stops_of(cancel), []);
+        assert_eq!(live.stops_of(Live::release), []);
+        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
+        assert_eq!(live.click(), confirms("prompt-1"));
+    }
+
+    /// Down and up within one frame reaches the page as the end alone, and down and moved as a move.
+    #[test]
+    fn a_touch_not_seen_to_land_stops_once_and_confirms_nothing() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        for state in [Stop, Cancel, Move] {
+            for others in [&[][..], &[(2, Start, false)], &[(2, Stable, false)]] {
+                let case = format!("{state:?}, with {others:?}");
+                if others.contains(&(2, Stable, false)) {
+                    window.touch(cx, panel, &[(2, Start, false)]);
+                }
+                window.touch(cx, panel, &[others, &[(1, state, true)]].concat());
+                assert_eq!(window.take_stops(), plain(), "{case}");
+                if state == Move {
+                    window.touch(cx, panel, &[(1, Move, true)]);
+                    window.touch(cx, panel, &[(1, Stop, true)]);
+                    assert_eq!(window.take_stops(), [], "{case}");
+                }
+                window.touch(cx, panel, &[(2, Stop, false)]);
+                window.touch(cx, panel, &[(1, state, false)]);
+                window.touch(cx, panel, &[(1, Stop, false)]);
+                assert_eq!(window.take_stops(), [], "{case}: beside it");
+                let estop = window.estop_center(cx, panel);
+                window.tap_at(cx, panel, estop);
+                assert_eq!(window.take_stops(), confirms("prompt-1"), "{case}");
+            }
+        }
+        // A finger that landed elsewhere and slides on to E-Stop did not press it.
+        window.touch(cx, panel, &[(1, Start, false)]);
+        for state in [Move, Stable, Stop] {
+            window.touch(cx, panel, &[(1, state, true)]);
+        }
+        assert_eq!(window.take_stops(), []);
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn only_the_primary_mouse_button_pressed_on_estop_stops() {
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        let estop = window.estop_center(cx, panel);
+        // Pressed elsewhere and let go on E-Stop.
+        window.mouse_down_elsewhere(cx, panel);
+        window.mouse_move_at(cx, panel, estop);
+        window.mouse_up_at(cx, panel, estop);
+        assert_eq!(window.take_stops(), []);
+        let other = |window: &mut Window, cx: &mut Cx, panel: &mut OrchestrationPanel| {
+            let event = Event::MouseDown(MouseDownEvent {
+                abs: estop,
+                button: MouseButton::SECONDARY,
+                window_id: WINDOW,
+                modifiers: KeyModifiers::default(),
+                handled: std::cell::Cell::new(Area::Empty),
+                time: window.time,
+            });
+            window.send(cx, panel, &event);
+        };
+        other(&mut window, cx, panel);
+        assert_eq!(window.take_stops(), []);
+        // Pressed with the primary one, it confirms only if no other button came in between.
+        for (spoiled, named) in [(true, vec![]), (false, vec![Some("prompt-1".into())])] {
+            window.mouse_down_at(cx, panel, estop);
+            assert_eq!(window.take_stops(), plain());
+            if spoiled {
+                other(&mut window, cx, panel);
+            }
+            window.mouse_up_at(cx, panel, estop);
+            assert_eq!(window.take_stops(), named);
+        }
+        panel.control.take().unwrap().shutdown();
+    }
+
+    /// Makepad tells a widget that a pointer holds of every other press, wherever it lands.
+    #[test]
+    fn a_press_stops_in_its_own_event_whatever_another_pointer_holds() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        let held: [(&[LiveId], bool); 7] = [
+            (ids!(load), false),
+            (ids!(cloud_url), false),
+            (ids!(scrub), false),
+            (ids!(task_picker), true),
+            (ids!(mode), true),
+            (ids!(camera), true),
+            (ids!(estop_bar), false),
+        ];
+        for (path, is_list) in held {
+            for (holder_is_mouse, estop_by_mouse) in [(true, false), (false, true), (false, false)]
+            {
+                let case = format!("{path:?}, held by the mouse {holder_is_mouse}");
+                window.draw(cx, panel);
+                let estop = window.estop_center(cx, panel);
+                let rect = panel.root.widget(cx, path).area().clipped_rect(cx);
+                let at = rect.pos + dvec2(rect.size.x - 8.0, rect.size.y * 0.5);
+                if holder_is_mouse {
+                    window.mouse_down_at(cx, panel, at);
+                } else {
+                    window.touch_at(cx, panel, &[(1, Start, at)]);
+                }
+                assert_eq!(open_lists(cx, panel).len(), usize::from(is_list), "{case}");
+                assert_eq!(window.take_stops(), [], "{case}");
+                let other = (!holder_is_mouse).then_some((1, Stable, at));
+                let mut press = |down: bool| {
+                    match (estop_by_mouse, down) {
+                        (true, true) => window.mouse_down_at(cx, panel, estop),
+                        (true, false) => window.mouse_up_at(cx, panel, estop),
+                        (false, _) => {
+                            let finger = (2, if down { Start } else { Stop }, estop);
+                            let fingers: Vec<_> = other.into_iter().chain([finger]).collect();
+                            window.touch_at(cx, panel, &fingers);
+                        }
+                    }
+                    window.take_stops()
+                };
+                assert_eq!(press(true), plain(), "{case}");
+                // A pointer that rests elsewhere has no part in the click. An open list does.
+                let named = (!is_list).then(|| Some("prompt-1".into()));
+                assert_eq!(press(false), Vec::from_iter(named), "{case}");
+                if holder_is_mouse {
+                    window.mouse_up_at(cx, panel, at);
+                } else {
+                    window.touch_at(cx, panel, &[(1, Stop, at)]);
+                }
+                close_lists(cx, panel, &mut window);
+                assert_eq!(window.take_stops(), [], "{case}");
+            }
+        }
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn without_a_gateway_a_click_sends_one_stop_over_telemetry() {
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        live.panel.control.take().unwrap().shutdown();
+        let sent = |live: &Live| live.robot.params("robot.estop").len();
         live.press();
-        let digit_id = live_id!(mouse).into();
-        live.cx.fingers.cancel_digit(digit_id);
-        let cancel = Event::FingerCancel(FingerCancelEvent {
-            window_id: WINDOW,
-            digit_id,
-            device: DigitDevice::Mouse {
-                button: MouseButton::PRIMARY,
-            },
-            abs: Vec2d::default(),
-            time: live.window.time,
-            modifiers: KeyModifiers::default(),
-        });
-        live.window.send(&mut live.cx, &mut live.panel, &cancel);
-        live.cx.fingers.first_mouse_button = None;
-        assert!(!live.panel.control_busy);
-        assert_eq!(live.stop_of(tap), named("prompt-1"));
+        wait_for("the stop", || sent(&live) == 1);
+        // It could not name the prompt.
+        live.release();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sent(&live), 1);
+        assert!(live.gateway.params("stop").is_empty());
+    }
+
+    /// The gate while the robot is in a fault: it latches a plain stop and waits a second for an
+    /// ESTOPPED that does not come. A stop that names the prompt is confirmed.
+    fn gate_in_fault(op: &str, params: &Value) -> (Duration, Option<&'static str>) {
+        match op {
+            "stop" if params["recover_prompt"].is_null() => {
+                (Duration::from_secs(1), Some("STOP_UNCONFIRMED"))
+            }
+            // The worker is still busy with this when E-Stop is clicked.
+            "release_session" => (Duration::from_millis(300), None),
+            _ => (Duration::ZERO, None),
+        }
+    }
+
+    /// The gateway does not answer a plain stop before Studio gives up on it.
+    fn gate_stuck_in_fault(op: &str, params: &Value) -> (Duration, Option<&'static str>) {
+        match gate_in_fault(op, params) {
+            (_, Some(code)) => (Duration::from_secs(3), Some(code)),
+            answer => answer,
+        }
+    }
+
+    #[test]
+    fn a_confirming_click_sends_both_stops_though_the_first_still_waits() {
+        const WAITING: &str = "E-stop requested. Waiting for the robot to confirm…";
+        let answers: [(&str, crate::test_robot::Answer); 2] = [
+            ("in a fault", gate_in_fault),
+            ("stuck", gate_stuck_in_fault),
+        ];
+        for (gate, answer) in answers {
+            for (case, busy, sent_first, presses_again) in [
+                ("the first one waits for its answer", false, true, false),
+                ("neither is sent yet", true, false, false),
+                (
+                    "neither is sent as E-Stop is pressed again",
+                    true,
+                    false,
+                    true,
+                ),
+            ] {
+                let case = format!("the gate is {gate}; {case}");
+                let mut live = live(HashMap::new());
+                live.gateway.answer_with(answer);
+                live.show(faulted(Some("prompt-1")));
+                live.draw();
+                if busy {
+                    live.panel.control_request(ControlAction::Release).unwrap();
+                    wait_for("the release", || {
+                        !live.gateway.params("release_session").is_empty()
+                    });
+                }
+                let mut shown = Vec::new();
+                live.press();
+                if sent_first {
+                    wait_for("the stop", || !live.gateway.params("stop").is_empty());
+                }
+                live.release();
+                assert_eq!(live.sent_after(0).len(), usize::from(sent_first), "{case}");
+                if presses_again {
+                    live.touch(&[(1, TouchState::Start, true)]);
+                }
+                let asked = live.window.take_stops();
+                assert_eq!(asked.len(), 2 + usize::from(presses_again), "{case}");
+                while live.panel.control_busy {
+                    live.panel.poll_arp(Instant::now());
+                    if shown.last() != Some(&live.panel.control_status) {
+                        shown.push(live.panel.control_status.clone());
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // A plain stop joins one that still waits, but never takes the prompt away.
+                assert_eq!(live.sent_after(0), confirms("prompt-1"), "{case}");
+                // The first one's STOP_UNCONFIRMED is never shown as the result.
+                assert_eq!(shown.len(), 2, "{case}: {shown:?}");
+                assert_eq!(shown[0], WAITING, "{case}");
+                assert!(
+                    shown[1].ends_with(arp_label(ArpState::Estopped)),
+                    "{case}: {shown:?}"
+                );
+            }
+        }
     }
 
     /// The page in a 1024x768 window, the smallest Studio is checked at, with the sidebar at its
@@ -6301,10 +6533,9 @@ mod tests {
 
         /// The hint counts as drawn only where the operator sees it.
         fn assert_hint_in_view(&self) {
-            assert_eq!(
-                self.panel.drawn_prompt(&self.cx).as_deref(),
-                Some("prompt-1")
-            );
+            let hint = self.panel.root.widget(&self.cx, ids!(recover_hint));
+            let drawn = hint.borrow::<RecoverHint>().unwrap().drawn.clone();
+            assert_eq!(drawn.as_deref(), Some("prompt-1"));
             for path in [ids!(recover_hint), ids!(recover_hint_text)] {
                 assert!(self.in_view(path), "the hint is at {:?}", self.rect(path));
             }
@@ -6356,7 +6587,7 @@ mod tests {
         let mut live = Live::sized(dvec2(PAGE.x, 700.0));
         live.flick();
         live.window.step = 0.02;
-        assert_eq!(live.stop_of(tap), named("prompt-1"));
+        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
     }
 
     #[test]
@@ -6376,7 +6607,7 @@ mod tests {
         );
         // The click comes 10 ms later.
         live.window.time -= 0.99;
-        assert_eq!(live.click(), named("prompt-1"));
+        assert_eq!(live.click(), confirms("prompt-1"));
     }
 
     #[test]
@@ -6396,8 +6627,8 @@ mod tests {
             );
             assert_eq!(live.rect(ids!(estop)), estop);
             live.assert_hint_in_view();
-            assert_eq!(live.click(), named("prompt-1"));
-            assert_eq!(live.stop_of(tap), named("prompt-1"));
+            assert_eq!(live.click(), confirms("prompt-1"));
+            assert_eq!(live.stops_of(tap), confirms("prompt-1"));
         }
     }
 
@@ -6460,55 +6691,60 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(live.click(), named("prompt-1"), "{size:?}");
-            assert_eq!(live.stop_of(tap), named("prompt-1"), "{size:?}");
+            assert_eq!(live.click(), confirms("prompt-1"), "{size:?}");
+            assert_eq!(live.stops_of(tap), confirms("prompt-1"), "{size:?}");
         }
     }
 
     #[test]
-    fn a_press_that_slides_on_estop_never_scrolls_the_page() {
+    fn a_press_that_slides_on_estop_never_scrolls_the_page_or_takes_the_stop_back() {
         use TouchState::*;
-        let (mut cx, mut panel, mut window) = offline();
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
         window.size.y = 700.0;
-        window.draw(&mut cx, &panel);
-        let estop = panel.root.button(&cx, ids!(estop)).area().rect(&cx);
+        window.draw(cx, panel);
+        let estop = panel.root.button(cx, ids!(estop)).area().rect(cx);
         let page = |cx: &Cx, panel: &OrchestrationPanel| {
             panel.root.button(cx, ids!(load)).area().rect(cx).pos.y
         };
-        let before = page(&cx, &panel);
+        let before = page(cx, panel);
         let (top, bottom) = (estop.pos.y + 2.0, estop.pos.y + estop.size.y - 2.0);
-        for (lift, stops) in [(top, true), (top - 60.0, false)] {
-            panel.control_busy = false;
-            let at = |y: f64| dvec2(estop.pos.x + estop.size.x * 0.5, y);
-            window.touch_at(&mut cx, &mut panel, &[(1, Start, at(bottom))]);
+        let at = |y: f64| dvec2(estop.pos.x + estop.size.x * 0.5, y);
+        // The click is clean as long as it ends on E-Stop, also when it left it in between.
+        for (slides_to, lift, confirmed) in [
+            (top, top, true),
+            (top - 60.0, top - 60.0, false),
+            (bottom + 200.0, bottom + 200.0, false),
+            (bottom + 200.0, top, true),
+        ] {
+            window.touch_at(cx, panel, &[(1, Start, at(bottom))]);
+            assert_eq!(window.take_stops(), plain());
             for part in [0.3, 0.6, 1.0] {
-                let y = bottom + (lift - bottom) * part;
-                window.touch_at(&mut cx, &mut panel, &[(1, Move, at(y))]);
-                window.draw(&mut cx, &panel);
+                let y = bottom + (slides_to - bottom) * part;
+                window.touch_at(cx, panel, &[(1, Move, at(y))]);
+                window.draw(cx, panel);
             }
-            let area = panel.root.button(&cx, ids!(estop)).area();
-            assert!(cx.fingers.is_area_captured(area), "another widget took it");
-            window.touch_at(&mut cx, &mut panel, &[(1, Stop, at(lift))]);
-            window.draw(&mut cx, &panel);
-            assert_eq!(page(&cx, &panel), before, "the page scrolled");
-            assert_eq!(panel.control_busy, stops);
+            window.touch_at(cx, panel, &[(1, Stop, at(lift))]);
+            window.draw(cx, panel);
+            assert_eq!(page(cx, panel), before, "the page scrolled");
+            let named = confirmed.then(|| Some("prompt-1".into()));
+            assert_eq!(window.take_stops(), Vec::from_iter(named), "to {slides_to}");
         }
         panel.control.take().unwrap().shutdown();
     }
 
     #[test]
-    fn a_press_another_widget_takes_over_still_stops_when_let_go_on_estop() {
+    fn a_press_another_widget_takes_over_has_stopped_and_confirms_nothing() {
         use TouchState::*;
-        let (mut cx, mut panel, mut window) = offline();
+        let (mut cx, mut panel, mut window) = hinted();
         window.touch(&mut cx, &mut panel, &[(1, Start, true)]);
         cx.fingers
             .cancel_digit_except(live_id_num!(touch, 1_u64).into(), Area::Empty);
         window.touch(&mut cx, &mut panel, &[(1, Stable, true)]);
         let area = panel.root.button(&cx, ids!(estop)).area();
         assert!(!cx.fingers.is_area_captured(area));
-        assert!(!panel.control_busy);
         window.touch(&mut cx, &mut panel, &[(1, Stop, true)]);
-        assert!(panel.control_busy);
+        assert_eq!(window.take_stops(), plain());
         panel.control.take().unwrap().shutdown();
     }
 
@@ -6580,28 +6816,20 @@ mod tests {
                         if over && rows_in_it == 40 && list != ids!(mode) {
                             assert!(covered, "{case}");
                         }
-                        let before = live.gateway.params("stop").len();
-                        if mouse {
-                            live.press();
-                        } else {
-                            live.touch(&[(1, TouchState::Start, true)]);
-                        }
+                        let press = live.stops_of(|live| match mouse {
+                            true => live.press(),
+                            false => live.touch(&[(1, TouchState::Start, true)]),
+                        });
                         if live.is_open(list) {
                             wrong.push(format!("{case}: the press left the list open"));
                         }
-                        assert!(
-                            !live.panel.control_busy,
-                            "{case}: stopped before the release"
-                        );
-                        if mouse {
-                            live.release();
-                        } else {
-                            live.touch(&[(1, TouchState::Stop, true)]);
-                        }
-                        settle(&mut live.panel);
-                        let stops = live.gateway.params("stop").split_off(before);
-                        if stops.len() != 1 || stops[0].get("recover_prompt").is_some() {
-                            wrong.push(format!("{case}: {stops:?}"));
+                        let release = live.stops_of(|live| match mouse {
+                            true => live.release(),
+                            false => live.touch(&[(1, TouchState::Stop, true)]),
+                        });
+                        // The list hid part of the page: the click confirms nothing.
+                        if press != plain() || !release.is_empty() {
+                            wrong.push(format!("{case}: {press:?}, then {release:?}"));
                         }
                         if live.selected(list) != selected {
                             wrong.push(format!("{case}: chose row {}", live.selected(list)));
@@ -6620,7 +6848,7 @@ mod tests {
             // The next press, with no list in the way, names the prompt again.
             live.show(faulted(Some("prompt-1")));
             live.draw();
-            assert_eq!(live.stop_of(tap), named("prompt-1"));
+            assert_eq!(live.stops_of(tap), confirms("prompt-1"));
         }
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
@@ -6745,7 +6973,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_opened_as_estop_is_pressed_closes_when_the_press_ends() {
+    fn a_list_touched_as_estop_is_pressed_or_let_go_stays_closed() {
         use TouchState::*;
         let (mut cx, mut panel, mut window) = offline();
         for list in LISTS {
@@ -6754,23 +6982,20 @@ mod tests {
                 window.draw(&mut cx, &panel);
                 let estop = window.estop_center(&mut cx, &panel);
                 let face = panel.root.widget(&cx, list).area().rect(&cx).center();
-                let mut both = vec![(1, Start, estop), (2, Start, face)];
-                if !first {
-                    both.reverse();
+                for (on_estop, on_list) in [(Start, Start), (Stable, Stop), (Stop, Start)] {
+                    let mut both = vec![(1, on_estop, estop), (2, on_list, face)];
+                    if !first {
+                        both.reverse();
+                    }
+                    window.touch_at(&mut cx, &mut panel, &both);
+                    let case = format!("{list:?}, {on_estop:?}, E-Stop first {first}");
+                    let stops = vec![None; usize::from(on_estop == Start)];
+                    assert_eq!(window.take_stops(), stops, "{case}");
+                    assert!(open_lists(&cx, &panel).is_empty(), "{case}");
+                    window.draw(&mut cx, &panel);
                 }
-                panel.control_busy = false;
-                window.touch_at(&mut cx, &mut panel, &both);
-                assert!(is_open(&cx, &panel, list), "{list:?}, E-Stop first {first}");
-                window.draw(&mut cx, &panel);
-                window.touch_at(&mut cx, &mut panel, &[(1, Stop, estop), (2, Stable, face)]);
-                assert!(panel.control_busy, "{list:?}, E-Stop first {first}");
-                assert!(
-                    !is_open(&cx, &panel, list),
-                    "{list:?}, E-Stop first {first}"
-                );
-                panel.control_busy = false;
                 window.touch_at(&mut cx, &mut panel, &[(2, Stop, face)]);
-                assert!(!panel.control_busy);
+                assert_eq!(window.take_stops(), []);
             }
         }
         panel.control.take().unwrap().shutdown();
@@ -6800,6 +7025,7 @@ mod tests {
             }
             panel.control_busy = false;
             window.touch_at(&mut cx, &mut panel, &both);
+            assert_eq!(window.take_stops(), plain());
             assert!(!is_open(&cx, &panel, ids!(camera)));
             let taken = cx.fingers.touch_capture_area(2);
             for path in under {
@@ -6807,10 +7033,344 @@ mod tests {
                 assert_ne!(taken, Some(area), "pressed {path:?}");
             }
             window.touch_at(&mut cx, &mut panel, &[(1, Stop, estop), (2, Stop, row)]);
-            assert!(panel.control_busy);
+            assert_eq!(window.take_stops(), []);
             let camera = panel.root.drop_down(&cx, ids!(camera));
             assert_eq!(camera.selected_item(), 0);
         }
+        panel.control.take().unwrap().shutdown();
+    }
+
+    /// `offline`, with rows in every list and the recovery hint for `prompt-1` on screen.
+    fn hinted() -> (Cx, OrchestrationPanel, Window) {
+        let (mut cx, mut panel, mut window) = offline();
+        window.only_estop = true;
+        for list in LISTS {
+            fill_list(&mut cx, &panel, list, 6, 2);
+        }
+        prompt(&mut cx, &mut panel, Some("prompt-1"));
+        window.draw(&mut cx, &panel);
+        (cx, panel, window)
+    }
+
+    /// The gate opens this prompt, or ends it. It stays fresh however long the test takes.
+    fn prompt(cx: &mut Cx, panel: &mut OrchestrationPanel, id: Option<&str>) {
+        let now = Instant::now();
+        panel.apply_robot_state(cx, faulted(id), now + Duration::from_secs(3600));
+        panel.render(cx, now);
+    }
+
+    fn face(cx: &Cx, panel: &OrchestrationPanel, list: usize) -> Vec2d {
+        let rect = panel.root.widget(cx, LISTS[list]).area().clipped_rect(cx);
+        assert!(rect.size.y > 0.0, "{:?} is out of view", LISTS[list]);
+        rect.center()
+    }
+
+    fn selections(cx: &Cx, panel: &OrchestrationPanel) -> [usize; 3] {
+        LISTS.map(|list| panel.root.drop_down(cx, list).selected_item())
+    }
+
+    const PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (1, 2), (1, 0), (2, 0), (2, 1)];
+
+    /// Every list closed and drawn, whatever a test left open.
+    fn close_lists(cx: &mut Cx, panel: &OrchestrationPanel, window: &mut Window) {
+        for list in LISTS {
+            let list = panel.root.drop_down(cx, list);
+            list.borrow_mut().unwrap().set_closed(cx);
+        }
+        window.draw(cx, panel);
+    }
+
+    /// A finger holds one drop-down while the mouse clicks another one twice.
+    fn open_by_two_pointers(
+        cx: &mut Cx,
+        panel: &mut OrchestrationPanel,
+        window: &mut Window,
+        (held, clicked): (usize, usize),
+        drawn: bool,
+        mut check: impl FnMut(&Cx, &OrchestrationPanel),
+    ) {
+        let (held, clicked) = (face(cx, panel, held), face(cx, panel, clicked));
+        let mut after = |cx: &mut Cx, panel: &OrchestrationPanel, window: &mut Window| {
+            if drawn {
+                window.draw(cx, panel);
+            }
+            check(cx, panel);
+        };
+        window.touch_at(cx, panel, &[(1, TouchState::Start, held)]);
+        after(cx, panel, window);
+        for _ in 0..2 {
+            window.mouse_down_at(cx, panel, clicked);
+            after(cx, panel, window);
+            window.mouse_up_at(cx, panel, clicked);
+            after(cx, panel, window);
+        }
+    }
+
+    /// Makepad draws every list with the same menu. Two in one frame, the second with fewer rows,
+    /// panic in its draw.
+    #[test]
+    fn two_pointers_never_open_two_lists() {
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        for (list, rows) in LISTS.into_iter().zip([6, 2, 3]) {
+            fill_list(cx, panel, list, rows, 0);
+        }
+        window.draw(cx, panel);
+        for pair in PAIRS {
+            let held = face(cx, panel, pair.0);
+            open_by_two_pointers(cx, panel, &mut window, pair, true, |cx, panel| {
+                let open = open_lists(cx, panel);
+                assert!(open.len() <= 1, "{pair:?}: {open:?} are open");
+            });
+            let open = open_lists(cx, panel);
+            // The held one: it hears the click last, or its list keeps the other from hearing it.
+            assert_eq!(open, [pair.0], "{pair:?}");
+            window.touch_at(cx, panel, &[(1, TouchState::Stop, held)]);
+            close_lists(cx, panel, &mut window);
+        }
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn estop_takes_its_first_press_whatever_two_pointers_opened() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        let mut wrong = Vec::new();
+        for pair in PAIRS {
+            for case in 0..8 {
+                let [mouse, lifted, drawn] = [1, 2, 4].map(|bit| case & bit != 0);
+                let case = format!("{pair:?}, mouse {mouse}, lifted {lifted}, drawn {drawn}");
+                let held = face(cx, panel, pair.0);
+                open_by_two_pointers(cx, panel, &mut window, pair, drawn, |_, _| ());
+                if lifted {
+                    window.touch_at(cx, panel, &[(1, Stop, held)]);
+                }
+                let selected = selections(cx, panel);
+                let estop = window.estop_center(cx, panel);
+                window.take_stops();
+                let mut press = |cx: &mut Cx, panel: &mut OrchestrationPanel, down: bool| {
+                    match (mouse, down) {
+                        (true, true) => window.mouse_down_at(cx, panel, estop),
+                        (true, false) => window.mouse_up_at(cx, panel, estop),
+                        (false, _) => {
+                            let mut fingers = vec![(5, if down { Start } else { Stop }, estop)];
+                            if !lifted {
+                                fingers.push((1, Stable, held));
+                            }
+                            window.touch_at(cx, panel, &fingers);
+                        }
+                    }
+                    if !open_lists(cx, panel).is_empty() || cx.sweep_lock_area().is_some() {
+                        wrong.push(format!("{case}: a list is open, down {down}"));
+                    }
+                    if drawn {
+                        window.draw(cx, panel);
+                    }
+                    window.take_stops()
+                };
+                let stops = [press(cx, panel, true), press(cx, panel, false)];
+                if stops != [plain(), Vec::new()] {
+                    wrong.push(format!("{case}: {stops:?}"));
+                }
+                if selections(cx, panel) != selected {
+                    wrong.push(format!("{case}: chose a row"));
+                }
+                window.touch_at(cx, panel, &[(1, Stop, held)]);
+                close_lists(cx, panel, &mut window);
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn no_list_opens_or_is_chosen_from_while_a_pointer_holds_estop() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        let mut wrong = Vec::new();
+        for list in 0..LISTS.len() {
+            for case in 0..8 {
+                let [mouse, on_row, slides_off] = [1, 2, 4].map(|bit| case & bit != 0);
+                let case =
+                    format!("{list}: mouse {mouse}, on a row {on_row}, slides off {slides_off}");
+                let estop = window.estop_center(cx, panel);
+                let (here, other) = (face(cx, panel, list), face(cx, panel, (list + 1) % 3));
+                window.touch_at(cx, panel, &[(2, Start, here)]);
+                window.draw(cx, panel);
+                let row = rows(cx, panel, LISTS[list])[4].1.center();
+                if on_row {
+                    window.touch_at(cx, panel, &[(2, Stop, here)]);
+                    window.touch_at(cx, panel, &[(2, Start, row)]);
+                }
+                let selected = selections(cx, panel);
+                let held = if on_row { row } else { here };
+                window.take_stops();
+                // E-Stop is pressed, the first finger slides on to its drop-down, and a third one
+                // taps another.
+                let steps: [&[(u64, TouchState, Vec2d)]; 4] = [
+                    &[(2, Stable, held)],
+                    &[(2, Move, here)],
+                    &[(2, Stable, here), (3, Start, other)],
+                    &[(2, Stable, here), (3, Stop, other)],
+                ];
+                for (index, others) in steps.into_iter().enumerate() {
+                    let mut fingers = others.to_vec();
+                    match (mouse, index) {
+                        (true, 0) => window.mouse_down_at(cx, panel, estop),
+                        (true, _) => window.touch_at(cx, panel, &fingers),
+                        (false, _) => {
+                            let state = if index == 0 { Start } else { Stable };
+                            fingers.push((1, state, estop));
+                            window.touch_at(cx, panel, &fingers);
+                        }
+                    }
+                    let open = open_lists(cx, panel);
+                    if !open.is_empty() {
+                        wrong.push(format!("{case}: {open:?} open after step {index}"));
+                    }
+                    let stops = window.take_stops();
+                    if stops != vec![None; usize::from(index == 0)] {
+                        wrong.push(format!("{case}: {stops:?} after step {index}"));
+                    }
+                    window.draw(cx, panel);
+                }
+                let at = if slides_off { row } else { estop };
+                if mouse {
+                    window.mouse_move_at(cx, panel, at);
+                    window.mouse_up_at(cx, panel, at);
+                } else {
+                    window.touch_at(cx, panel, &[(1, Move, at), (2, Stable, here)]);
+                    window.touch_at(cx, panel, &[(1, Stop, at), (2, Stable, here)]);
+                }
+                let stops = window.take_stops();
+                if !stops.is_empty() {
+                    wrong.push(format!("{case}: {stops:?} as it lifts"));
+                }
+                if selections(cx, panel) != selected {
+                    wrong.push(format!("{case}: chose {:?}", selections(cx, panel)));
+                }
+                window.draw(cx, panel);
+                window.touch_at(cx, panel, &[(2, Stop, here)]);
+                close_lists(cx, panel, &mut window);
+                // Nothing is left over: the list opens as before, and its row can be chosen.
+                window.open_list(cx, panel, LISTS[list]);
+                window.tap_at(cx, panel, row);
+                if selections(cx, panel)[list] != 4 {
+                    wrong.push(format!("{case}: the list does not work afterwards"));
+                }
+                let reset = panel.root.drop_down(cx, LISTS[list]);
+                reset.set_selected_item(cx, 2);
+                window.draw(cx, panel);
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+        panel.control.take().unwrap().shutdown();
+    }
+
+    impl Window {
+        /// The shell shows another page, or this one again. It does so as it handles an event,
+        /// which every page then gets too, also a hidden one.
+        fn show_page(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, shown: bool) {
+            panel.root.set_visible(cx, shown);
+            self.send(cx, panel, &Event::Actions(Vec::new()));
+            self.draw(cx, panel);
+        }
+    }
+
+    #[test]
+    fn a_press_whose_end_the_hidden_page_missed_is_not_held_afterwards() {
+        use TouchState::*;
+        let mut wrong = Vec::new();
+        for pressed_by in [
+            "a finger",
+            "a finger, its lift never sent",
+            "a second finger, its lift never sent",
+            "the mouse",
+        ] {
+            let (mut cx, mut panel, mut window) = hinted();
+            let (cx, panel) = (&mut cx, &mut panel);
+            let estop = window.estop_center(cx, panel);
+            if pressed_by == "the mouse" {
+                window.mouse_down_at(cx, panel, estop);
+            } else {
+                window.touch_at(cx, panel, &[(1, Start, estop)]);
+            }
+            if pressed_by.starts_with("a second") {
+                window.touch_at(cx, panel, &[(1, Stop, estop), (2, Start, estop)]);
+            }
+            window.take_stops();
+            window.show_page(cx, panel, false);
+            match pressed_by {
+                "the mouse" => window.mouse_up_at(cx, panel, estop),
+                "a finger" => window.touch_at(cx, panel, &[(1, Stop, estop)]),
+                _ => {}
+            }
+            window.show_page(cx, panel, true);
+            assert_eq!(
+                window.take_stops(),
+                [],
+                "{pressed_by}: a hidden page stopped"
+            );
+            // It does not keep a list from opening.
+            let camera = face(cx, panel, 2);
+            window.click_at(cx, panel, camera);
+            if open_lists(cx, panel) != [2] {
+                wrong.push(format!("after {pressed_by}: no list opens"));
+            }
+            window.draw(cx, panel);
+            close_lists(cx, panel, &mut window);
+            // A clean press confirms the prompt: the mouse first, as a touch update lists the
+            // fingers that are down.
+            for mouse in [true, true, false] {
+                if mouse {
+                    window.click_at(cx, panel, estop);
+                } else {
+                    window.tap_at(cx, panel, estop);
+                }
+                let stops = window.take_stops();
+                if stops != confirms("prompt-1") {
+                    wrong.push(format!("after {pressed_by}, mouse {mouse}: {stops:?}"));
+                }
+            }
+            panel.control.take().unwrap().shutdown();
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_press_from_before_the_page_was_hidden_confirms_nothing() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        let estop = window.estop_center(cx, panel);
+        let away_and_back = |cx: &mut Cx, panel: &mut OrchestrationPanel, window: &mut Window| {
+            window.show_page(cx, panel, false);
+            window.show_page(cx, panel, true);
+        };
+        window.mouse_down_at(cx, panel, estop);
+        assert_eq!(window.take_stops(), plain());
+        away_and_back(cx, panel, &mut window);
+        window.mouse_up_at(cx, panel, estop);
+        assert_eq!(window.take_stops(), []);
+        window.touch_at(cx, panel, &[(1, Start, estop)]);
+        assert_eq!(window.take_stops(), plain());
+        away_and_back(cx, panel, &mut window);
+        // It is known all the same: moving on E-Stop is no new press.
+        window.touch_at(cx, panel, &[(1, Move, estop)]);
+        window.touch_at(cx, panel, &[(1, Stop, estop)]);
+        assert_eq!(window.take_stops(), []);
+        // A finger that landed on another page never pressed E-Stop, whatever its id.
+        window.touch_at(cx, panel, &[(1, Start, estop)]);
+        assert_eq!(window.take_stops(), plain());
+        window.show_page(cx, panel, false);
+        window.touch_at(cx, panel, &[(1, Stop, estop)]);
+        window.touch_at(cx, panel, &[(1, Start, estop)]);
+        window.show_page(cx, panel, true);
+        window.touch_at(cx, panel, &[(1, Move, estop)]);
+        window.touch_at(cx, panel, &[(1, Stop, estop)]);
+        assert_eq!(window.take_stops(), []);
         panel.control.take().unwrap().shutdown();
     }
 
@@ -6827,18 +7387,71 @@ mod tests {
     }
 
     #[test]
-    fn random_pointers_stop_exactly_once_per_press_let_go_on_estop() {
+    fn random_pointers_keep_the_rules_of_estop_and_the_lists() {
+        let setting = |name, default| {
+            let value = std::env::var(name).ok();
+            value.map_or(default, |value| value.parse::<u64>().unwrap())
+        };
+        let first = setting("ESTOP_RANDOM_SEED", 1);
+        let sequences = setting("ESTOP_RANDOM_SEQUENCES", 1000) as u32;
         std::thread::scope(|scope| {
-            for seed in 1..=4 {
-                scope.spawn(move || random_pointers(seed, 1000));
+            for seed in first..first + 4 {
+                scope.spawn(move || random_pointers(seed, sequences));
             }
         });
     }
 
+    /// Where a pointer is in the random test, for its trace.
+    #[allow(dead_code)]
+    #[derive(Clone, Copy, Debug)]
+    enum Place {
+        Estop,
+        Face(usize),
+        /// A row of the open list, or where one was last.
+        Row,
+        /// Between E-Stop and the drop-downs.
+        Between,
+        Away,
+    }
+
+    #[derive(Clone, Debug)]
+    enum Act {
+        Draw,
+        /// Another recovery prompt, or none.
+        Prompt(bool),
+        ShowPage(bool),
+        MouseDown(Place, Vec2d),
+        MouseMove(Place, Vec2d),
+        MouseUp(Place, Vec2d),
+        Touch(Vec<(u64, TouchState, Place, Vec2d)>),
+    }
+
+    /// What the random test knows of a pointer that is down.
+    #[derive(Clone)]
+    struct Down {
+        place: Place,
+        at: Vec2d,
+        /// It pressed E-Stop, and the page was shown all the time since.
+        on_estop: bool,
+        /// The prompt it confirms if it is let go on E-Stop now.
+        confirms: Option<String>,
+    }
+
+    /// Fingers and a mouse do anything, while the page is drawn or not, hidden and shown, and
+    /// recovery prompts come and go. Some touches are seen only by their end or a move, and some
+    /// lifts never. After every event:
+    /// - it asked for one plain stop if a pointer landed on E-Stop in it, and for none otherwise;
+    /// - it asked for a stop that names a prompt exactly if a clean click that began with the hint
+    ///   for that prompt on screen ended on E-Stop in it;
+    /// - at most one list is open, and none if a pointer holds E-Stop or the page is hidden, but a
+    ///   single press on a drop-down opened one;
+    /// - a row was chosen only from a list that was open, with no pointer on E-Stop.
     fn random_pointers(seed: u64, sequences: u32) {
         use TouchState::*;
         const MOUSE: u64 = 0;
         let (mut cx, mut panel, mut window) = offline();
+        window.only_estop = true;
+        let (cx, panel) = (&mut cx, &mut panel);
         let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut below = |n: u64| {
             random ^= random << 13;
@@ -6846,217 +7459,318 @@ mod tests {
             random ^= random << 17;
             (random >> 16) % n
         };
-        // The long lists, opened at a row far down.
-        let mut selected = [30, 30, 1];
+        // Two long lists, opened at a row far down.
         for (list, rows) in LISTS.into_iter().zip([40, 40, 3]) {
-            let at = LISTS.iter().position(|other| *other == list).unwrap();
-            fill_list(&mut cx, &panel, list, rows, selected[at]);
+            fill_list(cx, panel, list, rows, rows * 3 / 4);
         }
-        window.draw(&mut cx, &panel);
-        let (mut stops, mut shared, mut closed, mut chosen) = (0, 0, 0, 0);
+        window.draw(cx, panel);
+        let rect = panel.root.button(cx, ids!(estop)).area().clipped_rect(cx);
+        let bar = panel.root.widget(cx, ids!(estop_bar)).area().rect(cx);
+        let between = dvec2(rect.center().x, bar.pos.y + bar.size.y + 6.0);
+        let (mut faces, mut row_at, mut prompts) = ([between; 3], between, 0);
+        let (mut current, mut drawn): (Option<String>, Option<String>) = (None, None);
+        let mut ghosts = HashSet::new();
+        let mut reached = [0; 7];
         for sequence in 0..sequences {
-            // The pointers that are down, and whether each pressed inside the button.
-            let mut down: HashMap<u64, bool> = HashMap::new();
-            // A list left open stays open for the next sequence.
-            let mut open = (0..3).find(|list| is_open(&cx, &panel, LISTS[*list]));
+            let mut down: HashMap<u64, Down> = HashMap::new();
+            let mut visible = true;
             let mut trace = Vec::new();
-            let length = 4 + below(10);
+            let length = 4 + below(12);
             for index in 0.. {
-                // At the end every pointer still down lifts somewhere.
+                // At the end every pointer still down lifts somewhere, and the page is shown.
                 let ending = index >= length;
-                if ending && down.is_empty() {
+                if ending && down.is_empty() && visible {
                     break;
                 }
-                let over = below(3) > 0;
-                let mut lifted = 0;
-                let was_open = open;
-                let on_estop = down.values().filter(|on_it| **on_it).count();
-                let step = match below(28) {
-                    0 if !ending => Step::Draw(below(4) as f64 * 100.0),
-                    24..=27 if !ending => match open {
-                        None => {
-                            let list = below(3) as usize;
-                            open = Some(list);
-                            Step::OpenList(list)
-                        }
-                        Some(list) => {
-                            let rows = rows(&cx, &panel, LISTS[list]);
-                            let row = rows[below(rows.len() as u64) as usize].0;
-                            selected[list] = row;
-                            chosen += 1;
-                            open = None;
-                            Step::TapRow(list, row)
-                        }
-                    },
-                    1..=6 if down.contains_key(&MOUSE) => {
-                        lifted += u64::from(down.remove(&MOUSE) == Some(true) && over);
-                        Step::MouseUp(over)
+                let was_open = open_lists(cx, panel);
+                let was_selected = selections(cx, panel);
+                let button = panel.root.button(cx, ids!(estop)).area();
+                let on_button = cx.fingers.is_area_captured(button);
+                if visible {
+                    faces = std::array::from_fn(|list| face(cx, panel, list));
+                }
+                let mut spot = |cx: &Cx, panel: &OrchestrationPanel| match below(20) {
+                    0..=6 => (
+                        Place::Estop,
+                        rect.pos + rect.size * (0.1 + 0.8 * below(100) as f64 / 100.0),
+                    ),
+                    list @ 7..=12 => {
+                        let list = list as usize % LISTS.len();
+                        (Place::Face(list), faces[list])
                     }
-                    1..=3 if !ending => {
-                        down.insert(MOUSE, over);
-                        Step::MouseDown(over)
+                    13..=16 => {
+                        let rows = was_open.first().map(|list| rows(cx, panel, LISTS[*list]));
+                        if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
+                            row_at = rows[below(rows.len() as u64) as usize].1.center();
+                        }
+                        (Place::Row, row_at)
                     }
+                    17 | 18 => (Place::Between, between),
+                    _ => (Place::Away, dvec2(5.0, 2900.0)),
+                };
+                let (place, at) = spot(cx, panel);
+                let others: [(Place, Vec2d); 3] = std::array::from_fn(|_| spot(cx, panel));
+                let act = match below(32) {
+                    0..=12 if !visible => Act::ShowPage(true),
+                    0..=5 if !ending => Act::Draw,
+                    6 if !ending => Act::Prompt(below(4) > 0),
+                    7 if !ending => Act::ShowPage(false),
+                    8..=13 if down.contains_key(&MOUSE) => Act::MouseUp(place, at),
+                    14 | 15 => Act::MouseMove(place, at),
+                    8..=13 if !ending => Act::MouseDown(place, at),
                     _ => {
+                        // As the platform does, list every finger that is down.
                         let mut fingers = Vec::new();
-                        for uid in 1..=3 {
-                            let over = below(3) > 0;
-                            let state = match (down.get(&uid), below(4)) {
-                                (None, 0 | 1) if !ending => Start,
+                        for (uid, (place, at)) in (1..).zip(others) {
+                            let finger = match (down.get(&uid), below(24)) {
+                                (None, 0..=6) if !ending => (uid, Start, place, at),
+                                // Down and up, or moved, within one frame.
+                                (None, 7) if !ending => (uid, Stop, place, at),
+                                (None, 8) if !ending => (uid, Move, place, at),
+                                (None, 9) if !ending => (uid, Cancel, place, at),
                                 (None, _) => continue,
-                                (Some(_), 0) => Stable,
-                                (Some(_), 1) => Move,
-                                (Some(_), 2) => Stop,
-                                (Some(_), _) if below(3) == 0 => Cancel,
-                                (Some(_), _) => Stop,
+                                // Its lift is never seen.
+                                (Some(_), 0) => continue,
+                                (Some(it), 1..=7) => (uid, Stable, it.place, it.at),
+                                (Some(_), 8..=11) => (uid, Move, place, at),
+                                (Some(it), 12..=15) => (uid, Stop, it.place, it.at),
+                                (Some(_), 16..=19) => (uid, Stop, place, at),
+                                (Some(it), _) => (uid, Cancel, it.place, it.at),
                             };
-                            match state {
-                                Start => {
-                                    down.insert(uid, over);
-                                }
-                                Stop => {
-                                    lifted += u64::from(down.remove(&uid) == Some(true) && over);
-                                }
-                                Cancel => {
-                                    down.remove(&uid);
-                                }
-                                _ => {}
-                            }
-                            let at = below(fingers.len() as u64 + 1) as usize;
-                            fingers.insert(at, (uid, state, over));
+                            let index = below(fingers.len() as u64 + 1) as usize;
+                            fingers.insert(index, finger);
                         }
                         if fingers.is_empty() {
                             continue;
                         }
-                        Step::Touch(fingers)
+                        Act::Touch(fingers)
                     }
                 };
-                // As before: Makepad also clicks when the mouse is let go over a button a finger
-                // holds, wherever the mouse was pressed. Not while a list is open.
-                let area = panel.root.button(&cx, ids!(estop)).area();
-                let dragged_on = matches!(step, Step::MouseUp(true))
-                    && cx.fingers.is_area_captured(area)
-                    && was_open.is_none();
-                // A press on E-Stop closes an open list, at the latest when it ends, and so does a
-                // mouse press anywhere beside the list.
-                let landed = match &step {
-                    Step::Touch(fingers) => fingers
-                        .iter()
-                        .any(|(_, state, over)| *state == Start && *over),
-                    Step::MouseDown(_) => true,
-                    _ => false,
+                trace.push(act.clone());
+                let pointers = match &act {
+                    Act::MouseDown(place, at) => vec![(MOUSE, Start, *place, *at)],
+                    Act::MouseMove(place, at) => vec![(MOUSE, Move, *place, *at)],
+                    Act::MouseUp(place, at) => vec![(MOUSE, Stop, *place, *at)],
+                    Act::Touch(fingers) => {
+                        down.retain(|uid, _| {
+                            let listed = fingers.iter().any(|finger| finger.0 == *uid);
+                            if !listed && *uid != MOUSE {
+                                ghosts.insert(*uid);
+                            }
+                            listed || *uid == MOUSE
+                        });
+                        fingers.clone()
+                    }
+                    _ => Vec::new(),
                 };
-                if landed || down.values().filter(|on_it| **on_it).count() < on_estop {
-                    closed += u32::from(open.is_some());
-                    open = None;
+                let by_mouse = matches!(act, Act::MouseDown(..) | Act::MouseMove(..));
+                let landed: Vec<_> = pointers
+                    .iter()
+                    .filter(|it| it.1 == Start || !by_mouse && !down.contains_key(&it.0))
+                    .collect();
+                let over = |at: Vec2d| visible && rect.contains(at);
+                let pressed = landed.iter().any(|it| over(it.3));
+                let held = down.values().any(|it| it.on_estop);
+                let single = landed.len() == 1 && !held && was_open.is_empty();
+                // A press on a drop-down opens its list, or that of another one a finger holds.
+                // Makepad can miss it if another finger moves or lifts in the same update, if a
+                // finger whose lift was never seen still holds something, or if one is still on the
+                // E-Stop button since before the page was hidden.
+                let opens = visible
+                    && single
+                    && ghosts.is_empty()
+                    && !on_button
+                    && landed.iter().all(|it| faces.contains(&it.3))
+                    && pointers.iter().all(|it| matches!(it.1, Start | Stable));
+                let mut confirmed = None;
+                for (uid, it) in &mut down {
+                    let other_mouse = matches!(act, Act::MouseUp(..)) && *uid != MOUSE;
+                    if !landed.is_empty() || !was_open.is_empty() || other_mouse {
+                        it.confirms = None;
+                    }
                 }
-                panel.control_busy = false;
-                trace.push(step.clone());
-                window.step(&mut cx, &mut panel, &step);
-                assert_eq!(
-                    panel.control_busy,
-                    lifted > 0 || dragged_on,
-                    "seed {seed}, sequence {sequence}, after {trace:?}"
-                );
-                let now_open = (0..3).find(|list| is_open(&cx, &panel, LISTS[*list]));
-                assert_eq!(
-                    now_open, open,
-                    "seed {seed}, sequence {sequence}, the open list after {trace:?}"
-                );
-                for (list, row) in LISTS.into_iter().zip(selected) {
-                    assert_eq!(
-                        panel.root.drop_down(&cx, list).selected_item(),
-                        row,
-                        "seed {seed}, sequence {sequence}, {list:?} after {trace:?}"
-                    );
+                let seen_only_so = landed.iter().any(|it| it.1 != Start && over(it.3));
+                for &(uid, state, place, at) in &pointers {
+                    if by_mouse && state == Move && !down.contains_key(&uid) {
+                        continue;
+                    }
+                    let it = down.entry(uid).or_insert_with(|| Down {
+                        place,
+                        at,
+                        on_estop: over(at),
+                        confirms: drawn
+                            .clone()
+                            .filter(|_| single && state == Start && over(at)),
+                    });
+                    (it.place, it.at) = (place, at);
+                    if matches!(state, Stop | Cancel) {
+                        ghosts.remove(&uid);
+                        let it = down.remove(&uid).unwrap();
+                        if state == Stop && over(at) {
+                            let is_current = |id: &String| current.as_ref() == Some(id);
+                            confirmed = confirmed.or(it.confirms.filter(is_current));
+                        }
+                    }
                 }
-                stops += u32::from(panel.control_busy);
-                shared += u32::from(lifted > 1);
+                let mut expected = vec![None; usize::from(pressed)];
+                expected.extend(confirmed.clone().map(Some));
+                match act {
+                    Act::Draw => window.draw(cx, panel),
+                    Act::Prompt(some) => {
+                        prompts += 1;
+                        current = some.then(|| format!("prompt-{prompts}"));
+                        prompt(cx, panel, current.as_deref());
+                    }
+                    Act::ShowPage(shown) => {
+                        visible = shown;
+                        window.show_page(cx, panel, shown);
+                        for it in down.values_mut().filter(|_| !shown) {
+                            (it.on_estop, it.confirms) = (false, None);
+                        }
+                    }
+                    Act::MouseDown(_, at) => window.mouse_down_at(cx, panel, at),
+                    Act::MouseMove(_, at) => window.mouse_move_at(cx, panel, at),
+                    Act::MouseUp(_, at) => window.mouse_up_at(cx, panel, at),
+                    Act::Touch(fingers) => {
+                        let fingers: Vec<_> = fingers
+                            .into_iter()
+                            .map(|(uid, state, _, at)| (uid, state, at))
+                            .collect();
+                        window.touch_at(cx, panel, &fingers);
+                    }
+                }
+                let draws = matches!(trace.last(), Some(Act::Draw | Act::ShowPage(_)));
+                if current.is_none() || draws && visible {
+                    drawn.clone_from(&current);
+                }
+                let case = || format!("seed {seed}, sequence {sequence}, after {trace:?}");
+                assert_eq!(window.take_stops(), expected, "{}", case());
+                let open = open_lists(cx, panel);
+                assert!(open.len() <= 1, "{open:?} are open: {}", case());
+                assert!(
+                    open.is_empty() || visible && !held && !pressed,
+                    "{open:?} is open: {}",
+                    case()
+                );
+                assert!(!opens || open.len() == 1, "no list opened: {}", case());
+                assert_eq!(
+                    cx.sweep_lock_area().is_some(),
+                    open.len() == 1,
+                    "{}",
+                    case()
+                );
+                let mut chosen = false;
+                for (list, was) in was_selected.into_iter().enumerate() {
+                    if selections(cx, panel)[list] != was {
+                        assert!(
+                            was_open == [list] && visible && !held && !pressed,
+                            "{list} changed: {}",
+                            case()
+                        );
+                        chosen = true;
+                    }
+                }
+                for (count, reached) in [
+                    pressed,
+                    confirmed.is_some(),
+                    seen_only_so,
+                    pressed && landed.len() > 1,
+                    was_open != open && !open.is_empty(),
+                    pressed && !was_open.is_empty(),
+                    chosen,
+                ]
+                .into_iter()
+                .zip(&mut reached)
+                .map(|(happened, reached)| (u32::from(happened), reached))
+                {
+                    *reached += count;
+                }
             }
         }
+        let names = [
+            "presses",
+            "prompts confirmed",
+            "presses not seen to land",
+            "presses as another pointer landed",
+            "lists opened",
+            "lists closed by a press",
+            "rows chosen",
+        ];
+        println!(
+            "seed {seed}: {:?}",
+            names.into_iter().zip(reached).collect::<Vec<_>>()
+        );
         // The sequences reach what they are for.
+        let rare = [4, 50, 20, 20, 4, 8, 40];
         assert!(
-            stops > sequences
-                && shared > sequences / 20
-                && closed > sequences / 5
-                && chosen > sequences / 10,
-            "{stops} stops, {shared} shared, {closed} lists closed, {chosen} rows chosen"
+            reached
+                .iter()
+                .zip(rare)
+                .all(|(count, rare)| count * rare > sequences),
+            "{reached:?}"
         );
         panel.control.take().unwrap().shutdown();
     }
 
     #[test]
-    fn a_tap_on_a_moving_estop_stops_with_and_without_a_second_finger() {
+    fn a_tap_on_a_moving_estop_stops_and_confirms_only_where_estop_is_now() {
         use TouchState::*;
-        let (mut cx, mut panel, mut window) = offline();
-        let mut stopped = Vec::new();
-        for (step, second, stays) in [
-            (0.1, false, true),
-            (0.1, true, true),
-            (1.0, false, true),
-            (1.0, true, true),
-            (1.0, false, false),
-            (1.0, true, false),
-        ] {
-            window.step = step;
-            let pressed = window.estop_center(&mut cx, &panel);
-            window.touch_at(&mut cx, &mut panel, &[(1, Start, pressed)]);
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        for (second, stays) in [(false, true), (true, true), (false, false), (true, false)] {
+            let pressed = window.estop_center(cx, panel);
+            window.touch_at(cx, panel, &[(1, Start, pressed)]);
+            assert_eq!(window.take_stops(), plain());
             window.top = 300.0;
-            window.draw(&mut cx, &panel);
-            let moved = window.estop_center(&mut cx, &panel);
+            window.draw(cx, panel);
+            let moved = window.estop_center(cx, panel);
             assert!(moved.y > pressed.y + 100.0);
-            let lift = (1, Stop, if stays { pressed } else { moved });
-            let mut fingers = vec![lift];
+            let mut fingers = vec![(1, Stop, if stays { pressed } else { moved })];
             if second {
                 fingers.insert(0, (2, Start, moved + dvec2(0.0, 900.0)));
             }
-            panel.control_busy = false;
-            window.touch_at(&mut cx, &mut panel, &fingers);
-            stopped.push(panel.control_busy);
-            window.touch_at(&mut cx, &mut panel, &[(2, Stop, pressed)]);
+            window.touch_at(cx, panel, &fingers);
+            let named = (!second && !stays).then(|| Some("prompt-1".into()));
+            assert_eq!(window.take_stops(), Vec::from_iter(named));
+            window.touch_at(cx, panel, &[(2, Stop, pressed)]);
+            assert_eq!(window.take_stops(), []);
             window.top = 0.0;
-            window.draw(&mut cx, &panel);
+            window.draw(cx, panel);
         }
-        // Makepad takes a short tap that kept still as a click, though the button moved away.
-        assert_eq!(stopped, [true, true, false, false, true, true]);
         panel.control.take().unwrap().shutdown();
     }
 
     #[test]
-    fn a_press_estop_never_had_or_cannot_act_on_stops_nothing() {
+    fn only_a_disabled_estop_ignores_a_press() {
         use TouchState::*;
         let (mut cx, mut panel, mut window) = offline();
-        let other = panel.root.button(&cx, ids!(load)).area();
+        let (cx, panel) = (&mut cx, &mut panel);
+        let other = panel.root.button(cx, ids!(load)).area();
         assert!(!other.is_empty());
-        let mut press = |cx: &mut Cx, panel: &mut OrchestrationPanel, taken, locked, enabled| {
-            panel.control_busy = false;
-            window.taken = taken;
+        for (case, taken, locked, enabled) in [
+            ("free", Area::Empty, false, true),
+            ("taken by another widget", other, false, true),
+            ("under an open menu", Area::Empty, true, true),
+            ("taken under an open menu", other, true, true),
+            // No gateway and no telemetry: there is nothing to send a stop with.
+            ("disabled", Area::Empty, false, false),
+            ("free again", Area::Empty, false, true),
+        ] {
+            let estop = panel.root.button(cx, ids!(estop));
+            estop.set_enabled(cx, enabled);
             if locked {
                 cx.fingers.sweep_lock(other);
             }
+            window.taken = taken;
             window.touch(cx, panel, &[(1, Start, true)]);
             window.taken = Area::Empty;
             cx.fingers.sweep_unlock(other);
-            panel.root.button(cx, ids!(estop)).set_enabled(cx, enabled);
-            // The second finger hides the lift from Makepad.
-            window.touch(cx, panel, &[(2, Start, false), (1, Stop, true)]);
-            window.touch(cx, panel, &[(2, Stop, false)]);
-            panel.root.button(cx, ids!(estop)).set_enabled(cx, true);
-            panel.control_busy
-        };
-        assert!(press(&mut cx, &mut panel, Area::Empty, false, true));
-        assert!(
-            !press(&mut cx, &mut panel, other, false, true),
-            "taken by another widget"
-        );
-        assert!(
-            !press(&mut cx, &mut panel, Area::Empty, true, true),
-            "under an open menu"
-        );
-        assert!(
-            !press(&mut cx, &mut panel, Area::Empty, false, false),
-            "disabled"
-        );
-        assert!(press(&mut cx, &mut panel, Area::Empty, false, true));
+            let stops = vec![None; usize::from(enabled)];
+            assert_eq!(window.take_stops(), stops, "{case}");
+            window.touch(cx, panel, &[(1, Stop, true)]);
+            assert_eq!(window.take_stops(), [], "{case}");
+            estop.set_enabled(cx, true);
+        }
         panel.control.take().unwrap().shutdown();
     }
 

@@ -18,7 +18,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::{Duration, Instant},
@@ -355,8 +355,9 @@ pub struct ControlLink {
     fence: ArpMotionFence,
     priority_stop: SyncSender<()>,
     estop: Arc<AtomicBool>,
-    /// The recovery prompt of the operator's Stop; written only by `operator_stop`.
-    recover_prompt: Arc<Mutex<Option<String>>>,
+    /// The recovery prompt of a confirming stop that still has to be sent; written only by
+    /// `confirm_stop`.
+    confirm: Arc<Mutex<Option<String>>>,
     shutting_down: Arc<AtomicBool>,
     worker: thread::JoinHandle<()>,
     pub updates: Receiver<ControlUpdate>,
@@ -404,22 +405,23 @@ impl ControlLink {
                 let _ = heartbeat_priority_stop.try_send(());
             }
         });
-        let recover_prompt = Arc::new(Mutex::new(None::<String>));
-        let stop_prompt = Arc::clone(&recover_prompt);
+        let confirm = Arc::new(Mutex::new(None::<String>));
+        let to_confirm = Arc::clone(&confirm);
         let worker = thread::Builder::new()
             .name("orchestration-arp".into())
             .spawn(move || {
                 let mut arp = ArpRemoteBackend::new(client);
                 loop {
                     let mut generation = worker_fence.generation();
-                    let mut prompt = None;
-                    let action = if stop_requested.swap(false, Ordering::AcqRel) {
+                    // The plain stop first: it never waits for, or merges with, a confirming one.
+                    let plain = stop_requested.swap(false, Ordering::AcqRel);
+                    let prompt = if plain {
+                        None
+                    } else {
+                        lock(&to_confirm).take()
+                    };
+                    let action = if plain || prompt.is_some() {
                         generation = worker_fence.generation();
-                        // Taken with the flag: a later stop() never inherits this prompt.
-                        prompt = stop_prompt
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .take();
                         let _ = commands.try_recv();
                         Some(ControlAction::Estop)
                     } else {
@@ -465,6 +467,10 @@ impl ControlLink {
                         },
                         None => arp.maintain_lease(),
                     };
+                    // The confirming stop goes next: its result counts, not this one.
+                    if matches!(action, Some(ControlAction::Estop)) && lock(&to_confirm).is_some() {
+                        continue;
+                    }
                     let stop_unconfirmed = matches!(action, Some(ControlAction::Estop))
                         && matches!(result, Err(ArpError::StopUnconfirmed));
                     // Opening the link reads the robot's advert again, e.g. when Studio
@@ -502,7 +508,7 @@ impl ControlLink {
             fence,
             priority_stop,
             estop,
-            recover_prompt,
+            confirm,
             shutting_down,
             worker,
             updates: events,
@@ -519,22 +525,20 @@ impl ControlLink {
         self.fence.generation()
     }
 
-    /// Stop the robot: the vendor override at once, then the worker's E-stop. Heartbeat
-    /// failures, gate latches and Studio's own stops come here and never name a prompt.
+    /// The plain stop: the vendor override at once, then the worker's E-stop. A press of E-Stop,
+    /// a heartbeat failure and a gate latch come here and never name a prompt.
     pub fn stop(&self) {
         self.fence.stop();
         self.estop.store(true, Ordering::Release);
         let _ = self.priority_stop.try_send(());
     }
 
-    /// The operator's Stop: `stop()`, whose gateway `stop` names `recover_prompt` when the
-    /// operator saw it. Only this writes the prompt slot; the worker takes it with the flag.
-    pub fn operator_stop(&self, recover_prompt: Option<String>) {
-        *self
-            .recover_prompt
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = recover_prompt;
-        self.stop();
+    /// One more stop, whose gateway `stop` names the recovery prompt the operator confirmed. It is
+    /// sent after a plain stop that still waits, or runs, and in addition to it.
+    pub fn confirm_stop(&self, recover_prompt: String) {
+        let mut confirm = lock(&self.confirm);
+        self.fence.stop();
+        *confirm = Some(recover_prompt);
     }
 
     pub fn shutdown(self) {
@@ -542,6 +546,10 @@ impl ControlLink {
         drop(self.requests);
         let _ = self.worker.join();
     }
+}
+
+fn lock(prompt: &Mutex<Option<String>>) -> MutexGuard<'_, Option<String>> {
+    prompt.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

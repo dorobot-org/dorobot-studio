@@ -19,9 +19,13 @@ use zenoh::{handlers::RingChannel, Wait};
 /// The calls a fake received, oldest first: (op or verb, params).
 pub type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
+/// How long an answer to this op with these params takes, and the code it is refused with.
+pub type Answer = fn(&str, &Value) -> (Duration, Option<&'static str>);
+
 /// Answers robot-exec/1 calls on `addr` until dropped: sessions, claims, heartbeats, releases.
 pub struct FakeGateway {
     stop: Arc<AtomicBool>,
+    answer: Arc<Mutex<Answer>>,
     /// Every call, in order.
     pub calls: Calls,
 }
@@ -34,19 +38,31 @@ impl FakeGateway {
         let stopped = stop.clone();
         let calls = Calls::default();
         let recorded = calls.clone();
+        let answer = Arc::new(Mutex::new((|_, _| (Duration::ZERO, None)) as Answer));
+        let answers = answer.clone();
         thread::spawn(move || {
             while !stopped.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let stopped = stopped.clone();
                         let recorded = recorded.clone();
-                        thread::spawn(move || serve(stream, &stopped, &recorded));
+                        let answers = answers.clone();
+                        thread::spawn(move || serve(stream, &stopped, &recorded, &answers));
                     }
                     Err(_) => thread::sleep(Duration::from_millis(5)),
                 }
             }
         });
-        Self { stop, calls }
+        Self {
+            stop,
+            answer,
+            calls,
+        }
+    }
+
+    /// Answer late or with a refusal from now on. Every call is accepted at once by default.
+    pub fn answer_with(&self, answer: Answer) {
+        *self.answer.lock().unwrap() = answer;
     }
 
     /// The params of every `op` call so far.
@@ -71,7 +87,7 @@ impl Drop for FakeGateway {
     }
 }
 
-fn serve(stream: TcpStream, stop: &AtomicBool, calls: &Calls) {
+fn serve(stream: TcpStream, stop: &AtomicBool, calls: &Calls, answer: &Mutex<Answer>) {
     stream.set_nonblocking(false).unwrap();
     let Ok(mut socket) = tungstenite::accept(stream) else {
         return;
@@ -99,7 +115,11 @@ fn serve(stream: TcpStream, stop: &AtomicBool, calls: &Calls) {
             operation["op"].as_str().unwrap().into(),
             operation["params"].clone(),
         ));
-        let value = match operation["op"].as_str().unwrap() {
+        let op = operation["op"].as_str().unwrap();
+        let answer = *answer.lock().unwrap();
+        let (delay, refusal) = answer(op, &operation["params"]);
+        thread::sleep(delay);
+        let value = match op {
             "open_session" => {
                 sessions += 1;
                 json!({"session_id":format!("lease-{sessions}"),"claimed":false,
@@ -111,9 +131,12 @@ fn serve(stream: TcpStream, stop: &AtomicBool, calls: &Calls) {
             "stop" | "rearm" => json!({"control_epoch":"7"}),
             _ => json!({"released":true}),
         };
+        let outcome = match refusal {
+            Some(code) => json!({"status":"error","error":{"code":code,"message":""}}),
+            None => json!({"status":"ok","value":value}),
+        };
         let reply = json!({
-            "schema":"robot-exec/1","call_id":request["call_id"],
-            "outcome":{"status":"ok","value":value}
+            "schema":"robot-exec/1","call_id":request["call_id"],"outcome":outcome
         });
         if socket.send(Message::Text(reply.to_string())).is_err() {
             return;
