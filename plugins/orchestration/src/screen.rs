@@ -401,8 +401,8 @@ impl OrchestrationPage {
                             on_estop: false,
                             confirms: None,
                         }),
-                        // The page wasn't told that it landed, so this counts as its landing. Only
-                        // a fallback: our copy of Makepad reports every landing on Linux.
+                        // Of all that a finger does within a frame, only the last is reported: a tap
+                        // comes as its end alone, and a finger that lands and moves as a move.
                         _ if !known => landed.push((digit, touch.abs, false)),
                         _ => {}
                     }
@@ -3593,7 +3593,7 @@ mod tests {
     };
 
     fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
-        let mut cx = Cx::new(Box::new(hear));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         let mut panel = cx.with_vm(|vm| {
             dorobot_studio_core::register_ui(vm);
@@ -6660,117 +6660,6 @@ mod tests {
         assert_eq!(live.stops_of(press), plain());
         assert_eq!(live.stops_of(|live| live.touch(&[(7, Cancel, true)])), []);
         assert_eq!(live.stops_of(tap), confirms("prompt-1"));
-    }
-
-    type SharedLive = std::rc::Rc<std::cell::RefCell<Live>>;
-
-    thread_local! {
-        /// The page that gets the touches its `Cx` dispatches by itself.
-        static HEARS: std::cell::RefCell<Option<SharedLive>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    fn hear(cx: &mut Cx, event: &Event) {
-        let touched = matches!(event, Event::TouchUpdate(_) | Event::FingerCancel(_));
-        if let Some(live) = HEARS.with_borrow(|hears| hears.clone()).filter(|_| touched) {
-            let live = &mut *live.borrow_mut();
-            live.window.send(cx, &mut live.panel, event);
-        }
-    }
-
-    /// The phase of every finger in a report of a cancel.
-    const CANCEL: u32 = u32::MAX;
-
-    /// Touches on a page with a recovery hint, as Makepad's platform layer reports them: each
-    /// finger's id, its phase and whether it is over E-Stop. Gives the stops that follow. No finger
-    /// is down in the end.
-    fn reported_by_the_platform(reports: &[&[(u32, u32, bool)]]) -> Stops {
-        use dorobot_studio_plugin::makepad_draw::makepad_platform::{makepad_hal, WindowHandle};
-        use makepad_hal::{buffers::Wire, Hal, Id, OpenReq};
-
-        let mut live = live(HashMap::new());
-        live.show(faulted(Some("prompt-1")));
-        live.draw();
-        let mut cx = std::mem::replace(&mut live.cx, Cx::new(Box::new(|_, _| {})));
-        let estop = live.window.estop_center(&mut cx, &live.panel);
-        let live = SharedLive::new(live.into());
-        // Makepad's real layer, without a screen, a GPU or input devices.
-        let session = Hal::global().open(&OpenReq {
-            backend: makepad_hal::backend_id::HEADLESS,
-            app_key: 0,
-            flags: 0,
-            dpi_hint: 1.0,
-            parent: 0,
-        });
-        cx.hal_attach_session(session);
-        let window = WindowHandle::new(&mut cx).window_id();
-        assert!(cx.hal_session_turn(0, false));
-        Hal::global().with_events(session.session, |queue| {
-            let window = Id::new(window.0 as u32, window.1 as u32);
-            for fingers in reports {
-                let mut bytes = Vec::new();
-                for (id, phase, over) in *fingers {
-                    let below = if *over { 0.0 } else { 1500.0 };
-                    let touch = makepad_hal::TouchPoint {
-                        id: *id,
-                        phase: *phase,
-                        x: estop.x as f32,
-                        y: (estop.y + below) as f32,
-                        force: 1.0,
-                    };
-                    touch.write(&mut bytes);
-                }
-                let count = fingers.len() as u32;
-                if fingers[0].1 == CANCEL {
-                    queue.touch_cancel(window, count, &bytes);
-                } else {
-                    queue.touch(window, count, &bytes);
-                }
-            }
-        });
-        HEARS.set(Some(live.clone()));
-        assert!(cx.hal_session_turn(0, false));
-        HEARS.set(None);
-        cx.hal_close_session();
-        let live = &mut *live.borrow_mut();
-        settle(&mut live.panel);
-        let asked = live.window.take_stops();
-        // Plain ones that wait together go out as one.
-        let (mut sent, mut expected) = (live.sent_after(0), asked.clone());
-        sent.dedup();
-        expected.dedup();
-        assert_eq!(sent, expected, "the gateway got something else");
-        // A click confirms only while no finger holds E-Stop. A tap would too when a cancel got
-        // lost: the page drops the fingers that the next touch update doesn't list.
-        live.cx = cx;
-        assert_eq!(live.click(), confirms("prompt-1"), "E-Stop is still held");
-        asked
-    }
-
-    /// The reports are those that the tests in `vendor/makepad-hal` expect on Linux.
-    #[test]
-    fn a_finger_reported_by_the_platform_stops_and_only_its_lift_confirms() {
-        use dorobot_studio_plugin::makepad_draw::makepad_platform::makepad_hal::input::touch::{
-            MOVE, STABLE, START, STOP,
-        };
-        let stops = reported_by_the_platform;
-        let (lands, lifts) = (&[(1, START, true)][..], &[(1, STOP, true)][..]);
-        assert_eq!(stops(&[lands, lifts]), confirms("prompt-1"));
-        // Within one frame.
-        let slides_off = &[(1, MOVE, false)][..];
-        let lifts_off = &[(1, STOP, false)][..];
-        assert_eq!(stops(&[lands, slides_off, lifts_off]), plain());
-        assert_eq!(stops(&[lands, lifts_off]), plain());
-        // The system takes the touch, also if the finger lifted in that frame.
-        let cancel = &[(1, CANCEL, true)][..];
-        assert_eq!(stops(&[lands, cancel]), plain());
-        let rests = &[(2, START, false)][..];
-        let lands_too = &[(1, START, true), (2, STABLE, false)][..];
-        let cancel_both = &[(1, CANCEL, true), (2, CANCEL, false)][..];
-        assert_eq!(stops(&[rests, lands_too, cancel_both]), plain());
-        // The next tap confirms.
-        let after = [plain(), confirms("prompt-1")].concat();
-        assert_eq!(stops(&[lands, cancel, lands, lifts]), after);
     }
 
     /// One finger taps E-Stop.

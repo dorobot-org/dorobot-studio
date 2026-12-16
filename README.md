@@ -52,10 +52,6 @@ The default JIT launch omits FFmpeg. With FFmpeg installed, use
 `./tools/run_jit.sh --video` for video decoding. See [JIT setup and validation](docs/JIT.md)
 for runtime versions, source editing and tested limits.
 
-Build a Studio that operates a robot with Cargo. The JIT runner has its own
-`makepad-hal`, without this repository's fixes to Linux touch input: a finger that
-slides off E-Stop quickly may not stop the robot.
-
 ### Adora Nano preview
 
 [Nano 虚拟右臂遥操与数采（中文操作指南）](docs/NANO_RIGHT_ARM_TELEOP_ZH.md)
@@ -280,7 +276,6 @@ dorobot-studio/
 ├── runtime/                            # 原生 Dora 运行时，独立工作区
 ├── data/                               # 机器人描述与网格资源
 ├── vendor/makepad-urdf-player/          # URDF 模型加载与渲染
-├── vendor/makepad-hal/                  # Makepad 平台层，含 Linux 触摸与鼠标输入修复
 ├── docs/PLUGINS.md                      # 插件开发指南
 └── tools/                              # 开发、验证与打包工具
 ```
