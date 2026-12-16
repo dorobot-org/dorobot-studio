@@ -1058,6 +1058,8 @@ pub struct OrchestrationPanel {
     discard_unconfirmed: Option<String>,
     /// The last take that was lost; `lost_take` says if it is still Studio's.
     lost: Option<LostTake>,
+    /// The last take that was lost and came back; `came_back` says if it is still Studio's.
+    back: Option<LostTake>,
     /// The robot that Studio connected to last, and what it remembers of each.
     watched_robot: String,
     memories: HashMap<String, RobotMemory>,
@@ -1116,6 +1118,7 @@ impl OrchestrationPanel {
             kept_take: None,
             discard_unconfirmed: None,
             lost: None,
+            back: None,
             watched_robot: String::new(),
             memories: HashMap::new(),
             connected_at: None,
@@ -2063,6 +2066,12 @@ impl OrchestrationPanel {
         ))
     }
 
+    /// Abandon Wait gives up on the recorder only once the banner says why: a take that is given
+    /// up may come back with more in it.
+    fn can_abandon(&self, now: Instant) -> bool {
+        self.recorder_timeout(now).is_some() || self.can_close_review()
+    }
+
     /// The recorder does not have the take under review, so no Discard can end that review.
     fn can_close_review(&self) -> bool {
         self.pending_episode.is_none()
@@ -2124,6 +2133,14 @@ impl OrchestrationPanel {
         })
     }
 
+    /// The take that Studio holds was lost and came back.
+    fn came_back(&self) -> Option<&LostTake> {
+        let ours = self.model.session.as_ref()?;
+        self.back
+            .as_ref()
+            .filter(|back| ours.episode_uuid() == back.session.episode_uuid())
+    }
+
     /// The take that is being recorded ends with this command.
     fn ends_recording(&self, pending: &PendingEpisode) -> bool {
         matches!(pending.command, RecorderCmd::StopEpisode { .. })
@@ -2153,7 +2170,8 @@ impl OrchestrationPanel {
     }
 
     /// The recorder says something of the take that was lost. It is still recording it: it gets the
-    /// Stop again, but nothing waits for that. Or it has ended it: the take is back.
+    /// Stop again, but nothing waits for that. Or it has ended it: the take is back, and went on
+    /// after the stop.
     fn hear_of_lost_take(&mut self, status: &RecorderStatus, now: Instant) {
         let Some(lost) = self.lost_take() else {
             return;
@@ -2190,7 +2208,7 @@ impl OrchestrationPanel {
                     });
                 }
                 self.model.session = Some(session);
-                self.lost = None;
+                self.back = self.lost.take();
                 self.session_status_seen = false;
                 self.message.clear();
             }
@@ -2989,13 +3007,18 @@ impl OrchestrationPanel {
                 )
             },
         );
-        let lost = self.lost_take().map(|lost| {
-            let hands_back = self.model.supports_handback();
-            lost_take_text(self.language, lost.why.as_deref(), hands_back)
+        let hands_back = self.model.supports_handback();
+        let lost = self
+            .lost_take()
+            .map(|lost| lost_take_text(self.language, lost.why.as_deref(), hands_back));
+        let back = self.came_back().map(|back| {
+            let abandoned = back.why.is_none();
+            let note = came_back_text(self.language, abandoned, hands_back);
+            format!("{status} · {note}")
         });
         self.root
             .label(cx, ids!(recorder_status))
-            .set_text(cx, lost.as_deref().unwrap_or(&status));
+            .set_text(cx, lost.or(back).as_deref().unwrap_or(&status));
         let refusal = self
             .gesture_refusal
             .as_ref()
@@ -3107,12 +3130,7 @@ impl OrchestrationPanel {
             ),
             (ids!(stop), linked_task && self.can_stop_recording()),
             (ids!(retry), linked_task && self.can_retry(now)),
-            (
-                ids!(abandon),
-                self.command_sent_at.is_some()
-                    || self.upload_observed_at.is_some()
-                    || self.can_close_review(),
-            ),
+            (ids!(abandon), self.can_abandon(now)),
             (
                 ids!(upload),
                 ready && !estopped && state == GuidedState::ReviewReady,
@@ -3335,7 +3353,9 @@ impl OrchestrationPanel {
         } else if clicked(cx, ids!(retry)) {
             self.retry_recorder_command(now)
         } else if clicked(cx, ids!(abandon)) {
-            self.abandon_recorder_wait();
+            if self.can_abandon(now) {
+                self.abandon_recorder_wait();
+            }
             Ok(())
         } else if clicked(cx, ids!(stop)) {
             self.stop_episode_if_active()
@@ -3520,6 +3540,31 @@ fn lost_take_text(language: Language, why: Option<&str>, hands_back: bool) -> St
             format!("这条录制没有确认保存：录制器没有结束它（{why}）。{freed}")
         }
         (Language::Chinese, None) => format!("这条录制没有确认保存：录制器没有结束它。{freed}"),
+    }
+}
+
+/// A take that was lost came back: the recorder ended it after Abandon Wait (`abandoned`) or after
+/// it said that it did not end it, and it recorded what followed the stop.
+fn came_back_text(language: Language, abandoned: bool, hands_back: bool) -> String {
+    let after = match (language, hands_back) {
+        (Language::English, true) => "the stop, Stand / Reset or Return arm",
+        (Language::English, false) => "the stop, Stand / Reset or Release Control",
+        (Language::Chinese, true) => "停止、Stand / Reset 或 Return arm",
+        (Language::Chinese, false) => "停止、Stand / Reset 或 Release Control",
+    };
+    match (language, abandoned) {
+        (Language::English, true) => {
+            format!("This take came back after Abandon Wait: its end may show {after}")
+        }
+        (Language::English, false) => format!(
+            "This take came back after the recorder did not end it: its end may show {after}"
+        ),
+        (Language::Chinese, true) => {
+            format!("这条录制在点了 Abandon Wait 之后回来了：它的结尾可能录到了{after}")
+        }
+        (Language::Chinese, false) => {
+            format!("这条录制在录制器没有结束它之后回来了：它的结尾可能录到了{after}")
+        }
     }
 }
 
@@ -6410,6 +6455,11 @@ mod tests {
                         ),
                     "{banner}"
                 );
+                // Abandon Wait waits for the banner.
+                assert!(!enabled(&live.cx, &live.panel, ids!(abandon)));
+                let sent = live.panel.command_sent_at.as_mut().unwrap();
+                *sent = sent.checked_sub(RECORDER_ACK_TIMEOUT).unwrap();
+                live.panel.render(&mut live.cx, Instant::now());
                 live.clicks(ids!(abandon));
                 ""
             };
@@ -6453,10 +6503,136 @@ mod tests {
             );
             live.panel.render(&mut live.cx, Instant::now());
             let status = text(&live.cx, &live.panel, ids!(recorder_status));
-            assert!(
-                status.starts_with("Ready for review · 7 frames"),
-                "{status}"
+            let after = match restarted {
+                true => "the recorder did not end it",
+                false => "Abandon Wait",
+            };
+            assert_eq!(
+                status,
+                format!(
+                    "Ready for review · 7 frames · 5.0 ms max skew · 0 dropped · This take came \
+                     back after {after}: its end may show the stop, Stand / Reset or Return arm"
+                )
             );
+        }
+    }
+
+    /// N-3 of the re-review (ruling F-m). Abandon Wait gives up on the recorder, and a take that is
+    /// given up may come back with more in it: the button waits for the banner that says so, five
+    /// seconds after the command, whatever the recorder was asked.
+    #[test]
+    fn abandon_wait_waits_for_its_banner() {
+        let now = Instant::now();
+        let stop = || {
+            let (cx, mut panel, _) = panel_in(GuidedState::Recording, now);
+            panel.pending_episode = Some(panel.model.prepare(EpisodeAction::Stop, now).unwrap());
+            panel.command_sent_at = Some(now);
+            (cx, panel)
+        };
+        let start = || {
+            let (cx, mut panel) = panel_fixture(now);
+            let start = panel.model.prepare(EpisodeAction::Start(false), now);
+            panel.pending_episode = Some(start.unwrap());
+            panel.command_sent_at = Some(now);
+            (cx, panel)
+        };
+        let upload = || {
+            let (cx, mut panel, uuid) = panel_in(GuidedState::Uploading, now);
+            panel.apply_recorder_status(episode_status(RecorderState::Uploading, &uuid), now);
+            (cx, panel)
+        };
+        let waits: [(&str, &dyn Fn() -> (Cx, OrchestrationPanel)); 3] =
+            [("stop", &stop), ("start", &start), ("upload", &upload)];
+        for (wait, made) in waits {
+            let (mut cx, mut panel) = made();
+            let before = panel.model.state();
+            for (after, shows) in [(0, false), (4900, false), (5000, true)] {
+                panel.render(&mut cx, now + Duration::from_millis(after));
+                let banner = visible(&cx, &panel, ids!(recorder_timeout));
+                assert_eq!(banner, shows, "{wait} {after}");
+                assert_eq!(enabled(&cx, &panel, ids!(abandon)), shows, "{wait} {after}");
+            }
+            // A click that reaches the page before the banner all the same changes nothing.
+            panel.render(&mut cx, now);
+            let abandon = panel.root.button(&cx, ids!(abandon)).widget_uid();
+            let actions = cx.capture_actions(|cx| {
+                cx.widget_action(abandon, ButtonAction::Clicked(KeyModifiers::default()));
+            });
+            let _ = panel.action(&mut cx, &actions, now);
+            assert_eq!(panel.model.state(), before, "{wait}");
+            let waits = panel.command_sent_at.or(panel.upload_observed_at);
+            assert_eq!(waits, Some(now), "{wait}");
+            assert!(panel.lost_take().is_none(), "{wait}");
+        }
+    }
+
+    /// N-3 of the re-review (ruling F-m). The recorder ends a take after Studio gave up on it: the
+    /// take comes back, never `Recording`, and its status line says that it went on after the stop.
+    #[test]
+    fn a_lost_take_that_comes_back_says_that_its_end_may_show_what_followed_the_stop() {
+        let now = Instant::now();
+        let says = [
+            (
+                Language::English,
+                true,
+                "This take came back after Abandon Wait: its end may show the stop, Stand / Reset \
+                 or Release Control",
+            ),
+            (
+                Language::English,
+                false,
+                "This take came back after the recorder did not end it: its end may show the stop, \
+                 Stand / Reset or Release Control",
+            ),
+            (
+                Language::Chinese,
+                true,
+                "这条录制在点了 Abandon Wait 之后回来了：它的结尾可能录到了停止、Stand / Reset 或 \
+                 Release Control",
+            ),
+            (
+                Language::Chinese,
+                false,
+                "这条录制在录制器没有结束它之后回来了：它的结尾可能录到了停止、Stand / Reset 或 \
+                 Release Control",
+            ),
+        ];
+        let back = [
+            (RecorderState::ReviewReady, GuidedState::ReviewReady),
+            (RecorderState::Uploading, GuidedState::Uploading),
+            (RecorderState::Uploaded, GuidedState::Uploaded),
+            (RecorderState::Error, GuidedState::Error),
+        ];
+        for (language, abandoned, note) in says {
+            for (state, guided) in back {
+                let case = format!("{language:?} {abandoned} {state:?}");
+                let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+                panel.language = language;
+                panel.pending_episode =
+                    Some(panel.model.prepare(EpisodeAction::Stop, now).unwrap());
+                panel.command_sent_at = Some(now);
+                if abandoned {
+                    panel.abandon_recorder_wait();
+                } else {
+                    let mut answer = episode_status(RecorderState::Idle, &uuid);
+                    answer.error = Some(format!("episode '{uuid}' is not recording"));
+                    panel.apply_recorder_status(answer, now);
+                }
+                assert!(panel.lost_take().is_some(), "{case}");
+                panel.apply_recorder_status(episode_status(state, &uuid), now);
+                assert_eq!(panel.model.state(), guided, "{case}");
+                panel.render(&mut cx, now);
+                let status = text(&cx, &panel, ids!(recorder_status));
+                assert!(status.ends_with(&format!(" · {note}")), "{case}: {status}");
+                // Only that take.
+                let discard = panel.model.prepare(EpisodeAction::Discard, now);
+                if let Ok(discard) = discard {
+                    panel.model.commit(discard, now);
+                    panel.render(&mut cx, now);
+                    let status = text(&cx, &panel, ids!(recorder_status));
+                    assert!(!status.contains(note), "{case}: {status}");
+                }
+            }
         }
     }
 
