@@ -289,9 +289,13 @@ pub trait ArpRemoteControl {
     /// Hand the arms back to the robot's own controller: `robot.teleop.handback`
     /// `{"confirm": true}`, sent only after the operator confirmed it.
     fn handback_arm(&mut self) -> Result<HandbackStarted, ArpError>;
-    /// The operator's Stop: `emergency_stop`, whose gateway `stop` also names the recovery prompt
-    /// the operator saw. The vendor `robot.estop` never carries it.
-    fn operator_stop(&mut self, recover_prompt: Option<String>) -> Result<(), ArpError>;
+    /// The operator's Stop: `emergency_stop` under the id made at the click, whose gateway `stop`
+    /// also names the recovery prompt the operator saw. The vendor `robot.estop` never carries it.
+    fn operator_stop(
+        &mut self,
+        stop_id: &str,
+        recover_prompt: Option<String>,
+    ) -> Result<(), ArpError>;
 
     fn teleop_enabled(&self) -> bool {
         self.state() == ArpState::TeleopEnabled
@@ -300,6 +304,9 @@ pub trait ArpRemoteControl {
 
 pub trait ArpTransport {
     fn connect(&mut self) -> Result<(), ArpError>;
+    /// Every `stop` and `robot.estop` from now on carries this request id: the gate repeats the
+    /// newest one in `robot.state`, so Studio sees which stop the robot confirmed.
+    fn name_stop(&mut self, stop_id: &str);
     fn execution(&mut self, op: &str, params: Value) -> Result<Value, ArpError>;
     fn vendor(
         &mut self,
@@ -348,6 +355,8 @@ pub struct ArpRemoteBackend<T = ArpWsClient> {
     teleop_may_be_enabled: bool,
     /// The `mode_id` of an Enable the gate holds pending until the robot grants the arm mode.
     pending_mode: Option<String>,
+    /// The id of the last stop, until `take_sent_stop`.
+    sent_stop: Option<String>,
     capabilities: Option<RobotCapabilities>,
     verb_set: VerbSet,
 }
@@ -364,6 +373,7 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
             vendor_active: false,
             teleop_may_be_enabled: false,
             pending_mode: None,
+            sent_stop: None,
             capabilities: None,
             verb_set: VerbSet::G1,
         }
@@ -380,6 +390,16 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
     /// Force a verb family, e.g. the G1 compatibility path in loopback tests.
     pub fn set_verb_set(&mut self, verbs: VerbSet) {
         self.verb_set = verbs;
+    }
+
+    /// The id of the last stop that was sent since the last call, if any was.
+    pub fn take_sent_stop(&mut self) -> Option<String> {
+        self.sent_stop.take()
+    }
+
+    fn name_stop(&mut self, stop_id: &str) {
+        self.transport.name_stop(stop_id);
+        self.sent_stop = Some(stop_id.to_owned());
     }
 
     fn enable_verb(&self) -> &'static str {
@@ -421,6 +441,7 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
     /// The gateway `stop`: the control epoch once the robot confirmed ESTOPPED. When the gate is
     /// already latched it latches nothing new and only confirms again.
     fn gateway_stop(&mut self) -> Result<String, ArpError> {
+        self.name_stop(&new_stop_id());
         self.gateway_stop_naming(None)
     }
 
@@ -440,7 +461,8 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
     }
 
     /// The robot override first, then the gateway stop. Only `operator_stop` names a prompt.
-    fn stop_robot(&mut self, recover_prompt: Option<&str>) -> Result<(), ArpError> {
+    fn stop_robot(&mut self, stop_id: &str, recover_prompt: Option<&str>) -> Result<(), ArpError> {
+        self.name_stop(stop_id);
         let session_id = self.lease.as_ref().map(|lease| lease.session_id.clone());
         self.state = ArpState::Estopped;
         self.rearm_epoch = None;
@@ -645,7 +667,7 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
     }
 
     fn emergency_stop(&mut self) -> Result<(), ArpError> {
-        self.stop_robot(None)
+        self.stop_robot(&new_stop_id(), None)
     }
 
     fn release_lease(&mut self) -> Result<(), ArpError> {
@@ -738,8 +760,12 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         }
     }
 
-    fn operator_stop(&mut self, recover_prompt: Option<String>) -> Result<(), ArpError> {
-        self.stop_robot(recover_prompt.as_deref())
+    fn operator_stop(
+        &mut self,
+        stop_id: &str,
+        recover_prompt: Option<String>,
+    ) -> Result<(), ArpError> {
+        self.stop_robot(stop_id, recover_prompt.as_deref())
     }
 
     fn maintain_lease(&mut self) -> Result<(), ArpError> {
@@ -862,6 +888,7 @@ pub struct ArpWsClient {
     socket: Option<GatewaySocket>,
     motion_fence: ArpMotionFence,
     motion_generation: u64,
+    stop_id: String,
 }
 
 impl ArpWsClient {
@@ -901,6 +928,7 @@ impl ArpWsClient {
             socket: None,
             motion_fence: ArpMotionFence::default(),
             motion_generation: 0,
+            stop_id: new_stop_id(),
         })
     }
 
@@ -912,23 +940,23 @@ impl ArpWsClient {
         self.heartbeat_failure = Some(Arc::new(notify));
     }
 
-    /// Publish the node override independently of any gateway or robot RPC
-    /// waiting for a reply. The control worker separately obtains confirmation.
-    pub fn emergency_sender(&self) -> impl Fn() -> Result<(), ArpError> + Send + 'static {
+    /// Publish the node override, as the stop with this id, independently of any gateway or robot
+    /// RPC waiting for a reply. The control worker separately obtains confirmation.
+    pub fn emergency_sender(&self) -> impl Fn(String) -> Result<(), ArpError> + Send + 'static {
         let session = self.zenoh.clone();
         let robot_id = self.robot_id.clone();
         let fence = self.motion_fence.clone();
-        move || {
+        move |stop_id| {
             send_vendor(
                 &session,
                 &robot_id,
                 "robot.estop",
+                stop_id,
                 json!({}),
                 None,
                 &fence,
                 None,
             )
-            .map(|_| ())
         }
     }
 
@@ -1032,8 +1060,22 @@ fn valid_robot_id(robot_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// The id of one stop of Studio's, made when it is asked for. All its requests carry it.
+pub fn new_stop_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
 /// Publish an unconditional robot E-stop (`robot.estop`) over telemetry without a gateway session.
 pub fn send_emergency_stop(zenoh: &zenoh::Session, robot_id: &str) -> Result<(), ArpError> {
+    send_named_stop(zenoh, robot_id, new_stop_id())
+}
+
+/// The same, as the stop with this id.
+pub fn send_named_stop(
+    zenoh: &zenoh::Session,
+    robot_id: &str,
+    stop_id: String,
+) -> Result<(), ArpError> {
     if !valid_robot_id(robot_id) {
         return Err(ArpError::Configuration);
     }
@@ -1041,24 +1083,25 @@ pub fn send_emergency_stop(zenoh: &zenoh::Session, robot_id: &str) -> Result<(),
         zenoh,
         robot_id,
         "robot.estop",
+        stop_id,
         json!({}),
         None,
         &ArpMotionFence::default(),
         None,
     )
-    .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_vendor(
     zenoh: &zenoh::Session,
     robot_id: &str,
     verb: &str,
+    request_id: String,
     params: Value,
     session_id: Option<&str>,
     fence: &ArpMotionFence,
     motion_generation: Option<u64>,
-) -> Result<String, ArpError> {
-    let request_id = Uuid::new_v4().to_string();
+) -> Result<(), ArpError> {
     let auth = session_id
         .map(|id| json!({"cmd_token":id}))
         .unwrap_or_else(|| json!({}));
@@ -1084,8 +1127,7 @@ fn send_vendor(
     } else {
         publish.wait()
     }
-    .map_err(|_| ArpError::Unavailable)?;
-    Ok(request_id)
+    .map_err(|_| ArpError::Unavailable)
 }
 
 fn subscribe_vendor_replies(
@@ -1204,6 +1246,10 @@ fn run_vendor_heartbeat(
 }
 
 impl ArpTransport for ArpWsClient {
+    fn name_stop(&mut self, stop_id: &str) {
+        self.stop_id = stop_id.to_owned();
+    }
+
     fn connect(&mut self) -> Result<(), ArpError> {
         self.vendor_replies = Some(subscribe_vendor_replies(&self.zenoh, &self.robot_id)?);
         self.socket = Some(self.open_socket()?);
@@ -1215,7 +1261,10 @@ impl ArpTransport for ArpWsClient {
             Some(socket) => socket,
             None => self.open_socket()?,
         };
-        let call_id = Uuid::new_v4().to_string();
+        let call_id = match op {
+            "stop" => self.stop_id.clone(),
+            _ => Uuid::new_v4().to_string(),
+        };
         let request = json!({
             "schema":"robot-exec/1","call_id":call_id,"robot_id":self.robot_id,
             "operation":{"op":op,"params":params}
@@ -1261,10 +1310,15 @@ impl ArpTransport for ArpWsClient {
             G1_STAND | G1_ENABLE | GENERIC_ENABLE | GENERIC_RESET | GENERIC_HANDBACK
         )
         .then_some(self.motion_generation);
-        let request_id = send_vendor(
+        let request_id = match verb {
+            "robot.estop" => self.stop_id.clone(),
+            _ => Uuid::new_v4().to_string(),
+        };
+        send_vendor(
             &self.zenoh,
             &self.robot_id,
             verb,
+            request_id.clone(),
             params,
             session_id,
             &self.motion_fence,
@@ -1324,15 +1378,18 @@ impl ArpTransport for ArpWsClient {
                     &safety_events,
                     &session_id,
                     || {
+                        let request_id = Uuid::new_v4().to_string();
                         send_vendor(
                             &zenoh,
                             &robot_id,
                             "robot.heartbeat",
+                            request_id.clone(),
                             json!({}),
                             Some(&session_id),
                             &fence,
                             Some(generation),
                         )
+                        .map(|()| request_id)
                     },
                     interval,
                     &worker_cancelled,
@@ -1405,6 +1462,9 @@ mod tests {
         heartbeat_starts: Vec<usize>,
         /// The calls made while the vendor heartbeat loop ran.
         beating_calls: Vec<String>,
+        stop_id: String,
+        /// The id that each `stop` and `robot.estop` carried.
+        stop_ids: Vec<String>,
     }
 
     type MockArpBackend = ArpRemoteBackend<MockArpTransport>;
@@ -1421,6 +1481,9 @@ mod tests {
                 self.beating_calls.push(which.into());
             }
             self.calls.push((which.into(), params));
+            if matches!(which, "stop" | "robot.estop") {
+                self.stop_ids.push(self.stop_id.clone());
+            }
             if self
                 .fail
                 .as_ref()
@@ -1433,6 +1496,10 @@ mod tests {
     }
 
     impl ArpTransport for MockArpTransport {
+        fn name_stop(&mut self, stop_id: &str) {
+            self.stop_id = stop_id.into();
+        }
+
         fn connect(&mut self) -> Result<(), ArpError> {
             Ok(())
         }
@@ -2087,7 +2154,9 @@ mod tests {
     fn operator_stop_names_the_prompt_only_on_the_gateway_stop() {
         let mut backend = generic_leased();
         let before = backend.transport.calls.len();
-        backend.operator_stop(Some("prompt-1".into())).unwrap();
+        backend
+            .operator_stop("click-1", Some("prompt-1".into()))
+            .unwrap();
         assert_eq!(ops(&backend, before), ["robot.estop", "stop"]);
         assert_eq!(backend.transport.calls[before].1, json!({}));
         assert_eq!(
@@ -2100,6 +2169,35 @@ mod tests {
         assert_eq!(backend.state(), ArpState::LeaseHeld);
     }
 
+    /// Every stop has an id of its own, which both of its requests carry and Studio can ask for.
+    #[test]
+    fn both_requests_of_a_stop_carry_its_id() {
+        let mut backend = generic_leased();
+        assert_eq!(backend.take_sent_stop(), None);
+        backend.operator_stop("click-1", None).unwrap();
+        assert_eq!(backend.take_sent_stop().as_deref(), Some("click-1"));
+        assert_eq!(backend.take_sent_stop(), None);
+        backend
+            .operator_stop("click-2", Some("prompt-1".into()))
+            .unwrap();
+        assert_eq!(backend.take_sent_stop().as_deref(), Some("click-2"));
+        let ids = &backend.transport.stop_ids;
+        assert_eq!(*ids, ["click-1", "click-1", "click-2", "click-2"]);
+        // Nobody clicked: a heartbeat that the gateway refuses, and the stop that Stand / Reset
+        // reads the epoch with.
+        backend.stand_up_reset().unwrap();
+        assert_eq!(backend.take_sent_stop(), None, "it had the epoch");
+        backend.transport.fail = Some(("heartbeat", ArpError::rejected("SESSION_EXPIRED")));
+        assert!(backend.maintain_lease().is_err());
+        let lost = backend.take_sent_stop().unwrap();
+        backend.rearm_epoch = None;
+        backend.stand_up_reset().unwrap();
+        let reset = backend.take_sent_stop().unwrap();
+        let ids = &backend.transport.stop_ids[4..];
+        assert_eq!(ids, [lost.as_str(), lost.as_str(), reset.as_str()]);
+        assert!(lost != reset && !lost.starts_with("click") && !reset.starts_with("click"));
+    }
+
     #[test]
     fn a_stop_the_robot_did_not_confirm_reads_stop_unconfirmed() {
         // In FAULT the gate answers a reconfirm Stop STOP_UNCONFIRMED until the robot reports
@@ -2107,7 +2205,7 @@ mod tests {
         let mut backend = generic_leased();
         backend.transport.fail = Some(("stop", ArpError::rejected("STOP_UNCONFIRMED")));
         assert!(matches!(
-            backend.operator_stop(Some("prompt-1".into())),
+            backend.operator_stop("click-1", Some("prompt-1".into())),
             Err(ArpError::StopUnconfirmed)
         ));
         assert_eq!(backend.state(), ArpState::Estopped);
@@ -2137,7 +2235,9 @@ mod tests {
             backend.emergency_stop(),
             Err(ArpError::StopUnconfirmed)
         ));
-        backend.operator_stop(Some("prompt-1".into())).unwrap();
+        backend
+            .operator_stop("click-1", Some("prompt-1".into()))
+            .unwrap();
         assert_eq!(
             ops(&backend, before),
             ["robot.estop", "stop", "robot.estop", "stop"]
@@ -2170,7 +2270,8 @@ mod tests {
                     let params = request["operation"]["params"].clone();
                     if request["operation"]["op"] == "stop" {
                         let is_plain = params["recover_prompt"].is_null();
-                        stops.push((params["recover_prompt"].clone(), Instant::now()));
+                        let id = request["call_id"].as_str().unwrap().to_owned();
+                        stops.push((params["recover_prompt"].clone(), Instant::now(), id));
                         if is_plain {
                             continue;
                         }
@@ -2201,11 +2302,15 @@ mod tests {
             backend.emergency_stop(),
             Err(ArpError::Unavailable)
         ));
-        backend.operator_stop(Some("prompt-1".into())).unwrap();
+        backend
+            .operator_stop("click-1", Some("prompt-1".into()))
+            .unwrap();
         drop(backend);
         let stops = gateway.join().unwrap();
         assert_eq!(stops[0].0, Value::Null);
         assert_eq!(stops[1].0, "prompt-1");
+        assert_eq!(stops[1].2, "click-1");
+        assert_ne!(stops[0].2, "click-1");
         // Studio gives up on the first one after its own time-out and opens a new link at once.
         let between = stops[1].1 - stops[0].1;
         assert!(
@@ -2224,7 +2329,7 @@ mod tests {
         // Stand / Reset after a stop without an epoch reads it back with its own stop.
         let mut reset = generic_leased();
         reset.transport.fail = Some(("stop", ArpError::Unavailable));
-        assert!(reset.operator_stop(None).is_err());
+        assert!(reset.operator_stop("click-1", None).is_err());
         reset.stand_up_reset().unwrap();
         assert_eq!(reset.state(), ArpState::LeaseHeld);
         for backend in [&backend, &reset] {
@@ -2254,7 +2359,7 @@ mod tests {
             )
         };
         assert_eq!(
-            sent(&|backend| backend.operator_stop(None)),
+            sent(&|backend| backend.operator_stop("click-1", None)),
             sent(&|backend| backend.emergency_stop())
         );
     }

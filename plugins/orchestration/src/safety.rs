@@ -4,7 +4,9 @@
 use crate::screen::ROBOT_STATE_FRESH;
 use dorobot_studio_core::{
     i18n::Language,
-    robot_state::{plain_text, GateMode, GateState, RobotReport, RobotStateMsg, StatusAge},
+    robot_state::{
+        plain_text, GateState, NewestSent, RobotReport, RobotStateMsg, Said, Sent, StatusAge,
+    },
 };
 use std::time::{Duration, Instant};
 
@@ -164,20 +166,23 @@ pub struct Facts<'a> {
     pub is_rnc1: bool,
     /// For how long the robot link is up; none while it is not.
     pub connected: Option<Duration>,
-    /// The newest `robot.state` and the time since it arrived; none if none came since Connect.
+    /// The newest `robot.state` and the time since it was made; none if none came since Connect.
     pub state: Option<(&'a RobotStateMsg, Duration)>,
-    /// What the last message before that said of the driver's age, and the time since it arrived.
-    pub heard_before: Option<(StatusAge, Duration)>,
-    /// That message said that the robot had left the allowed motion mode.
+    /// What the last message that could say it said of the driver's age, and the time since it was
+    /// made; none before the first.
+    pub heard: Option<(StatusAge, Duration)>,
+    /// The last message that could say it said that the robot had left the allowed motion mode.
     pub left_mode_before: bool,
     pub arm: Arm,
     /// An E-Stop of Studio's ended without a confirmation, and none came since.
     pub stop_unconfirmed: bool,
-    /// An E-Stop was confirmed after the newest `robot.state` arrived, which then cannot say yet.
-    pub confirmed_since: bool,
+    /// A Stand / Reset got through after the newest `robot.state` was made.
+    pub was_reset_since: bool,
     /// An E-Stop was sent or a Stand / Reset got through after the driver's report in the newest
-    /// `robot.state`: it may still say that the robot stopped, but not that it stopped this time.
+    /// `robot.state`.
     pub stop_changed: bool,
+    /// The newest `robot.state` answers the newest stop, by its id or by when it was made.
+    pub answers_stop: bool,
     /// A confirming click on E-Stop is under way. Its first, plain stop is never confirmed by a
     /// robot in a fault: only its second one counts.
     pub confirming: bool,
@@ -211,24 +216,17 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
     if driver_silent(facts) {
         return Some(Safety::DriverSilent);
     }
-    let state = facts.fresh();
     let report = facts.report();
-    let freeze_unconfirmed = !facts.confirmed_since
-        && state.is_some_and(is_latched)
-        && report.is_some_and(|report| report.freeze.as_deref() == Some("unconfirmed"));
-    let stopped = facts
-        .state
-        .filter(|_| !facts.stop_changed)
-        .and_then(|(state, since)| reported_stop(state, since));
-    let proves = stopped.map(|stopped| stopped.proves(facts.arm));
-    let is_unconfirmed = freeze_unconfirmed || facts.stop_unconfirmed || proves == Some(false);
-    let left_allowed_mode = match facts.state {
-        Some(_) => report.is_some_and(left_allowed_mode),
-        // Keep clear, also just after Studio dropped the message that said so.
-        None => {
-            facts.left_mode_before && facts.heard_before.is_some_and(|(age, at)| !is_old(age, at))
-        }
-    };
+    let raised = facts.fresh().and_then(|state| {
+        let alarm = raised_alarm(state, facts.state?.1)?;
+        let is_over = match alarm {
+            StopAlarm::Unfrozen => facts.was_reset_since,
+            StopAlarm::NothingFrozen => facts.stop_changed,
+        };
+        Some(!is_over && alarm.counts(facts.arm))
+    });
+    let is_unconfirmed = raised == Some(true) || facts.stop_unconfirmed;
+    let left_allowed_mode = left_allowed_mode(facts);
     if is_unconfirmed && !facts.confirming {
         return Some(Safety::StopUnconfirmed { left_allowed_mode });
     }
@@ -238,7 +236,7 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
     if left_allowed_mode {
         return Some(Safety::LeftAllowedMode);
     }
-    if let Some(fault) = report.and_then(|report| report.fault.as_deref()) {
+    if let Some(fault) = report.and_then(|report| report.fault.text()) {
         let code = plain_text(fault).unwrap_or_else(|| "?".into());
         return Some(Safety::Fault(code));
     }
@@ -247,57 +245,90 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
             reason: facts.lost_because.and_then(plain_text),
         });
     }
-    stopped
-        .filter(|_| !is_unconfirmed)
-        .map(|stopped| Safety::StopConfirmed {
-            nothing_held: stopped == ReportedStop::NothingFrozen,
-        })
+    let (state, since) = facts.state?;
+    let stopped = confirmed_stop(state, since, facts.arm)?;
+    (facts.answers_stop && !is_unconfirmed).then_some(Safety::StopConfirmed {
+        nothing_held: stopped == ConfirmedStop::NothingHeld,
+    })
 }
 
-/// The robot itself says that it stopped.
+/// The robot itself says that it took the newest stop that its gate knows of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReportedStop {
-    /// Its driver froze the arm, and the robot took that.
+enum ConfirmedStop {
+    /// Its driver froze the arm.
     Frozen,
-    /// Its driver commanded nothing, so there was nothing to freeze.
-    NothingFrozen,
+    /// Its driver doesn't hold the arm, so there was nothing to freeze.
+    NothingHeld,
 }
 
-impl ReportedStop {
-    /// A driver that has nothing to freeze although the `arm` was held is most likely a new one,
-    /// and the robot may still follow the last message of the one before.
-    fn proves(self, arm: Arm) -> bool {
-        self == Self::Frozen || arm == Arm::NotHeld
-    }
-}
-
-/// What a message that arrived `since` then says of a stop. A fault or an open prompt is another
-/// row's. Whatever is missing or not certain, the tester must not count on a stop.
-fn reported_stop(state: &RobotStateMsg, since: Duration) -> Option<ReportedStop> {
+/// What a message made `since` then proves. A fault or an open prompt is another row's. Whatever
+/// is missing, wrong or not certain, the tester must not count on a stop.
+fn confirmed_stop(state: &RobotStateMsg, since: Duration, arm: Arm) -> Option<ConfirmedStop> {
     let report = state.robot.as_ref()?;
-    let is_fresh = report.status_age != StatusAge::Unknown && !is_old(report.status_age, since);
-    let says_so = is_fresh
-        && state.gate_state == GateState::Estopped
-        && state.robot_state.as_deref() == Some("ESTOPPED")
-        && report.fault.is_none()
-        && report.recover_prompt.is_none();
-    match report.freeze.as_deref() {
-        Some("confirmed") if says_so => Some(ReportedStop::Frozen),
-        None if says_so => Some(ReportedStop::NothingFrozen),
+    let says_so = state.is_whole()
+        && report.stop_confirmed
+        && !report.stop_request.is_unknown()
+        && is_stopped(state, since)
+        && report.fault.is_null()
+        && report.recover_prompt.is_null();
+    match &report.freeze {
+        Said::Value(freeze) if says_so && freeze == "confirmed" => Some(ConfirmedStop::Frozen),
+        Said::Null if says_so && state.arm_mode.is_null() && arm == Arm::NotHeld => {
+            Some(ConfirmedStop::NothingHeld)
+        }
         _ => None,
     }
 }
 
-/// The driver's report in this message, which arrived at `received`, is from after `event`, if there
+/// The gate is latched, and its driver reports that it stopped and isn't silent.
+fn is_stopped(state: &RobotStateMsg, since: Duration) -> bool {
+    state.gate_state == GateState::Estopped
+        && state.robot_state.as_deref() == Some("ESTOPPED")
+        && state.robot.as_ref().is_some_and(|report| {
+            report.status_age != StatusAge::Unknown && !is_old(report.status_age, since)
+        })
+}
+
+/// Why a message by itself says that a stop isn't confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopAlarm {
+    /// The robot didn't take the pose that its driver froze.
+    Unfrozen,
+    /// The driver froze nothing. If it held the `arm`, it is most likely a new one, and the robot
+    /// may still follow the last message of the one before.
+    NothingFrozen,
+}
+
+impl StopAlarm {
+    fn counts(self, arm: Arm) -> bool {
+        self == Self::Unfrozen || arm != Arm::NotHeld
+    }
+}
+
+fn raised_alarm(state: &RobotStateMsg, since: Duration) -> Option<StopAlarm> {
+    let report = state.robot.as_ref()?;
+    match report.freeze.text() {
+        Some("unconfirmed") if is_latched(state) => Some(StopAlarm::Unfrozen),
+        None if is_stopped(state, since)
+            && report.fault.value().is_none()
+            && report.recover_prompt.value().is_none() =>
+        {
+            Some(StopAlarm::NothingFrozen)
+        }
+        _ => None,
+    }
+}
+
+/// The driver's report in this message, which was made at `at`, is from after `event`, if there
 /// was one. A new message is not enough: the gate repeats the last report of a dead driver.
-fn is_reported_after(state: &RobotStateMsg, received: Instant, event: Option<Instant>) -> bool {
+fn is_reported_after(state: &RobotStateMsg, at: Instant, event: Option<Instant>) -> bool {
     let Some(event) = event else {
         return true;
     };
     let Some(StatusAge::Ms(age)) = state.robot.as_ref().map(|report| report.status_age) else {
         return false;
     };
-    let reported = received.checked_sub(Duration::from_millis(age));
+    let reported = at.checked_sub(Duration::from_millis(age));
     reported.is_some_and(|reported| reported > event)
 }
 
@@ -307,41 +338,47 @@ pub fn recoverable(facts: &Facts) -> Option<Safety> {
     if !facts.is_rnc1 || driver_silent(facts) {
         return None;
     }
-    let report = facts.report()?;
-    report.recover_prompt.as_ref()?;
+    facts.report()?.recover_prompt.value()?;
     Some(Safety::Recoverable {
-        keep_clear: left_allowed_mode(report),
+        keep_clear: left_allowed_mode(facts),
     })
 }
 
-fn left_allowed_mode(report: &RobotReport) -> bool {
-    let fault = report.fault.as_deref();
-    fault.is_some_and(|fault| fault.starts_with(LEFT_ALLOWED_MODE))
+/// None if the message does not say.
+fn says_left_allowed_mode(state: &RobotStateMsg) -> Option<bool> {
+    match &state.robot.as_ref()?.fault {
+        Said::Value(fault) => Some(fault.starts_with(LEFT_ALLOWED_MODE)),
+        Said::Null => Some(false),
+        Said::Unknown => None,
+    }
 }
 
-/// The gate measured the driver's age when it sent the message; the time since it arrived adds up.
+/// Keep clear, also just after Studio dropped the message that said so, or if a later one leaves
+/// it out.
+fn left_allowed_mode(facts: &Facts) -> bool {
+    match facts.state {
+        Some(_) => facts
+            .fresh()
+            .is_some_and(|state| says_left_allowed_mode(state).unwrap_or(facts.left_mode_before)),
+        None => facts.left_mode_before && facts.heard.is_some_and(|(age, at)| !is_old(age, at)),
+    }
+}
+
+/// The gate measured the driver's age when it made the message; the time since then adds up.
 /// A gate that says nothing for two seconds knows nothing of the driver either. Nothing that
 /// Studio does itself ends that, only a message.
 pub fn driver_silent(facts: &Facts) -> bool {
     if !facts.is_rnc1 {
         return false;
     }
-    let (heard, waited) = match facts.state {
-        Some((state, since)) => (
-            state
-                .robot
-                .as_ref()
-                .map(|report| (report.status_age, since)),
-            facts.connected.is_some(),
-        ),
-        // A new connection gets its first message in a moment.
-        None => (
-            facts.heard_before,
-            facts
-                .connected
-                .is_some_and(|connected| connected > ROBOT_STATE_FRESH),
-        ),
-    };
+    // A new connection gets its first message in a moment.
+    let waited = facts
+        .connected
+        .is_some_and(|connected| facts.state.is_some() || connected > ROBOT_STATE_FRESH);
+    let heard = facts.heard.or_else(|| {
+        let (state, since) = facts.state?;
+        Some((state.robot.as_ref()?.status_age, since))
+    });
     let Some((age, since)) = heard else {
         let matters = facts.arm == Arm::Held || facts.stop_unconfirmed;
         return waited || (facts.connected.is_none() && matters);
@@ -356,7 +393,7 @@ pub fn driver_silent(facts: &Facts) -> bool {
     is_old(age, since) && !shut_down
 }
 
-/// `since` the message arrived, the driver's report, of this `age` then, is too old to say what
+/// `since` the message was made, the driver's report, of this `age` then, is too old to say what
 /// the driver does now.
 fn is_old(age: StatusAge, since: Duration) -> bool {
     since > ROBOT_STATE_FRESH
@@ -375,8 +412,8 @@ pub fn teleop_stopped(facts: &Facts) -> bool {
         && !facts.enable_pending
         && !facts.ending_teleop
         && facts.fresh().is_some_and(|state| {
-            state.mode.pending.is_none()
-                && (state.gate_state != GateState::Teleop || state.mode.granted.is_none())
+            state.mode.pending.is_null()
+                && (state.gate_state != GateState::Teleop || state.mode.granted.is_null())
         })
 }
 
@@ -390,27 +427,45 @@ pub struct RobotMemory {
     /// Without regard to an Enable that the robot has not answered yet.
     arm: Arm,
     enable_awaited: bool,
+    /// When the last Enable was sent or, later, when Studio learned what became of it: whatever
+    /// the gate made after that, it knew of it.
+    enable_settled_at: Option<Instant>,
     /// What `arm` is if the driver never took it for the last Enable; none once that is settled.
     arm_without_enable: Option<Arm>,
     /// Its gate sends the driver's report; none until it or its advert said so.
     sends_report: Option<bool>,
-    /// The driver's age in the last message with a report, and when that arrived.
+    /// A message had the driver's report: one without it leaves it out.
+    has_reported: bool,
+    /// The newest message, across connections.
+    newest: NewestSent,
+    /// The gate of this connection says when it made its messages.
+    dates_messages: bool,
+    /// The driver's age in the last message that could say it, and when that was made.
     heard: Option<(StatusAge, Instant)>,
-    /// The last message said that the robot had left the allowed motion mode.
+    /// The last message that could say it said that the robot had left the allowed motion mode.
     left_mode: bool,
     seen: Seen,
     /// The last hand-back seen to be done: the gate repeats it in every later message.
     handed_back: Option<String>,
     /// The result of an E-Stop is still to come.
     stop_awaited: bool,
-    /// What the last message said of a stop, unless a Stand / Reset got through since.
-    reported_stop: Option<ReportedStop>,
+    /// What the last message raised of a stop, unless a Stand / Reset got through since.
+    raised: Option<StopAlarm>,
+    /// Studio's newest stop, unless a Stand / Reset got through since.
+    own_stop: Option<OwnStop>,
     /// When an E-Stop ended without a confirmation.
     unconfirmed_since: Option<Instant>,
-    /// When one last ended with it.
-    confirmed_at: Option<Instant>,
     /// When the last E-Stop was sent or Stand / Reset got through.
     stop_changed_at: Option<Instant>,
+    /// When the last Stand / Reset got through.
+    reset_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct OwnStop {
+    id: String,
+    /// The gate named it: every stop that it names later came after this one.
+    reached_gate: bool,
 }
 
 /// Whether Studio had a message of the robot before the one that shows a new hand-back as done:
@@ -446,10 +501,20 @@ impl RobotMemory {
         self.heard
     }
 
-    /// The robot's advert has what only a gate with the driver's report has. Its messages know
-    /// better.
-    pub fn advertises_report(&mut self) {
-        self.sends_report.get_or_insert(true);
+    /// The robot's advert has what only a gate with the driver's report has, or lacks it. Its
+    /// messages know better.
+    pub fn advertises_report(&mut self, has_it: bool) {
+        if has_it {
+            self.sends_report.get_or_insert(true);
+        } else {
+            // Another gate than before may answer for this robot: then its messages lack it too.
+            self.has_reported = false;
+        }
+    }
+
+    /// Whether the message is not older than one that Studio has seen.
+    pub fn admits(&mut self, state: &RobotStateMsg) -> bool {
+        self.newest.admits(state)
     }
 
     /// The robot may accept an Enable from the moment it is sent.
@@ -465,23 +530,25 @@ impl RobotMemory {
         self.unconfirmed_since.is_some()
     }
 
-    /// An E-Stop was confirmed after `received`.
-    pub fn confirmed_since(&self, received: Instant) -> bool {
-        self.confirmed_at.is_some_and(|at| at >= received)
+    /// A Stand / Reset got through after `at`.
+    pub fn was_reset_since(&self, at: Instant) -> bool {
+        self.reset_at.is_some_and(|reset| reset >= at)
     }
 
-    pub fn enable_sent(&mut self) {
+    pub fn enable_sent(&mut self, now: Instant) {
         self.arm_without_enable = Some(self.arm());
         self.enable_awaited = true;
+        self.enable_settled_at = Some(now);
         if self.seen == Seen::BeforeConnect {
             self.seen = Seen::Never;
         }
     }
 
     /// Without this, or unless it certainly `refused`, the Enable may have been accepted.
-    pub fn enable_answered(&mut self, refused: bool) {
+    pub fn enable_answered(&mut self, refused: bool, now: Instant) {
         if std::mem::take(&mut self.enable_awaited) && !refused {
             self.arm = Arm::Held;
+            self.enable_settled_at = Some(now);
         }
     }
 
@@ -494,39 +561,76 @@ impl RobotMemory {
     }
 
     /// Nobody will know whether the robot accepted the last Enable.
-    fn enable_overtaken(&mut self) {
-        self.enable_answered(false);
+    fn enable_overtaken(&mut self, now: Instant) {
+        self.enable_answered(false, now);
         self.arm_without_enable = None;
     }
 
-    /// An E-Stop is on its way. It overtakes an Enable, whose answer is then never read.
-    pub fn stop_sent(&mut self, now: Instant) {
+    /// The E-Stop with this id is on its way. It overtakes an Enable, whose answer is then never
+    /// read.
+    pub fn stop_sent(&mut self, stop_id: &str, now: Instant) {
+        self.newest_stop_is(stop_id);
         self.stop_changed_at = Some(now);
-        self.enable_overtaken();
+        self.enable_overtaken(now);
         self.stop_awaited = true;
         // The alarm that the last message raised stays until something ends it.
-        if self.stop_is_proven() == Some(false) {
+        if self.raises_alarm() {
             self.keep_alarm(now);
         }
     }
 
-    /// Whether the stop that the robot reports proves that it stopped; none if it reports none.
-    fn stop_is_proven(&self) -> Option<bool> {
-        let stopped = self.reported_stop?;
-        Some(stopped.proves(self.arm()))
+    /// The stop of Studio's that the robot got, or gets, last.
+    pub fn newest_stop_is(&mut self, stop_id: &str) {
+        if self.own_stop.as_ref().is_none_or(|stop| stop.id != stop_id) {
+            self.own_stop = Some(OwnStop {
+                id: stop_id.to_owned(),
+                reached_gate: false,
+            });
+        }
+    }
+
+    /// The gate said that this was the newest stop a client asked for.
+    pub fn gate_named(&mut self, stop_id: &str) {
+        if let Some(stop) = self.own_stop.as_mut().filter(|stop| stop.id == stop_id) {
+            stop.reached_gate = true;
+        }
+    }
+
+    fn raises_alarm(&self) -> bool {
+        self.raised.is_some_and(|alarm| alarm.counts(self.arm()))
     }
 
     /// Stand / Reset got through.
     pub fn was_reset(&mut self, now: Instant) {
         self.stop_changed_at = Some(now);
-        self.reported_stop = None;
-        self.stop_ended(true, now);
+        self.reset_at = Some(now);
+        self.raised = None;
+        self.own_stop = None;
+        self.stop_awaited = false;
+        self.unconfirmed_since = None;
     }
 
     /// An E-Stop was sent or a Stand / Reset got through, and the driver's report in this message,
-    /// which arrived at `received`, is not from after it.
-    pub fn stop_changed(&self, state: &RobotStateMsg, received: Instant) -> bool {
-        !is_reported_after(state, received, self.stop_changed_at)
+    /// which was made at `at`, is not from after it.
+    pub fn stop_changed(&self, state: &RobotStateMsg, at: Instant) -> bool {
+        !is_reported_after(state, at, self.stop_changed_at)
+    }
+
+    /// The message is about the newest stop: it names Studio's, or it was made after whatever
+    /// Studio did last and can only know of a later one. If another computer's clock dates it,
+    /// nobody can tell the latter, and one that isn't dated proves nothing.
+    pub fn answers_stop(&self, state: &RobotStateMsg, at: Instant) -> bool {
+        let (Some(report), Some(sent)) = (state.robot.as_ref(), state.sent()) else {
+            return false;
+        };
+        let is_named = |stop: &OwnStop| report.stop_request.text() == Some(stop.id.as_str());
+        if self.own_stop.as_ref().is_some_and(is_named) {
+            return true;
+        }
+        let last_event = self.stop_changed_at.max(self.unconfirmed_since);
+        sent.is_here()
+            && self.own_stop.as_ref().is_none_or(|stop| stop.reached_gate)
+            && is_reported_after(state, at, last_event)
     }
 
     /// The page shows an unconfirmed stop, and drops the message that may have raised it.
@@ -536,6 +640,7 @@ impl RobotMemory {
 
     /// Another connection follows this robot from now on.
     pub fn connects(&mut self) {
+        self.dates_messages = false;
         if self.seen == Seen::SinceConnect {
             self.seen = Seen::BeforeConnect;
         }
@@ -543,64 +648,105 @@ impl RobotMemory {
 
     /// The link to the robot is gone, and with it the answer to whatever was on its way.
     pub fn lost_touch(&mut self, now: Instant) {
-        self.enable_overtaken();
+        self.enable_overtaken(now);
         if self.stop_awaited {
             self.stop_ended(false, now);
         }
     }
 
-    /// An E-Stop of Studio's ended, `confirmed` by the robot or not. The gate takes the report of
-    /// any driver that stopped for a confirmation.
+    /// An E-Stop of Studio's ended, `confirmed` by the gate or not. Only a message of the robot's
+    /// own report ends an alarm: the gate takes the report of any driver that stopped.
     pub fn stop_ended(&mut self, confirmed: bool, now: Instant) {
         self.stop_awaited = false;
         if !confirmed {
             self.unconfirmed_since = Some(now);
-        } else if self.stop_is_proven() != Some(false) {
-            self.unconfirmed_since = None;
-            self.confirmed_at = Some(now);
         }
     }
 
-    /// Learn from a `robot.state` that arrived at `received`.
-    pub fn see(&mut self, state: &RobotStateMsg, received: Instant) {
-        // The gate neither starts an Enable nor forwards under one.
-        let no_enable = state.mode == GateMode::default();
+    /// Learn from a `robot.state` that was made at `at`.
+    pub fn see(&mut self, state: &RobotStateMsg, at: Instant) {
         let report = state.robot.as_ref();
-        self.sends_report = Some(report.is_some());
-        self.heard = report.map(|report| (report.status_age, received));
-        self.left_mode = report.is_some_and(left_allowed_mode);
-        let is_fresh = report.is_some_and(|report| !is_old(report.status_age, Duration::ZERO));
+        self.has_reported |= report.is_some();
+        self.sends_report = Some(self.has_reported);
+        self.hear(state, at);
+        self.left_mode = says_left_allowed_mode(state).unwrap_or(self.left_mode);
+        self.learn_arm(state, at);
+        if let Some(Said::Value(stop)) = report.map(|report| &report.stop_request) {
+            self.gate_named(stop);
+        }
+        // What the last message raised, one that leaves something out does not end.
+        if self.raises_alarm() && !state.is_whole() {
+            self.keep_alarm(at);
+        }
+        self.raised = raised_alarm(state, Duration::ZERO);
+        let confirmed = confirmed_stop(state, Duration::ZERO, self.arm());
+        if confirmed.is_some() && self.answers_stop(state, at) {
+            self.unconfirmed_since = None;
+        }
+    }
+
+    /// The driver's age, if the message can say it. Otherwise what is known gets older: the gate
+    /// always says it, and one that dates its messages dates them all.
+    fn hear(&mut self, state: &RobotStateMsg, at: Instant) {
+        let Some(report) = &state.robot else {
+            return;
+        };
+        let is_dated = report.sent.is_some();
+        let was_dated = self.dates_messages;
+        self.dates_messages |= is_dated;
+        let is_known = |age: StatusAge| age != StatusAge::Unknown;
+        self.heard = match self.heard {
+            _ if is_known(report.status_age) && (is_dated || !was_dated) => {
+                Some((report.status_age, at))
+            }
+            Some((age, heard_at)) if is_known(age) => Some((age, heard_at)),
+            _ if is_dated || was_dated => Some((StatusAge::Never, at)),
+            // A gate that never said either.
+            _ => Some((StatusAge::Unknown, at)),
+        };
+    }
+
+    /// The driver holds the arm, or did when the message was made: all that a very old one can say.
+    pub fn see_arm_held(&mut self, state: &RobotStateMsg) {
+        if state.arm_mode.value().is_some() {
+            self.arm = Arm::Held;
+            self.arm_without_enable = None;
+        }
+    }
+
+    /// Who carries the arm. That the driver doesn't hold it takes a message that leaves nothing
+    /// out, made on this computer after Studio's last Enable was settled.
+    fn learn_arm(&mut self, state: &RobotStateMsg, at: Instant) {
+        let is_fresh = state
+            .robot
+            .as_ref()
+            .is_some_and(|report| !is_old(report.status_age, Duration::ZERO));
         let saw_it = match std::mem::replace(&mut self.seen, Seen::SinceConnect) {
             Seen::SinceConnect => true,
             Seen::BeforeConnect => is_fresh,
             Seen::Never => false,
         };
-        if let Some(done) = state
-            .handback
-            .as_ref()
-            .filter(|handback| handback.status == "done")
-        {
-            let is_new = self.handed_back.as_ref() != Some(&done.id);
-            if is_new {
-                self.handed_back = Some(done.id.clone());
-            }
-            // Else it may be from before an Enable.
-            if is_new && saw_it && no_enable {
-                self.arm = Arm::NotHeld;
-                self.arm_without_enable = self.arm_without_enable.map(|_| Arm::NotHeld);
-            }
+        let done = state.handback.value().filter(|it| it.status == "done");
+        let is_handed_back = done.is_some_and(|it| self.handed_back.as_ref() != Some(&it.id));
+        if is_handed_back {
+            self.handed_back = done.map(|it| it.id.clone());
         }
-        if state.arm_mode.is_some() {
-            self.arm = Arm::Held;
-            self.arm_without_enable = None;
-        } else if self.arm == Arm::Unknown && no_enable && is_fresh {
+        self.see_arm_held(state);
+        let is_free = state.is_whole()
+            && state.arm_mode.is_null()
+            && state.mode.is_off()
+            && state.sent().is_some_and(Sent::is_here)
+            && self.enable_settled_at.is_none_or(|settled| at > settled);
+        if !is_free {
+            return;
+        }
+        // Else the hand-back may be from before an Enable.
+        if is_handed_back && saw_it {
+            self.arm = Arm::NotHeld;
+            self.arm_without_enable = self.arm_without_enable.map(|_| Arm::NotHeld);
+        } else if self.arm == Arm::Unknown && is_fresh {
             // Once it is held only a hand-back counts: this may be from before the Enable.
             self.arm = Arm::NotHeld;
-        }
-        self.reported_stop = reported_stop(state, Duration::ZERO);
-        let is_news = is_reported_after(state, received, self.unconfirmed_since);
-        if self.stop_is_proven() == Some(true) && is_news {
-            self.unconfirmed_since = None;
         }
     }
 }
@@ -608,7 +754,8 @@ impl RobotMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dorobot_studio_core::robot_state::{GatePhase, HandbackReport};
+    use dorobot_studio_core::robot_state::{host_boot_id, GateMode, GatePhase, HandbackReport};
+    use std::cell::Cell;
 
     const UNCONFIRMED: Safety = Safety::StopUnconfirmed {
         left_allowed_mode: false,
@@ -625,16 +772,37 @@ mod tests {
         Duration::from_millis(ms)
     }
 
+    fn named(text: &str) -> Said {
+        Said::Value(text.into())
+    }
+
+    /// What a message says of an Enable while there is none.
+    fn no_enable() -> GateMode {
+        GateMode {
+            pending: Said::Null,
+            granted: Said::Null,
+        }
+    }
+
     /// A gate that forwards to a healthy robot, its driver's status 100 ms old.
     fn healthy() -> RobotStateMsg {
         RobotStateMsg {
-            arm_mode: Some("arm_sdk".into()),
+            arm_mode: named("arm_sdk"),
             mode: GateMode {
-                pending: None,
-                granted: Some("m-1".into()),
+                pending: Said::Null,
+                granted: named("m-1"),
             },
+            handback: Said::Null,
             robot: Some(RobotReport {
+                freeze: Said::Null,
+                fault: Said::Null,
+                recover_prompt: Said::Null,
                 status_age: StatusAge::Ms(100),
+                stop_request: Said::Null,
+                sent: Some(Sent {
+                    boot: host_boot_id().map(Into::into),
+                    mono_ns: 1,
+                }),
                 ..RobotReport::default()
             }),
             ..RobotStateMsg::new(GateState::Teleop, GatePhase::Follow, Some("RUNNING".into()))
@@ -646,12 +814,13 @@ mod tests {
             is_rnc1: true,
             connected: Some(ms(60_000)),
             state: Some((state, ms(300))),
-            heard_before: None,
+            heard: None,
             left_mode_before: false,
             arm: Arm::Held,
             stop_unconfirmed: false,
-            confirmed_since: false,
+            was_reset_since: false,
             stop_changed: false,
+            answers_stop: true,
             confirming: false,
             teleop_enabled: true,
             enable_pending: false,
@@ -664,14 +833,19 @@ mod tests {
         state.robot.as_mut().unwrap()
     }
 
-    /// The gate latched an E-stop; the driver stopped as `freeze` says.
+    /// The gate latched an E-stop; the driver stopped as `freeze` says, and has nothing to freeze
+    /// only if it does not hold the arm.
     fn stopped(freeze: Option<&str>) -> RobotStateMsg {
         let mut state = healthy();
         state.gate_state = GateState::Estopped;
         state.phase = GatePhase::None;
-        state.mode.granted = None;
+        state.mode.granted = Said::Null;
         state.robot_state = Some("ESTOPPED".into());
-        report(&mut state).freeze = freeze.map(Into::into);
+        report(&mut state).freeze = freeze.into();
+        report(&mut state).stop_confirmed = freeze != Some("unconfirmed");
+        if freeze.is_none() {
+            state.arm_mode = Said::Null;
+        }
         state
     }
 
@@ -679,12 +853,12 @@ mod tests {
         let mut state = healthy();
         state.gate_state = GateState::Leased;
         state.phase = GatePhase::None;
-        state.mode.granted = None;
+        state.mode.granted = Said::Null;
         state.robot_state = Some("FAULT".into());
         let robot = report(&mut state);
-        robot.fault = Some(fault.into());
-        robot.freeze = Some("unconfirmed".into());
-        robot.recover_prompt = prompt.map(Into::into);
+        robot.fault = named(fault);
+        robot.freeze = named("unconfirmed");
+        robot.recover_prompt = prompt.into();
         state
     }
 
@@ -693,7 +867,7 @@ mod tests {
         assert_eq!(safety(&facts(&healthy())), None);
         let mut leased = healthy();
         leased.gate_state = GateState::Leased;
-        leased.mode.granted = None;
+        leased.mode.granted = Said::Null;
         let idle = Facts {
             teleop_enabled: false,
             ..facts(&leased)
@@ -801,7 +975,7 @@ mod tests {
                 safety(&Facts {
                     connected: linked.then_some(ms(60_000)),
                     state: (!dropped).then_some((&state, ms(since))),
-                    heard_before: dropped.then_some((age, ms(since))),
+                    heard: dropped.then_some((age, ms(since))),
                     arm,
                     stop_unconfirmed,
                     teleop_enabled: false,
@@ -828,7 +1002,7 @@ mod tests {
             safety(&Facts {
                 connected: None,
                 state: None,
-                heard_before: Some((age, ms(since))),
+                heard: Some((age, ms(since))),
                 left_mode_before: said,
                 arm,
                 stop_unconfirmed,
@@ -864,7 +1038,7 @@ mod tests {
     fn nothing_flashes_while_only_time_passes() {
         let mut lost = healthy();
         lost.gate_state = GateState::Leased;
-        lost.mode = GateMode::default();
+        lost.mode = no_enable();
         let states = [
             healthy(),
             lost,
@@ -894,9 +1068,9 @@ mod tests {
                             safety(&Facts {
                                 connected: link.map(|link| ms((link + since as i64) as u64)),
                                 state: (!dropped).then_some((&state, ms(since))),
-                                heard_before: dropped.then_some((age, ms(since))),
+                                heard: dropped.then_some((age, ms(since))),
                                 left_mode_before: dropped
-                                    && left_allowed_mode(state.robot.as_ref().unwrap()),
+                                    && says_left_allowed_mode(&state) == Some(true),
                                 arm,
                                 stop_unconfirmed,
                                 teleop_enabled,
@@ -934,7 +1108,7 @@ mod tests {
                 safety(&Facts {
                     connected: connected.map(ms),
                     state: None,
-                    heard_before: heard.map(|(age, since)| (age, ms(since))),
+                    heard: heard.map(|(age, since)| (age, ms(since))),
                     arm,
                     stop_unconfirmed,
                     teleop_enabled: false,
@@ -997,20 +1171,30 @@ mod tests {
             says
         );
         // Anything missing, and nothing is said.
-        let changes: [fn(&mut RobotStateMsg); 6] = [
+        let changes: [fn(&mut RobotStateMsg); 13] = [
+            |state| report(state).stop_confirmed = false,
+            |state| report(state).stop_request = Said::Unknown,
+            |state| report(state).fault = Said::Unknown,
+            |state| report(state).recover_prompt = Said::Unknown,
+            |state| state.arm_mode = Said::Unknown,
+            |state| state.mode = GateMode::default(),
+            |state| state.handback = Said::Unknown,
             |state| state.gate_state = GateState::Leased,
             |state| state.gate_state = GateState::Idle,
             |state| state.robot_state = Some("HOLDING".into()),
             |state| state.robot_state = None,
-            |state| report(state).freeze = Some("pending".into()),
+            |state| report(state).freeze = named("pending"),
             |state| report(state).status_age = StatusAge::Unknown,
         ];
         for (index, change) in changes.into_iter().enumerate() {
             assert_eq!(of(change, |facts| facts), None, "{index}");
         }
+        // The driver may hold the arm, and nothing says that it froze it.
+        let says_no_freeze = |state: &mut RobotStateMsg| report(state).freeze = Said::Unknown;
+        assert_eq!(of(says_no_freeze, |facts| facts), Some(UNCONFIRMED));
         let outdated: [fn(Facts) -> Facts; 2] = [
             |facts| Facts {
-                stop_changed: true,
+                answers_stop: false,
                 ..facts
             },
             // Row 2 waits for the end of the click.
@@ -1034,14 +1218,14 @@ mod tests {
         }
         assert_eq!(
             of(
-                |state| report(state).fault = Some("write_failed".into()),
+                |state| report(state).fault = named("write_failed"),
                 |facts| facts
             ),
             Some(Safety::Fault("write_failed".into()))
         );
         assert_eq!(
             of(
-                |state| report(state).recover_prompt = Some("p-1".into()),
+                |state| report(state).recover_prompt = named("p-1"),
                 |facts| facts
             ),
             Some(Safety::Recoverable { keep_clear: false })
@@ -1075,7 +1259,7 @@ mod tests {
         for since in [0, 5000] {
             let remembered = safety(&Facts {
                 state: None,
-                heard_before: Some((StatusAge::Ms(0), ms(since))),
+                heard: Some((StatusAge::Ms(0), ms(since))),
                 arm: Arm::NotHeld,
                 teleop_enabled: false,
                 ..facts(&confirmed)
@@ -1106,15 +1290,24 @@ mod tests {
         for (arm, says) in arms.clone() {
             assert_eq!(of(same, arm, |facts| facts), says, "{arm:?}");
             // A freeze that the robot confirms counts whoever carries the arm.
-            let frozen =
-                |state: &mut RobotStateMsg| report(state).freeze = Some("confirmed".into());
+            let frozen = |state: &mut RobotStateMsg| report(state).freeze = named("confirmed");
             assert_eq!(of(frozen, arm, |facts| facts), Some(CONFIRMED), "{arm:?}");
+            // Read as null before: it confirms nothing, and still raises what it did.
+            let unread: [fn(&mut RobotStateMsg); 3] = [
+                |state| report(state).freeze = Said::Unknown,
+                |state| state.arm_mode = Said::Unknown,
+                |state| report(state).stop_confirmed = false,
+            ];
+            for (index, change) in unread.into_iter().enumerate() {
+                let raised = says.clone().filter(|says| *says == UNCONFIRMED);
+                assert_eq!(of(change, arm, |facts| facts), raised, "{arm:?} {index}");
+            }
             // What is missing here says nothing in either case, and raises nothing.
             let changes: [fn(&mut RobotStateMsg); 5] = [
                 |state| state.gate_state = GateState::Leased,
                 |state| state.robot_state = Some("HOLDING".into()),
                 |state| state.robot_state = None,
-                |state| report(state).freeze = Some("pending".into()),
+                |state| report(state).freeze = named("pending"),
                 |state| report(state).status_age = StatusAge::Unknown,
             ];
             for (index, change) in changes.into_iter().enumerate() {
@@ -1123,6 +1316,7 @@ mod tests {
             // From before the newest E-Stop or Stand / Reset.
             let before = of(same, arm, |facts| Facts {
                 stop_changed: true,
+                answers_stop: false,
                 ..facts
             });
             assert_eq!(before, None, "{arm:?}");
@@ -1135,13 +1329,13 @@ mod tests {
             // The rows with a state of their own.
             let old = |state: &mut RobotStateMsg| report(state).status_age = StatusAge::Ms(701);
             assert_eq!(of(old, arm, |facts| facts), Some(Safety::DriverSilent));
-            let fault = |state: &mut RobotStateMsg| report(state).fault = Some("x".into());
+            let fault = |state: &mut RobotStateMsg| report(state).fault = named("x");
             assert_eq!(
                 of(fault, arm, |facts| facts),
                 Some(Safety::Fault("x".into()))
             );
             let prompt = |state: &mut RobotStateMsg| {
-                report(state).recover_prompt = Some("p-1".into());
+                report(state).recover_prompt = named("p-1");
             };
             assert_eq!(
                 of(prompt, arm, |facts| facts),
@@ -1167,26 +1361,29 @@ mod tests {
     fn a_stop_with_nothing_to_freeze_ends_no_alarm_while_the_arm_may_be_held() {
         let t0 = Instant::now();
         let at = |after: u64| t0 + ms(after);
-        let mut nothing_frozen = stopped(None);
-        nothing_frozen.arm_mode = None;
+        let names = |mut state: RobotStateMsg, stop: &str| {
+            report(&mut state).stop_request = named(stop);
+            state
+        };
+        let nothing_frozen = |stop| names(stopped(None), stop);
         // The first E-Stop failed, then the driver is back.
         let alarmed = || {
             let mut memory = RobotMemory::default();
             memory.see(&healthy(), at(0));
-            memory.stop_sent(at(10));
+            memory.stop_sent("first", at(10));
             memory.stop_ended(false, at(20));
-            memory.see(&nothing_frozen, at(1000));
+            memory.see(&nothing_frozen("first"), at(1000));
             assert!(memory.stop_unconfirmed(), "its report");
             memory
         };
         let mut memory = alarmed();
-        memory.stop_sent(at(1100));
+        memory.stop_sent("second", at(1100));
         memory.stop_ended(true, at(1110));
         assert!(memory.stop_unconfirmed(), "the answer to another one");
-        memory.see(&nothing_frozen, at(1600));
+        memory.see(&nothing_frozen("second"), at(1600));
         assert!(memory.stop_unconfirmed(), "its next report");
         // A hand-back seen to be done, with the stop still latched.
-        let mut done = nothing_frozen.clone();
+        let mut done = nothing_frozen("second");
         done.handback = handed_back("h-1", None).handback;
         memory.see(&done, at(2100));
         assert!(!memory.stop_unconfirmed());
@@ -1196,51 +1393,121 @@ mod tests {
         memory.was_reset(at(1100));
         assert!(!memory.stop_unconfirmed());
         // A new stop before the next message: that one is from before the reset.
-        memory.stop_sent(at(1110));
+        memory.stop_sent("second", at(1110));
         memory.stop_ended(true, at(1120));
         assert!(!memory.stop_unconfirmed());
         // The driver does freeze the arm.
         let mut memory = alarmed();
-        memory.see(&stopped(Some("confirmed")), at(2000));
+        memory.see(&names(stopped(Some("confirmed")), "first"), at(2000));
         assert!(!memory.stop_unconfirmed());
 
         // No E-Stop of Studio's failed, e.g. the gate stopped the robot by itself. Clicking E-Stop
         // does not end the alarm that this raised either, whatever the gate answers.
-        let mut memory = RobotMemory::default();
-        memory.see(&healthy(), at(0));
-        memory.see(&nothing_frozen, at(1000));
-        assert!(!memory.stop_unconfirmed(), "the message says it by itself");
-        memory.stop_sent(at(1100));
-        assert!(memory.stop_unconfirmed());
-        memory.stop_ended(true, at(1110));
-        assert!(memory.stop_unconfirmed());
+        for raises in [stopped(None), stopped(Some("unconfirmed"))] {
+            let mut memory = RobotMemory::default();
+            memory.see(&healthy(), at(0));
+            memory.see(&raises, at(1000));
+            assert!(!memory.stop_unconfirmed(), "the message says it by itself");
+            memory.stop_sent("first", at(1100));
+            assert!(memory.stop_unconfirmed());
+            memory.stop_ended(true, at(1110));
+            assert!(memory.stop_unconfirmed());
+            memory.see(&stopped(Some("confirmed")), at(1600));
+            assert!(memory.stop_unconfirmed(), "the one before");
+            memory.see(&names(stopped(Some("confirmed")), "first"), at(1700));
+            assert!(!memory.stop_unconfirmed());
+        }
         // But a first E-Stop raises nothing while the next message is on its way, nor one with the
         // arm not held.
         let mut memory = RobotMemory::default();
         memory.see(&healthy(), at(0));
-        memory.stop_sent(at(100));
+        memory.stop_sent("first", at(100));
         memory.stop_ended(true, at(110));
         assert!(!memory.stop_unconfirmed());
         let mut memory = RobotMemory::default();
-        for after in [0, 1000] {
-            memory.see(&nothing_frozen, at(after));
-            memory.stop_sent(at(after + 100));
+        memory.see(&nothing_frozen("other"), at(0));
+        for (stop, after) in [("first", 100), ("second", 1100)] {
+            memory.stop_sent(stop, at(after));
             assert!(!memory.stop_unconfirmed());
-            memory.stop_ended(false, at(after + 110));
+            memory.stop_ended(false, at(after + 10));
             assert!(memory.stop_unconfirmed());
-            memory.stop_ended(true, at(after + 120));
+            memory.see(&nothing_frozen(stop), at(after + 20));
             assert!(!memory.stop_unconfirmed());
         }
         // An Enable that is waiting may hold the arm by now; one that was refused does not.
-        memory.enable_sent();
-        memory.stop_sent(at(3000));
+        memory.enable_sent(at(2900));
+        memory.stop_sent("third", at(3000));
         assert!(memory.stop_unconfirmed());
         let mut memory = RobotMemory::default();
-        memory.see(&nothing_frozen, at(0));
-        memory.enable_sent();
-        memory.enable_answered(true);
-        memory.stop_sent(at(3000));
+        memory.see(&stopped(None), at(0));
+        memory.enable_sent(at(100));
+        memory.enable_answered(true, at(110));
+        memory.stop_sent("first", at(3000));
         assert!(!memory.stop_unconfirmed());
+    }
+
+    /// Which stop a message answers, by its id or by when it was made.
+    #[test]
+    fn a_message_answers_the_newest_stop_by_its_id_or_its_time() {
+        let t0 = Instant::now();
+        let at = |after: u64| t0 + ms(after);
+        let of = |stop: Option<&str>| {
+            let mut state = stopped(Some("confirmed"));
+            report(&mut state).stop_request = stop.into();
+            state
+        };
+        let elsewhere = |stop: Option<&str>| {
+            let mut state = of(stop);
+            report(&mut state).sent.as_mut().unwrap().boot = Some("another".into());
+            state
+        };
+        let undated = |stop: Option<&str>| {
+            let mut state = of(stop);
+            report(&mut state).sent = None;
+            state
+        };
+        // Nothing happened yet: whoever stopped it, if Studio can tell when.
+        let mut memory = RobotMemory::default();
+        assert!(memory.answers_stop(&of(None), at(0)));
+        assert!(memory.answers_stop(&of(Some("theirs")), at(0)));
+        assert!(!memory.answers_stop(&elsewhere(None), at(0)));
+        assert!(!memory.answers_stop(&undated(None), at(0)));
+        // The newest one of two.
+        memory.stop_sent("first", at(100));
+        memory.stop_sent("second", at(200));
+        let answers = |memory: &RobotMemory, stop, after| memory.answers_stop(&of(stop), at(after));
+        for other in [None, Some("first"), Some("theirs"), Some("")] {
+            assert!(!answers(&memory, other, 5000), "{other:?}");
+        }
+        // The id is enough, whatever the clocks say, if the gate dates its messages at all.
+        assert!(answers(&memory, Some("second"), 201));
+        assert!(memory.answers_stop(&elsewhere(Some("second")), at(0)));
+        assert!(!memory.answers_stop(&undated(Some("second")), at(5000)));
+        // Once the gate named it, whatever it names later is newer.
+        memory.gate_named("first");
+        assert!(!answers(&memory, Some("theirs"), 5000));
+        memory.gate_named("second");
+        for other in [None, Some("first"), Some("theirs")] {
+            assert!(answers(&memory, other, 301), "{other:?}");
+            assert!(!answers(&memory, other, 300), "a report from before");
+            assert!(!memory.answers_stop(&elsewhere(other), at(5000)));
+        }
+        // Hearing of the same one again changes nothing; of another, that one counts.
+        memory.newest_stop_is("second");
+        assert!(answers(&memory, None, 301));
+        memory.newest_stop_is("third");
+        assert!(!answers(&memory, None, 5000));
+        assert!(!answers(&memory, Some("second"), 5000));
+        assert!(answers(&memory, Some("third"), 5000));
+        // An alarm that came up later, and a reset.
+        memory.gate_named("third");
+        memory.keep_alarm(at(1000));
+        assert!(!answers(&memory, None, 1100));
+        assert!(answers(&memory, None, 1101));
+        memory.was_reset(at(2000));
+        assert!(!answers(&memory, Some("third"), 2100));
+        assert!(answers(&memory, Some("third"), 2101));
+        assert!(!memory.answers_stop(&elsewhere(Some("third")), at(5000)));
     }
 
     #[test]
@@ -1251,7 +1518,7 @@ mod tests {
         // The driver's report in these is 100 ms old when they arrive.
         let state = stopped(Some("confirmed"));
         assert!(!memory.stop_changed(&state, before));
-        memory.stop_sent(at(10));
+        memory.stop_sent("first", at(10));
         assert!(memory.stop_changed(&state, at(9)));
         assert!(memory.stop_changed(&state, at(110)), "a report from before");
         assert!(!memory.stop_changed(&state, at(111)));
@@ -1284,10 +1551,10 @@ mod tests {
             ..facts(&state)
         };
         assert_eq!(safety(&idle), None);
-        // The message is from before the confirmation of a later stop.
+        // The message is from before a Stand / Reset.
         let state = stopped(Some("unconfirmed"));
         let outdated = Facts {
-            confirmed_since: true,
+            was_reset_since: true,
             ..facts(&state)
         };
         assert_ne!(safety(&outdated), Some(UNCONFIRMED));
@@ -1318,7 +1585,7 @@ mod tests {
             // Any other fault, and none.
             let other = latched("telemetry_lost", prompt);
             assert_eq!(safety(&facts(&other)), Some(UNCONFIRMED));
-            report(&mut state).fault = None;
+            report(&mut state).fault = Said::Null;
             let no_fault = Facts {
                 stop_unconfirmed: true,
                 ..facts(&state)
@@ -1406,7 +1673,7 @@ mod tests {
         let mut lost = healthy();
         lost.gate_state = GateState::Leased;
         lost.phase = GatePhase::None;
-        lost.mode.granted = None;
+        lost.mode.granted = Said::Null;
         assert_eq!(
             safety(&facts(&lost)),
             Some(Safety::TeleopStopped { reason: None })
@@ -1423,7 +1690,7 @@ mod tests {
         );
         // Either is enough.
         let mut ungranted = healthy();
-        ungranted.mode.granted = None;
+        ungranted.mode.granted = Said::Null;
         assert!(teleop_stopped(&facts(&ungranted)));
         let mut idle = healthy();
         idle.gate_state = GateState::Idle;
@@ -1431,7 +1698,7 @@ mod tests {
         // An Enable that is still starting, at the gate or in Studio, or granted and not following
         // yet; and a Studio that does not believe teleop is on.
         let mut starting = lost.clone();
-        starting.mode.pending = Some("m-2".into());
+        starting.mode.pending = named("m-2");
         assert_eq!(safety(&facts(&starting)), None);
         let mut phase = healthy();
         phase.phase = GatePhase::None;
@@ -1476,15 +1743,15 @@ mod tests {
         report(&mut state).status_age = StatusAge::Ms(0);
         assert_eq!(of(&state), Some(UNCONFIRMED_OUT_OF_MODE));
         let mut other = state.clone();
-        report(&mut other).fault = Some("write_failed".into());
+        report(&mut other).fault = named("write_failed");
         assert_eq!(of(&other), Some(UNCONFIRMED));
-        report(&mut state).freeze = Some("confirmed".into());
+        report(&mut state).freeze = named("confirmed");
         assert_eq!(of(&state), Some(Safety::Recoverable { keep_clear: true }));
-        report(&mut state).recover_prompt = None;
+        report(&mut state).recover_prompt = Said::Null;
         assert_eq!(of(&state), Some(Safety::LeftAllowedMode));
-        report(&mut state).fault = Some("write_failed".into());
+        report(&mut state).fault = named("write_failed");
         assert_eq!(of(&state), Some(Safety::Fault("write_failed".into())));
-        report(&mut state).fault = None;
+        report(&mut state).fault = Said::Null;
         assert_eq!(
             of(&state),
             Some(Safety::TeleopStopped {
@@ -1492,7 +1759,7 @@ mod tests {
             })
         );
         state.gate_state = GateState::Teleop;
-        state.mode.granted = Some("m-1".into());
+        state.mode.granted = named("m-1");
         assert_eq!(of(&state), None);
     }
 
@@ -1658,14 +1925,14 @@ mod tests {
         });
         assert_eq!(fault, Some(Safety::Fault("telemetry lost".into())));
         // Nothing readable is still a fault.
-        report(&mut state).fault = Some("\u{7}".into());
+        report(&mut state).fault = named("\u{7}");
         let fault = safety(&Facts {
             teleop_enabled: false,
             ..facts(&state)
         });
         assert_eq!(fault, Some(Safety::Fault("?".into())));
         let lost = RobotStateMsg {
-            mode: GateMode::default(),
+            mode: no_enable(),
             ..healthy()
         };
         let stopped = safety(&Facts {
@@ -1682,76 +1949,85 @@ mod tests {
 
     // ---- what Studio remembers of a robot ----
 
+    /// A clock that goes on with every look.
+    fn ticks() -> impl Fn() -> Instant {
+        let (start, looks) = (Instant::now(), Cell::new(0));
+        move || {
+            looks.set(looks.get() + 1);
+            start + ms(looks.get())
+        }
+    }
+
     fn handed_back(id: &str, arm_mode: Option<&str>) -> RobotStateMsg {
         RobotStateMsg {
-            arm_mode: arm_mode.map(Into::into),
-            handback: Some(HandbackReport {
+            arm_mode: arm_mode.into(),
+            handback: Said::Value(HandbackReport {
                 id: id.into(),
                 status: "done".into(),
                 reason: None,
             }),
-            mode: GateMode::default(),
+            mode: no_enable(),
             ..healthy()
         }
     }
 
     #[test]
     fn the_arm_is_held_from_a_possibly_accepted_enable_to_a_completed_handback() {
-        let now = Instant::now();
+        let now = ticks();
         let mut memory = RobotMemory::default();
         assert_eq!(memory.arm(), Arm::Unknown);
         // The robot said no: nothing changed.
-        memory.enable_sent();
+        memory.enable_sent(now());
         assert_eq!(memory.arm(), Arm::Held, "it may be accepted any moment");
-        memory.enable_answered(true);
+        memory.enable_answered(true, now());
         assert_eq!(memory.arm(), Arm::Unknown);
         // Accepted, or no answer.
-        memory.enable_sent();
-        memory.enable_answered(false);
+        memory.enable_sent(now());
+        memory.enable_answered(false, now());
         assert_eq!(memory.arm(), Arm::Held);
         // Later ones that are refused do not let go of the arm.
-        memory.enable_sent();
-        memory.enable_answered(true);
+        memory.enable_sent(now());
+        memory.enable_answered(true, now());
         assert_eq!(memory.arm(), Arm::Held);
-        memory.see(&healthy(), now);
-        memory.see(&handed_back("h-1", None), now);
+        memory.see(&healthy(), now());
+        memory.see(&handed_back("h-1", None), now());
         assert_eq!(memory.arm(), Arm::NotHeld);
         // The gate repeats the same hand-back in every later message.
-        memory.enable_sent();
-        memory.enable_answered(false);
-        memory.see(&handed_back("h-1", None), now);
+        memory.enable_sent(now());
+        memory.enable_answered(false, now());
+        memory.see(&handed_back("h-1", None), now());
         assert_eq!(memory.arm(), Arm::Held);
-        memory.see(&handed_back("h-2", None), now);
+        memory.see(&handed_back("h-2", None), now());
         assert_eq!(memory.arm(), Arm::NotHeld);
         // No answer to an Enable ever comes when an E-Stop overtakes it.
-        memory.enable_sent();
-        memory.see(&handed_back("h-2", None), now);
+        memory.enable_sent(now());
+        memory.see(&handed_back("h-2", None), now());
         assert_eq!(memory.arm(), Arm::Held);
     }
 
     // T19-h.
     #[test]
     fn an_enable_refused_for_the_motion_mode_leaves_the_arm_as_it_was() {
-        let now = Instant::now();
+        let now = ticks();
         let mut idle = healthy();
         idle.gate_state = GateState::Leased;
-        idle.arm_mode = None;
-        idle.mode = GateMode::default();
+        idle.arm_mode = Said::Null;
+        idle.mode = no_enable();
         let remembers = |arm: Arm| {
             let mut memory = RobotMemory::default();
             match arm {
                 Arm::Unknown => {}
-                Arm::NotHeld => memory.see(&idle, now),
-                Arm::Held => memory.see(&healthy(), now),
+                Arm::NotHeld => memory.see(&idle, now()),
+                Arm::Held => memory.see(&healthy(), now()),
             }
             assert_eq!(memory.arm(), arm);
             memory
         };
         // The gateway accepted it, and the gate asks the driver.
         let enable = |memory: &mut RobotMemory| {
-            memory.enable_sent();
+            memory.enable_sent(now());
             assert_eq!(memory.arm(), Arm::Held);
-            memory.enable_answered(false);
+            memory.enable_answered(false, now());
             assert_eq!(memory.arm(), Arm::Held);
         };
         let reasons = [
@@ -1771,45 +2047,47 @@ mod tests {
             // Messages without an arm mode came in between: they may be from before the Enable.
             let mut memory = remembers(Arm::Held);
             enable(&mut memory);
-            memory.see(&idle, now);
+            memory.see(&idle, now());
             memory.enable_refused(reason);
             assert_eq!(memory.arm(), Arm::Held);
             // One with an arm mode wins, also before the answer and if a later one has none.
             for answered_first in [true, false] {
                 let mut memory = remembers(Arm::NotHeld);
-                memory.enable_sent();
+                memory.enable_sent(now());
                 if answered_first {
-                    memory.enable_answered(false);
+                    memory.enable_answered(false, now());
                 }
-                memory.see(&healthy(), now);
-                memory.enable_answered(false);
-                memory.see(&idle, now);
+                memory.see(&healthy(), now());
+                memory.enable_answered(false, now());
+                memory.see(&idle, now());
                 memory.enable_refused(reason);
                 assert_eq!(memory.arm(), Arm::Held, "{reason} {answered_first}");
             }
             // A hand-back that ended in between let go of the arm, whatever the Enable did.
             for answered_first in [true, false] {
                 let mut memory = remembers(Arm::Held);
-                memory.enable_sent();
+                memory.enable_sent(now());
                 if answered_first {
-                    memory.enable_answered(false);
+                    memory.enable_answered(false, now());
                 }
-                memory.see(&handed_back("h-1", None), now);
-                memory.enable_answered(false);
+                memory.see(&handed_back("h-1", None), now());
+                memory.enable_answered(false, now());
                 memory.enable_refused(reason);
                 assert_eq!(memory.arm(), Arm::NotHeld, "{reason} {answered_first}");
             }
             // An E-Stop overtook it, or the link went: what came of it is never known.
-            let ends: [fn(&mut RobotMemory, Instant); 2] =
-                [RobotMemory::stop_sent, RobotMemory::lost_touch];
+            let ends: [fn(&mut RobotMemory, Instant); 2] = [
+                |memory, at| memory.stop_sent("stop", at),
+                RobotMemory::lost_touch,
+            ];
             for (index, end) in ends.into_iter().enumerate() {
                 for answered in [true, false] {
                     let mut memory = remembers(Arm::NotHeld);
-                    memory.enable_sent();
+                    memory.enable_sent(now());
                     if answered {
-                        memory.enable_answered(false);
+                        memory.enable_answered(false, now());
                     }
-                    end(&mut memory, now);
+                    end(&mut memory, now());
                     memory.enable_refused(reason);
                     assert_eq!(memory.arm(), Arm::Held, "{index} {answered}");
                 }
@@ -1862,47 +2140,49 @@ mod tests {
 
     #[test]
     fn only_a_completed_handback_lets_go_of_the_arm() {
-        let now = Instant::now();
+        let now = ticks();
         // Studio was restarted: the robot itself says that it holds the arm.
         let mut memory = RobotMemory::default();
-        memory.see(&healthy(), now);
+        memory.see(&healthy(), now());
         assert_eq!(memory.arm(), Arm::Held);
         // It says so no more, e.g. after a restart of the driver: not a hand-back.
         let mut without = healthy();
-        without.arm_mode = None;
-        memory.see(&without, now);
+        without.arm_mode = Said::Null;
+        memory.see(&without, now());
         assert_eq!(memory.arm(), Arm::Held);
         for status in ["pending", "failed", "interrupted"] {
             let mut state = handed_back("h-1", None);
-            state.handback.as_mut().unwrap().status = status.into();
-            memory.see(&state, now);
+            if let Said::Value(handback) = &mut state.handback {
+                handback.status = status.into();
+            }
+            memory.see(&state, now());
             assert_eq!(memory.arm(), Arm::Held, "{status}");
         }
         // That one becomes done.
-        memory.see(&handed_back("h-1", None), now);
+        memory.see(&handed_back("h-1", None), now());
         assert_eq!(memory.arm(), Arm::NotHeld);
         // One from before the arm was taken again, seen only now.
         let mut memory = RobotMemory::default();
-        memory.see(&handed_back("h-0", Some("arm_sdk")), now);
+        memory.see(&handed_back("h-0", Some("arm_sdk")), now());
         assert_eq!(memory.arm(), Arm::Held);
-        memory.see(&handed_back("h-0", None), now);
+        memory.see(&handed_back("h-0", None), now());
         assert_eq!(memory.arm(), Arm::Held);
         // An Enable is on its way.
         let mut memory = RobotMemory::default();
-        memory.enable_sent();
-        memory.see(&handed_back("h-3", None), now);
+        memory.enable_sent(now());
+        memory.see(&handed_back("h-3", None), now());
         assert_eq!(memory.arm(), Arm::Held);
     }
 
     /// The driver's own word, but only while it is fresh.
     #[test]
     fn a_fresh_report_without_an_arm_mode_shows_that_the_arm_is_not_held() {
-        let now = Instant::now();
+        let now = ticks();
         let idle = |age: StatusAge| {
             let mut state = RobotStateMsg {
                 gate_state: GateState::Idle,
-                arm_mode: None,
-                mode: GateMode::default(),
+                arm_mode: Said::Null,
+                mode: no_enable(),
                 ..healthy()
             };
             report(&mut state).status_age = age;
@@ -1911,27 +2191,27 @@ mod tests {
         let fresh = idle(StatusAge::Ms(1000));
         let after = |state: &RobotStateMsg| {
             let mut memory = RobotMemory::default();
-            memory.see(state, now);
+            memory.see(state, now());
             memory
         };
         let mut memory = after(&fresh);
         assert_eq!(memory.arm(), Arm::NotHeld);
         // It goes silent later: the gate relays its last word, and nothing has changed.
-        memory.see(&idle(StatusAge::Ms(60_000)), now);
+        memory.see(&idle(StatusAge::Ms(60_000)), now());
         assert_eq!(memory.arm(), Arm::NotHeld);
         // Then someone takes the arm, or Studio tries to.
-        memory.see(&healthy(), now);
+        memory.see(&healthy(), now());
         assert_eq!(memory.arm(), Arm::Held);
         let mut memory = after(&fresh);
-        memory.enable_sent();
-        memory.enable_answered(false);
-        memory.see(&fresh, now);
+        memory.enable_sent(now());
+        memory.enable_answered(false, now());
+        memory.see(&fresh, now());
         assert_eq!(memory.arm(), Arm::Held, "the report may be from before");
 
         // No evidence: the last word of a driver that was silent before Studio looked, a driver
         // that never reported, an Enable that the gate is still starting, another robot's gate.
         let mut starting = fresh.clone();
-        starting.mode.pending = Some("m-9".into());
+        starting.mode.pending = named("m-9");
         let mut other = fresh.clone();
         other.robot = None;
         for state in [
@@ -1942,7 +2222,7 @@ mod tests {
         ] {
             let mut memory = after(&state);
             assert_eq!(memory.arm(), Arm::Unknown, "{state:?}");
-            memory.see(&fresh, now);
+            memory.see(&fresh, now());
             assert_eq!(memory.arm(), Arm::NotHeld);
         }
         // A silent driver's last word is enough the other way round.
@@ -1952,17 +2232,17 @@ mod tests {
 
         // Seen while an Enable is on its way, which is then refused.
         let mut memory = RobotMemory::default();
-        memory.enable_sent();
-        memory.see(&fresh, now);
+        memory.enable_sent(now());
+        memory.see(&fresh, now());
         assert_eq!(memory.arm(), Arm::Held);
-        memory.enable_answered(true);
+        memory.enable_answered(true, now());
         assert_eq!(memory.arm(), Arm::NotHeld);
     }
 
     /// It is done already in the first message: the arm may have been taken again since (T19-d).
     #[test]
     fn a_handback_from_before_studio_looked_needs_a_fresh_report() {
-        let now = Instant::now();
+        let now = ticks();
         let done = |id: &str, age: StatusAge| {
             let mut state = handed_back(id, None);
             report(&mut state).status_age = age;
@@ -1970,28 +2250,28 @@ mod tests {
         };
         for silent in [StatusAge::Ms(60_000), StatusAge::Never] {
             let mut memory = RobotMemory::default();
-            memory.see(&done("h-1", silent), now);
+            memory.see(&done("h-1", silent), now());
             assert_eq!(memory.arm(), Arm::Unknown);
             // The gate repeats it.
-            memory.see(&done("h-1", silent), now);
+            memory.see(&done("h-1", silent), now());
             assert_eq!(memory.arm(), Arm::Unknown);
             let mut later = RobotMemory::default();
-            later.see(&done("h-1", silent), now);
+            later.see(&done("h-1", silent), now());
             // One that Studio sees become done counts, even if the driver is silent by then.
-            memory.see(&done("h-2", silent), now);
+            memory.see(&done("h-2", silent), now());
             assert_eq!(memory.arm(), Arm::NotHeld);
             // The driver speaks up.
-            later.see(&done("h-1", StatusAge::Ms(100)), now);
+            later.see(&done("h-1", StatusAge::Ms(100)), now());
             assert_eq!(later.arm(), Arm::NotHeld);
         }
         let mut memory = RobotMemory::default();
-        memory.see(&done("h-1", StatusAge::Ms(100)), now);
+        memory.see(&done("h-1", StatusAge::Ms(100)), now());
         assert_eq!(memory.arm(), Arm::NotHeld);
         // Studio's own Enable went out before the first message: nothing says which was first.
         let mut memory = RobotMemory::default();
-        memory.enable_sent();
-        memory.enable_answered(false);
-        memory.see(&done("h-1", StatusAge::Ms(100)), now);
+        memory.enable_sent(now());
+        memory.enable_answered(false, now());
+        memory.see(&done("h-1", StatusAge::Ms(100)), now());
         assert_eq!(memory.arm(), Arm::Held);
     }
 
@@ -1999,30 +2279,41 @@ mod tests {
     /// the first one.
     #[test]
     fn the_messages_know_better_than_the_advert() {
-        let now = Instant::now();
+        let now = ticks();
         let mut memory = RobotMemory::default();
         assert_eq!(memory.sends_report(), None);
-        memory.advertises_report();
+        memory.advertises_report(true);
         assert_eq!(memory.sends_report(), Some(true));
         assert_eq!(memory.heard(), None);
-        memory.see(&healthy(), now);
-        assert_eq!(memory.heard(), Some((StatusAge::Ms(100), now)));
         let mut legacy = healthy();
         legacy.robot = None;
-        memory.see(&legacy, now);
-        memory.advertises_report();
+        memory.see(&legacy, now());
+        memory.advertises_report(true);
         assert_eq!(memory.sends_report(), Some(false));
         assert_eq!(memory.heard(), None);
-        memory.see(&healthy(), now);
+        let at = now();
+        memory.see(&healthy(), at);
+        let heard = Some((StatusAge::Ms(100), at));
+        assert_eq!(memory.heard(), heard);
+        // From then on a message without it leaves it out.
+        memory.see(&legacy, now());
         memory.connects();
+        memory.advertises_report(true);
+        memory.see(&legacy, now());
         assert_eq!(memory.sends_report(), Some(true));
-        assert_eq!(memory.heard(), Some((StatusAge::Ms(100), now)));
+        assert_eq!(memory.heard(), heard);
+        // Unless another gate answers now, whose advert lacks it too. The advert alone is not
+        // enough: a dead gate's last word still counts.
+        memory.advertises_report(false);
+        assert_eq!(memory.sends_report(), Some(true));
+        memory.see(&legacy, now());
+        assert_eq!(memory.sends_report(), Some(false));
     }
 
     /// Studio did not listen between two connections, e.g. while another robot was connected.
     #[test]
     fn a_handback_while_studio_did_not_listen_needs_a_fresh_report_too() {
-        let now = Instant::now();
+        let now = ticks();
         let done = |age: StatusAge| {
             let mut state = handed_back("h-1", None);
             report(&mut state).status_age = age;
@@ -2037,20 +2328,20 @@ mod tests {
             (StatusAge::Ms(100), true, Arm::Held),
         ] {
             let mut memory = RobotMemory::default();
-            memory.see(&healthy(), now);
+            memory.see(&healthy(), now());
             memory.connects();
             if enabled {
-                memory.enable_sent();
-                memory.enable_answered(false);
+                memory.enable_sent(now());
+                memory.enable_answered(false, now());
             }
             for _ in 0..2 {
-                memory.see(&done(age), now);
+                memory.see(&done(age), now());
                 assert_eq!(memory.arm(), arm, "{age:?} {enabled}");
             }
             // From then on Studio listens again.
             let mut next = handed_back("h-2", None);
             report(&mut next).status_age = age;
-            memory.see(&next, now);
+            memory.see(&next, now());
             assert_eq!(memory.arm(), Arm::NotHeld);
         }
     }
@@ -2058,27 +2349,29 @@ mod tests {
     /// The robot link went away: no answer to what was on its way is ever read.
     #[test]
     fn what_was_on_its_way_when_the_link_went_counts_as_done_and_unconfirmed() {
-        let now = Instant::now();
+        let now = ticks();
         let mut memory = RobotMemory::default();
-        memory.lost_touch(now);
+        memory.lost_touch(now());
         assert_eq!(memory.arm(), Arm::Unknown);
         assert!(!memory.stop_unconfirmed());
-        memory.enable_sent();
-        memory.stop_sent(now);
-        memory.lost_touch(now);
+        memory.enable_sent(now());
+        memory.stop_sent("stop", now());
+        memory.lost_touch(now());
         assert_eq!(memory.arm(), Arm::Held);
         assert!(memory.stop_unconfirmed());
         // Nothing of it is left over.
-        memory.see(&healthy(), now);
-        memory.see(&handed_back("h-1", None), now);
+        memory.see(&healthy(), now());
+        memory.see(&handed_back("h-1", None), now());
         assert_eq!(memory.arm(), Arm::NotHeld);
-        memory.stop_ended(true, now);
-        memory.lost_touch(now);
+        memory.stop_ended(true, now());
+        assert!(memory.stop_unconfirmed(), "only the gate's word");
+        memory.was_reset(now());
+        memory.lost_touch(now());
         assert!(!memory.stop_unconfirmed());
         // A stop that overtakes an Enable: that one's answer is not read either.
-        memory.enable_sent();
-        memory.stop_sent(now);
-        memory.see(&handed_back("h-2", None), now);
+        memory.enable_sent(now());
+        memory.stop_sent("stop", now());
+        memory.see(&handed_back("h-2", None), now());
         assert_eq!(memory.arm(), Arm::NotHeld);
     }
 
@@ -2092,13 +2385,13 @@ mod tests {
             assert!(memory.stop_unconfirmed());
             memory
         };
-        // Another stop that is confirmed.
+        // The gate's answer to another stop is not the robot's word.
         let mut memory = unconfirmed();
         memory.stop_ended(true, at(10));
-        assert!(!memory.stop_unconfirmed());
+        assert!(memory.stop_unconfirmed());
         // The robot's own report, measured after the stop ended (it is 100 ms old here).
         let mut nothing_held = stopped(None);
-        nothing_held.arm_mode = None;
+        nothing_held.arm_mode = Said::Null;
         for state in [stopped(Some("confirmed")), nothing_held] {
             let mut memory = unconfirmed();
             memory.see(&state, at(100));

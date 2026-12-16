@@ -1,6 +1,6 @@
 use dorobot_studio_core::{
     arp_backend::{
-        send_emergency_stop, ArpError, ArpMotionFence, ArpRemoteBackend, ArpRemoteControl,
+        new_stop_id, send_named_stop, ArpError, ArpMotionFence, ArpRemoteBackend, ArpRemoteControl,
         ArpState, ArpWsClient, HandbackStarted, RobotCapabilities, TeleopMode,
     },
     guided_session::{
@@ -10,7 +10,7 @@ use dorobot_studio_core::{
     },
     robot_state::{
         parse_enable_refused, parse_mode_lost, parse_robot_state, robot_safety_event_topic,
-        robot_state_topic, EnableRefused, ModeLost, RobotStateMsg,
+        robot_state_topic, EnableRefused, ModeLost, NewestSent, RobotStateMsg,
     },
 };
 use serde::Deserialize;
@@ -70,8 +70,54 @@ pub struct ArrivedGesture {
     pub received_ns: Option<u64>,
 }
 
-/// The newest `robot.state` that nobody read yet, and when it reached Studio.
-type NewestState = Arc<Mutex<Option<(RobotStateMsg, Instant)>>>;
+/// The newest `robot.state` that nobody read yet.
+#[derive(Clone, Debug)]
+pub struct ArrivedState {
+    pub state: RobotStateMsg,
+    /// When the gate made it, or when it arrived if nobody can tell: its age counts from here.
+    pub at: Instant,
+    pub received: Instant,
+    /// The stops that it and the unread messages before it named as the newest one.
+    pub stops: VecDeque<String>,
+}
+
+const STOPS_NAMED: usize = 16;
+
+#[derive(Default)]
+struct StateInbox {
+    unread: Option<ArrivedState>,
+    sent: NewestSent,
+}
+
+impl StateInbox {
+    /// Keep the message unless a newer one came before it.
+    fn put(&mut self, state: RobotStateMsg, at: Instant, received: Instant) {
+        if !self.sent.admits(&state) {
+            return;
+        }
+        let mut stops = self
+            .unread
+            .take()
+            .map(|unread| unread.stops)
+            .unwrap_or_default();
+        let stop = state
+            .robot
+            .as_ref()
+            .and_then(|robot| robot.stop_request.value());
+        if let Some(stop) = stop.filter(|stop| stops.back() != Some(stop)) {
+            if stops.len() == STOPS_NAMED {
+                stops.pop_front();
+            }
+            stops.push_back(stop.clone());
+        }
+        self.unread = Some(ArrivedState {
+            state,
+            at,
+            received,
+            stops,
+        });
+    }
+}
 
 /// What the page reads of the gate's `robot.safety_event` stream.
 #[derive(Clone, Debug)]
@@ -132,7 +178,7 @@ pub struct RecorderLink {
     preview: Subscription,
     _gesture: Subscriber<()>,
     gestures: GestureQueue,
-    robot: Option<(Subscriber<()>, NewestState)>,
+    robot: Option<(Subscriber<()>, Arc<Mutex<StateInbox>>)>,
     safety: Option<Subscription>,
 }
 
@@ -211,10 +257,14 @@ impl RecorderLink {
         self.session.clone()
     }
 
-    pub fn emergency_stop(&self, robot_id: String) -> Result<Receiver<Result<(), String>>, String> {
+    pub fn emergency_stop(
+        &self,
+        robot_id: String,
+        stop_id: String,
+    ) -> Result<Receiver<Result<(), String>>, String> {
         let session = self.session();
         background("robot stop", move || {
-            send_emergency_stop(&session, &robot_id).map_err(|error| error.to_string())
+            send_named_stop(&session, &robot_id, stop_id).map_err(|error| error.to_string())
         })
     }
 
@@ -275,16 +325,19 @@ impl RecorderLink {
             );
         }
         const FAILED: &str = "Could not subscribe to the robot state";
-        let newest = NewestState::default();
-        let arrived = Arc::clone(&newest);
+        let inbox = Arc::<Mutex<StateInbox>>::default();
+        let arrived = Arc::clone(&inbox);
         let robot = self
             .session
             .declare_subscriber(robot_state_topic(robot_id))
             .callback(move |sample| {
                 // Stamp the arrival: the panel polls only while it is shown.
                 let received = Instant::now();
+                let received_ns = monotonic_ns();
                 if let Some(state) = parse_robot_state(&sample.payload().to_bytes()) {
-                    *lock(&arrived) = Some((state, received));
+                    if let Some(at) = state.counts_from(received, received_ns) {
+                        lock(&arrived).put(state, at, received);
+                    }
                 }
             })
             .wait()
@@ -295,7 +348,7 @@ impl RecorderLink {
             .with(RingChannel::new(16))
             .wait()
             .map_err(|_| FAILED.to_string())?;
-        self.robot = Some((robot, newest));
+        self.robot = Some((robot, inbox));
         self.safety = Some(safety);
         Ok(())
     }
@@ -322,9 +375,9 @@ impl RecorderLink {
             .collect()
     }
 
-    /// The newest valid `robot.state` and its arrival, if one came since the last call.
-    pub fn robot_state(&self) -> Option<(RobotStateMsg, Instant)> {
-        lock(&self.robot.as_ref()?.1).take()
+    /// The newest valid `robot.state`, if one came since the last call.
+    pub fn robot_state(&self) -> Option<ArrivedState> {
+        lock(&self.robot.as_ref()?.1).unread.take()
     }
 
     pub fn previews(&self) -> impl Iterator<Item = PreviewFrame> + '_ {
@@ -418,6 +471,8 @@ pub struct ControlUpdate {
     pub stop_unconfirmed: bool,
     /// The action failed and certainly did nothing at the robot.
     pub refused: bool,
+    /// The id of the newest stop that was sent to the robot since the last update, if any was.
+    pub stop_id: Option<String>,
 }
 
 pub struct ControlLink {
@@ -425,9 +480,11 @@ pub struct ControlLink {
     fence: ArpMotionFence,
     priority_stop: SyncSender<()>,
     estop: Arc<AtomicBool>,
-    /// The recovery prompt of a confirming stop that still has to be sent; written only by
-    /// `confirm_stop`.
-    confirm: Arc<Mutex<Option<String>>>,
+    /// The id of the newest plain stop, which every request for it carries.
+    stop_id: Arc<Mutex<String>>,
+    /// The id of a confirming stop that still has to be sent, and the recovery prompt it names;
+    /// written only by `confirm_stop`.
+    confirm: Arc<Mutex<Option<(String, String)>>>,
     shutting_down: Arc<AtomicBool>,
     worker: thread::JoinHandle<()>,
     pub updates: Receiver<ControlUpdate>,
@@ -441,11 +498,14 @@ impl ControlLink {
         let fence = client.motion_fence();
         let worker_fence = fence.clone();
         let send_stop = client.emergency_sender();
+        let stop_id = Arc::new(Mutex::new(String::new()));
+        let urgent_id = Arc::clone(&stop_id);
         thread::Builder::new()
             .name("orchestration-estop".into())
             .spawn(move || {
                 while urgent.recv().is_ok() {
-                    let _ = send_stop();
+                    let stop_id = lock(&urgent_id).clone();
+                    let _ = send_stop(stop_id);
                 }
             })
             .map_err(|error| format!("Could not start the robot stop worker ({error})"))?;
@@ -457,8 +517,12 @@ impl ControlLink {
         let heartbeat_updates = updates.clone();
         let heartbeat_priority_stop = priority_stop.clone();
         let heartbeat_fence = fence.clone();
+        let heartbeat_id = Arc::clone(&stop_id);
         client.on_heartbeat_failure(move |generation, error| {
+            // As in `stop`: the id belongs to the newest generation.
+            let mut stop_id = lock(&heartbeat_id);
             if let Some(generation) = heartbeat_fence.stop_if_current(generation) {
+                *stop_id = new_stop_id();
                 let _ = heartbeat_updates.send(ControlUpdate {
                     action: None,
                     generation,
@@ -471,13 +535,15 @@ impl ControlLink {
                     handback: None,
                     stop_unconfirmed: false,
                     refused: false,
+                    stop_id: Some(stop_id.clone()),
                 });
                 heartbeat_stop.store(true, Ordering::Release);
                 let _ = heartbeat_priority_stop.try_send(());
             }
         });
-        let confirm = Arc::new(Mutex::new(None::<String>));
+        let confirm = Arc::new(Mutex::new(None::<(String, String)>));
         let to_confirm = Arc::clone(&confirm);
+        let plain_id = Arc::clone(&stop_id);
         let worker = thread::Builder::new()
             .name("orchestration-arp".into())
             .spawn(move || {
@@ -485,13 +551,13 @@ impl ControlLink {
                 loop {
                     let mut generation = worker_fence.generation();
                     // The plain stop first: it never waits for, or merges with, a confirming one.
-                    let plain = stop_requested.swap(false, Ordering::AcqRel);
-                    let prompt = if plain {
-                        None
+                    let stop = if stop_requested.swap(false, Ordering::AcqRel) {
+                        Some((lock(&plain_id).clone(), None))
                     } else {
-                        lock(&to_confirm).take()
+                        let confirm = lock(&to_confirm).take();
+                        confirm.map(|(stop_id, prompt)| (stop_id, Some(prompt)))
                     };
-                    let action = if plain || prompt.is_some() {
+                    let action = if stop.is_some() {
                         generation = worker_fence.generation();
                         let _ = commands.try_recv();
                         Some(ControlAction::Estop)
@@ -532,10 +598,10 @@ impl ControlLink {
                             arp.handback_arm().map(|started| handback = Some(started))
                         }
                         Some(ControlAction::Release) => arp.release_lease(),
-                        Some(ControlAction::Estop) => match prompt {
-                            Some(prompt) => arp.operator_stop(Some(prompt)),
-                            None => arp.emergency_stop(),
-                        },
+                        Some(ControlAction::Estop) => {
+                            let (stop_id, prompt) = stop.unwrap_or_else(|| (new_stop_id(), None));
+                            arp.operator_stop(&stop_id, prompt)
+                        }
                         None => arp.maintain_lease(),
                     };
                     // The confirming stop goes next: its result counts, not this one.
@@ -568,6 +634,7 @@ impl ControlLink {
                                 handback,
                                 stop_unconfirmed,
                                 refused,
+                                stop_id: arp.take_sent_stop(),
                             })
                             .is_err()
                     {
@@ -581,6 +648,7 @@ impl ControlLink {
             fence,
             priority_stop,
             estop,
+            stop_id,
             confirm,
             shutting_down,
             worker,
@@ -600,18 +668,22 @@ impl ControlLink {
 
     /// The plain stop: the vendor override at once, then the worker's E-stop. A press of E-Stop,
     /// a heartbeat failure and a gate latch come here and never name a prompt.
-    pub fn stop(&self) {
-        self.fence.stop();
+    pub fn stop(&self, stop_id: String) {
+        {
+            let mut newest = lock(&self.stop_id);
+            self.fence.stop();
+            *newest = stop_id;
+        }
         self.estop.store(true, Ordering::Release);
         let _ = self.priority_stop.try_send(());
     }
 
     /// One more stop, whose gateway `stop` names the recovery prompt the operator confirmed. It is
     /// sent after a plain stop that still waits, or runs, and in addition to it.
-    pub fn confirm_stop(&self, recover_prompt: String) {
+    pub fn confirm_stop(&self, stop_id: String, recover_prompt: String) {
         let mut confirm = lock(&self.confirm);
         self.fence.stop();
-        *confirm = Some(recover_prompt);
+        *confirm = Some((stop_id, recover_prompt));
     }
 
     pub fn shutdown(self) {
@@ -662,8 +734,8 @@ mod tests {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         let newest = loop {
-            if let Some((state, received)) = link.robot_state() {
-                assert!(received.elapsed() < Duration::from_secs(1));
+            if let Some(ArrivedState { state, at, .. }) = link.robot_state() {
+                assert!(at.elapsed() < Duration::from_secs(1));
                 if state.phase == GatePhase::Follow {
                     break state;
                 }
@@ -676,6 +748,6 @@ mod tests {
         };
         assert_eq!(newest.gate_state, GateState::Teleop);
         assert_eq!(newest.phase, GatePhase::Follow);
-        assert_eq!(link.robot_state(), None);
+        assert!(link.robot_state().is_none());
     }
 }

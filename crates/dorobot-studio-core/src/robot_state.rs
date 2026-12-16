@@ -2,6 +2,10 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 const STATE_STREAM: &str = "robot.state";
 const SAFETY_STREAM: &str = "robot.safety_event";
@@ -30,12 +34,67 @@ pub enum GatePhase {
     Follow,
 }
 
+/// What a message says of one field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Said<T = String> {
+    Value(T),
+    /// An explicit null.
+    Null,
+    /// The field is missing, or nothing that Studio can read: evidence of nothing.
+    #[default]
+    Unknown,
+}
+
+impl<T> Said<T> {
+    pub fn value(&self) -> Option<&T> {
+        match self {
+            Self::Value(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+}
+
+impl Said {
+    pub fn text(&self) -> Option<&str> {
+        self.value().map(String::as_str)
+    }
+
+    /// A non-empty string or null.
+    fn read(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            value => text(value).map_or(Self::Unknown, Self::Value),
+        }
+    }
+}
+
+impl<T: Into<String>> From<Option<T>> for Said {
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Self::Null, |value| Self::Value(value.into()))
+    }
+}
+
 /// The gate's Enable bookkeeping (`mode`, RNC/1 profiles only): the mode request waiting for the
 /// robot's receipt, and the one whose receipt started forwarding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GateMode {
-    pub pending: Option<String>,
-    pub granted: Option<String>,
+    pub pending: Said,
+    pub granted: Said,
+}
+
+impl GateMode {
+    /// The gate says that it neither starts an Enable nor forwards under one.
+    pub fn is_off(&self) -> bool {
+        self.pending.is_null() && self.granted.is_null()
+    }
 }
 
 /// The gate's latest arm hand-back (`handback`): `status` is `pending`, `done`, `failed` or
@@ -59,18 +118,64 @@ pub enum StatusAge {
     Ms(u64),
 }
 
+/// When the gate made a message (`robot.sent`): `mono_ns` on the `CLOCK_MONOTONIC` of the computer
+/// that was started as `boot`. Messages of one start can be compared, the wall clock never counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub boot: Option<String>,
+    pub mono_ns: u64,
+}
+
+impl Sent {
+    fn read(value: &Value) -> Option<Self> {
+        let sent = value.as_object()?;
+        let boot = match Said::read(sent.get("boot").unwrap_or(&Value::Null)) {
+            Said::Unknown => return None,
+            boot => boot.value().cloned(),
+        };
+        let mono_ns = sent.get("mono_ns")?.as_u64()?;
+        Some(Self { boot, mono_ns })
+    }
+
+    /// By this computer's clock.
+    pub fn is_here(&self) -> bool {
+        is_same_boot(self.boot.as_deref(), host_boot_id())
+    }
+}
+
+/// Without an id, two starts are not known to be the same.
+fn is_same_boot(one: Option<&str>, other: Option<&str>) -> bool {
+    one.is_some() && one == other
+}
+
+/// Which start of which computer this is; none where the system does not say.
+pub fn host_boot_id() -> Option<&'static str> {
+    static ID: OnceLock<Option<String>> = OnceLock::new();
+    let read = || {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+    };
+    ID.get_or_init(read).as_deref()
+}
+
 /// What the gate relays of the robot driver (`robot`, RNC/1 profiles only). It is the driver's last
 /// report, however old: `status_age` says whether the driver still reports.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RobotReport {
-    /// `confirmed`, `unconfirmed` or none.
-    pub freeze: Option<String>,
-    /// The driver's fault reason; none without a fault.
-    pub fault: Option<String>,
+    /// `confirmed`, `unconfirmed` or null.
+    pub freeze: Said,
+    /// The driver's fault reason; null without a fault.
+    pub fault: Said,
     pub recoverable: bool,
     /// The id of the gate's open recovery prompt: a Stop that carries it re-confirms the fault.
-    pub recover_prompt: Option<String>,
+    pub recover_prompt: Said,
     pub status_age: StatusAge,
+    /// The robot took the newest stop that the gate knows of, whoever asked for it.
+    pub stop_confirmed: bool,
+    /// The id of the newest stop that a client asked for.
+    pub stop_request: Said,
+    /// When the gate made this message; none if it does not say, or not readably.
+    pub sent: Option<Sent>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,10 +183,11 @@ pub struct RobotStateMsg {
     pub gate_state: GateState,
     pub phase: GatePhase,
     pub robot_state: Option<String>,
-    /// The driver's arm overlay (`arm_sdk`, `releasing`, …); none when handed back or unknown.
-    pub arm_mode: Option<String>,
+    /// The driver's arm overlay (`arm_sdk`, `releasing`, …); null when handed back, or before the
+    /// driver's first report.
+    pub arm_mode: Said,
     pub mode: GateMode,
-    pub handback: Option<HandbackReport>,
+    pub handback: Said<HandbackReport>,
     /// `None` for a gate without the RNC/1 additions.
     pub robot: Option<RobotReport>,
 }
@@ -93,16 +199,71 @@ impl RobotStateMsg {
             gate_state,
             phase,
             robot_state,
-            arm_mode: None,
+            arm_mode: Said::Unknown,
             mode: GateMode::default(),
-            handback: None,
+            handback: Said::Unknown,
             robot: None,
         }
     }
 
     /// The open recovery prompt's id, if the gate publishes one.
     pub fn recover_prompt(&self) -> Option<&str> {
-        self.robot.as_ref()?.recover_prompt.as_deref()
+        self.robot.as_ref()?.recover_prompt.text()
+    }
+
+    /// When the gate made the message.
+    pub fn sent(&self) -> Option<&Sent> {
+        self.robot.as_ref()?.sent.as_ref()
+    }
+
+    /// Everything that a message of an RNC/1 gate says is there, and can be read.
+    pub fn is_whole(&self) -> bool {
+        self.robot.as_ref().is_some_and(|report| {
+            let is_missing = [
+                &self.arm_mode,
+                &self.mode.pending,
+                &self.mode.granted,
+                &report.freeze,
+                &report.fault,
+                &report.recover_prompt,
+            ];
+            !is_missing.into_iter().any(Said::is_unknown) && !self.handback.is_unknown()
+        })
+    }
+
+    /// The moment from which the message's age counts: when it was made, or, if only another
+    /// computer's clock knows that, when it reached Studio at `received` (`received_ns` by
+    /// `CLOCK_MONOTONIC`, read after it). None for one that is made later than it arrived.
+    pub fn counts_from(&self, received: Instant, received_ns: Option<u64>) -> Option<Instant> {
+        match self.sent() {
+            Some(sent) if sent.is_here() => {
+                let under_way = received_ns?.checked_sub(sent.mono_ns)?;
+                received.checked_sub(Duration::from_nanos(under_way))
+            }
+            _ => Some(received),
+        }
+    }
+}
+
+/// The newest message of one gate, by when it was made.
+#[derive(Debug, Default)]
+pub struct NewestSent(Option<Sent>);
+
+impl NewestSent {
+    /// Whether this message was not made before that one, which it then replaces.
+    pub fn admits(&mut self, state: &RobotStateMsg) -> bool {
+        let Some(sent) = state.sent() else {
+            return true;
+        };
+        let is_older = self.0.as_ref().is_some_and(|newest| {
+            is_same_boot(sent.boot.as_deref(), newest.boot.as_deref())
+                && sent.mono_ns < newest.mono_ns
+        });
+        // One without a boot id can't be compared with the next one.
+        if !is_older && sent.boot.is_some() {
+            self.0 = Some(sent.clone());
+        }
+        !is_older
     }
 }
 
@@ -119,15 +280,20 @@ struct Payload {
     gate_state: GateState,
     phase: GatePhase,
     robot_state: Option<String>,
-    // The RNC/1 additions are read leniently: a malformed one is dropped, not the message.
-    #[serde(default)]
+    // The RNC/1 additions are read leniently: a malformed one is unknown, the message stays.
+    #[serde(default = "missing")]
     arm_mode: Value,
     #[serde(default)]
     mode: Value,
-    #[serde(default)]
+    #[serde(default = "missing")]
     handback: Value,
     #[serde(default)]
     robot: Value,
+}
+
+/// Nothing that any of these fields may be.
+fn missing() -> Value {
+    Value::Bool(false)
 }
 
 /// A non-empty string.
@@ -138,36 +304,63 @@ fn text(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A field of an object, if it is one.
+fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+    value.get(key).unwrap_or(&Value::Bool(false))
+}
+
 impl Payload {
-    fn handback(&self) -> Option<HandbackReport> {
-        Some(HandbackReport {
-            id: text(&self.handback["id"])?,
-            status: text(&self.handback["status"])?,
-            reason: text(&self.handback["reason"]),
-        })
+    /// The gate says `unknown` if the driver's report has no readable mode.
+    fn arm_mode(&self) -> Said {
+        match Said::read(&self.arm_mode) {
+            Said::Value(mode) if mode == "unknown" => Said::Unknown,
+            mode => mode,
+        }
+    }
+
+    fn handback(&self) -> Said<HandbackReport> {
+        if self.handback.is_null() {
+            return Said::Null;
+        }
+        let read = || {
+            Some(HandbackReport {
+                id: text(&self.handback["id"])?,
+                status: text(&self.handback["status"])?,
+                reason: text(&self.handback["reason"]),
+            })
+        };
+        read().map_or(Said::Unknown, Said::Value)
     }
 
     fn robot(&self) -> Option<RobotReport> {
-        let robot = self.robot.as_object()?;
-        let field = |key: &str| robot.get(key).unwrap_or(&Value::Null);
-        // Any other truthy fault value still names a fault.
-        let fault = match field("fault") {
-            Value::Null | Value::Bool(false) => None,
-            Value::String(reason) => (!reason.is_empty()).then(|| reason.clone()),
-            other => Some(other.to_string()),
+        let robot = &self.robot;
+        robot.as_object()?;
+        let fault = match field(robot, "fault") {
+            // Any other truthy value still names a fault.
+            fault @ (Value::Number(_) | Value::Array(_) | Value::Object(_) | Value::Bool(true)) => {
+                Said::Value(fault.to_string())
+            }
+            fault => Said::read(fault),
+        };
+        let recover_prompt = match field(robot, "recover_prompt") {
+            Value::Null => Said::Null,
+            prompt => text(&prompt["id"]).map_or(Said::Unknown, Said::Value),
         };
         Some(RobotReport {
-            freeze: text(field("freeze")),
+            freeze: Said::read(field(robot, "freeze")),
             fault,
-            recoverable: field("recoverable") == &Value::Bool(true),
-            recover_prompt: text(&field("recover_prompt")["id"]),
-            status_age: match robot.get("status_age_ms") {
-                Some(Value::Null) => StatusAge::Never,
+            recoverable: field(robot, "recoverable") == true,
+            recover_prompt,
+            status_age: match field(robot, "status_age_ms") {
+                Value::Null => StatusAge::Never,
                 age => age
-                    .and_then(Value::as_f64)
+                    .as_f64()
                     .filter(|ms| *ms >= 0.0)
                     .map_or(StatusAge::Unknown, |ms| StatusAge::Ms(ms as u64)),
             },
+            stop_confirmed: field(robot, "stop_confirmed") == true,
+            stop_request: Said::read(field(robot, "stop_request")),
+            sent: Sent::read(field(robot, "sent")),
         })
     }
 }
@@ -184,10 +377,10 @@ pub fn parse_robot_state(payload: &[u8]) -> Option<RobotStateMsg> {
     }
     let payload = envelope.payload;
     Some(RobotStateMsg {
-        arm_mode: text(&payload.arm_mode),
+        arm_mode: payload.arm_mode(),
         mode: GateMode {
-            pending: text(&payload.mode["pending"]),
-            granted: text(&payload.mode["granted"]),
+            pending: Said::read(field(&payload.mode, "pending")),
+            granted: Said::read(field(&payload.mode, "granted")),
         },
         handback: payload.handback(),
         robot: payload.robot(),
@@ -384,17 +577,17 @@ mod tests {
     fn parses_rnc1_mode_handback_and_robot_blocks() {
         let msg = parse_robot_state(&envelope("robot.state", &rnc1_payload())).unwrap();
         assert_eq!(msg.gate_state, GateState::Leased);
-        assert_eq!(msg.arm_mode.as_deref(), Some("arm_sdk"));
+        assert_eq!(msg.arm_mode.text(), Some("arm_sdk"));
         assert_eq!(
             msg.mode,
             GateMode {
-                pending: Some("m-2".into()),
-                granted: None
+                pending: Said::Value("m-2".into()),
+                granted: Said::Null
             }
         );
         assert_eq!(
             msg.handback,
-            Some(HandbackReport {
+            Said::Value(HandbackReport {
                 id: "hb-1".into(),
                 status: "pending".into(),
                 reason: None
@@ -403,16 +596,19 @@ mod tests {
         assert_eq!(
             msg.robot,
             Some(RobotReport {
-                freeze: Some("unconfirmed".into()),
-                fault: Some("telemetry_lost".into()),
+                freeze: Said::Value("unconfirmed".into()),
+                fault: Said::Value("telemetry_lost".into()),
                 recoverable: true,
-                recover_prompt: Some("prompt-1".into()),
+                recover_prompt: Said::Value("prompt-1".into()),
                 status_age: StatusAge::Unknown,
+                stop_confirmed: false,
+                stop_request: Said::Unknown,
+                sent: None,
             })
         );
         assert_eq!(msg.recover_prompt(), Some("prompt-1"));
 
-        // Consumed or no window: the gate sends null; the hand-back block is absent until used.
+        // Consumed or no window: the gate sends null, as for a hand-back before the first.
         let mut quiet = rnc1_payload();
         quiet["robot"]["recover_prompt"] = Value::Null;
         quiet["robot"]["fault"] = Value::Null;
@@ -421,10 +617,10 @@ mod tests {
         quiet["mode"] = json!({"pending": null, "granted": "m-2"});
         let msg = parse_robot_state(&envelope("robot.state", &quiet)).unwrap();
         assert_eq!(msg.recover_prompt(), None);
-        assert_eq!(msg.handback, None);
-        assert_eq!(msg.mode.granted.as_deref(), Some("m-2"));
+        assert_eq!(msg.handback, Said::Null);
+        assert_eq!(msg.mode.granted.text(), Some("m-2"));
         let robot = msg.robot.unwrap();
-        assert_eq!((robot.fault, robot.freeze), (None, None));
+        assert_eq!((robot.fault, robot.freeze), (Said::Null, Said::Null));
 
         // A malformed addition drops only itself, never the gate state.
         let mut odd = rnc1_payload();
@@ -434,10 +630,10 @@ mod tests {
         odd["robot"]["fault"] = json!({"code": 3});
         let msg = parse_robot_state(&envelope("robot.state", &odd)).unwrap();
         assert_eq!(msg.gate_state, GateState::Leased);
-        assert_eq!(msg.handback, None);
+        assert_eq!(msg.handback, Said::Unknown);
         assert_eq!(msg.mode, GateMode::default());
         assert_eq!(msg.recover_prompt(), None);
-        assert_eq!(msg.robot.unwrap().fault.as_deref(), Some(r#"{"code":3}"#));
+        assert_eq!(msg.robot.unwrap().fault.text(), Some(r#"{"code":3}"#));
 
         // A gate without mode_port sends none of them.
         let legacy = json!({"gate_state": "TELEOP", "phase": "FOLLOW", "robot_state": "RUNNING"});
@@ -446,6 +642,186 @@ mod tests {
             msg,
             RobotStateMsg::new(GateState::Teleop, GatePhase::Follow, Some("RUNNING".into()))
         );
+    }
+
+    /// `rnc1_payload` with the field at this pointer changed, or taken away.
+    fn changed(at: &str, value: Option<Value>) -> RobotStateMsg {
+        let mut payload = rnc1_payload();
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        let parent = payload.pointer_mut(parent).unwrap();
+        match value {
+            Some(value) => parent[key] = value,
+            None => _ = parent.as_object_mut().unwrap().remove(key),
+        }
+        parse_robot_state(&envelope("robot.state", &payload)).unwrap()
+    }
+
+    #[test]
+    fn a_value_null_and_nothing_readable_are_kept_apart() {
+        type Field = fn(&RobotStateMsg) -> Said;
+        let fields: [(&str, Field); 7] = [
+            ("/arm_mode", |msg| msg.arm_mode.clone()),
+            ("/mode/pending", |msg| msg.mode.pending.clone()),
+            ("/mode/granted", |msg| msg.mode.granted.clone()),
+            ("/robot/freeze", |msg| msg.robot.clone().unwrap().freeze),
+            ("/robot/fault", |msg| msg.robot.clone().unwrap().fault),
+            ("/robot/stop_request", |msg| {
+                msg.robot.clone().unwrap().stop_request
+            }),
+            ("/robot/recover_prompt/id", |msg| {
+                msg.robot.clone().unwrap().recover_prompt
+            }),
+        ];
+        for (at, field) in fields {
+            let read = |value: Option<Value>| field(&changed(at, value));
+            assert_eq!(read(Some(json!("x"))), Said::Value("x".into()), "{at}");
+            for wrong in [None, Some(json!(false)), Some(json!(""))] {
+                assert_eq!(read(wrong.clone()), Said::Unknown, "{at}: {wrong:?}");
+            }
+            if !at.ends_with("/id") {
+                assert_eq!(read(Some(Value::Null)), Said::Null, "{at}");
+            }
+            // Whatever it is, a fault is one.
+            let number = match at {
+                "/robot/fault" => Said::Value("3".into()),
+                _ => Said::Unknown,
+            };
+            assert_eq!(read(Some(json!(3))), number, "{at}");
+        }
+        // The driver's report had no readable mode.
+        let unknown = changed("/arm_mode", Some(json!("unknown")));
+        assert_eq!(unknown.arm_mode, Said::Unknown);
+        for (wrong, at) in [
+            (json!({"id": null}), "/robot/recover_prompt"),
+            (json!("prompt-1"), "/robot/recover_prompt"),
+        ] {
+            let msg = changed(at, Some(wrong));
+            assert_eq!(msg.robot.unwrap().recover_prompt, Said::Unknown);
+        }
+        let gone = changed("/robot/recover_prompt", Some(Value::Null));
+        assert_eq!(gone.robot.unwrap().recover_prompt, Said::Null);
+        let handback = |value| changed("/handback", value).handback;
+        assert_eq!(handback(Some(Value::Null)), Said::Null);
+        for wrong in [None, Some(json!({"id": "hb-1"})), Some(json!("done"))] {
+            assert_eq!(handback(wrong), Said::Unknown);
+        }
+        for (value, is_confirmed) in [
+            (Some(json!(true)), true),
+            (Some(json!("true")), false),
+            (Some(json!(1)), false),
+            (None, false),
+        ] {
+            let report = changed("/robot/stop_confirmed", value).robot.unwrap();
+            assert_eq!(report.stop_confirmed, is_confirmed);
+        }
+    }
+
+    #[test]
+    fn a_message_is_whole_if_every_field_says_something() {
+        assert!(parse_robot_state(&envelope("robot.state", &rnc1_payload()))
+            .unwrap()
+            .is_whole());
+        for at in [
+            "/arm_mode",
+            "/mode",
+            "/mode/pending",
+            "/mode/granted",
+            "/handback",
+            "/robot",
+            "/robot/freeze",
+            "/robot/fault",
+            "/robot/recover_prompt",
+        ] {
+            assert!(!changed(at, None).is_whole(), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_message_counts_from_when_it_was_made_if_this_computer_knows() {
+        let here = host_boot_id().unwrap();
+        let (now, now_ns) = (Instant::now(), 10_000_000_000);
+        let from = |sent: Value| {
+            let msg = changed("/robot/sent", Some(sent));
+            msg.counts_from(now, Some(now_ns))
+        };
+        let ago = |ns: u64| now.checked_sub(Duration::from_nanos(ns));
+        let made = |mono_ns: u64| from(json!({"boot": here, "mono_ns": mono_ns}));
+        assert_eq!(made(now_ns), ago(0));
+        assert_eq!(made(now_ns - 3_100_000_000), ago(3_100_000_000));
+        // Later than it arrived: it is no evidence of anything.
+        assert_eq!(made(now_ns + 1), None);
+        // Another clock's, or none.
+        for sent in [
+            json!({"boot": "another", "mono_ns": 1}),
+            json!({"boot": null, "mono_ns": now_ns + 1}),
+            json!({"mono_ns": 1}),
+            json!({"boot": here, "mono_ns": -1}),
+            json!({"boot": here}),
+            json!({"boot": 5, "mono_ns": 1}),
+            json!({"boot": "", "mono_ns": 1}),
+            Value::Null,
+        ] {
+            assert_eq!(from(sent.clone()), ago(0), "{sent}");
+        }
+        let read = |sent: Value| changed("/robot/sent", Some(sent)).sent().cloned();
+        for boot in [Some("another".to_owned()), None] {
+            let sent = Sent { boot, mono_ns: 1 };
+            assert_eq!(
+                read(json!({"boot": sent.boot, "mono_ns": 1})),
+                Some(sent.clone())
+            );
+            assert!(!sent.is_here());
+        }
+        for wrong in [
+            json!({"boot": here, "mono_ns": -1}),
+            json!({"boot": here, "mono_ns": 1.5}),
+            json!({"boot": here, "mono_ns": "1"}),
+            json!({"boot": here}),
+            json!({"boot": 5, "mono_ns": 1}),
+            json!({"boot": "", "mono_ns": 1}),
+            json!([here, 1]),
+        ] {
+            assert_eq!(read(wrong.clone()), None, "{wrong}");
+        }
+        // A computer that does not say which start it is compares with none.
+        assert!(is_same_boot(Some("a"), Some("a")));
+        assert!(!is_same_boot(Some("a"), Some("b")));
+        assert!(!is_same_boot(None, None));
+    }
+
+    #[test]
+    fn a_message_made_before_the_newest_one_is_not_admitted() {
+        let msg = |boot: Option<&str>, mono_ns: u64| {
+            changed(
+                "/robot/sent",
+                Some(json!({"boot": boot, "mono_ns": mono_ns})),
+            )
+        };
+        let mut newest = NewestSent::default();
+        for (boot, mono_ns, admitted) in [
+            (Some("a"), 5, true),
+            (Some("a"), 4, false),
+            (Some("a"), 5, true),
+            (Some("a"), 7, true),
+            (Some("a"), 6, false),
+            // Another start of the computer: its clock began anew.
+            (Some("b"), 1, true),
+            (Some("b"), 0, false),
+            // Nobody can tell.
+            (None, 9, true),
+            (None, 1, true),
+            (Some("b"), 0, false),
+        ] {
+            assert_eq!(
+                newest.admits(&msg(boot, mono_ns)),
+                admitted,
+                "{boot:?} {mono_ns}"
+            );
+        }
+        let mut newest = NewestSent::default();
+        assert!(newest.admits(&msg(Some("a"), 5)));
+        assert!(newest.admits(&changed("/robot/sent", None)));
+        assert!(!newest.admits(&msg(Some("a"), 4)), "it forgot the newest");
     }
 
     #[test]

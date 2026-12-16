@@ -19,6 +19,14 @@ use zenoh::{handlers::RingChannel, Wait};
 /// The calls a fake received, oldest first: (op or verb, params).
 pub type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
+/// The ids of the stops a fake received and when they came, oldest first.
+pub type StopIds = Arc<Mutex<Vec<(Instant, String)>>>;
+
+fn record_stop(stops: &StopIds, id: &Value) {
+    let id = id.as_str().unwrap().to_owned();
+    stops.lock().unwrap().push((Instant::now(), id));
+}
+
 /// How long an answer to this op with these params takes, and the code it is refused with, with
 /// the reason after it if it has one (`CODE: reason`).
 pub type Answer = fn(&str, &Value) -> (Duration, Option<&'static str>);
@@ -29,6 +37,8 @@ pub struct FakeGateway {
     answer: Arc<Mutex<Answer>>,
     /// Every call, in order.
     pub calls: Calls,
+    /// The `call_id` of every `stop`.
+    pub stops: StopIds,
 }
 
 impl FakeGateway {
@@ -39,6 +49,8 @@ impl FakeGateway {
         let stopped = stop.clone();
         let calls = Calls::default();
         let recorded = calls.clone();
+        let stops = StopIds::default();
+        let stop_ids = stops.clone();
         let answer = Arc::new(Mutex::new((|_, _| (Duration::ZERO, None)) as Answer));
         let answers = answer.clone();
         thread::spawn(move || {
@@ -48,7 +60,8 @@ impl FakeGateway {
                         let stopped = stopped.clone();
                         let recorded = recorded.clone();
                         let answers = answers.clone();
-                        thread::spawn(move || serve(stream, &stopped, &recorded, &answers));
+                        let ids = stop_ids.clone();
+                        thread::spawn(move || serve(stream, &stopped, &recorded, &ids, &answers));
                     }
                     Err(_) => thread::sleep(Duration::from_millis(5)),
                 }
@@ -58,6 +71,7 @@ impl FakeGateway {
             stop,
             answer,
             calls,
+            stops,
         }
     }
 
@@ -88,7 +102,13 @@ impl Drop for FakeGateway {
     }
 }
 
-fn serve(stream: TcpStream, stop: &AtomicBool, calls: &Calls, answer: &Mutex<Answer>) {
+fn serve(
+    stream: TcpStream,
+    stop: &AtomicBool,
+    calls: &Calls,
+    stops: &StopIds,
+    answer: &Mutex<Answer>,
+) {
     stream.set_nonblocking(false).unwrap();
     let Ok(mut socket) = tungstenite::accept(stream) else {
         return;
@@ -117,6 +137,9 @@ fn serve(stream: TcpStream, stop: &AtomicBool, calls: &Calls, answer: &Mutex<Ans
             operation["params"].clone(),
         ));
         let op = operation["op"].as_str().unwrap();
+        if op == "stop" {
+            record_stop(stops, &request["call_id"]);
+        }
         let answer = *answer.lock().unwrap();
         let (delay, refusal) = answer(op, &operation["params"]);
         thread::sleep(delay);
@@ -155,6 +178,8 @@ pub struct FakeRobot {
     worker: Option<thread::JoinHandle<()>>,
     /// Every request but the capability reads, in order: (verb, params).
     pub requests: Calls,
+    /// The `request_id` of every `robot.estop`.
+    pub stops: StopIds,
 }
 
 impl FakeRobot {
@@ -181,6 +206,8 @@ impl FakeRobot {
         let stopped = stop.clone();
         let requests_seen = Calls::default();
         let recorded = requests_seen.clone();
+        let stops = StopIds::default();
+        let stop_ids = stops.clone();
         let worker = thread::spawn(move || {
             while !stopped.load(Ordering::Acquire) {
                 let deadline = Instant::now() + Duration::from_millis(20);
@@ -194,6 +221,9 @@ impl FakeRobot {
                         .lock()
                         .unwrap()
                         .push((verb.into(), request["params"].clone()));
+                }
+                if verb == "robot.estop" {
+                    record_stop(&stop_ids, &request["request_id"]);
                 }
                 let data = match verb {
                     GET_CAPABILITIES => advert.clone(),
@@ -212,6 +242,7 @@ impl FakeRobot {
             stop,
             worker: Some(worker),
             requests: requests_seen,
+            stops,
         }
     }
 
