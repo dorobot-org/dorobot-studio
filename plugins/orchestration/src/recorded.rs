@@ -19,6 +19,9 @@
 //! The wires take no time, but for the last seven scenarios after the first stop: there 20 ms to the
 //! driver and 300 ms back. So a report about that stop reaches the gate after the next one, and the
 //! answer to left X after a Stand / Reset.
+//!
+//! Made by dorobot's `tests/_studio_recordings.py`; its `tests/test_studio_recordings.py` keeps the
+//! same file in `tests/fixtures/studio/recorded.rs`. Change neither by hand.
 
 pub const RECORDED: &str = "\
 # driver_killed_following
@@ -231,25 +234,26 @@ pub const RECORDED: &str = "\
 7120 state ESTOPPED NONE FAULT arm_sdk - - - 0 unconfirmed fsm_left_allowlist:1 no - no s1 7120
 7605 note mode allowed again
 7620 state ESTOPPED NONE FAULT arm_sdk - - - 100 unconfirmed fsm_left_allowlist:1 no - no s1 7620
-8000 state ESTOPPED NONE FAULT arm_sdk - - - 0 unconfirmed fsm_left_allowlist:1 yes p1 no s1 8000
-8500 state ESTOPPED NONE FAULT arm_sdk - - - 100 unconfirmed fsm_left_allowlist:1 yes p1 no s1 8500
-9000 state ESTOPPED NONE FAULT arm_sdk - - - 0 unconfirmed fsm_left_allowlist:1 yes p1 no s1 9000
-9500 state ESTOPPED NONE FAULT arm_sdk - - - 100 unconfirmed fsm_left_allowlist:1 yes p1 no s1 9500
-9605 stop naming s2
+8120 state ESTOPPED NONE FAULT arm_sdk - - - 0 unconfirmed fsm_left_allowlist:1 no - no s1 8120
+8620 state ESTOPPED NONE FAULT arm_sdk - - - 100 unconfirmed fsm_left_allowlist:1 no - no s1 8620
+9120 state ESTOPPED NONE FAULT arm_sdk - - - 0 unconfirmed fsm_left_allowlist:1 no - no s1 9120
+9605 stop plain s2
 9605 asked
 9605 answered
-9605 state ESTOPPED NONE FAULT arm_sdk - - - 5 unconfirmed fsm_left_allowlist:1 yes p1 no s2 9605
-9605 state ESTOPPED NONE FAULT arm_sdk - - - 0 unconfirmed fsm_left_allowlist:1 yes - no s2 9605
-9605 state ESTOPPED NONE ESTOPPED arm_sdk - - - 0 confirmed - no - yes s2 9605
-9605 stop_ended confirmed s2
-10120 state ESTOPPED NONE ESTOPPED arm_sdk - - - 100 confirmed - no - yes s2 10120
-10605 reset
-10605 state ESTOPPED NONE ESTOPPED arm_sdk - - - 185 confirmed - no - yes s2 10605
-10605 state ESTOPPED NONE HOLDING arm_sdk - - - 0 confirmed - no - no s2 10605
-10605 state IDLE NONE HOLDING arm_sdk - - - 0 confirmed - no - no s2 10605
-10605 state LEASED NONE HOLDING arm_sdk - - - 0 confirmed - no - no s2 10605
-10605 reset_ended ok
-11120 state LEASED NONE HOLDING arm_sdk - - - 100 confirmed - no - no s2 11120
+9605 state ESTOPPED NONE FAULT arm_sdk - - - 85 unconfirmed fsm_left_allowlist:1 no - no s2 9605
+10120 state ESTOPPED NONE FAULT arm_sdk - - - 100 unconfirmed fsm_left_allowlist:1 no - no s2 10120
+10605 stop_ended unconfirmed s2
+10620 state ESTOPPED NONE FAULT arm_sdk - - - 0 unconfirmed fsm_left_allowlist:1 no - no s2 10620
+11120 state ESTOPPED NONE FAULT arm_sdk - - - 100 unconfirmed fsm_left_allowlist:1 no - no s2 11120
+11605 reset
+11605 state ESTOPPED NONE FAULT arm_sdk - - - 185 unconfirmed fsm_left_allowlist:1 no - no s2 11605
+11605 asked
+11605 answered
+11605 state ESTOPPED NONE FAULT arm_sdk - - - 185 unconfirmed fsm_left_allowlist:1 no - no s3 11605
+12120 state ESTOPPED NONE FAULT arm_sdk - - - 100 unconfirmed fsm_left_allowlist:1 no - no s3 12120
+12605 reset_ended failed s3
+12620 state ESTOPPED NONE FAULT arm_sdk - - - 0 unconfirmed fsm_left_allowlist:1 no - no s3 12620
+13120 state ESTOPPED NONE FAULT arm_sdk - - - 100 unconfirmed fsm_left_allowlist:1 no - no s3 13120
 # estop_then_remote
 20 state IDLE NONE HOLDING - - - - 0 - - no - no - 20
 20 state IDLE NONE HOLDING - - - - 0 - - no - no - 20

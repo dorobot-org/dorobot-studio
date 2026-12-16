@@ -11410,10 +11410,9 @@ mod tests {
                 "cable_pulled",
                 vec![(NotConfirmed, 6605, 10605), (Confirmed, 10605, 11605)],
             ),
-            (
-                "remote_then_estop",
-                vec![(NotConfirmed, 4105, 9605), (Confirmed, 9605, 10605)],
-            ),
+            // Out of the allowed mode no prompt comes (ruling F-a): neither E-Stop is confirmed,
+            // nor the stop of the Stand / Reset that fails.
+            ("remote_then_estop", vec![(NotConfirmed, 4105, 14000)]),
             // Until the robot leaves the allowed mode.
             (
                 "estop_then_remote",
