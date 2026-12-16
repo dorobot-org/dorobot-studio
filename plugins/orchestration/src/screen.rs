@@ -57,6 +57,8 @@ script_mod! {
     let Row = View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}}
     let Action = mod.widgets.ux.ToolButton{}
     let Field = TextInput{width:Fill height:32.0}
+    // `OrchestrationPage` limits the height, so an open list stays clear of the E-Stop bar.
+    let Choice = DropDown{height:32.0 popup_menu_position:PopupMenuPosition.BelowInput}
     let Lamp = View{width:10.0 height:10.0 show_bg:true
         draw_bg +:{
             color:instance(#x82828B)
@@ -80,9 +82,10 @@ script_mod! {
 
     // E-Stop and its recovery hint are outside the scroll view: never scrolled away, and no fling
     // takes their press. E-Stop comes first, so the hint beside it never moves it.
-    mod.widgets.OrchestrationPage = View{
-        width:Fill height:Fill flow:Down
-        View{
+    // It also sees each event first, so a list opened in the same touch update cannot lock it out.
+    mod.widgets.OrchestrationPage = #(OrchestrationPage::register_widget(vm)) {
+        width:Fill height:Fill flow:Down event_order:EventOrder.Down
+        estop_bar := View{
             width:Fill height:Fit flow:Right spacing:8.0
             padding:Inset{left:18.0 right:18.0 top:11.0 bottom:11.0}
             estop_press := mod.widgets.OrchestrationEstop{}
@@ -101,7 +104,7 @@ script_mod! {
                 load := Action{text:"Load Tasks"}
             }
             Row{
-                task_picker := DropDown{width:Fill height:32.0 labels:["Load Cloud tasks"]}
+                task_picker := Choice{width:Fill labels:["Load Cloud tasks"]}
                 device_id := Field{empty_text:"Device ID"}
                 device_change := Action{text:"Change" visible:false}
                 claim := Action{text:"Claim / Resume Task"}
@@ -130,7 +133,7 @@ script_mod! {
                 arp_connect := Action{text:"Connect Robot"}
                 lease := Action{text:"Claim Control"}
                 reset := Action{text:"Stand / Reset"}
-                mode := DropDown{width:Fit height:32.0 labels:["Simulation", "G1 arm SDK"]}
+                mode := Choice{width:Fit labels:["Simulation", "G1 arm SDK"]}
                 enable := Action{text:"Enable Teleop"}
                 release := Action{text:"Release Control"}
                 handback := Action{text:"Return arm" visible:false}
@@ -178,7 +181,7 @@ script_mod! {
             }
             Section{text:"Episode Preview"}
             Row{
-                camera := DropDown{width:Fit height:32.0 labels:["All cameras"]}
+                camera := Choice{width:Fit labels:["All cameras"]}
                 scrub := Slider{width:Fill min:0.0 max:1.0 default:1.0}
                 frame_count := Detail{width:Fit}
             }
@@ -302,9 +305,9 @@ impl EstopButton {
         self.hold = hold;
     }
 
-    /// The pointer that just took the button, if this event is its landing inside the button.
-    fn landed(cx: &Cx, event: &Event, area: Area) -> Option<DigitId> {
-        let mut landings = match event {
+    /// Where this event's pointers land.
+    fn landings(event: &Event) -> Vec<Vec2d> {
+        match event {
             Event::MouseDown(mouse) => vec![mouse.abs],
             Event::TouchUpdate(update) => update
                 .touches
@@ -313,7 +316,12 @@ impl EstopButton {
                 .map(|touch| touch.abs)
                 .collect(),
             _ => Vec::new(),
-        };
+        }
+    }
+
+    /// The pointer that just took the button, if this event is its landing inside the button.
+    fn landed(cx: &Cx, event: &Event, area: Area) -> Option<DigitId> {
+        let mut landings = Self::landings(event);
         let at = landings.pop().filter(|_| landings.is_empty())?;
         area.clipped_rect(cx)
             .contains(at)
@@ -344,7 +352,7 @@ impl EstopButton {
         } else {
             Rect::default()
         };
-        // Not through an open menu, nor when another widget took the press.
+        // Not through a menu of another page or the shell, nor when another widget took the press.
         let locked = cx.fingers.sweep_lock_area().is_some();
         let lands = |at: Vec2d, taken: Area| {
             !locked && rect.contains(at) && (taken.is_empty() || taken == area)
@@ -466,6 +474,117 @@ impl Widget for EstopButton {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.view.draw_walk(cx, scope, walk)
+    }
+}
+
+/// Every drop-down of the page.
+const LISTS: [&[LiveId]; 3] = [ids!(task_picker), ids!(mode), ids!(camera)];
+// Makepad keeps an open list this far from the window's edges.
+const LIST_MARGIN: f64 = 4.0;
+
+/// The page. While a drop-down's list is open, Makepad gives every press to that list: a press on
+/// E-Stop would at most close it, or choose a row drawn over the button. Here it belongs to
+/// E-Stop: the page closes the list before any widget sees the press.
+#[derive(Script, ScriptHook, Widget)]
+pub struct OrchestrationPage {
+    #[deref]
+    view: View,
+    /// The height of the window the page was last drawn in.
+    #[rust]
+    window_height: f64,
+    /// The drop-down whose list was limited last, and to what height.
+    #[rust]
+    limited: Option<(WidgetUid, f64)>,
+}
+
+impl OrchestrationPage {
+    /// The drop-down whose list is open.
+    fn open_list(&self, cx: &Cx) -> Option<WidgetRef> {
+        let lock = cx.fingers.sweep_lock_area()?;
+        LISTS
+            .into_iter()
+            .map(|path| self.view.widget(cx, path))
+            .find(|list| list.area() == lock)
+    }
+
+    /// Close the open list, if there is one. Returns its drop-down's area.
+    fn close_list(&self, cx: &mut Cx) -> Option<Area> {
+        let list = self.open_list(cx)?;
+        list.borrow_mut::<DropDown>()?.set_closed(cx);
+        Some(list.area())
+    }
+
+    /// Keep the open list clear of the E-Stop bar. It hangs under its drop-down, or over it where
+    /// there is more room; Makepad counts the room above up to the window's edge, but the bar ends
+    /// it earlier. Called between frames, when every rect is final.
+    fn limit_list(&mut self, cx: &mut Cx) {
+        let Some(mut list) = self.open_list(cx) else {
+            self.limited = None;
+            return;
+        };
+        let face = list.area().rect(cx);
+        let bar = self.view.widget(cx, ids!(estop_bar)).area().rect(cx);
+        let bottom = self.window_height - LIST_MARGIN;
+        let below = bottom - (face.pos.y + face.size.y);
+        let above = face.pos.y.min(bottom) - (bar.pos.y + bar.size.y);
+        // Zero would be no limit.
+        let limit = below.max(above).max(1.0);
+        if self.limited != Some((list.widget_uid(), limit)) {
+            self.limited = Some((list.widget_uid(), limit));
+            script_apply_eval!(cx, list, { popup_max_height: #(limit) });
+        }
+    }
+
+    /// Where E-Stop is in view.
+    fn estop_rect(&self, cx: &Cx) -> Option<Rect> {
+        let area = self.view.button(cx, ids!(estop)).area();
+        (self.view.visible() && area.is_valid(cx)).then(|| area.clipped_rect(cx))
+    }
+
+    /// How many pointers hold E-Stop.
+    fn estop_presses(&self, cx: &Cx) -> usize {
+        self.view
+            .widget(cx, ids!(estop_press))
+            .borrow::<EstopButton>()
+            .map_or(0, |estop| estop.presses.len())
+    }
+}
+
+impl Widget for OrchestrationPage {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        let estop = self.estop_rect(cx);
+        let on_estop = |at: Vec2d| estop.is_some_and(|rect| rect.contains(at));
+        let presses = self.estop_presses(cx);
+        let mut closed = None;
+        if EstopButton::landings(event).into_iter().any(on_estop) {
+            closed = self.close_list(cx);
+        }
+        if let (Some(list), Event::TouchUpdate(update)) = (closed, event) {
+            // The other fingers that land now meant the list, not what it uncovers.
+            for touch in &update.touches {
+                if touch.state == TouchState::Start && !on_estop(touch.abs) {
+                    touch.handled.set(list);
+                }
+            }
+        }
+        self.view.handle_event(cx, event, scope);
+        if closed.is_some() {
+            // The list hid part of the page: this press confirms nothing, it only stops.
+            let estop = self.view.widget(cx, ids!(estop_press));
+            if let Some(mut estop) = estop.borrow_mut::<EstopButton>() {
+                estop.set_hold(cx, EstopHold::Spoiled);
+            };
+        }
+        if self.estop_presses(cx) < presses {
+            // A list that another finger opened during the press.
+            self.close_list(cx);
+        }
+        self.limit_list(cx);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.window_height = cx.current_pass_size().y;
         self.view.draw_walk(cx, scope, walk)
     }
 }
@@ -4340,6 +4459,8 @@ mod tests {
     struct Window {
         pass: DrawPass,
         list: DrawList2d,
+        /// Where open lists are drawn.
+        overlay: Overlay,
         press: Option<Event>,
         time: f64,
         /// Seconds from one touch update to the next.
@@ -4356,6 +4477,7 @@ mod tests {
             Self {
                 pass: DrawPass::new(cx),
                 list: DrawList2d::new(cx),
+                overlay: cx.with_vm(Overlay::script_new),
                 press: None,
                 time: 0.0,
                 step: 0.5,
@@ -4379,9 +4501,11 @@ mod tests {
                 },
                 ..Layout::flow_down()
             };
+            self.overlay.begin(&mut cx2d);
             cx2d.begin_root_turtle(self.size, layout);
             panel.root.draw_all(&mut cx2d, &mut Scope::empty());
             cx2d.end_pass_sized_turtle();
+            self.overlay.end(&mut cx2d);
             self.list.end(&mut cx2d);
             cx2d.end_pass(&self.pass);
         }
@@ -4536,10 +4660,20 @@ mod tests {
 
         /// The mouse pressed far below E-Stop.
         fn mouse_down_elsewhere(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel) {
+            let abs = self.estop_center(cx, panel) + dvec2(0.0, 1500.0);
+            self.mouse_down_at(cx, panel, abs);
+        }
+
+        fn mouse_down_at(
+            &mut self,
+            cx: &mut Cx,
+            panel: &mut OrchestrationPanel,
+            abs: Vec2d,
+        ) -> Event {
             self.time += 0.5;
             cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
             let event = Event::MouseDown(MouseDownEvent {
-                abs: self.estop_center(cx, panel) + dvec2(0.0, 1500.0),
+                abs,
                 button: MouseButton::PRIMARY,
                 window_id: WINDOW,
                 modifiers: KeyModifiers::default(),
@@ -4547,6 +4681,25 @@ mod tests {
                 time: self.time,
             });
             self.send(cx, panel, &event);
+            event
+        }
+
+        /// The mouse pressed and let go at one point beside E-Stop.
+        fn click_at(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, abs: Vec2d) {
+            let press = self.mouse_down_at(cx, panel, abs);
+            self.focus(cx, panel);
+            self.time += 0.1;
+            let event = Event::MouseUp(MouseUpEvent {
+                abs,
+                button: MouseButton::PRIMARY,
+                window_id: WINDOW,
+                modifiers: KeyModifiers::default(),
+                time: self.time,
+            });
+            self.send(cx, panel, &event);
+            press.unhandle(cx, &press.pointer_claimed_area());
+            cx.fingers.first_mouse_button = None;
+            self.focus(cx, panel);
         }
 
         fn key(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, down: bool) {
@@ -5722,6 +5875,10 @@ mod tests {
         MouseUp(bool),
         /// The page is drawn again, this far down.
         Draw(f64),
+        /// A finger taps this drop-down: its list opens.
+        OpenList(usize),
+        /// A finger taps this row of the open list.
+        TapRow(usize, usize),
     }
 
     impl Window {
@@ -5735,8 +5892,58 @@ mod tests {
                     self.top = *top;
                     self.draw(cx, panel);
                 }
+                Step::OpenList(list) => self.open_list(cx, panel, LISTS[*list]),
+                Step::TapRow(list, row) => {
+                    let rows = rows(cx, panel, LISTS[*list]);
+                    let at = rows.iter().find(|(at, _)| at == row).unwrap().1.center();
+                    self.tap_at(cx, panel, at);
+                    self.draw(cx, panel);
+                }
             }
         }
+
+        fn tap_at(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, at: Vec2d) {
+            self.touch_at(cx, panel, &[(9, TouchState::Start, at)]);
+            self.touch_at(cx, panel, &[(9, TouchState::Stop, at)]);
+            self.focus(cx, panel);
+        }
+
+        fn open_list(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, list: &[LiveId]) {
+            let face = panel.root.widget(cx, list).area().clipped_rect(cx);
+            assert!(face.size.y > 0.0, "{list:?} is out of view");
+            self.tap_at(cx, panel, face.center());
+            self.draw(cx, panel);
+            assert!(is_open(cx, panel, list), "{list:?} did not open");
+        }
+    }
+
+    fn is_open(cx: &Cx, panel: &OrchestrationPanel, list: &[LiveId]) -> bool {
+        let area = panel.root.widget(cx, list).area();
+        cx.fingers.sweep_lock_area() == Some(area)
+    }
+
+    /// The rows of an open list that are in view, each with its index.
+    fn rows(cx: &Cx, panel: &OrchestrationPanel, list: &[LiveId]) -> Vec<(usize, Rect)> {
+        let mut rows = Vec::new();
+        panel.root.widget(cx, list).children(&mut |id, row| {
+            let rect = row.area().clipped_rect(cx);
+            if rect.size.y > 0.0 {
+                rows.push((id.0 as usize, rect));
+            }
+        });
+        rows
+    }
+
+    fn fill_list(
+        cx: &mut Cx,
+        panel: &OrchestrationPanel,
+        list: &[LiveId],
+        rows: usize,
+        selected: usize,
+    ) {
+        let list = panel.root.drop_down(cx, list);
+        list.set_labels(cx, (0..rows).map(|row| format!("row {row}")).collect());
+        list.set_selected_item(cx, selected);
     }
 
     #[test]
@@ -6305,6 +6512,308 @@ mod tests {
         panel.control.take().unwrap().shutdown();
     }
 
+    impl Live {
+        /// Scroll until the drop-down's middle is this far down the page, as far as it goes.
+        fn scroll_to(&mut self, list: &[LiveId], down: f64) {
+            let rect = self.rect(list);
+            self.scroll(ScrollPhase::None, rect.center().y - down);
+            self.draw();
+            // A list in view can be opened once the scrolling has settled.
+            self.window.time += 5.0;
+        }
+
+        fn open_list(&mut self, list: &[LiveId], rows: usize, selected: usize) {
+            fill_list(&mut self.cx, &self.panel, list, rows, selected);
+            self.window.open_list(&mut self.cx, &mut self.panel, list);
+        }
+
+        fn is_open(&self, list: &[LiveId]) -> bool {
+            is_open(&self.cx, &self.panel, list)
+        }
+
+        fn selected(&self, list: &[LiveId]) -> usize {
+            self.panel.root.drop_down(&self.cx, list).selected_item()
+        }
+    }
+
+    #[test]
+    fn a_press_on_estop_stops_and_closes_an_open_list_without_choosing_from_it() {
+        let mut wrong = Vec::new();
+        for (size, over) in [
+            (dvec2(PAGE.x, 700.0), false),
+            (SMALL, false),
+            (dvec2(SMALL.x, 400.0), true),
+        ] {
+            let mut live = Live::sized(size);
+            // With the preview shown, the camera list can be scrolled up to the bar too.
+            let preview = live.panel.root.widget(&live.cx, ids!(preview));
+            preview.set_visible(&mut live.cx, true);
+            live.draw();
+            for list in LISTS {
+                if over {
+                    // Where Makepad puts it by default: the selected row on the drop-down, and the
+                    // rows before it up over E-Stop.
+                    let mut list = live.panel.root.widget(&live.cx, list);
+                    let cx = &mut live.cx;
+                    script_apply_eval!(cx, list, {
+                        popup_menu_position: mod.widgets.PopupMenuPosition.OnSelected
+                    });
+                }
+                for rows_in_it in [3, 40] {
+                    for mouse in [false, true] {
+                        let case = format!(
+                            "{size:?}, {list:?}, {rows_in_it} rows, over it {over}, mouse {mouse}"
+                        );
+                        let selected = rows_in_it * 3 / 4;
+                        // A fresh robot.state keeps the hint on screen.
+                        live.show(faulted(Some("prompt-1")));
+                        live.scroll_to(list, size.y * 0.25);
+                        live.open_list(list, rows_in_it, selected);
+                        let estop = live.rect(ids!(estop)).center();
+                        let covered = rows(&live.cx, &live.panel, list)
+                            .iter()
+                            .any(|(_, row)| row.contains(estop));
+                        if covered && !over {
+                            wrong.push(format!("{case}: the list lies over E-Stop"));
+                        }
+                        // The mode list is drawn right of E-Stop, whatever its height.
+                        if over && rows_in_it == 40 && list != ids!(mode) {
+                            assert!(covered, "{case}");
+                        }
+                        let before = live.gateway.params("stop").len();
+                        if mouse {
+                            live.press();
+                        } else {
+                            live.touch(&[(1, TouchState::Start, true)]);
+                        }
+                        if live.is_open(list) {
+                            wrong.push(format!("{case}: the press left the list open"));
+                        }
+                        assert!(
+                            !live.panel.control_busy,
+                            "{case}: stopped before the release"
+                        );
+                        if mouse {
+                            live.release();
+                        } else {
+                            live.touch(&[(1, TouchState::Stop, true)]);
+                        }
+                        settle(&mut live.panel);
+                        let stops = live.gateway.params("stop").split_off(before);
+                        if stops.len() != 1 || stops[0].get("recover_prompt").is_some() {
+                            wrong.push(format!("{case}: {stops:?}"));
+                        }
+                        if live.selected(list) != selected {
+                            wrong.push(format!("{case}: chose row {}", live.selected(list)));
+                        }
+                        // Close it where E-Stop did not.
+                        live.draw();
+                        if live.is_open(list) {
+                            live.press();
+                            live.release();
+                            settle(&mut live.panel);
+                            live.draw();
+                        }
+                    }
+                }
+            }
+            // The next press, with no list in the way, names the prompt again.
+            live.show(faulted(Some("prompt-1")));
+            live.draw();
+            assert_eq!(live.stop_of(tap), named("prompt-1"));
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    impl Live {
+        /// The lowest edge of what the pinned bar shows.
+        fn bar_end(&self) -> f64 {
+            let parts = [ids!(estop), ids!(recover_hint)].map(|path| self.rect(path));
+            let ends = parts.map(|rect| rect.pos.y + rect.size.y);
+            ends[0].max(ends[1])
+        }
+
+        /// How far the rows of the open list in view are clear of the bar.
+        fn list_below_bar(&self, list: &[LiveId]) -> f64 {
+            let rows = rows(&self.cx, &self.panel, list);
+            assert!(!rows.is_empty(), "{list:?} shows no row");
+            let top = rows
+                .iter()
+                .map(|(_, row)| row.pos.y)
+                .fold(f64::MAX, f64::min);
+            top - self.bar_end()
+        }
+    }
+
+    #[test]
+    fn an_open_list_is_never_drawn_over_the_pinned_bar() {
+        let mut wrong = Vec::new();
+        let mut opened = [0; 3];
+        for size in [
+            dvec2(PAGE.x, 700.0),
+            SMALL,
+            dvec2(480.0, 320.0),
+            dvec2(320.0, 240.0),
+        ] {
+            let mut live = Live::sized(size);
+            for (index, list) in LISTS.into_iter().enumerate() {
+                for down in [0.25, 0.5, 0.75, 1.0] {
+                    for (rows_in_it, selected) in [(2, 1), (8, 7), (40, 0), (40, 30)] {
+                        let case = format!("{size:?}, {list:?} at {down}, {rows_in_it} rows");
+                        live.scroll_to(list, size.y * down);
+                        let face = live.panel.root.widget(&live.cx, list).area();
+                        let in_view = face.clipped_rect(&live.cx);
+                        if in_view.size.y < 4.0 || in_view.size.x < 4.0 {
+                            continue;
+                        }
+                        live.open_list(list, rows_in_it, selected);
+                        opened[index] += 1;
+                        let clear = live.list_below_bar(list);
+                        if clear < 0.0 {
+                            wrong.push(format!("{case}: {clear}"));
+                        }
+                        let shown = rows(&live.cx, &live.panel, list);
+                        if !shown.iter().any(|(row, _)| *row == selected) {
+                            wrong.push(format!("{case}: row {selected} is not in view"));
+                        }
+                        // A lower window, with the list still open: right by its second frame.
+                        live.window.size.y *= 0.7;
+                        live.draw();
+                        live.cx.new_draw_event = DrawEvent::default();
+                        let (cx, panel) = (&mut live.cx, &mut live.panel);
+                        live.window.send(cx, panel, &Event::Signal);
+                        if live.cx.new_draw_event.will_redraw() {
+                            live.draw();
+                        }
+                        let clear = live.list_below_bar(list);
+                        if clear < 0.0 {
+                            wrong.push(format!("{case}, lower window: {clear}"));
+                        }
+                        live.window.size = size;
+                        live.draw();
+                        live.panel
+                            .root
+                            .drop_down(&live.cx, list)
+                            .borrow_mut()
+                            .unwrap()
+                            .set_closed(&mut live.cx);
+                        live.draw();
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+        assert!(opened.iter().all(|opened| *opened >= 32), "{opened:?}");
+    }
+
+    #[test]
+    fn choosing_from_a_list_and_closing_it_elsewhere_work_as_before() {
+        let mut live = Live::sized(dvec2(PAGE.x, 700.0));
+        for list in LISTS {
+            for mouse in [false, true] {
+                // A fresh robot.state keeps the modes.
+                live.show(faulted(Some("prompt-1")));
+                live.scroll_to(list, 300.0);
+                live.open_list(list, 40, 5);
+                let (row, rect) = rows(&live.cx, &live.panel, list)
+                    .into_iter()
+                    .find(|(row, _)| *row == 7)
+                    .unwrap();
+                let (cx, panel) = (&mut live.cx, &mut live.panel);
+                if mouse {
+                    live.window.click_at(cx, panel, rect.center());
+                } else {
+                    live.window.tap_at(cx, panel, rect.center());
+                }
+                assert!(!live.is_open(list), "{list:?}, mouse {mouse}");
+                assert_eq!(live.selected(list), row, "{list:?}, mouse {mouse}");
+                live.draw();
+                // Beside the list: a mouse press closes it, a touch does not.
+                live.open_list(list, 40, 5);
+                let beside = dvec2(PAGE.x - 8.0, 690.0);
+                let (cx, panel) = (&mut live.cx, &mut live.panel);
+                live.window.tap_at(cx, panel, beside);
+                assert!(live.is_open(list));
+                let (cx, panel) = (&mut live.cx, &mut live.panel);
+                live.window.click_at(cx, panel, beside);
+                assert!(!live.is_open(list));
+                assert_eq!(live.selected(list), 5);
+                assert!(!live.panel.control_busy);
+                live.draw();
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_opened_as_estop_is_pressed_closes_when_the_press_ends() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = offline();
+        for list in LISTS {
+            fill_list(&mut cx, &panel, list, 3, 0);
+            for first in [true, false] {
+                window.draw(&mut cx, &panel);
+                let estop = window.estop_center(&mut cx, &panel);
+                let face = panel.root.widget(&cx, list).area().rect(&cx).center();
+                let mut both = vec![(1, Start, estop), (2, Start, face)];
+                if !first {
+                    both.reverse();
+                }
+                panel.control_busy = false;
+                window.touch_at(&mut cx, &mut panel, &both);
+                assert!(is_open(&cx, &panel, list), "{list:?}, E-Stop first {first}");
+                window.draw(&mut cx, &panel);
+                window.touch_at(&mut cx, &mut panel, &[(1, Stop, estop), (2, Stable, face)]);
+                assert!(panel.control_busy, "{list:?}, E-Stop first {first}");
+                assert!(
+                    !is_open(&cx, &panel, list),
+                    "{list:?}, E-Stop first {first}"
+                );
+                panel.control_busy = false;
+                window.touch_at(&mut cx, &mut panel, &[(2, Stop, face)]);
+                assert!(!panel.control_busy);
+            }
+        }
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn a_finger_on_the_list_that_estop_closes_presses_nothing_under_it() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = offline();
+        let under: [&[LiveId]; 3] = [ids!(review), ids!(discard), ids!(upload)];
+        fill_list(&mut cx, &panel, ids!(camera), 12, 0);
+        for first in [true, false] {
+            window.draw(&mut cx, &panel);
+            window.open_list(&mut cx, &mut panel, ids!(camera));
+            let estop = window.estop_center(&mut cx, &panel);
+            let row = under
+                .iter()
+                .map(|path| panel.root.widget(&cx, path).area().rect(&cx).center())
+                .find(|at| {
+                    let rows = rows(&cx, &panel, ids!(camera));
+                    rows.iter().any(|(_, row)| row.contains(*at))
+                })
+                .expect("no button under the list");
+            let mut both = vec![(1, Start, estop), (2, Start, row)];
+            if !first {
+                both.reverse();
+            }
+            panel.control_busy = false;
+            window.touch_at(&mut cx, &mut panel, &both);
+            assert!(!is_open(&cx, &panel, ids!(camera)));
+            let taken = cx.fingers.touch_capture_area(2);
+            for path in under {
+                let area = panel.root.widget(&cx, path).area();
+                assert_ne!(taken, Some(area), "pressed {path:?}");
+            }
+            window.touch_at(&mut cx, &mut panel, &[(1, Stop, estop), (2, Stop, row)]);
+            assert!(panel.control_busy);
+            let camera = panel.root.drop_down(&cx, ids!(camera));
+            assert_eq!(camera.selected_item(), 0);
+        }
+        panel.control.take().unwrap().shutdown();
+    }
+
     /// A panel whose E-Stop is enabled, without a gateway behind it.
     fn offline() -> (Cx, OrchestrationPanel, Window) {
         let now = Instant::now();
@@ -6337,10 +6846,19 @@ mod tests {
             random ^= random << 17;
             (random >> 16) % n
         };
-        let (mut stops, mut shared) = (0, 0);
+        // The long lists, opened at a row far down.
+        let mut selected = [30, 30, 1];
+        for (list, rows) in LISTS.into_iter().zip([40, 40, 3]) {
+            let at = LISTS.iter().position(|other| *other == list).unwrap();
+            fill_list(&mut cx, &panel, list, rows, selected[at]);
+        }
+        window.draw(&mut cx, &panel);
+        let (mut stops, mut shared, mut closed, mut chosen) = (0, 0, 0, 0);
         for sequence in 0..sequences {
             // The pointers that are down, and whether each pressed inside the button.
             let mut down: HashMap<u64, bool> = HashMap::new();
+            // A list left open stays open for the next sequence.
+            let mut open = (0..3).find(|list| is_open(&cx, &panel, LISTS[*list]));
             let mut trace = Vec::new();
             let length = 4 + below(10);
             for index in 0.. {
@@ -6351,8 +6869,25 @@ mod tests {
                 }
                 let over = below(3) > 0;
                 let mut lifted = 0;
-                let step = match below(24) {
+                let was_open = open;
+                let on_estop = down.values().filter(|on_it| **on_it).count();
+                let step = match below(28) {
                     0 if !ending => Step::Draw(below(4) as f64 * 100.0),
+                    24..=27 if !ending => match open {
+                        None => {
+                            let list = below(3) as usize;
+                            open = Some(list);
+                            Step::OpenList(list)
+                        }
+                        Some(list) => {
+                            let rows = rows(&cx, &panel, LISTS[list]);
+                            let row = rows[below(rows.len() as u64) as usize].0;
+                            selected[list] = row;
+                            chosen += 1;
+                            open = None;
+                            Step::TapRow(list, row)
+                        }
+                    },
                     1..=6 if down.contains_key(&MOUSE) => {
                         lifted += u64::from(down.remove(&MOUSE) == Some(true) && over);
                         Step::MouseUp(over)
@@ -6396,10 +6931,24 @@ mod tests {
                     }
                 };
                 // As before: Makepad also clicks when the mouse is let go over a button a finger
-                // holds, wherever the mouse was pressed.
+                // holds, wherever the mouse was pressed. Not while a list is open.
                 let area = panel.root.button(&cx, ids!(estop)).area();
-                let dragged_on =
-                    matches!(step, Step::MouseUp(true)) && cx.fingers.is_area_captured(area);
+                let dragged_on = matches!(step, Step::MouseUp(true))
+                    && cx.fingers.is_area_captured(area)
+                    && was_open.is_none();
+                // A press on E-Stop closes an open list, at the latest when it ends, and so does a
+                // mouse press anywhere beside the list.
+                let landed = match &step {
+                    Step::Touch(fingers) => fingers
+                        .iter()
+                        .any(|(_, state, over)| *state == Start && *over),
+                    Step::MouseDown(_) => true,
+                    _ => false,
+                };
+                if landed || down.values().filter(|on_it| **on_it).count() < on_estop {
+                    closed += u32::from(open.is_some());
+                    open = None;
+                }
                 panel.control_busy = false;
                 trace.push(step.clone());
                 window.step(&mut cx, &mut panel, &step);
@@ -6408,14 +6957,29 @@ mod tests {
                     lifted > 0 || dragged_on,
                     "seed {seed}, sequence {sequence}, after {trace:?}"
                 );
+                let now_open = (0..3).find(|list| is_open(&cx, &panel, LISTS[*list]));
+                assert_eq!(
+                    now_open, open,
+                    "seed {seed}, sequence {sequence}, the open list after {trace:?}"
+                );
+                for (list, row) in LISTS.into_iter().zip(selected) {
+                    assert_eq!(
+                        panel.root.drop_down(&cx, list).selected_item(),
+                        row,
+                        "seed {seed}, sequence {sequence}, {list:?} after {trace:?}"
+                    );
+                }
                 stops += u32::from(panel.control_busy);
                 shared += u32::from(lifted > 1);
             }
         }
         // The sequences reach what they are for.
         assert!(
-            stops > sequences && shared > sequences / 20,
-            "{stops} stops, {shared} shared"
+            stops > sequences
+                && shared > sequences / 20
+                && closed > sequences / 5
+                && chosen > sequences / 10,
+            "{stops} stops, {shared} shared, {closed} lists closed, {chosen} rows chosen"
         );
         panel.control.take().unwrap().shutdown();
     }
