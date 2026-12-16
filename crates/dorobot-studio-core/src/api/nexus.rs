@@ -29,11 +29,20 @@ pub struct NexusSettings {
     pub output_root: String,
     pub train_steps: String,
     pub rollout_steps: String,
+    /// Optional unified sim backend endpoint (`host:control_port`, `http://host:control_port`,
+    /// or `host:control_port,data_port`) speaking `SimControlV1` + `DSIM` (e.g., `dorobot-nexus`
+    /// or `dora-isaac-sim-ucx`). When `None` or empty, falls back to local file-IPC `worker.py`.
+    #[serde(default)]
+    pub remote_endpoint: Option<String>,
 }
 
 impl Default for NexusSettings {
     fn default() -> Self {
         let env = |key| std::env::var(key).unwrap_or_default();
+        let remote_endpoint = std::env::var("DOROBOT_SIM_ENDPOINT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             python: std::env::var("DOROBOT_LEROBOT_PYTHON").unwrap_or_else(|_| "python3".into()),
             leader_port: env("DOROBOT_SO101_LEADER"),
@@ -46,6 +55,7 @@ impl Default for NexusSettings {
                 .to_string(),
             train_steps: "1000".into(),
             rollout_steps: "200".into(),
+            remote_endpoint,
         }
     }
 }
@@ -101,27 +111,23 @@ pub struct NexusPreview {
 }
 
 impl NexusPreview {
-    const SIZE: usize = 12 + 640 * 480 * 3;
     fn header(bytes: &[u8], previous: Option<u64>) -> Option<(u64, u16, u16)> {
         let sequence = u64::from_be_bytes(bytes.get(..8)?.try_into().ok()?);
         let width = u16::from_be_bytes(bytes.get(8..10)?.try_into().ok()?);
         let height = u16::from_be_bytes(bytes.get(10..12)?.try_into().ok()?);
-        if previous.is_some_and(|seq| sequence <= seq) || (width, height) != (640, 480) {
+        if previous.is_some_and(|seq| sequence <= seq) || width == 0 || height == 0 {
             return None;
         }
         Some((sequence, width, height))
     }
 
     pub fn decode(bytes: &[u8], previous: Option<u64>) -> Option<Self> {
-        let (sequence, width, height) = Self::header(bytes, previous)?;
-        if bytes.len() != Self::SIZE {
-            return None;
-        }
+        let p = dorobot_sim_protocol::NexusPreview::decode(bytes, previous).ok()?;
         Some(Self {
-            sequence,
-            width,
-            height,
-            rgb: bytes[12..].to_vec(),
+            sequence: p.sequence,
+            width: p.width,
+            height: p.height,
+            rgb: p.rgb,
         })
     }
 
@@ -131,10 +137,17 @@ impl NexusPreview {
         let mut header = [0; 12];
         file.read_exact(&mut header).ok()?;
         let (sequence, width, height) = Self::header(&header, previous)?;
-        if file.metadata().ok()?.len() != Self::SIZE as u64 {
+        let rgb_len = usize::from(width)
+            .checked_mul(usize::from(height))?
+            .checked_mul(3)?;
+        if rgb_len > dorobot_sim_protocol::MAX_BLOB_LEN {
             return None;
         }
-        let mut rgb = vec![0; Self::SIZE - 12];
+        let expected_size = 12usize.checked_add(rgb_len)?;
+        if file.metadata().ok()?.len() != expected_size as u64 {
+            return None;
+        }
+        let mut rgb = vec![0; rgb_len];
         file.read_exact(&mut rgb).ok()?;
         Some(Self {
             sequence,
@@ -286,11 +299,27 @@ impl NexusRuntime {
         }
         self.next_id = 0;
         self.pending = None;
+        let remote_ep = settings
+            .remote_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let spawn = thread::Builder::new()
             .name("nexus-supervisor".into())
             .spawn(move || {
-                let result = launch(&settings, kind, &folder)
-                    .and_then(|child| supervise(child, &folder, receiver, &shared));
+                let result = if let Some(ep) = remote_ep {
+                    if kind == NexusKind::Capture {
+                        supervise_remote(&ep, receiver, &shared)
+                    } else {
+                        Err(invalid(
+                            "Remote SimControlV1/DSIM endpoint currently supports live Capture sessions.",
+                        ))
+                    }
+                } else {
+                    launch(&settings, kind, &folder)
+                        .and_then(|child| supervise(child, &folder, receiver, &shared))
+                };
                 let mut updates = shared.lock().unwrap();
                 if let Err(error) = result {
                     let snapshot = updates.snapshot.get_or_insert_with(Default::default);
@@ -681,6 +710,210 @@ fn supervise(
         thread::sleep(Duration::from_millis(35));
     }
 }
+fn parse_remote_endpoint(endpoint: &str) -> io::Result<(String, u16, u16)> {
+    let trimmed = endpoint
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| endpoint.trim().strip_prefix("https://"))
+        .unwrap_or(endpoint.trim())
+        .trim_end_matches('/');
+    let (host_ctrl, data_port) = match trimmed.split_once(',') {
+        Some((hc, dp)) => (
+            hc.trim(),
+            dp.trim()
+                .parse::<u16>()
+                .map_err(|_| invalid(format!("Invalid DSIM data port in endpoint: {endpoint}")))?,
+        ),
+        None => (trimmed, 0),
+    };
+    let (host, ctrl_str) = host_ctrl
+        .rsplit_once(':')
+        .ok_or_else(|| invalid(format!("Endpoint must be host:control_port[,data_port]: {endpoint}")))?;
+    let control_port = ctrl_str
+        .parse::<u16>()
+        .map_err(|_| invalid(format!("Invalid control port in endpoint: {endpoint}")))?;
+    if host.is_empty() || control_port == 0 {
+        return Err(invalid(format!("Invalid remote sim endpoint: {endpoint}")));
+    }
+    Ok((host.to_string(), control_port, data_port))
+}
+
+fn map_remote_action(action: &str) -> Option<dorobot_sim_protocol::ControlAction> {
+    use dorobot_sim_protocol::ControlAction;
+    match action {
+        "reset" => Some(ControlAction::Reset),
+        "pause" => Some(ControlAction::Pause),
+        "resume" => Some(ControlAction::Resume),
+        "step" => Some(ControlAction::Step(1)),
+        "record" => Some(ControlAction::Record),
+        "finish" => Some(ControlAction::Finish),
+        "save" => Some(ControlAction::Save),
+        "discard" => Some(ControlAction::Discard),
+        "estop" => Some(ControlAction::Estop),
+        "stop" => Some(ControlAction::Stop),
+        _ => None,
+    }
+}
+
+fn apply_control_snapshot(
+    target: &mut NexusSnapshot,
+    ctrl: &dorobot_sim_protocol::ControlSnapshot,
+    backend_id: &str,
+) {
+    target.version = ctrl.version;
+    target.phase = ctrl.phase.clone();
+    target.message = ctrl.message.clone();
+    target.ack = ctrl.ack;
+    target.frames = ctrl.recorded_frames;
+    target.steps = ctrl.sim_tick;
+    target.task_success = ctrl.task_success;
+    target.source_mode = Some(backend_id.to_string());
+}
+
+fn supervise_remote(
+    endpoint: &str,
+    commands: mpsc::Receiver<(u64, &'static str)>,
+    shared: &Mutex<Updates>,
+) -> io::Result<()> {
+    let (host, control_port, data_port) = parse_remote_endpoint(endpoint)?;
+    let mut client = dorobot_sim_protocol::StudioSimClient::connect(
+        host,
+        data_port,
+        control_port,
+        Duration::from_secs(3),
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.to_string()))?;
+
+    let backend_id = client.descriptor().backend_id.clone();
+    let robot_id = client.descriptor().robot_id.clone();
+    let mut status = NexusSnapshot {
+        version: 1,
+        phase: "starting".into(),
+        message: format!("Connected to {backend_id} ({robot_id})"),
+        source_mode: Some(backend_id.clone()),
+        ..Default::default()
+    };
+
+    if let Ok(ctrl) = client.get_status() {
+        apply_control_snapshot(&mut status, &ctrl, &backend_id);
+    }
+    let mut logs = vec![format!(
+        "[sim-protocol] connected backend={backend_id} robot={robot_id} joints={} data_port={}",
+        client.descriptor().joint_names.len(),
+        client.data_port()
+    )];
+    {
+        let mut update = shared.lock().unwrap();
+        update.snapshot = Some(status.clone());
+        update.log = Some(logs.clone());
+    }
+
+    let mut preview_seq: u64 = 0;
+    let mut last_status_poll = Instant::now();
+
+    loop {
+        let mut should_stop = false;
+        for (id, action_str) in commands.try_iter() {
+            if let Some(action) = map_remote_action(action_str) {
+                match client.send_control(action) {
+                    Ok(resp) => {
+                        apply_control_snapshot(&mut status, &resp.snapshot, &backend_id);
+                        status.ack = status.ack.max(id);
+                        if !resp.ok {
+                            if let Some(reason) = &resp.reason {
+                                status.message = format!("{}: {reason}", resp.code);
+                            }
+                            logs.push(format!("[sim-protocol] {action_str} rejected: {}", status.message));
+                        }
+                    }
+                    Err(dorobot_sim_protocol::ClientError::Control(
+                        ref ce @ (dorobot_sim_protocol::SimControlError::UnsupportedCapability { .. }
+                        | dorobot_sim_protocol::SimControlError::CommandRejected { .. }),
+                    )) => {
+                        // Soft capability/policy rejection: acknowledge UI command and keep the live session running.
+                        status.ack = status.ack.max(id);
+                        status.message = ce.to_string();
+                        logs.push(format!("[sim-protocol] {ce}"));
+                    }
+                    Err(err) => {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                    }
+                }
+            }
+            if action_str == "stop" {
+                should_stop = true;
+            }
+        }
+
+        // Drain available DSIM frames with a short 20ms poll window (non-blocking when paused)
+        let mut latest_preview: Option<Arc<NexusPreview>> = None;
+        for _ in 0..8 {
+            match client.try_read_next_frame(Duration::from_millis(20)) {
+                Ok(Some(frame)) => {
+                    if frame.tag == dorobot_sim_protocol::TAG_JOINT_STATE {
+                        if let Some(js) = client.latest_joint_state() {
+                            if js.position.len() >= 6 {
+                                let mut arr = [0.0f32; 6];
+                                arr.copy_from_slice(&js.position[..6]);
+                                status.positions = Some(arr);
+                            }
+                        }
+                    } else if frame.tag == dorobot_sim_protocol::TAG_IMAGE {
+                        if let Some((meta, blob)) = client.latest_image() {
+                            if meta.width > 0
+                                && meta.height > 0
+                                && meta.width <= u16::MAX as u32
+                                && meta.height <= u16::MAX as u32
+                            {
+                                preview_seq += 1;
+                                latest_preview = Some(Arc::new(NexusPreview {
+                                    sequence: preview_seq,
+                                    width: meta.width as u16,
+                                    height: meta.height as u16,
+                                    rgb: blob.to_vec(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    // Fail-closed disconnect latch: propagate immediately to mark snapshot failed
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
+                }
+            }
+        }
+
+        if last_status_poll.elapsed() >= Duration::from_millis(250) {
+            last_status_poll = Instant::now();
+            match client.get_status() {
+                Ok(ctrl) => apply_control_snapshot(&mut status, &ctrl, &backend_id),
+                Err(err) => {
+                    return Err(io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
+                }
+            }
+        }
+
+        if logs.len() > 15 {
+            let excess = logs.len() - 15;
+            logs.drain(..excess);
+        }
+
+        {
+            let mut update = shared.lock().unwrap();
+            update.snapshot = Some(status.clone());
+            if let Some(p) = latest_preview {
+                update.preview = Some(p);
+            }
+            update.log = Some(logs.clone());
+        }
+
+        if should_stop || matches!(status.phase.as_str(), "stopped" | "completed") {
+            return Ok(());
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -695,5 +928,35 @@ mod tests {
         finish_status(&mut snapshot, ExitStatus::from_raw(7 << 8), false);
         assert_eq!(snapshot.phase, "failed");
         assert_eq!(snapshot.task_success, None);
+    }
+
+    #[test]
+    fn nexus_preview_supports_dynamic_resolutions() {
+        let mut packet = Vec::with_capacity(12 + 320 * 240 * 3);
+        packet.extend_from_slice(&7u64.to_be_bytes());
+        packet.extend_from_slice(&320u16.to_be_bytes());
+        packet.extend_from_slice(&240u16.to_be_bytes());
+        packet.resize(12 + 320 * 240 * 3, 0x5A);
+        let decoded = NexusPreview::decode(&packet, Some(6)).expect("dynamic 320x240 decode");
+        assert_eq!((decoded.sequence, decoded.width, decoded.height), (7, 320, 240));
+        assert_eq!(decoded.rgb.len(), 320 * 240 * 3);
+        assert!(NexusPreview::decode(&packet, Some(7)).is_none());
+    }
+
+    #[test]
+    fn parse_remote_endpoint_accepts_all_forms() {
+        assert_eq!(
+            parse_remote_endpoint("127.0.0.1:18401").unwrap(),
+            ("127.0.0.1".into(), 18401, 0)
+        );
+        assert_eq!(
+            parse_remote_endpoint("http://127.0.0.1:18401/").unwrap(),
+            ("127.0.0.1".into(), 18401, 0)
+        );
+        assert_eq!(
+            parse_remote_endpoint("127.0.0.1:18401,18400").unwrap(),
+            ("127.0.0.1".into(), 18401, 18400)
+        );
+        assert!(parse_remote_endpoint("invalid_no_port").is_err());
     }
 }
