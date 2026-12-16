@@ -298,7 +298,7 @@ fn a_cancel_is_no_lift() {
 }
 
 #[test]
-fn a_cancel_before_the_frame_comes_after_the_landing_and_the_lift() {
+fn a_landing_in_the_frame_of_a_cancel_is_reported_before_it() {
     let mut s = Seat::new(1);
     s.down(1, 10.0);
     s.cancel();
@@ -307,13 +307,68 @@ fn a_cancel_before_the_frame_comes_after_the_landing_and_the_lift() {
     s.motion(1, 400.0);
     s.cancel();
     assert_eq!(s.queued(), ["1 start 10", "1 cancel 400"]);
+}
+
+/// The system took the gesture: such a lift must not count as one that the user made.
+#[test]
+fn a_lift_in_the_frame_of_a_cancel_is_cancelled() {
+    let mut s = Seat::new(1);
+    s.down(1, 10.0);
+    s.frame();
+    s.queued();
+    s.up(1);
+    s.cancel();
+    assert_eq!(s.queued(), ["1 cancel 10"]);
+    s.down(1, 10.0);
+    s.up(1);
+    s.cancel();
+    assert_eq!(s.queued(), ["1 start 10", "1 cancel 10"]);
     s.down(1, 10.0);
     s.down(2, 20.0);
     s.frame();
     s.queued();
     s.up(1);
     s.cancel();
-    assert_eq!(s.queued(), ["1 stop 10, 2 stable 20", "2 cancel 20"]);
+    assert_eq!(s.queued(), ["1 cancel 10, 2 cancel 20"]);
+    // Its frame has come: a lift.
+    s.down(1, 10.0);
+    s.up(1);
+    s.frame();
+    s.cancel();
+    assert_eq!(s.queued(), ["1 start 10", "1 stop 10"]);
+}
+
+#[test]
+fn a_cancel_ends_a_lifted_finger_when_another_landed_in_the_same_frame() {
+    let mut s = Seat::new(1);
+    s.down(1, 10.0);
+    s.frame();
+    s.queued();
+    s.up(1);
+    s.down(2, 20.0);
+    s.motion(2, 30.0);
+    s.cancel();
+    assert_eq!(s.queued(), ["1 move 10, 2 start 20", "1 cancel 10, 2 cancel 30"]);
+    // With the same id.
+    s.down(1, 10.0);
+    s.frame();
+    s.queued();
+    s.up(1);
+    s.down(1, 400.0);
+    s.cancel();
+    assert_eq!(s.queued(), ["1 cancel 10", "1 start 400", "1 cancel 400"]);
+    // And a third event, the move of a finger that stays down.
+    s.down(1, 10.0);
+    s.down(2, 20.0);
+    s.frame();
+    s.queued();
+    s.up(1);
+    s.motion(2, 30.0);
+    s.down(1, 400.0);
+    s.cancel();
+    let expected =
+        ["1 move 10, 2 move 30", "1 cancel 10", "1 start 400, 2 stable 30", "1 cancel 400, 2 cancel 30"];
+    assert_eq!(s.queued(), expected);
 }
 
 #[test]

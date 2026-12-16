@@ -59,6 +59,8 @@ pub(super) struct Input {
     last_caption: Option<(Key, [f64; 2], Instant)>,
     ime: Ime,
     touches: HashMap<i32, (Key, crate::TouchPoint)>,
+    /// Updates of the current frame that end with a landing or a lift, each with all its touches.
+    touch_updates: Vec<Vec<(Key, crate::TouchPoint)>>,
 }
 impl Input {
     pub fn new() -> Result<Self, String> {
@@ -83,6 +85,7 @@ impl Input {
             last_caption: None,
             ime: Ime::default(),
             touches: HashMap::new(),
+            touch_updates: Vec::new(),
         })
     }
 }
@@ -626,33 +629,61 @@ impl State {
             self.configure_ime();
         }
     }
-    /// A landing or a lift of touch `id` that still waits for its frame goes out before the next
-    /// event of that touch, which would replace it.
+    /// The next event of touch `id` must not replace a landing or a lift of it that waits for the
+    /// frame: it starts another update.
     fn settle_touch(&mut self, id: i32) {
-        if self.input.touches.get(&id).is_some_and(|(_, t)| is_waiting(t)) {
-            self.touch_frame();
+        let waits = |(_, t): &(Key, crate::TouchPoint)| {
+            matches!(t.phase, raw::touch::START | raw::touch::STOP)
+        };
+        if self.input.touches.get(&id).is_some_and(waits) {
+            self.end_touch_update();
         }
     }
-    /// The system took every touch away: they were not lifted.
-    fn cancel_touches(&mut self) {
-        if self.input.touches.values().any(|(_, t)| is_waiting(t)) {
-            self.touch_frame();
-        }
-        self.push_touches(true);
-        self.input.touches.clear();
-    }
-    fn touch_frame(&mut self) {
-        self.push_touches(false);
-        self.input
-            .touches
-            .retain(|_, (_, t)| t.phase != raw::touch::STOP);
-        for (_, t) in self.input.touches.values_mut() {
+    fn end_touch_update(&mut self) {
+        let touches = &mut self.input.touches;
+        self.input.touch_updates.push(touches.values().copied().collect());
+        touches.retain(|_, (_, t)| t.phase != raw::touch::STOP);
+        for (_, t) in touches.values_mut() {
             t.phase = raw::touch::STABLE;
         }
     }
-    fn push_touches(&self, cancelled: bool) {
+    fn touch_frame(&mut self) {
+        self.end_touch_update();
+        for touches in std::mem::take(&mut self.input.touch_updates) {
+            self.push_touches(&touches, false);
+        }
+    }
+    /// The system took every touch away. The updates of this frame are still reported, but a lift
+    /// among them is none: that touch is cancelled too.
+    fn cancel_touches(&mut self) {
+        self.end_touch_update();
+        let mut cancelled = Vec::new();
+        let mut updates = std::mem::take(&mut self.input.touch_updates).into_iter();
+        while let Some(mut touches) = updates.next() {
+            let is_last = updates.len() == 0;
+            let is_news = touches.iter().any(|(_, t)| {
+                t.phase == raw::touch::START
+                    // The cancel itself has the last positions.
+                    || t.phase == raw::touch::MOVE && !is_last
+            });
+            let mut lifted = Vec::new();
+            for touch in touches.iter_mut().filter(|(_, t)| t.phase == raw::touch::STOP) {
+                touch.1.phase = raw::touch::MOVE;
+                lifted.push(*touch);
+            }
+            if is_news {
+                // First the touches that are over: one that lands may have the id of one of them.
+                self.push_touches(&std::mem::take(&mut cancelled), true);
+                self.push_touches(&touches, false);
+            }
+            cancelled.extend(lifted);
+        }
+        cancelled.extend(self.input.touches.drain().map(|(_, touch)| touch));
+        self.push_touches(&cancelled, true);
+    }
+    fn push_touches(&self, touches: &[(Key, crate::TouchPoint)], cancelled: bool) {
         let mut windows: HashMap<Key, Vec<crate::TouchPoint>> = HashMap::new();
-        for (key, touch) in self.input.touches.values() {
+        for (key, touch) in touches {
             windows.entry(*key).or_default().push(*touch);
         }
         for (key, touches) in windows {
@@ -671,11 +702,6 @@ impl State {
             }
         }
     }
-}
-
-/// A landing or a lift that the app has not been told of.
-fn is_waiting(touch: &crate::TouchPoint) -> bool {
-    matches!(touch.phase, raw::touch::START | raw::touch::STOP)
 }
 
 fn resize_edge(w: &Window, pos: [f64; 2]) -> Option<xdg_toplevel::ResizeEdge> {

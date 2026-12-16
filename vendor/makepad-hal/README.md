@@ -14,12 +14,13 @@ must not confirm a recovery. Upstream fails both on Linux.
 - **Wayland, landings and lifts** (`src/backend/linux/wayland/input.rs`). Touch
   events wait for the compositor's `frame`, one per finger, and a later event
   replaced the waiting one. A finger that landed on a button and slid off within
-  one frame was reported only as a move elsewhere. Now a waiting landing or lift
-  goes out before the next event of that finger.
+  one frame was reported only as a move elsewhere. Now a frame is reported as
+  several updates if it has to be, so that no landing or lift is replaced.
 - **Cancelled touches** (the same file, `src/backend/linux/x11.rs` and
   `x11/touch.rs`). `wl_touch.cancel`, a touchscreen that goes away, and an X11
   window that loses the focus or closes were reported as lifts. Now they use the
-  HAL's `touch_cancel` event.
+  HAL's `touch_cancel` event. On Wayland, a lift in the frame of the cancel counts
+  as cancelled, because the system may have taken the gesture before it.
 - **Wayland, mouse buttons** (`wayland/input.rs`). Without window decorations
   from the compositor, as on GNOME, the app is asked about every press, and
   later buttons wait for its answer. They were then reported where the pointer
