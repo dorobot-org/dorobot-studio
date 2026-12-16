@@ -1981,6 +1981,94 @@ mod tests {
         );
     }
 
+    /// A confirming click on E-Stop: the plain stop of its press, which a gate in FAULT leaves
+    /// unconfirmed, then the one that names the prompt.
+    #[test]
+    fn a_stop_naming_the_prompt_follows_an_unconfirmed_plain_one() {
+        let mut backend = generic_leased();
+        let before = backend.transport.calls.len();
+        backend.transport.fail = Some(("stop", ArpError::rejected("STOP_UNCONFIRMED")));
+        assert!(matches!(
+            backend.emergency_stop(),
+            Err(ArpError::StopUnconfirmed)
+        ));
+        backend.operator_stop(Some("prompt-1".into())).unwrap();
+        assert_eq!(
+            ops(&backend, before),
+            ["robot.estop", "stop", "robot.estop", "stop"]
+        );
+        assert_eq!(
+            stops(&backend),
+            [
+                json!({"resource":"base"}),
+                json!({"resource":"base","recover_prompt":"prompt-1"})
+            ]
+        );
+        assert_eq!(backend.state(), ArpState::Estopped);
+        // The second one confirmed the epoch: Stand / Reset needs no stop of its own.
+        let before = backend.transport.calls.len();
+        backend.stand_up_reset().unwrap();
+        assert!(!ops(&backend, before).contains(&"stop"));
+    }
+
+    #[test]
+    fn a_stop_naming_the_prompt_is_sent_after_a_plain_one_that_got_no_answer() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        // It serves one connection at a time and never answers the plain stop.
+        let gateway = thread::spawn(move || {
+            let mut stops = Vec::new();
+            while stops.len() < 2 {
+                let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+                while let Ok(Message::Text(request)) = socket.read() {
+                    let request: Value = serde_json::from_str(&request).unwrap();
+                    let params = request["operation"]["params"].clone();
+                    if request["operation"]["op"] == "stop" {
+                        let is_plain = params["recover_prompt"].is_null();
+                        stops.push((params["recover_prompt"].clone(), Instant::now()));
+                        if is_plain {
+                            continue;
+                        }
+                    }
+                    let reply = json!({
+                        "schema":"robot-exec/1", "call_id":request["call_id"],
+                        "outcome":{"status":"ok", "value":{
+                            "session_id":"lease-1", "claimed":request["operation"]["op"] == "claim",
+                            "heartbeat_interval_ns":"1000000000", "control_epoch":"7"
+                        }}
+                    });
+                    socket.send(Message::Text(reply.to_string())).unwrap();
+                }
+            }
+            stops
+        });
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let zenoh = zenoh::open(config).wait().unwrap();
+        let _robot = VendorResponder::start(&zenoh, "two-stops");
+        let client = ArpWsClient::new(&endpoint, "sample-token", "two-stops", zenoh).unwrap();
+        let mut backend = ArpRemoteBackend::new(client);
+        backend.connect().unwrap();
+        backend.open_and_claim_lease().unwrap();
+        assert!(matches!(
+            backend.emergency_stop(),
+            Err(ArpError::Unavailable)
+        ));
+        backend.operator_stop(Some("prompt-1".into())).unwrap();
+        drop(backend);
+        let stops = gateway.join().unwrap();
+        assert_eq!(stops[0].0, Value::Null);
+        assert_eq!(stops[1].0, "prompt-1");
+        // Studio gives up on the first one after its own time-out and opens a new link at once.
+        let between = stops[1].1 - stops[0].1;
+        assert!(
+            between >= RPC_TIMEOUT && between < RPC_TIMEOUT + Duration::from_secs(1),
+            "{between:?}"
+        );
+    }
+
     #[test]
     fn heartbeat_failure_and_reset_stops_never_carry_prompt() {
         // A lease heartbeat the gateway refuses stops the robot without a prompt.
