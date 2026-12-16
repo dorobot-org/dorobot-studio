@@ -6223,6 +6223,27 @@ mod tests {
     }
 
     #[test]
+    fn a_mouse_press_whose_release_was_never_seen_blocks_no_later_press() {
+        let (mut cx, mut panel, mut window) = hinted();
+        let (cx, panel) = (&mut cx, &mut panel);
+        let estop = window.estop_center(cx, panel);
+        window.mouse_down_at(cx, panel, estop);
+        assert_eq!(window.take_stops(), plain());
+        // The release went to nobody: the mouse is pressed again.
+        window.click_at(cx, panel, estop);
+        assert_eq!(window.take_stops(), confirms("prompt-1"));
+        // Nothing holds E-Stop any more: a list opens, and the next click confirms too.
+        let list = face(cx, panel, 0);
+        window.mouse_down_at(cx, panel, list);
+        assert_eq!(open_lists(cx, panel).len(), 1);
+        window.mouse_up_at(cx, panel, list);
+        close_lists(cx, panel, &mut window);
+        window.click_at(cx, panel, estop);
+        assert_eq!(window.take_stops(), confirms("prompt-1"));
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
     fn a_menu_of_another_page_takes_no_press_from_estop_but_spoils_the_click() {
         use TouchState::*;
         let mut live = live(HashMap::new());
@@ -6267,6 +6288,8 @@ mod tests {
             live.window.send(&mut live.cx, &mut live.panel, &cancel);
         };
         assert_eq!(live.stops_of(cancel), []);
+        // The mouse does not hold E-Stop any more, though its release is still to come.
+        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
         assert_eq!(live.stops_of(Live::release), []);
         assert_eq!(live.stops_of(tap), confirms("prompt-1"));
         assert_eq!(live.click(), confirms("prompt-1"));
@@ -6303,6 +6326,11 @@ mod tests {
         // A finger that landed elsewhere and slides on to E-Stop did not press it.
         window.touch(cx, panel, &[(1, Start, false)]);
         for state in [Move, Stable, Stop] {
+            window.touch(cx, panel, &[(1, state, true)]);
+        }
+        assert_eq!(window.take_stops(), []);
+        // Nor did one that the page first sees at rest.
+        for state in [Stable, Move, Stop] {
             window.touch(cx, panel, &[(1, state, true)]);
         }
         assert_eq!(window.take_stops(), []);
