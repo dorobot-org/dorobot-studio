@@ -606,7 +606,31 @@ impl State {
             self.configure_ime();
         }
     }
+    /// A landing or a lift of touch `id` that still waits for its frame goes out before the next
+    /// event of that touch, which would replace it.
+    fn settle_touch(&mut self, id: i32) {
+        if self.input.touches.get(&id).is_some_and(|(_, t)| is_waiting(t)) {
+            self.touch_frame();
+        }
+    }
+    /// The system took every touch away: they were not lifted.
+    fn cancel_touches(&mut self) {
+        if self.input.touches.values().any(|(_, t)| is_waiting(t)) {
+            self.touch_frame();
+        }
+        self.push_touches(true);
+        self.input.touches.clear();
+    }
     fn touch_frame(&mut self) {
+        self.push_touches(false);
+        self.input
+            .touches
+            .retain(|_, (_, t)| t.phase != raw::touch::STOP);
+        for (_, t) in self.input.touches.values_mut() {
+            t.phase = raw::touch::STABLE;
+        }
+    }
+    fn push_touches(&self, cancelled: bool) {
         let mut windows: HashMap<Key, Vec<crate::TouchPoint>> = HashMap::new();
         for (key, touch) in self.input.touches.values() {
             windows.entry(*key).or_default().push(*touch);
@@ -618,17 +642,20 @@ impl State {
                     touch.write(&mut bytes);
                 }
                 self.shared.push(w.recipient, |q, id| {
-                    q.touch(id, touches.len() as u32, &bytes)
+                    if cancelled {
+                        q.touch_cancel(id, touches.len() as u32, &bytes)
+                    } else {
+                        q.touch(id, touches.len() as u32, &bytes)
+                    }
                 });
             }
         }
-        self.input
-            .touches
-            .retain(|_, (_, t)| t.phase != raw::touch::STOP);
-        for (_, t) in self.input.touches.values_mut() {
-            t.phase = raw::touch::STABLE;
-        }
     }
+}
+
+/// A landing or a lift that the app has not been told of.
+fn is_waiting(touch: &crate::TouchPoint) -> bool {
+    matches!(touch.phase, raw::touch::START | raw::touch::STOP)
 }
 
 fn resize_edge(w: &Window, pos: [f64; 2]) -> Option<xdg_toplevel::ResizeEdge> {
@@ -716,10 +743,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                         p.release();
                     }
                 }
-                for (_, touch) in s.input.touches.values_mut() {
-                    touch.phase = raw::touch::STOP;
-                }
-                s.touch_frame();
+                s.cancel_touches();
             }
             s.devices();
         }
@@ -1000,6 +1024,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
                 ..
             } => {
                 s.input.serial = serial;
+                s.settle_touch(id);
                 if let Some(key) = s.surface_key(&surface) {
                     s.input.touches.insert(
                         id,
@@ -1017,6 +1042,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
                 }
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
+                s.settle_touch(id);
                 if let Some((_, t)) = s.input.touches.get_mut(&id) {
                     t.phase = raw::touch::MOVE;
                     t.x = x as f32;
@@ -1025,17 +1051,13 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
             }
             wl_touch::Event::Up { serial, id, .. } => {
                 s.input.serial = serial;
+                s.settle_touch(id);
                 if let Some((_, t)) = s.input.touches.get_mut(&id) {
                     t.phase = raw::touch::STOP;
                 }
             }
             wl_touch::Event::Frame => s.touch_frame(),
-            wl_touch::Event::Cancel => {
-                for (_, t) in s.input.touches.values_mut() {
-                    t.phase = raw::touch::STOP;
-                }
-                s.touch_frame();
-            }
+            wl_touch::Event::Cancel => s.cancel_touches(),
             _ => {}
         }
     }
@@ -1188,3 +1210,6 @@ impl Dispatch<LockedPointer, Key> for State {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

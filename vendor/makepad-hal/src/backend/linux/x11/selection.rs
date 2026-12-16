@@ -165,6 +165,23 @@ impl Selections {
             next_drag: 0,
         }
     }
+    /// For tests without a display: any use of it would crash.
+    #[cfg(test)]
+    pub fn unconnected() -> Self {
+        Self {
+            display: ptr::null_mut(),
+            root: 0,
+            owner: 0,
+            atoms: HashMap::new(),
+            clipboard: Arc::new(Vec::new()),
+            primary: Arc::new(Vec::new()),
+            reads: HashMap::new(),
+            writes: HashMap::new(),
+            incoming: HashMap::new(),
+            outgoing: None,
+            next_drag: 0,
+        }
+    }
     fn atom(&mut self, name: &str) -> x::Atom {
         *self
             .atoms

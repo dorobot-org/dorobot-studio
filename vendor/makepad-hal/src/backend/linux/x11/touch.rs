@@ -158,62 +158,66 @@ impl Touch {
                 XFreeEventData(display, &mut event.xcookie);
                 return None;
             }
-            let e = &*data;
-            let key = (e.device, e.detail);
-            let window = e.event;
-            let phase = match e.event_type {
-                18 => touch::START,
-                19 => touch::MOVE,
-                _ => touch::STOP,
-            };
-            if phase == touch::START {
-                while self.contacts.values().any(|(_, t)| t.id == self.next) {
-                    self.next = self.next.wrapping_add(1);
-                }
-                let id = self.next;
-                self.next = self.next.wrapping_add(1);
-                self.contacts.insert(
-                    key,
-                    (
-                        window,
-                        TouchPoint {
-                            id,
-                            phase,
-                            x: e.x as f32,
-                            y: e.y as f32,
-                            force: 1.0,
-                        },
-                    ),
-                );
-            } else if let Some((_, p)) = self.contacts.get_mut(&key) {
-                p.phase = phase;
-                p.x = e.x as f32;
-                p.y = e.y as f32;
-            }
-            let points = self
-                .contacts
-                .values()
-                .filter(|(w, _)| *w == window)
-                .map(|(_, p)| *p)
-                .collect();
-            if phase == touch::STOP {
-                self.contacts.remove(&key);
-            }
-            for (_, p) in self.contacts.values_mut() {
-                p.phase = touch::STABLE;
-            }
+            let touches = self.contact(&*data);
             XFreeEventData(display, &mut event.xcookie);
-            Some((window, points))
+            Some(touches)
         }
+    }
+    /// The window of a touch event and all its touches, the event's own with what it did.
+    fn contact(&mut self, e: &DeviceEvent) -> (x::Window, Vec<TouchPoint>) {
+        let key = (e.device, e.detail);
+        let window = e.event;
+        let phase = match e.event_type {
+            18 => touch::START,
+            19 => touch::MOVE,
+            _ => touch::STOP,
+        };
+        if phase == touch::START {
+            while self.contacts.values().any(|(_, t)| t.id == self.next) {
+                self.next = self.next.wrapping_add(1);
+            }
+            let id = self.next;
+            self.next = self.next.wrapping_add(1);
+            self.contacts.insert(
+                key,
+                (
+                    window,
+                    TouchPoint {
+                        id,
+                        phase,
+                        x: e.x as f32,
+                        y: e.y as f32,
+                        force: 1.0,
+                    },
+                ),
+            );
+        } else if let Some((_, p)) = self.contacts.get_mut(&key) {
+            p.phase = phase;
+            p.x = e.x as f32;
+            p.y = e.y as f32;
+        }
+        let points = self
+            .contacts
+            .values()
+            .filter(|(w, _)| *w == window)
+            .map(|(_, p)| *p)
+            .collect();
+        if phase == touch::STOP {
+            self.contacts.remove(&key);
+        }
+        for (_, p) in self.contacts.values_mut() {
+            p.phase = touch::STABLE;
+        }
+        (window, points)
     }
     pub fn active(&self, window: x::Window) -> bool {
         self.contacts.values().any(|(w, _)| *w == window)
     }
+    /// Forgets the touches of `window`, which the system took away: they were not lifted.
     pub fn cancel(&mut self, window: x::Window) -> Vec<TouchPoint> {
         let mut points = Vec::new();
         self.contacts.retain(|_, (w, p)| {
             if *w == window {
-                p.phase = touch::STOP;
                 points.push(*p);
                 false
             } else {
@@ -230,3 +234,6 @@ impl Drop for Touch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

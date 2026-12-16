@@ -1098,7 +1098,7 @@ impl App {
             self.event(ev);
         }
     }
-    fn touches(&self, native: x::Window, mut points: Vec<crate::TouchPoint>) {
+    fn touches(&self, native: x::Window, mut points: Vec<crate::TouchPoint>, cancelled: bool) {
         use crate::buffers::Wire;
         if let Some(w) = self.windows.get(&native) {
             let mut bytes = Vec::new();
@@ -1108,7 +1108,11 @@ impl App {
                 p.write(&mut bytes);
             }
             self.shared.push(w.recipient, |q, id| {
-                q.touch(id, points.len() as u32, &bytes)
+                if cancelled {
+                    q.touch_cancel(id, points.len() as u32, &bytes)
+                } else {
+                    q.touch(id, points.len() as u32, &bytes)
+                }
             });
         }
     }
@@ -1116,7 +1120,7 @@ impl App {
         if let Some(t) = self.touch.as_mut() {
             let points = t.cancel(native);
             if !points.is_empty() {
-                self.touches(native, points);
+                self.touches(native, points, true);
             }
         }
     }
@@ -1127,7 +1131,7 @@ impl App {
                 .as_mut()
                 .and_then(|t| t.event(self.display, &mut ev))
             {
-                self.touches(native, points);
+                self.touches(native, points, false);
                 return;
             }
             if self.selection.event(&mut ev, self.shared) {
