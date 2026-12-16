@@ -24,7 +24,8 @@ must not confirm a recovery. Upstream fails both on Linux.
   from the compositor, as on GNOME, the app is asked about every press, and
   later buttons wait for its answer. They were then reported where the pointer
   had gone in the meantime, or not at all once it had left the window. Now each
-  keeps its own place.
+  keeps its own place. The move that follows them goes to the window that the
+  pointer is on.
 
 The tests are in `wayland/input/tests.rs` and `x11/touch/tests.rs`. For them,
 `Touch::contact` is split off `Touch::event`, and `x11/selection.rs` has a

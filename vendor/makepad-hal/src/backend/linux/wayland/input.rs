@@ -348,14 +348,19 @@ impl State {
             }
         }
         // A release may arrive while the app is answering the query; replay it once, in order.
-        let mut last = press.pos;
+        let mut last = (key, press.pos);
         for (at, serial, button, down) in deferred {
-            last = at.pos;
+            last = (at.pointer.unwrap_or(key), at.pos);
             self.button_at(at, serial, button, down);
         }
-        if self.input.pos != last {
-            self.input.motion = Some((key, self.input.pos));
-            self.flush_motion();
+        // Moves were held back too: report where the pointer is, unless one is on its way.
+        if self.input.motion.is_none() && self.input.shadow_edge.is_none() {
+            if let Some(pointer) = self.input.pointer {
+                if (pointer, self.input.pos) != last {
+                    self.input.motion = Some((pointer, self.input.pos));
+                    self.flush_motion();
+                }
+            }
         }
     }
     fn scroll(&mut self) {

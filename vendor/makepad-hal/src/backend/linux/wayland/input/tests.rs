@@ -127,7 +127,11 @@ impl Seat {
     }
 
     fn enter(&mut self, x: f64) {
-        let surface = self.surface(0);
+        self.enter_on(0, x);
+    }
+
+    fn enter_on(&mut self, window: u32, x: f64) {
+        let surface = self.surface(window);
         self.pointer(Pointer::Enter { serial: 3, surface, surface_x: x, surface_y: 20.0 });
     }
 
@@ -140,10 +144,19 @@ impl Seat {
         self.pointer(Pointer::Button { serial: 4, time: 0, button: 0x110, state: WEnum::Value(state) });
     }
 
+    fn leave(&mut self) {
+        let surface = self.surface(0);
+        self.pointer(Pointer::Leave { serial: 5, surface });
+    }
+
     /// What the HAL's queue got since the last call. Each touch is its id, phase and x, by id.
     fn queued(&mut self) -> Vec<String> {
         let queue = lock(&self.state.shared.inbox).remove(&self.session);
         let mut out = Vec::new();
+        let on = |window: Id| match window.index {
+            0 => String::new(),
+            index => format!("window {index}: "),
+        };
         let touches = |window: Id, count: u32, bytes: &[u8], cancel: bool| {
             let mut touches: Vec<TouchPoint> = read_items(bytes, count).collect();
             touches.sort_by_key(|t| t.id);
@@ -161,8 +174,7 @@ impl Seat {
                     format!("{} {phase} {}", t.id, t.x)
                 })
                 .collect();
-            let on = if window.index == 0 { String::new() } else { format!("window {}: ", window.index) };
-            on + &touches.join(", ")
+            on(window) + &touches.join(", ")
         };
         queue.unwrap_or_default().drain_with(|mut event, payload| {
             event.data.off = 0; // `payload` holds nothing but this event's own
@@ -170,7 +182,7 @@ impl Seat {
                 HalEvent::Touch { window, count, touches: bytes } => touches(window, count, bytes, false),
                 HalEvent::TouchCancel { window, count, touches: bytes } => touches(window, count, bytes, true),
                 HalEvent::MouseDown { x, .. } => format!("mouse down {x}"),
-                HalEvent::MouseMove { x, .. } => format!("mouse move {x}"),
+                HalEvent::MouseMove { window, x, .. } => on(window) + &format!("mouse move {x}"),
                 HalEvent::MouseUp { x, .. } => format!("mouse up {x}"),
                 HalEvent::MouseLeave { .. } => "mouse leave".into(),
                 HalEvent::DragQuery { x, .. } => format!("query {x}"),
@@ -378,9 +390,42 @@ fn a_mouse_release_is_not_lost_when_the_pointer_leaves_before_the_answer() {
     s.enter(100.0);
     s.button(true);
     s.button(false);
-    let surface = s.surface(0);
-    s.pointer(Pointer::Leave { serial: 5, surface });
+    s.pointer_motion(300.0);
+    s.leave();
     s.queued();
     s.state.caption_answer(key, raw::drag_query::CLIENT);
     assert_eq!(s.queued(), ["mouse down 100", "mouse up 100"]);
+}
+
+#[test]
+fn a_mouse_move_that_waits_for_its_frame_outlives_the_answer() {
+    let mut s = Seat::new(1);
+    let key = s.key(0);
+    s.state.windows.get_mut(&key).unwrap().csd = true;
+    s.enter(100.0);
+    s.button(true);
+    s.button(false);
+    s.pointer_motion(300.0);
+    s.pointer(Pointer::Frame);
+    s.queued();
+    s.pointer_motion(400.0);
+    s.state.caption_answer(key, raw::drag_query::CLIENT);
+    s.pointer(Pointer::Frame);
+    assert_eq!(s.queued(), ["mouse down 100", "mouse up 100", "mouse move 400"]);
+}
+
+#[test]
+fn the_pointer_is_reported_on_the_window_it_went_to_before_the_answer() {
+    let mut s = Seat::new(2);
+    let key = s.key(0);
+    s.state.windows.get_mut(&key).unwrap().csd = true;
+    s.enter(100.0);
+    s.button(true);
+    s.button(false);
+    s.leave();
+    s.enter_on(1, 50.0);
+    s.pointer(Pointer::Frame);
+    s.queued();
+    s.state.caption_answer(key, raw::drag_query::CLIENT);
+    assert_eq!(s.queued(), ["mouse down 100", "mouse up 100", "window 1: mouse move 50"]);
 }
