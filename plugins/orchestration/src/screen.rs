@@ -621,6 +621,15 @@ struct PendingEpisode {
     command: RecorderCmd,
 }
 
+/// A take that the recorder was told to end and maybe never did. The page goes on as after an
+/// error of the recorder, so that nothing waits for it, the arm least of all.
+struct LostTake {
+    /// As it waited for its end: what the recorder says of it later still counts.
+    session: GuidedCollectionSession,
+    /// What went wrong; none if the recorder just didn't answer.
+    why: Option<String>,
+}
+
 impl PendingEpisode {
     fn matches_episode(&self, status: &RecorderStatus) -> bool {
         let id = match &self.command {
@@ -1034,6 +1043,8 @@ pub struct OrchestrationPanel {
     kept_take: Option<KeptTake>,
     /// The recorder answered the Discard of this episode that it does not have it.
     discard_unconfirmed: Option<String>,
+    /// The last take that was lost; `lost_take` says if it is still Studio's.
+    lost: Option<LostTake>,
     /// The robot that Studio connected to last, and what it remembers of each.
     watched_robot: String,
     memories: HashMap<String, RobotMemory>,
@@ -1091,6 +1102,7 @@ impl OrchestrationPanel {
             language: Language::default(),
             kept_take: None,
             discard_unconfirmed: None,
+            lost: None,
             watched_robot: String::new(),
             memories: HashMap::new(),
             connected_at: None,
@@ -1999,6 +2011,14 @@ impl OrchestrationPanel {
         if now.saturating_duration_since(sent) < RECORDER_ACK_TIMEOUT {
             return None;
         }
+        if let Some(pending) = &self.pending_episode {
+            if self.ends_recording(pending) {
+                let seen = self.last_recorder_status.as_ref();
+                let silent = seen.map(|(_, seen)| now.saturating_duration_since(*seen));
+                let hands_back = self.model.supports_handback();
+                return Some(stop_timeout_text(self.language, silent, hands_back));
+            }
+        }
         let last_seen = self.last_recorder_status.as_ref().map_or_else(
             || "No recorder status received yet.".into(),
             |(_, seen)| {
@@ -2044,12 +2064,15 @@ impl OrchestrationPanel {
             .into();
             return;
         }
-        if let Some(start) = self
-            .pending_episode
-            .take()
-            .filter(|pending| matches!(pending.command, RecorderCmd::StartEpisode { .. }))
-        {
-            self.abandoned_start = Some(start);
+        self.message = "Stopped waiting. A command already sent may still take effect.".into();
+        if let Some(pending) = self.pending_episode.take() {
+            if self.ends_recording(&pending) {
+                // The status line says what became of it.
+                self.lose_take(pending.session, None);
+                self.message.clear();
+            } else if matches!(pending.command, RecorderCmd::StartEpisode { .. }) {
+                self.abandoned_start = Some(pending);
+            }
         }
         if let Some(session) = self.model.session.as_mut() {
             if session.state() == GuidedState::Uploading {
@@ -2061,7 +2084,87 @@ impl OrchestrationPanel {
         self.sending = None;
         self.command_sent_at = None;
         self.preview_dirty = true;
-        self.message = "Stopped waiting. A command already sent may still take effect.".into();
+    }
+
+    /// The take that Studio holds was lost, and the recorder has said nothing of it since.
+    fn lost_take(&self) -> Option<&LostTake> {
+        let ours = self.model.session.as_ref()?;
+        self.lost.as_ref().filter(|lost| {
+            ours.state() == GuidedState::Error && ours.episode_uuid() == lost.session.episode_uuid()
+        })
+    }
+
+    /// The take that is being recorded ends with this command.
+    fn ends_recording(&self, pending: &PendingEpisode) -> bool {
+        matches!(pending.command, RecorderCmd::StopEpisode { .. })
+            && self.model.state() == GuidedState::Recording
+    }
+
+    /// The recorder did not end this take and maybe never will.
+    fn lose_take(&mut self, session: GuidedCollectionSession, why: Option<String>) {
+        let uuid = session.episode_uuid();
+        let known = self.model.recorder.take();
+        self.model.recorder = known.filter(|status| status.episode_uuid == uuid);
+        let mut failed = session.clone();
+        failed.apply_status(&RecorderStatus {
+            state: RecorderState::Error,
+            episode_uuid: uuid.into(),
+            frame_count: 0,
+            current_step_index: 0,
+            max_skew_ms: 0.0,
+            dropped_frames: 0,
+            record_id: None,
+            dataset_id: None,
+            error: None,
+            repeat: false,
+        });
+        self.model.session = Some(failed);
+        self.lost = Some(LostTake { session, why });
+    }
+
+    /// The recorder says something of the take that was lost. It is still recording it: it gets the
+    /// Stop again, but nothing waits for that. Or it has ended it: the take is back.
+    fn hear_of_lost_take(&mut self, status: &RecorderStatus, now: Instant) {
+        let Some(lost) = self.lost_take() else {
+            return;
+        };
+        let uuid = lost.session.episode_uuid();
+        if uuid != status.episode_uuid {
+            return;
+        }
+        match status.state {
+            RecorderState::Recording => {
+                // Its repeats also say so while it packs a take that has ended.
+                if status.repeat || self.pending_episode.is_some() || self.sending.is_some() {
+                    return;
+                }
+                let session = lost.session.clone();
+                let command = RecorderCmd::StopEpisode {
+                    episode_uuid: uuid.into(),
+                };
+                let link = self.recorder.as_ref();
+                if let Some(Ok(sending)) = link.map(|link| link.publish(command.clone())) {
+                    self.sending = Some(sending);
+                    self.pending_episode = Some(PendingEpisode { session, command });
+                    self.command_sent_at = Some(now);
+                }
+            }
+            // It doesn't have the take, or has discarded it.
+            RecorderState::Idle => {}
+            state => {
+                let mut session = lost.session.clone();
+                if matches!(state, RecorderState::Uploading | RecorderState::Uploaded) {
+                    session.apply_status(&RecorderStatus {
+                        state: RecorderState::ReviewReady,
+                        ..status.clone()
+                    });
+                }
+                self.model.session = Some(session);
+                self.lost = None;
+                self.session_status_seen = false;
+                self.message.clear();
+            }
+        }
     }
 
     fn can_stop_recording(&self) -> bool {
@@ -2531,6 +2634,7 @@ impl OrchestrationPanel {
 
     fn apply_recorder_status(&mut self, status: RecorderStatus, now: Instant) {
         self.last_recorder_status = Some((status.clone(), now));
+        self.hear_of_lost_take(&status, now);
         // A repeat only says the recorder is still there. The first status about Studio's episode
         // after a start or a reconnect counts either way: the change itself may have been missed.
         if status.repeat && self.session_status_seen {
@@ -2554,7 +2658,9 @@ impl OrchestrationPanel {
                 if let Some(error) = &status.error {
                     let unconfirmed = status.state == RecorderState::Idle
                         && matches!(pending.command, RecorderCmd::DiscardEpisode { .. });
-                    self.pending_episode = None;
+                    // It doesn't have the take that it was told to end.
+                    let lost = status.state == RecorderState::Idle && self.ends_recording(pending);
+                    let pending = self.pending_episode.take();
                     self.sending = None;
                     self.command_sent_at = None;
                     self.message = if unconfirmed {
@@ -2563,6 +2669,10 @@ impl OrchestrationPanel {
                     } else {
                         format!("Recorder rejected the request. {error}")
                     };
+                    if let Some(stop) = pending.filter(|_| lost) {
+                        self.lose_take(stop.session, Some(error.clone()));
+                        self.message.clear();
+                    }
                 } else if status.state == RecorderState::Uploading {
                     self.message = if self.model.local {
                         "Saving locally…"
@@ -2849,9 +2959,13 @@ impl OrchestrationPanel {
                 )
             },
         );
+        let lost = self.lost_take().map(|lost| {
+            let hands_back = self.model.supports_handback();
+            lost_take_text(self.language, lost.why.as_deref(), hands_back)
+        });
         self.root
             .label(cx, ids!(recorder_status))
-            .set_text(cx, &status);
+            .set_text(cx, lost.as_deref().unwrap_or(&status));
         let refusal = self
             .gesture_refusal
             .as_ref()
@@ -3311,6 +3425,59 @@ fn discard_unconfirmed_text(language: Language, error: &str) -> String {
             "录制器没有确认丢弃：{error}。这条录制可能还在。\
              可以再点 Discard & Retry，或点 Abandon Wait 结束这次审核"
         ),
+    }
+}
+
+/// The buttons that a take which isn't over no longer keeps grey.
+fn freed_buttons(language: Language, hands_back: bool) -> &'static str {
+    match (language, hands_back) {
+        (Language::English, true) => "Stand / Reset and Return arm work again",
+        (Language::English, false) => "Stand / Reset and Release Control work again",
+        (Language::Chinese, true) => "Stand / Reset 和 Return arm 又能用了",
+        (Language::Chinese, false) => "Stand / Reset 和 Release Control 又能用了",
+    }
+}
+
+/// The recorder has not ended the take: `silent` since its last status, if one came. Abandon Wait
+/// goes on without it.
+fn stop_timeout_text(language: Language, silent: Option<Duration>, hands_back: bool) -> String {
+    let freed = freed_buttons(language, hands_back);
+    let seconds = silent.map(|silent| silent.as_secs());
+    match (language, seconds) {
+        (Language::English, Some(seconds)) => format!(
+            "The recorder has not ended the take. Last recorder status {seconds} s ago. \
+             Click Abandon Wait to go on without it: {freed}, but the take may not be saved"
+        ),
+        (Language::English, None) => format!(
+            "The recorder has not ended the take. No recorder status received yet. \
+             Click Abandon Wait to go on without it: {freed}, but the take may not be saved"
+        ),
+        (Language::Chinese, Some(seconds)) => format!(
+            "录制器还没有结束这条录制。上次收到录制器状态是 {seconds} 秒前。\
+             点 Abandon Wait 就不再等它：{freed}，但这条录制可能没有保存"
+        ),
+        (Language::Chinese, None) => format!(
+            "录制器还没有结束这条录制。还没有收到录制器的状态。\
+             点 Abandon Wait 就不再等它：{freed}，但这条录制可能没有保存"
+        ),
+    }
+}
+
+/// The take that the recorder did not end, and `why`, if it said so.
+fn lost_take_text(language: Language, why: Option<&str>, hands_back: bool) -> String {
+    let freed = freed_buttons(language, hands_back);
+    let why = why.and_then(plain_text);
+    match (language, why) {
+        (Language::English, Some(why)) => format!(
+            "The take isn't confirmed as saved: the recorder did not end it ({why}). {freed}"
+        ),
+        (Language::English, None) => {
+            format!("The take isn't confirmed as saved: the recorder did not end it. {freed}")
+        }
+        (Language::Chinese, Some(why)) => {
+            format!("这条录制没有确认保存：录制器没有结束它（{why}）。{freed}")
+        }
+        (Language::Chinese, None) => format!("这条录制没有确认保存：录制器没有结束它。{freed}"),
     }
 }
 
@@ -6115,6 +6282,128 @@ mod tests {
         assert!(panel.recorder.is_none());
         panel.apply_recorder_status(repeated(RecorderState::Uploaded, &uuid), now);
         assert_eq!(panel.model.state(), GuidedState::Uploaded);
+    }
+
+    /// I-1 of the final review. The recorder dies while it records: E-Stop asks it to end the take,
+    /// and it never does. Nothing that frees the arm waits for it, and what the recorder says of
+    /// the take later still counts.
+    #[test]
+    fn a_take_that_the_recorder_never_ends_keeps_no_button_of_the_arm_grey() {
+        use zenoh::Wait;
+        for restarted in [false, true] {
+            let mut live = live(HashMap::new());
+            let commands = live
+                .session
+                .declare_subscriber(recorder_command_topic("g1-lab-01"))
+                .wait()
+                .unwrap();
+            let next = || {
+                let sample = commands.recv_timeout(Duration::from_millis(400)).ok()??;
+                serde_json::from_slice::<Value>(&sample.payload().to_bytes()).ok()
+            };
+            let session = live.panel.model.session.as_mut().unwrap();
+            session.start("take-1", false).unwrap();
+            live.show(teleop());
+            live.draw();
+            assert_eq!(live.click(), plain());
+            live.show(latched(Some("confirmed")));
+            let stop = json!({"cmd": "stop_episode", "episode_uuid": "take-1"});
+            assert_eq!(next(), Some(stop.clone()));
+            // While the recorder may still answer, the take keeps them grey.
+            for button in [ids!(reset), ids!(release)] {
+                assert!(!enabled(&live.cx, &live.panel, button));
+            }
+            let why = if restarted {
+                let mut answer = episode_status(RecorderState::Idle, "take-1");
+                answer.error = Some("episode 'take-1' is not recording".into());
+                live.panel.apply_recorder_status(answer, Instant::now());
+                live.panel.render(&mut live.cx, Instant::now());
+                " (episode 'take-1' is not recording)"
+            } else {
+                let later = Instant::now() + RECORDER_ACK_TIMEOUT;
+                let banner = live.panel.recorder_timeout(later).unwrap();
+                assert!(
+                    banner.starts_with("The recorder has not ended the take. ")
+                        && banner.ends_with(
+                            " Click Abandon Wait to go on without it: Stand / Reset and Return \
+                             arm work again, but the take may not be saved"
+                        ),
+                    "{banner}"
+                );
+                live.clicks(ids!(abandon));
+                ""
+            };
+            assert_eq!(
+                text(&live.cx, &live.panel, ids!(recorder_status)),
+                format!(
+                    "The take isn't confirmed as saved: the recorder did not end it{why}. \
+                     Stand / Reset and Return arm work again"
+                )
+            );
+            live.clicks(ids!(reset));
+            settle(&mut live.panel);
+            assert_eq!(live.panel.model.arp, ArpState::LeaseHeld);
+            live.show(lost_teleop());
+            assert!(enabled(&live.cx, &live.panel, ids!(release)));
+            live.clicks(ids!(handback));
+            live.clicks(ids!(handback));
+            settle(&mut live.panel);
+            assert_eq!(live.robot.params(GENERIC_HANDBACK).len(), 1, "{restarted}");
+            if !restarted {
+                // It still records the take after all: it gets the Stop again, which nothing
+                // waits for. Its repeats say so while it packs a take, too.
+                let recording = episode_status(RecorderState::Recording, "take-1");
+                live.panel.apply_recorder_status(
+                    repeated(RecorderState::Recording, "take-1"),
+                    Instant::now(),
+                );
+                assert_eq!(next(), None);
+                live.panel.apply_recorder_status(recording, Instant::now());
+                assert_eq!(next(), Some(stop));
+                live.panel.render(&mut live.cx, Instant::now());
+                assert!(enabled(&live.cx, &live.panel, ids!(release)));
+            }
+            // It has the take: it is back for review.
+            let ready = episode_status(RecorderState::ReviewReady, "take-1");
+            live.panel.apply_recorder_status(ready, Instant::now());
+            assert_eq!(
+                live.panel.model.state(),
+                GuidedState::ReviewReady,
+                "{restarted}"
+            );
+            live.panel.render(&mut live.cx, Instant::now());
+            let status = text(&live.cx, &live.panel, ids!(recorder_status));
+            assert!(
+                status.starts_with("Ready for review · 7 frames"),
+                "{status}"
+            );
+        }
+    }
+
+    /// The other states that only the recorder ends: none keeps a button of the arm grey. A take
+    /// that it packs is still `Recording` here, with the Stop waiting (above).
+    #[test]
+    fn an_upload_that_never_ends_keeps_no_button_of_the_arm_grey() {
+        let mut live = live(HashMap::new());
+        let session = live.panel.model.session.as_mut().unwrap();
+        session.start("take-1", false).unwrap();
+        session.stop().unwrap();
+        session.apply_status(&episode_status(RecorderState::ReviewReady, "take-1"));
+        session.upload("").unwrap();
+        assert_eq!(live.panel.model.state(), GuidedState::Uploading);
+        live.show(teleop());
+        live.draw();
+        assert_eq!(live.click(), plain());
+        live.show(latched(Some("confirmed")));
+        live.clicks(ids!(reset));
+        settle(&mut live.panel);
+        live.show(lost_teleop());
+        assert!(enabled(&live.cx, &live.panel, ids!(release)));
+        live.clicks(ids!(handback));
+        live.clicks(ids!(handback));
+        settle(&mut live.panel);
+        assert_eq!(live.robot.params(GENERIC_HANDBACK).len(), 1);
+        assert_eq!(live.panel.model.state(), GuidedState::Uploading);
     }
 
     #[test]
