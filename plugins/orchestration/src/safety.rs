@@ -369,6 +369,8 @@ pub struct RobotMemory {
     /// Without regard to an Enable that the robot has not answered yet.
     arm: Arm,
     enable_awaited: bool,
+    /// What `arm` is if the driver never took it for the last Enable; none once that is settled.
+    arm_without_enable: Option<Arm>,
     /// Its gate sends the driver's report; none until it or its advert said so.
     sends_report: Option<bool>,
     /// The driver's age in the last message with a report, and when that arrived.
@@ -398,6 +400,14 @@ enum Seen {
     /// Only before Connect. Another program may have moved the arm since.
     BeforeConnect,
     SinceConnect,
+}
+
+/// The driver gives these reasons, and only the driver does, before it touches the arm: the robot
+/// is not in an allowed motion mode. All others can come after it has accepted the Enable.
+fn is_refused_before_the_arm(reason: &str) -> bool {
+    let is_mode = |id: &str| id.parse::<i64>().is_ok();
+    matches!(reason, "fsm_allowlist_empty" | "fsm_unavailable")
+        || reason.strip_prefix("fsm_not_allowed:").is_some_and(is_mode)
 }
 
 impl RobotMemory {
@@ -434,6 +444,7 @@ impl RobotMemory {
     }
 
     pub fn enable_sent(&mut self) {
+        self.arm_without_enable = Some(self.arm());
         self.enable_awaited = true;
         if self.seen == Seen::BeforeConnect {
             self.seen = Seen::Never;
@@ -447,10 +458,24 @@ impl RobotMemory {
         }
     }
 
+    /// The Enable that Studio waits for was refused after the gateway had accepted it.
+    pub fn enable_refused(&mut self, reason: &str) {
+        let without = self.arm_without_enable.take();
+        if let Some(arm) = without.filter(|_| is_refused_before_the_arm(reason)) {
+            self.arm = arm;
+        }
+    }
+
+    /// Nobody will know whether the robot accepted the last Enable.
+    fn enable_overtaken(&mut self) {
+        self.enable_answered(false);
+        self.arm_without_enable = None;
+    }
+
     /// An E-Stop is on its way. It overtakes an Enable, whose answer is then never read.
     pub fn stop_sent(&mut self, now: Instant) {
         self.stop_changed_at = Some(now);
-        self.enable_answered(false);
+        self.enable_overtaken();
         self.stop_awaited = true;
         // The alarm that the last message raised stays until something ends it.
         if self.stop_is_proven() == Some(false) {
@@ -485,7 +510,7 @@ impl RobotMemory {
 
     /// The link to the robot is gone, and with it the answer to whatever was on its way.
     pub fn lost_touch(&mut self, now: Instant) {
-        self.enable_answered(false);
+        self.enable_overtaken();
         if self.stop_awaited {
             self.stop_ended(false, now);
         }
@@ -528,10 +553,12 @@ impl RobotMemory {
             // Else it may be from before an Enable.
             if is_new && saw_it && no_enable {
                 self.arm = Arm::NotHeld;
+                self.arm_without_enable = self.arm_without_enable.map(|_| Arm::NotHeld);
             }
         }
         if state.arm_mode.is_some() {
             self.arm = Arm::Held;
+            self.arm_without_enable = None;
         } else if self.arm == Arm::Unknown && no_enable && is_fresh {
             // Once it is held only a hand-back counts: this may be from before the Enable.
             self.arm = Arm::NotHeld;
@@ -1530,6 +1557,137 @@ mod tests {
         memory.enable_sent();
         memory.see(&handed_back("h-2", None), now);
         assert_eq!(memory.arm(), Arm::Held);
+    }
+
+    // T19-h.
+    #[test]
+    fn an_enable_refused_for_the_motion_mode_leaves_the_arm_as_it_was() {
+        let now = Instant::now();
+        let mut idle = healthy();
+        idle.gate_state = GateState::Leased;
+        idle.arm_mode = None;
+        idle.mode = GateMode::default();
+        let remembers = |arm: Arm| {
+            let mut memory = RobotMemory::default();
+            match arm {
+                Arm::Unknown => {}
+                Arm::NotHeld => memory.see(&idle, now),
+                Arm::Held => memory.see(&healthy(), now),
+            }
+            assert_eq!(memory.arm(), arm);
+            memory
+        };
+        // The gateway accepted it, and the gate asks the driver.
+        let enable = |memory: &mut RobotMemory| {
+            memory.enable_sent();
+            assert_eq!(memory.arm(), Arm::Held);
+            memory.enable_answered(false);
+            assert_eq!(memory.arm(), Arm::Held);
+        };
+        let reasons = [
+            "fsm_allowlist_empty",
+            "fsm_unavailable",
+            "fsm_not_allowed:801",
+        ];
+        for reason in reasons {
+            for arm in [Arm::NotHeld, Arm::Held, Arm::Unknown] {
+                let mut memory = remembers(arm);
+                for time in 1..=2 {
+                    enable(&mut memory);
+                    memory.enable_refused(reason);
+                    assert_eq!(memory.arm(), arm, "{reason}, time {time}");
+                }
+            }
+            // Messages without an arm mode came in between: they may be from before the Enable.
+            let mut memory = remembers(Arm::Held);
+            enable(&mut memory);
+            memory.see(&idle, now);
+            memory.enable_refused(reason);
+            assert_eq!(memory.arm(), Arm::Held);
+            // One with an arm mode wins, also before the answer and if a later one has none.
+            for answered_first in [true, false] {
+                let mut memory = remembers(Arm::NotHeld);
+                memory.enable_sent();
+                if answered_first {
+                    memory.enable_answered(false);
+                }
+                memory.see(&healthy(), now);
+                memory.enable_answered(false);
+                memory.see(&idle, now);
+                memory.enable_refused(reason);
+                assert_eq!(memory.arm(), Arm::Held, "{reason} {answered_first}");
+            }
+            // A hand-back that ended in between let go of the arm, whatever the Enable did.
+            for answered_first in [true, false] {
+                let mut memory = remembers(Arm::Held);
+                memory.enable_sent();
+                if answered_first {
+                    memory.enable_answered(false);
+                }
+                memory.see(&handed_back("h-1", None), now);
+                memory.enable_answered(false);
+                memory.enable_refused(reason);
+                assert_eq!(memory.arm(), Arm::NotHeld, "{reason} {answered_first}");
+            }
+            // An E-Stop overtook it, or the link went: what came of it is never known.
+            let ends: [fn(&mut RobotMemory, Instant); 2] =
+                [RobotMemory::stop_sent, RobotMemory::lost_touch];
+            for (index, end) in ends.into_iter().enumerate() {
+                for answered in [true, false] {
+                    let mut memory = remembers(Arm::NotHeld);
+                    memory.enable_sent();
+                    if answered {
+                        memory.enable_answered(false);
+                    }
+                    end(&mut memory, now);
+                    memory.enable_refused(reason);
+                    assert_eq!(memory.arm(), Arm::Held, "{index} {answered}");
+                }
+            }
+            // An earlier one may have been accepted: the gate took it back, or Studio did.
+            for earlier in [Some("mode_timeout"), None] {
+                let mut memory = remembers(Arm::NotHeld);
+                enable(&mut memory);
+                if let Some(earlier) = earlier {
+                    memory.enable_refused(earlier);
+                }
+                enable(&mut memory);
+                memory.enable_refused(reason);
+                assert_eq!(memory.arm(), Arm::Held, "{reason} after {earlier:?}");
+            }
+        }
+        // The gate's own reasons, those that both give, the driver's others, and no known ones.
+        for reason in [
+            "mode_timeout",
+            "lease_lost",
+            "lease_timeout",
+            "boot_changed",
+            "robot_not_ready",
+            "robot_status_stale",
+            "device_mismatch",
+            "source_changed",
+            "takeover_lost",
+            "estopped",
+            "fault",
+            "telemetry_unavailable",
+            "stale_epoch",
+            "expired",
+            "unknown",
+            "",
+            "fsm_",
+            "fsm_left_allowlist:801",
+            "fsm_not_allowed",
+            "fsm_not_allowed:",
+            "fsm_not_allowed:left",
+            "fsm_unavailable:801",
+            "fsm_allowlist_empty:801",
+            "not_fsm_unavailable",
+        ] {
+            let mut memory = remembers(Arm::NotHeld);
+            enable(&mut memory);
+            memory.enable_refused(reason);
+            assert_eq!(memory.arm(), Arm::Held, "{reason}");
+        }
     }
 
     #[test]

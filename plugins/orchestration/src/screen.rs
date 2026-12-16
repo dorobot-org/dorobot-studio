@@ -2287,6 +2287,9 @@ impl OrchestrationPanel {
         }
         match &update.action {
             Some(ControlAction::Enable(_)) => self.memory().enable_answered(update.refused),
+            Some(ControlAction::RefuseEnable { reason, .. }) => {
+                self.memory().enable_refused(reason);
+            }
             Some(ControlAction::ConfirmEnable(mode_id)) if update.result.is_ok() => {
                 self.teleop_mode_id = Some(mode_id.clone());
             }
@@ -10132,6 +10135,89 @@ mod tests {
         assert_eq!(line(&mut live.cx, &live.panel), None);
     }
 
+    // T19-h.
+    #[test]
+    fn a_refused_enable_holds_no_arm_only_if_it_is_the_one_that_studio_waits_for() {
+        let mut idle = lost_teleop();
+        idle.arm_mode = None;
+        let refuse = |live: &mut Live, mode_id: &str, reason: &str| {
+            live.panel.apply_enable_refusal(EnableRefused {
+                mode_id: mode_id.into(),
+                reason: reason.into(),
+            });
+            live.panel.settle_pending_enable(Instant::now());
+            settle(&mut live.panel);
+        };
+        // Then an E-Stop that has nothing to freeze, and what the line says of it.
+        let stops = |live: &mut Live| {
+            estop_works(live);
+            live.show(nothing_frozen());
+            line(&mut live.cx, &live.panel)
+        };
+        let not_confirmed = says(UNCONFIRMED, true);
+        let ready = |state: &RobotStateMsg| {
+            let mut live = live(pending_enable_replies());
+            live.show(state.clone());
+            live
+        };
+        for reason in [
+            "fsm_allowlist_empty",
+            "fsm_unavailable",
+            "fsm_not_allowed:1",
+        ] {
+            // Not held before, also after two of them; held before.
+            for (before, shown) in [
+                (&idle, confirmed_free()),
+                (&lost_teleop(), not_confirmed.clone()),
+            ] {
+                let mut live = ready(before);
+                for _ in 0..2 {
+                    enable_pending(&mut live);
+                    refuse(&mut live, "m-1", reason);
+                    let status = format!("Arm mode refused ({reason})");
+                    assert_eq!(live.panel.control_status, status);
+                }
+                assert_eq!(stops(&mut live), shown, "{reason}");
+            }
+            // It came before the gateway's answer.
+            let mut live = ready(&idle);
+            let enable = ControlAction::Enable(TeleopMode::Named("arm_sdk".into()));
+            live.panel.control_request(enable).unwrap();
+            refuse(&mut live, "m-1", reason);
+            refuse(&mut live, "m-0", "older");
+            assert_eq!(live.panel.model.pending_enable, None);
+            assert_eq!(stops(&mut live), confirmed_free(), "{reason}");
+            // Another Enable's, then none: Studio withdraws its own. Its refusal comes too late.
+            let mut live = ready(&idle);
+            let since = enable_pending(&mut live);
+            refuse(&mut live, "m-0", reason);
+            assert!(live.panel.model.pending_enable.is_some());
+            live.panel
+                .settle_pending_enable(since + ENABLE_GRANT_TIMEOUT);
+            settle(&mut live.panel);
+            assert_eq!(live.panel.control_status, "Arm mode timed out");
+            refuse(&mut live, "m-1", reason);
+            assert_eq!(stops(&mut live), not_confirmed, "{reason}");
+            // An E-Stop overtook it.
+            let mut live = ready(&idle);
+            enable_pending(&mut live);
+            live.draw();
+            live.press();
+            refuse(&mut live, "m-1", reason);
+            live.release();
+            settle(&mut live.panel);
+            live.show(nothing_frozen());
+            assert_eq!(line(&mut live.cx, &live.panel), not_confirmed, "{reason}");
+        }
+        // Any other refusal may come after the driver took the arm.
+        for reason in ["robot_not_ready", "estopped", "fsm_left_allowlist:1"] {
+            let mut live = ready(&idle);
+            enable_pending(&mut live);
+            refuse(&mut live, "m-1", reason);
+            assert_eq!(stops(&mut live), not_confirmed, "{reason}");
+        }
+    }
+
     /// Nothing is known any more from the moment Studio or the robot lets go.
     #[test]
     fn a_remembered_or_old_confirmation_is_none() {
@@ -10275,8 +10361,9 @@ mod tests {
         // E-Stop; whether that one failed; and until when Studio may take to notice that the
         // driver or the gate is dead.
         let (mut proven, mut failed, mut dead) = (None, false, None);
-        // Whether the arm may be held, as far as Studio can know, and the last hand-back.
-        let (mut held, mut handback) = (false, String::new());
+        // Whether the arm may be held, as far as Studio can know, also without the last Enable,
+        // and the last hand-back.
+        let (mut held, mut held_before, mut handback) = (false, false, String::new());
         let dies = |t: u64, words: &[&str]| match words {
             ["driver", "killed"] => Some(t + 1000),
             ["gate", "killed"] => Some(t + 2000),
@@ -10342,7 +10429,7 @@ mod tests {
                     "state" => {
                         panel.apply_robot_state(&mut cx, recorded_state(words), now);
                         if words[3] != "-" {
-                            held = true;
+                            (held, held_before) = (true, true);
                         } else if words[4] != handback && words[4].contains(":done:") {
                             held = false;
                         }
@@ -10357,7 +10444,17 @@ mod tests {
                         };
                     }
                     "note" if ["driver", "gate"].contains(&words[0]) => dead = dies(*t, words),
-                    "note" | "event" | "reset" => {}
+                    "note" | "reset" => {}
+                    "event" if from == 0 && words[0] == "enable_refused" => {
+                        if words[2].starts_with("fsm_not_allowed:") {
+                            held = held_before;
+                        }
+                        panel.apply_enable_refusal(EnableRefused {
+                            mode_id: words[1].into(),
+                            reason: words[2].into(),
+                        });
+                    }
+                    "event" => {}
                     "stop" => {
                         failed = false;
                         // Studio knows nothing of another one's click. Its own ends no alarm.
@@ -10376,7 +10473,7 @@ mod tests {
                     }
                     _ if from > 0 => {}
                     "enable" => {
-                        held = true;
+                        held_before = std::mem::replace(&mut held, true);
                         panel.memory().enable_sent();
                     }
                     "enable_pending" => {
@@ -10411,6 +10508,14 @@ mod tests {
                         panel.apply_control_update(update, now);
                     }
                     other => panic!("{other}"),
+                }
+                // As `settle_pending_enable` does, with the answer of the control worker.
+                let pending = panel.model.pending_enable.as_ref().map(|(id, _)| id);
+                let refusals = panel.enable_refusals.iter();
+                let mut refusals = refusals.filter(|refusal| Some(&refusal.mode_id) == pending);
+                if let Some(EnableRefused { mode_id, reason }) = refusals.next().cloned() {
+                    let action = Some(ControlAction::RefuseEnable { mode_id, reason });
+                    panel.apply_control_update(ended(action, ArpState::LeaseHeld, Ok(())), now);
                 }
                 look(&mut cx, &mut panel, *t, now, (proven, failed, dead));
             }
@@ -10483,11 +10588,10 @@ mod tests {
                 ],
             ),
             ("stopped_after_a_handback", vec![(NothingHeld, 4605, 6105)]),
-            // The gateway accepted that Enable, and the gate took it back: to Studio the arm may
-            // be held.
+            // The driver refused that Enable for the robot's motion mode (T19-h).
             (
                 "stopped_after_a_refused_enable",
-                vec![(NotConfirmed, 3600, 5100)],
+                vec![(NothingHeld, 3600, 5100)],
             ),
         ]);
         assert_eq!(scenarios.len(), 16);
