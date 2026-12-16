@@ -243,8 +243,8 @@ impl ArpError {
             | Self::ControllerBusy
             | Self::Estopped
             | Self::Configuration
-            | Self::TeleopActive
-            | Self::Rejected { .. } => true,
+            | Self::TeleopActive => true,
+            Self::Rejected { code, .. } => code != "INTERNAL",
             Self::StopUnconfirmed
             | Self::ReleaseUnconfirmed
             | Self::Unavailable
@@ -1698,6 +1698,8 @@ mod tests {
             assert!(refused.refused(), "{refused}");
         }
         for doubtful in [
+            // The gate failed while it carried the request out.
+            ArpError::rejected("INTERNAL"),
             ArpError::Unavailable,
             ArpError::InvalidResponse,
             ArpError::HeartbeatLost,
