@@ -91,7 +91,7 @@ rfd = "0.15"
 makepad-widgets = { git = "https://github.com/OctoSense-org/makepad.git", rev = "44d8220f12acfa46157019267e119e0866dd6b05" }
 makepad-xr = { git = "https://github.com/OctoSense-org/makepad.git", rev = "44d8220f12acfa46157019267e119e0866dd6b05" }
 
-# Only the platform layer, with a fix to its Linux touch input: see vendor/makepad-hal/README.md.
+# Only the platform layer, with fixes to its Linux touch and mouse input: see vendor/makepad-hal/README.md.
 [patch."https://github.com/OctoSense-org/makepad.git"]
 makepad-hal = { path = "vendor/makepad-hal" }
 
