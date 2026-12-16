@@ -1518,9 +1518,9 @@ impl OrchestrationPanel {
                     let current = robot.and_then(|(robot, _)| robot.recover_prompt());
                     // A message may have taken the hint away since it was drawn: once the robot
                     // has left the allowed mode, nothing is confirmed.
-                    let asks = recoverable(&self.facts(Instant::now())).is_some();
+                    let left = self.remembers(RobotMemory::left_mode);
                     // Only the gateway's stop can name a prompt.
-                    if current == Some(prompt.as_str()) && asks && self.control.is_some() {
+                    if current == Some(prompt.as_str()) && !left && self.control.is_some() {
                         stopped = Some(self.stop_robot(cx, Some(prompt)));
                         let naming = self.control.as_ref().map(ControlLink::generation);
                         if let Some(press) = &mut self.estop_press {
@@ -5126,14 +5126,14 @@ mod tests {
     fn named_by(panel: &OrchestrationPanel, actions: &Actions) -> Option<String> {
         let robot = panel.model.robot.as_ref();
         let current = robot.and_then(|(robot, _)| robot.recover_prompt());
-        let asks = recoverable(&panel.facts(Instant::now())).is_some();
+        let left = panel.remembers(RobotMemory::left_mode);
         actions
             .filter_widget_actions_cast::<EstopAction>(panel.root.widget_uid())
             .find_map(|action| match action {
                 EstopAction::Confirm(prompt) => Some(prompt),
                 _ => None,
             })
-            .filter(|prompt| Some(prompt.as_str()) == current && asks && panel.control.is_some())
+            .filter(|prompt| Some(prompt.as_str()) == current && !left && panel.control.is_some())
     }
 
     /// The page in a window without a screen: real draw passes, and the events a window sends.
