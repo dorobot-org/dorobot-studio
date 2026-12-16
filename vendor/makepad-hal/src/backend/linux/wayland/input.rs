@@ -17,6 +17,13 @@ struct Press {
     button: u32,
     pos: [f64; 2],
 }
+/// Where the pointer was when a button changed.
+#[derive(Clone, Copy)]
+struct Place {
+    pointer: Option<Key>,
+    pos: [f64; 2],
+    shadow_edge: Option<xdg_toplevel::ResizeEdge>,
+}
 #[derive(Default)]
 struct Ime {
     key: Option<Key>,
@@ -48,7 +55,7 @@ pub(super) struct Input {
     shadow_edge: Option<xdg_toplevel::ResizeEdge>,
     pending: Option<Press>,
     caption: Option<Press>,
-    deferred: Vec<(u32, u32, bool)>,
+    deferred: Vec<(Place, u32, u32, bool)>,
     last_caption: Option<(Key, [f64; 2], Instant)>,
     ime: Ime,
     touches: HashMap<i32, (Key, crate::TouchPoint)>,
@@ -201,16 +208,25 @@ impl State {
     }
     fn button(&mut self, serial: u32, button: u32, down: bool) {
         self.flush_motion();
+        let at = Place {
+            pointer: self.input.pointer,
+            pos: self.input.pos,
+            shadow_edge: self.input.shadow_edge,
+        };
+        self.button_at(at, serial, button, down);
+    }
+    fn button_at(&mut self, mut at: Place, serial: u32, button: u32, down: bool) {
         self.input.serial = serial;
         if self.input.pending.is_some() {
-            self.input.deferred.push((serial, button, down));
+            self.input.deferred.push((at, serial, button, down));
             return;
         }
-        let Some(key) = self.input.pointer else {
+        let Some(key) = at.pointer else {
             return;
         };
         if !down && self.windows.get(&key).is_some_and(|w| w.pin) {
             self.pointer_lock(key, pointer_lock::UNPIN);
+            at.pos = self.input.pos;
         }
         if button == 0x110 {
             self.input.drag_start = down.then_some((key, serial));
@@ -229,10 +245,7 @@ impl State {
                 self.shared.push(popup, |q, id| q.popup_dismissed(id));
             }
             if button == 0x110 && w.resizable {
-                let edge = self
-                    .input
-                    .shadow_edge
-                    .or_else(|| resize_edge(w, self.input.pos));
+                let edge = at.shadow_edge.or_else(|| resize_edge(w, at.pos));
                 if let (Some(edge), Some(top), Some(seat)) =
                     (edge, w.top.as_ref(), self.seat.as_ref())
                 {
@@ -245,10 +258,10 @@ impl State {
                     key,
                     serial,
                     button,
-                    pos: self.input.pos,
+                    pos: at.pos,
                 });
                 self.shared.push(w.recipient, |q, id| {
-                    q.drag_query(id, self.input.pos[0], self.input.pos[1])
+                    q.drag_query(id, at.pos[0], at.pos[1])
                 });
                 return;
             }
@@ -263,16 +276,16 @@ impl State {
             if down {
                 q.mouse_down(
                     id,
-                    self.input.pos[0],
-                    self.input.pos[1],
+                    at.pos[0],
+                    at.pos[1],
                     mask,
                     self.input.keyboard.mods,
                 )
             } else {
                 q.mouse_up(
                     id,
-                    self.input.pos[0],
-                    self.input.pos[1],
+                    at.pos[0],
+                    at.pos[1],
                     mask,
                     self.input.keyboard.mods,
                 )
@@ -335,10 +348,12 @@ impl State {
             }
         }
         // A release may arrive while the app is answering the query; replay it once, in order.
-        for (serial, button, down) in deferred {
-            self.button(serial, button, down);
+        let mut last = press.pos;
+        for (at, serial, button, down) in deferred {
+            last = at.pos;
+            self.button_at(at, serial, button, down);
         }
-        if self.input.pos != press.pos {
+        if self.input.pos != last {
             self.input.motion = Some((key, self.input.pos));
             self.flush_motion();
         }

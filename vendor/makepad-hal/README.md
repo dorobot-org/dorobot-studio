@@ -20,6 +20,11 @@ must not confirm a recovery. Upstream fails both on Linux.
   `x11/touch.rs`). `wl_touch.cancel`, a touchscreen that goes away, and an X11
   window that loses the focus or closes were reported as lifts. Now they use the
   HAL's `touch_cancel` event.
+- **Wayland, mouse buttons** (`wayland/input.rs`). Without window decorations
+  from the compositor, as on GNOME, the app is asked about every press, and
+  later buttons wait for its answer. They were then reported where the pointer
+  had gone in the meantime, or not at all once it had left the window. Now each
+  keeps its own place.
 
 The tests are in `wayland/input/tests.rs` and `x11/touch/tests.rs`. For them,
 `Touch::contact` is split off `Touch::event`, and `x11/selection.rs` has a

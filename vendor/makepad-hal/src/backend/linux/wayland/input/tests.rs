@@ -346,3 +346,41 @@ fn a_mouse_press_keeps_its_place_when_the_pointer_moves_in_the_same_frame() {
     let expected = ["mouse move 10", "mouse down 10", "mouse move 400", "mouse up 400", "mouse move 500"];
     assert_eq!(s.queued(), expected);
 }
+
+/// With decorations of its own, the app is asked about every press. Later ones wait for the answer.
+#[test]
+fn a_mouse_button_keeps_its_place_while_the_app_is_asked() {
+    let mut s = Seat::new(1);
+    let key = s.key(0);
+    s.state.windows.get_mut(&key).unwrap().csd = true;
+    s.enter(100.0);
+    s.button(true);
+    s.pointer_motion(200.0);
+    s.button(false);
+    s.pointer_motion(300.0);
+    s.button(true);
+    s.pointer_motion(400.0);
+    s.button(false);
+    s.pointer_motion(500.0);
+    s.pointer(Pointer::Frame);
+    assert_eq!(s.queued(), ["mouse move 100", "query 100"]);
+    s.state.caption_answer(key, raw::drag_query::CLIENT);
+    assert_eq!(s.queued(), ["mouse down 100", "mouse up 200", "query 300"]);
+    s.state.caption_answer(key, raw::drag_query::CLIENT);
+    assert_eq!(s.queued(), ["mouse down 300", "mouse up 400", "mouse move 500"]);
+}
+
+#[test]
+fn a_mouse_release_is_not_lost_when_the_pointer_leaves_before_the_answer() {
+    let mut s = Seat::new(1);
+    let key = s.key(0);
+    s.state.windows.get_mut(&key).unwrap().csd = true;
+    s.enter(100.0);
+    s.button(true);
+    s.button(false);
+    let surface = s.surface(0);
+    s.pointer(Pointer::Leave { serial: 5, surface });
+    s.queued();
+    s.state.caption_answer(key, raw::drag_query::CLIENT);
+    assert_eq!(s.queued(), ["mouse down 100", "mouse up 100"]);
+}
