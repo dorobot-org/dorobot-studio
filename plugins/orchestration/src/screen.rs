@@ -78,109 +78,118 @@ script_mod! {
         estop := ButtonDanger{text:"E-Stop"}
     }
 
-    mod.widgets.OrchestrationPage = ScrollYView{
-        width:Fill height:Fill flow:Down padding:18.0 spacing:11.0
-        Section{text:"Cloud Tasks"}
-        Row{
-            cloud_url := Field{empty_text:"Cloud URL (http://localhost:8080)"}
-            cloud_token := Field{empty_text:"Cloud Bearer token" is_password:true}
-            project := Field{empty_text:"Project (optional)"}
-            load := Action{text:"Load Tasks"}
-        }
-        Row{
-            task_picker := DropDown{width:Fill height:32.0 labels:["Load Cloud tasks"]}
-            device_id := Field{empty_text:"Device ID"}
-            device_change := Action{text:"Change" visible:false}
-            claim := Action{text:"Claim / Resume Task"}
-        }
-        Row{
-            local_task := Field{empty_text:"Local task ID (no Cloud)"}
-            local_steps := Field{empty_text:"Steps, comma separated (reach, grasp)"}
-            local_create := Action{text:"Create Local Task"}
-        }
-        task_progress := ProgressBar{width:Fill height:8.0 value:0.0}
-        task_summary := Detail{text:"Select and claim a task to begin"}
-        cloud_status := Detail{}
-
-        control_title := Section{text:"Robot Control & XR"}
-        Row{
-            zenoh_endpoint := Field{empty_text:"Zenoh endpoint (tcp/localhost:7447)"}
-            link := Action{text:"Connect Telemetry"}
-            unlink := Action{text:"Disconnect"}
-        }
-        Row{
-            gateway_url := Field{empty_text:"ARP gateway (ws://localhost:9000)"}
-            gateway_token := Field{empty_text:"ARP Bearer token" is_password:true}
-            robot_id := Field{empty_text:"ARP robot ID (defaults to device ID)"}
-        }
-        Row{
-            arp_connect := Action{text:"Connect Robot"}
-            lease := Action{text:"Claim Control"}
-            reset := Action{text:"Stand / Reset"}
-            mode := DropDown{width:Fit height:32.0 labels:["Simulation", "G1 arm SDK"]}
-            enable := Action{text:"Enable Teleop"}
-            release := Action{text:"Release Control"}
-            handback := Action{text:"Return arm" visible:false}
+    // E-Stop and its recovery hint are outside the scroll view: never scrolled away, and no fling
+    // takes their press. E-Stop comes first, so the hint beside it never moves it.
+    mod.widgets.OrchestrationPage = View{
+        width:Fill height:Fill flow:Down
+        View{
+            width:Fill height:Fit flow:Right spacing:8.0
+            padding:Inset{left:18.0 right:18.0 top:11.0 bottom:11.0}
             estop_press := mod.widgets.OrchestrationEstop{}
+            recover_hint := mod.widgets.OrchestrationRecoverHint{
+                visible:false
+                recover_hint_text := Detail{}
+            }
         }
-        release_warning := Detail{text:"Release Control puts the robot into damped mode." visible:false}
-        control_status := Detail{}
-        arm_status := Detail{visible:false}
-        robot_fault := Detail{visible:false}
-        recover_hint := mod.widgets.OrchestrationRecoverHint{
-            visible:false
-            recover_hint_text := Detail{}
-        }
-        Row{
-            tracking_lamp := Lamp{}
-            tracking_text := Detail{text:"Waiting for XR tracking"}
-            source := Field{empty_text:"XR source ID (optional)"}
-            calibrate := Action{text:"Calibrate XR"}
-        }
+        ScrollYView{
+            width:Fill height:Fill flow:Down padding:18.0 spacing:11.0
+            Section{text:"Cloud Tasks"}
+            Row{
+                cloud_url := Field{empty_text:"Cloud URL (http://localhost:8080)"}
+                cloud_token := Field{empty_text:"Cloud Bearer token" is_password:true}
+                project := Field{empty_text:"Project (optional)"}
+                load := Action{text:"Load Tasks"}
+            }
+            Row{
+                task_picker := DropDown{width:Fill height:32.0 labels:["Load Cloud tasks"]}
+                device_id := Field{empty_text:"Device ID"}
+                device_change := Action{text:"Change" visible:false}
+                claim := Action{text:"Claim / Resume Task"}
+            }
+            Row{
+                local_task := Field{empty_text:"Local task ID (no Cloud)"}
+                local_steps := Field{empty_text:"Steps, comma separated (reach, grasp)"}
+                local_create := Action{text:"Create Local Task"}
+            }
+            task_progress := ProgressBar{width:Fill height:8.0 value:0.0}
+            task_summary := Detail{text:"Select and claim a task to begin"}
+            cloud_status := Detail{}
 
-        Section{text:"Guided Episode"}
-        step := Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
-        step_list := Detail{}
-        Row{
-            abnormal := CheckBox{text:"Abnormal episode"}
-            start := Action{text:"Start Recording"}
-            mark := Action{text:"Mark Step"}
-            stop := Action{text:"Stop Recording"}
-            retry := Action{text:"Retry Recorder Command"}
-            abandon := Action{text:"Abandon Wait"}
+            control_title := Section{text:"Robot Control & XR"}
+            Row{
+                zenoh_endpoint := Field{empty_text:"Zenoh endpoint (tcp/localhost:7447)"}
+                link := Action{text:"Connect Telemetry"}
+                unlink := Action{text:"Disconnect"}
+            }
+            Row{
+                gateway_url := Field{empty_text:"ARP gateway (ws://localhost:9000)"}
+                gateway_token := Field{empty_text:"ARP Bearer token" is_password:true}
+                robot_id := Field{empty_text:"ARP robot ID (defaults to device ID)"}
+            }
+            Row{
+                arp_connect := Action{text:"Connect Robot"}
+                lease := Action{text:"Claim Control"}
+                reset := Action{text:"Stand / Reset"}
+                mode := DropDown{width:Fit height:32.0 labels:["Simulation", "G1 arm SDK"]}
+                enable := Action{text:"Enable Teleop"}
+                release := Action{text:"Release Control"}
+                handback := Action{text:"Return arm" visible:false}
+            }
+            release_warning := Detail{text:"Release Control puts the robot into damped mode." visible:false}
+            control_status := Detail{}
+            arm_status := Detail{visible:false}
+            robot_fault := Detail{visible:false}
+            Row{
+                tracking_lamp := Lamp{}
+                tracking_text := Detail{text:"Waiting for XR tracking"}
+                source := Field{empty_text:"XR source ID (optional)"}
+                calibrate := Action{text:"Calibrate XR"}
+            }
+
+            Section{text:"Guided Episode"}
+            step := Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
+            step_list := Detail{}
+            Row{
+                abnormal := CheckBox{text:"Abnormal episode"}
+                start := Action{text:"Start Recording"}
+                mark := Action{text:"Mark Step"}
+                stop := Action{text:"Stop Recording"}
+                retry := Action{text:"Retry Recorder Command"}
+                abandon := Action{text:"Abandon Wait"}
+            }
+            recorder_timeout := Detail{visible:false}
+            recorder_status := Detail{}
+            gesture_refusal := Detail{visible:false}
+            Row{
+                thumb0 := Image{width:160.0 height:120.0 visible:false}
+                thumb1 := Image{width:160.0 height:120.0 visible:false}
+                thumb2 := Image{width:160.0 height:120.0 visible:false}
+                thumb3 := Image{width:160.0 height:120.0 visible:false}
+            }
+            Row{
+                thumb_label0 := Detail{width:160.0}
+                thumb_label1 := Detail{width:160.0}
+                thumb_label2 := Detail{width:160.0}
+                thumb_label3 := Detail{width:160.0}
+            }
+            Row{
+                live_view := Action{text:"Open Live View"}
+                live_view_status := Detail{}
+            }
+            Section{text:"Episode Preview"}
+            Row{
+                camera := DropDown{width:Fit height:32.0 labels:["All cameras"]}
+                scrub := Slider{width:Fill min:0.0 max:1.0 default:1.0}
+                frame_count := Detail{width:Fit}
+            }
+            preview := Image{width:320.0 height:240.0 visible:false}
+            Row{
+                upload := Action{text:"Keep & Upload"}
+                discard := Action{text:"Discard & Retry"}
+                review := Action{text:"Open in Cloud Reviewer"}
+            }
+            message := Detail{}
         }
-        recorder_timeout := Detail{visible:false}
-        recorder_status := Detail{}
-        gesture_refusal := Detail{visible:false}
-        Row{
-            thumb0 := Image{width:160.0 height:120.0 visible:false}
-            thumb1 := Image{width:160.0 height:120.0 visible:false}
-            thumb2 := Image{width:160.0 height:120.0 visible:false}
-            thumb3 := Image{width:160.0 height:120.0 visible:false}
-        }
-        Row{
-            thumb_label0 := Detail{width:160.0}
-            thumb_label1 := Detail{width:160.0}
-            thumb_label2 := Detail{width:160.0}
-            thumb_label3 := Detail{width:160.0}
-        }
-        Row{
-            live_view := Action{text:"Open Live View"}
-            live_view_status := Detail{}
-        }
-        Section{text:"Episode Preview"}
-        Row{
-            camera := DropDown{width:Fit height:32.0 labels:["All cameras"]}
-            scrub := Slider{width:Fill min:0.0 max:1.0 default:1.0}
-            frame_count := Detail{width:Fit}
-        }
-        preview := Image{width:320.0 height:240.0 visible:false}
-        Row{
-            upload := Action{text:"Keep & Upload"}
-            discard := Action{text:"Discard & Retry"}
-            review := Action{text:"Open in Cloud Reviewer"}
-        }
-        message := Detail{}
     }
 }
 
@@ -388,7 +397,7 @@ impl EstopButton {
                 }
                 stop
             }
-            // The page also sends one when it scrolls along with the finger, which is still down.
+            // Another widget that takes the press over sends one too, with the finger still down.
             Event::FingerCancel(cancel) if cx.fingers.press_taken_away(cancel.digit_id) => {
                 self.take(cancel.digit_id);
                 false
@@ -2855,7 +2864,7 @@ mod tests {
         collection_task_client::AtomicStep,
         guided_session::{recorder_command_topic, tracking_status_topic, xr_gesture_topic},
     };
-    use dorobot_studio_plugin::makepad_draw::event::FingerCancelEvent;
+    use dorobot_studio_plugin::makepad_draw::event::{FingerCancelEvent, ScrollEvent, ScrollPhase};
 
     fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -4337,7 +4346,7 @@ mod tests {
         step: f64,
         /// How far the page is moved down.
         top: f64,
-        height: f64,
+        size: Vec2d,
         /// The area that took each touch before the page saw it.
         taken: Area,
     }
@@ -4351,14 +4360,13 @@ mod tests {
                 time: 0.0,
                 step: 0.5,
                 top: 0.0,
-                height: PAGE.y,
+                size: PAGE,
                 taken: Area::Empty,
             }
         }
 
         fn draw(&mut self, cx: &mut Cx, panel: &OrchestrationPanel) {
-            let size = dvec2(PAGE.x, self.height);
-            self.pass.set_size(cx, size);
+            self.pass.set_size(cx, self.size);
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
@@ -4371,7 +4379,7 @@ mod tests {
                 },
                 ..Layout::flow_down()
             };
-            cx2d.begin_root_turtle(size, layout);
+            cx2d.begin_root_turtle(self.size, layout);
             panel.root.draw_all(&mut cx2d, &mut Scope::empty());
             cx2d.end_pass_sized_turtle();
             self.list.end(&mut cx2d);
@@ -6055,34 +6063,245 @@ mod tests {
         assert_eq!(live.stop_of(tap), named("prompt-1"));
     }
 
+    /// The page in a 1024x768 window, the smallest Studio is checked at, with the sidebar at its
+    /// widest (328 px) and 152 px of header, flow bar, tabs and node strip.
+    const SMALL: Vec2d = Vec2d { x: 696.0, y: 616.0 };
+
+    impl Live {
+        /// The page drawn at `size`, with the recovery hint due.
+        fn sized(size: Vec2d) -> Self {
+            let mut live = live(HashMap::new());
+            live.window.size = size;
+            live.show(faulted(Some("prompt-1")));
+            live.draw();
+            live
+        }
+
+        fn rect(&self, path: &[LiveId]) -> Rect {
+            self.panel.root.widget(&self.cx, path).area().rect(&self.cx)
+        }
+
+        /// Whether the widget is drawn, and all of it inside the page.
+        fn in_view(&self, path: &[LiveId]) -> bool {
+            let (rect, size) = (self.rect(path), self.window.size);
+            rect.size.x > 0.0
+                && rect.size.y > 0.0
+                && rect.pos.x >= 0.0
+                && rect.pos.y >= 0.0
+                && rect.pos.x + rect.size.x <= size.x
+                && rect.pos.y + rect.size.y <= size.y
+        }
+
+        /// The hint counts as drawn only where the operator sees it.
+        fn assert_hint_in_view(&self) {
+            assert_eq!(
+                self.panel.drawn_prompt(&self.cx).as_deref(),
+                Some("prompt-1")
+            );
+            for path in [ids!(recover_hint), ids!(recover_hint_text)] {
+                assert!(self.in_view(path), "the hint is at {:?}", self.rect(path));
+            }
+        }
+
+        /// A finger flicks the page up, away from E-Stop: the page coasts afterwards.
+        fn flick(&mut self) {
+            use TouchState::*;
+            let before = self.rect(ids!(load)).pos.y;
+            let size = self.window.size;
+            let from = dvec2(size.x * 0.5, size.y - 20.0);
+            let at = |up: f64| from - dvec2(0.0, up);
+            let step = std::mem::replace(&mut self.window.step, 0.01);
+            let (cx, panel) = (&mut self.cx, &mut self.panel);
+            self.window.touch_at(cx, panel, &[(1, Start, from)]);
+            for up in 1..8 {
+                let at = at(10.0 * f64::from(up));
+                self.window.touch_at(cx, panel, &[(1, Move, at)]);
+            }
+            self.window.touch_at(cx, panel, &[(1, Stop, at(80.0))]);
+            self.window.step = step;
+            self.draw();
+            assert!(
+                self.rect(ids!(load)).pos.y < before - 10.0,
+                "the page did not scroll"
+            );
+        }
+
+        fn scroll(&mut self, phase: ScrollPhase, by: f64) {
+            self.window.time += 0.01;
+            let size = self.window.size;
+            let event = Event::Scroll(ScrollEvent {
+                window_id: WINDOW,
+                scroll: dvec2(0.0, by),
+                abs: size * 0.5,
+                modifiers: KeyModifiers::default(),
+                handled_x: std::cell::Cell::new(false),
+                handled_y: std::cell::Cell::new(false),
+                is_mouse: false,
+                time: self.window.time,
+                phase,
+            });
+            self.window.send(&mut self.cx, &mut self.panel, &event);
+        }
+    }
+
     #[test]
-    fn a_press_that_drags_the_page_along_stops_when_let_go_on_estop() {
+    fn a_tap_on_estop_stops_while_the_page_coasts_after_a_flick() {
+        let mut live = Live::sized(dvec2(PAGE.x, 700.0));
+        live.flick();
+        live.window.step = 0.02;
+        assert_eq!(live.stop_of(tap), named("prompt-1"));
+    }
+
+    #[test]
+    fn a_click_on_estop_stops_during_trackpad_momentum() {
+        let mut live = Live::sized(dvec2(PAGE.x, 700.0));
+        let before = live.rect(ids!(load)).pos.y;
+        live.scroll(ScrollPhase::Began, 0.0);
+        for _ in 0..3 {
+            live.scroll(ScrollPhase::Changed, 10.0);
+        }
+        live.scroll(ScrollPhase::Ended, 0.0);
+        live.scroll(ScrollPhase::Momentum, 10.0);
+        live.draw();
+        assert!(
+            live.rect(ids!(load)).pos.y < before - 10.0,
+            "the page did not scroll"
+        );
+        // The click comes 10 ms later.
+        live.window.time -= 0.99;
+        assert_eq!(live.click(), named("prompt-1"));
+    }
+
+    #[test]
+    fn estop_and_the_hint_stay_in_view_at_the_end_of_the_page() {
+        for size in [dvec2(PAGE.x, 700.0), SMALL] {
+            let mut live = Live::sized(size);
+            let estop = live.rect(ids!(estop));
+            for _ in 0..4 {
+                live.scroll(ScrollPhase::None, 2000.0);
+                live.draw();
+            }
+            assert!(live.in_view(ids!(review)), "the page is not at its end");
+            assert!(
+                live.in_view(ids!(estop)),
+                "E-Stop is at {:?}",
+                live.rect(ids!(estop))
+            );
+            assert_eq!(live.rect(ids!(estop)), estop);
+            live.assert_hint_in_view();
+            assert_eq!(live.click(), named("prompt-1"));
+            assert_eq!(live.stop_of(tap), named("prompt-1"));
+        }
+    }
+
+    #[test]
+    fn estop_is_whole_and_covers_nothing_in_a_small_window() {
+        let alone = {
+            let (cx, panel, _) = offline();
+            panel.root.button(&cx, ids!(estop)).area().rect(&cx)
+        };
+        // As large as in the row it came from.
+        assert!(alone.size.x >= 68.9 && alone.size.y >= 27.5, "{alone:?}");
+        for size in [SMALL, dvec2(480.0, 320.0), dvec2(320.0, 240.0)] {
+            let mut live = Live::sized(size);
+            assert!(
+                live.in_view(ids!(estop)),
+                "{size:?}: {:?}",
+                live.rect(ids!(estop))
+            );
+            // The hint coming up neither moves nor shrinks it.
+            assert_eq!(live.rect(ids!(estop)), alone, "{size:?}");
+            live.assert_hint_in_view();
+            for scrolled in [0.0, 150.0, 2000.0] {
+                live.scroll(ScrollPhase::None, scrolled);
+                live.draw();
+                let estop = live.rect(ids!(estop));
+                let hint = live.rect(ids!(recover_hint));
+                assert!(!estop.intersects(hint));
+                for path in [
+                    ids!(cloud_url),
+                    ids!(load),
+                    ids!(task_picker),
+                    ids!(claim),
+                    ids!(task_progress),
+                    ids!(link),
+                    ids!(gateway_url),
+                    ids!(arp_connect),
+                    ids!(lease),
+                    ids!(reset),
+                    ids!(mode),
+                    ids!(enable),
+                    ids!(release),
+                    ids!(control_status),
+                    ids!(calibrate),
+                    ids!(start),
+                    ids!(stop),
+                    ids!(live_view),
+                    ids!(upload),
+                    ids!(review),
+                ] {
+                    let shown = live
+                        .panel
+                        .root
+                        .widget(&live.cx, path)
+                        .area()
+                        .clipped_rect(&live.cx);
+                    let empty = shown.size.x <= 0.0 || shown.size.y <= 0.0;
+                    assert!(
+                        empty || !(shown.intersects(estop) || shown.intersects(hint)),
+                        "{size:?}, scrolled by {scrolled}: {path:?} at {shown:?}"
+                    );
+                }
+            }
+            assert_eq!(live.click(), named("prompt-1"), "{size:?}");
+            assert_eq!(live.stop_of(tap), named("prompt-1"), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn a_press_that_slides_on_estop_never_scrolls_the_page() {
         use TouchState::*;
         let (mut cx, mut panel, mut window) = offline();
-        window.height = 700.0;
-        for over in [true, false] {
-            window.draw(&mut cx, &panel);
-            let pressed = window.estop_center(&mut cx, &panel);
+        window.size.y = 700.0;
+        window.draw(&mut cx, &panel);
+        let estop = panel.root.button(&cx, ids!(estop)).area().rect(&cx);
+        let page = |cx: &Cx, panel: &OrchestrationPanel| {
+            panel.root.button(cx, ids!(load)).area().rect(cx).pos.y
+        };
+        let before = page(&cx, &panel);
+        let (top, bottom) = (estop.pos.y + 2.0, estop.pos.y + estop.size.y - 2.0);
+        for (lift, stops) in [(top, true), (top - 60.0, false)] {
             panel.control_busy = false;
-            window.touch_at(&mut cx, &mut panel, &[(1, Start, pressed)]);
-            for up in [15.0, 30.0, 45.0] {
-                let at = pressed - dvec2(0.0, up);
-                window.touch_at(&mut cx, &mut panel, &[(1, Move, at)]);
+            let at = |y: f64| dvec2(estop.pos.x + estop.size.x * 0.5, y);
+            window.touch_at(&mut cx, &mut panel, &[(1, Start, at(bottom))]);
+            for part in [0.3, 0.6, 1.0] {
+                let y = bottom + (lift - bottom) * part;
+                window.touch_at(&mut cx, &mut panel, &[(1, Move, at(y))]);
+                window.draw(&mut cx, &panel);
             }
-            window.draw(&mut cx, &panel);
-            let moved = window.estop_center(&mut cx, &panel);
-            assert!(moved.y < pressed.y - 10.0, "the page did not scroll");
             let area = panel.root.button(&cx, ids!(estop)).area();
-            assert!(
-                !cx.fingers.is_area_captured(area),
-                "the page did not take it"
-            );
-            assert!(!panel.control_busy);
-            let beside = if over { 0.0 } else { 100.0 };
-            let lift = moved + dvec2(0.0, beside);
-            window.touch_at(&mut cx, &mut panel, &[(1, Stop, lift)]);
-            assert_eq!(panel.control_busy, over);
+            assert!(cx.fingers.is_area_captured(area), "another widget took it");
+            window.touch_at(&mut cx, &mut panel, &[(1, Stop, at(lift))]);
+            window.draw(&mut cx, &panel);
+            assert_eq!(page(&cx, &panel), before, "the page scrolled");
+            assert_eq!(panel.control_busy, stops);
         }
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn a_press_another_widget_takes_over_still_stops_when_let_go_on_estop() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = offline();
+        window.touch(&mut cx, &mut panel, &[(1, Start, true)]);
+        cx.fingers
+            .cancel_digit_except(live_id_num!(touch, 1_u64).into(), Area::Empty);
+        window.touch(&mut cx, &mut panel, &[(1, Stable, true)]);
+        let area = panel.root.button(&cx, ids!(estop)).area();
+        assert!(!cx.fingers.is_area_captured(area));
+        assert!(!panel.control_busy);
+        window.touch(&mut cx, &mut panel, &[(1, Stop, true)]);
+        assert!(panel.control_busy);
         panel.control.take().unwrap().shutdown();
     }
 
