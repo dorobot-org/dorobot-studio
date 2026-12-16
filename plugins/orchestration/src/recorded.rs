@@ -1,4 +1,4 @@
-//! What a real robot gate (`GateCore`) and a real RNC/1 driver (`Rnc1G1Node`) sent in 13 scenarios,
+//! What a real robot gate (`GateCore`) and a real RNC/1 driver (`Rnc1G1Node`) sent in 16 scenarios,
 //! recorded in one process on a simulated clock, with a simulated arm behind the driver.
 //!
 //! Each line is a time in ms and what happened then:
@@ -495,4 +495,108 @@ pub const RECORDED: &str = "\
 4300 state LEASED NONE HOLDING - - - - 700 - - no -
 4800 state LEASED NONE HOLDING - - - - 1200 - - no -
 5300 state LEASED NONE HOLDING - - - - 1700 - - no -
+# stopped_before_the_first_enable
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+520 state IDLE NONE HOLDING - - - - 100 - - no -
+800 state LEASED NONE HOLDING - - - - 180 - - no -
+1100 stop plain
+1100 state ESTOPPED NONE HOLDING - - - - 80 - - no -
+1100 state ESTOPPED NONE ESTOPPED - - - - 0 - - no -
+1100 stop_ended confirmed
+1600 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+2100 state ESTOPPED NONE ESTOPPED - - - - 0 - - no -
+2600 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+2600 reset
+2600 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+2605 state ESTOPPED NONE HOLDING - - - - 0 - - no -
+2605 state IDLE NONE HOLDING - - - - 0 - - no -
+2605 state LEASED NONE HOLDING - - - - 0 - - no -
+2605 reset_ended ok
+3120 state LEASED NONE HOLDING - - - - 100 - - no -
+3605 note VR stop
+3605 state ESTOPPED NONE HOLDING - - - - 185 - - no -
+3605 state ESTOPPED NONE ESTOPPED - - - - 0 - - no -
+3605 stop plain
+3605 stop_ended confirmed
+4120 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+4620 state ESTOPPED NONE ESTOPPED - - - - 0 - - no -
+5105 reset
+5105 state ESTOPPED NONE ESTOPPED - - - - 85 - - no -
+5110 state ESTOPPED NONE HOLDING - - - - 0 - - no -
+5110 state IDLE NONE HOLDING - - - - 0 - - no -
+5110 state LEASED NONE HOLDING - - - - 0 - - no -
+5110 reset_ended ok
+5620 state LEASED NONE HOLDING - - - - 100 - - no -
+# stopped_after_a_handback
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+520 state IDLE NONE HOLDING - - - - 100 - - no -
+800 state LEASED NONE HOLDING - - - - 180 - - no -
+1100 enable
+1100 state LEASED NONE HOLDING - - m1 - 80 - - no -
+1100 state TELEOP NONE HOLDING arm_sdk - - m1 0 - - no -
+1100 enable_pending m1
+1105 enable_confirmed m1
+1120 state TELEOP APPROACH HOLDING arm_sdk - - m1 20 - - no -
+1140 state TELEOP APPROACH RUNNING arm_sdk - - m1 0 - - no -
+1640 state TELEOP APPROACH RUNNING arm_sdk - - m1 100 - - no -
+2140 state TELEOP APPROACH RUNNING arm_sdk - - m1 0 - - no -
+2460 state TELEOP FOLLOW RUNNING arm_sdk - - m1 120 - - no -
+2605 note following
+2605 reset
+2605 state LEASED NONE RUNNING arm_sdk - - - 65 - - no -
+2605 state LEASED NONE HOLDING arm_sdk - - - 0 - - no -
+2605 reset_ended ok
+3105 state LEASED NONE HOLDING arm_sdk h1:pending:- - - 85 - - no -
+3105 state LEASED NONE HOLDING releasing h1:pending:- - - 0 - - no -
+3105 note hand-back True
+3620 state LEASED NONE HOLDING releasing h1:pending:- - - 100 - - no -
+3640 state LEASED NONE HOLDING - h1:done:- - - 0 - - no -
+4140 state LEASED NONE HOLDING - h1:done:- - - 100 - - no -
+4605 note hand-back over
+4605 stop plain
+4605 state ESTOPPED NONE HOLDING - h1:done:- - - 165 - - no -
+4605 state ESTOPPED NONE ESTOPPED - h1:done:- - - 0 - - no -
+4605 stop_ended confirmed
+5120 state ESTOPPED NONE ESTOPPED - h1:done:- - - 100 - - no -
+5620 state ESTOPPED NONE ESTOPPED - h1:done:- - - 0 - - no -
+6105 reset
+6105 state ESTOPPED NONE ESTOPPED - h1:done:- - - 85 - - no -
+6110 state ESTOPPED NONE HOLDING - h1:done:- - - 0 - - no -
+6110 state IDLE NONE HOLDING - h1:done:- - - 0 - - no -
+6110 state LEASED NONE HOLDING - h1:done:- - - 0 - - no -
+6110 reset_ended ok
+6620 state LEASED NONE HOLDING - h1:done:- - - 100 - - no -
+# stopped_after_a_refused_enable
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+520 state IDLE NONE HOLDING - - - - 100 - - no -
+800 state LEASED NONE HOLDING - - - - 180 - - no -
+1100 note mode not allowed
+1300 state LEASED NONE HOLDING - - - - 80 - - no -
+1800 state LEASED NONE HOLDING - - - - 180 - - no -
+1800 enable
+1800 state LEASED NONE HOLDING - - m1 - 180 - - no -
+1800 event enable_refused m1 fsm_not_allowed:1
+1800 state LEASED NONE HOLDING - - - - 0 - - no -
+1800 enable_pending m1
+2300 state LEASED NONE HOLDING - - - - 100 - - no -
+2800 state LEASED NONE HOLDING - - - - 0 - - no -
+2800 note enable never granted
+3300 state LEASED NONE HOLDING - - - - 100 - - no -
+3600 stop plain
+3600 state ESTOPPED NONE HOLDING - - - - 0 - - no -
+3600 state ESTOPPED NONE ESTOPPED - - - - 0 - - no -
+3600 stop_ended confirmed
+4100 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+4600 state ESTOPPED NONE ESTOPPED - - - - 0 - - no -
+5100 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+5100 reset
+5100 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+5105 state ESTOPPED NONE HOLDING - - - - 0 - - no -
+5105 state IDLE NONE HOLDING - - - - 0 - - no -
+5105 state LEASED NONE HOLDING - - - - 0 - - no -
+5105 reset_ended ok
+5620 state LEASED NONE HOLDING - - - - 100 - - no -
 ";

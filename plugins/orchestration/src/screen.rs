@@ -8800,6 +8800,12 @@ mod tests {
         Some(("Stop confirmed by the robot".into(), Tone::Detail))
     }
 
+    /// The same of a driver that does not hold the arm and so freezes nothing.
+    fn confirmed_free() -> Option<(String, Tone)> {
+        let text = "Stop confirmed by the robot — it isn't holding the arms";
+        Some((text.into(), Tone::Detail))
+    }
+
     const SILENT: &str = "Robot driver not responding — use the robot's remote";
     const SILENT_FREE: &str = "Robot driver not responding — call the engineer";
     const SILENT_UNKNOWN: &str = "Robot driver not responding — if the arms are held up, \
@@ -10022,8 +10028,6 @@ mod tests {
         // The gate's answer is not the robot's word.
         live.panel.render(&mut live.cx, Instant::now());
         assert_eq!(line(&mut live.cx, &live.panel), None);
-        live.show(latched(None));
-        assert_eq!(line(&mut live.cx, &live.panel), None);
         live.show(latched(Some("confirmed")));
         assert_eq!(line(&mut live.cx, &live.panel), confirmed());
         live.panel.language = Language::Chinese;
@@ -10045,6 +10049,86 @@ mod tests {
         let mut rearmed = lost_teleop();
         report(&mut rearmed).freeze = Some("confirmed".into());
         live.show(rearmed);
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+    }
+
+    /// The gate and its driver stopped; the driver had nothing to freeze.
+    fn nothing_frozen() -> RobotStateMsg {
+        RobotStateMsg {
+            arm_mode: None,
+            ..latched(None)
+        }
+    }
+
+    // T19-g.
+    #[test]
+    fn a_stop_that_froze_nothing_reads_by_who_carries_the_arm() {
+        let both = |live: &mut Live, state: RobotStateMsg, english, chinese: (&str, Tone)| {
+            live.show(state);
+            assert_eq!(line(&mut live.cx, &live.panel), english);
+            live.panel.language = Language::Chinese;
+            live.panel.render(&mut live.cx, Instant::now());
+            let chinese = Some((chinese.0.into(), chinese.1));
+            assert_eq!(line(&mut live.cx, &live.panel), chinese);
+            live.panel.language = Language::English;
+            live.panel.render(&mut live.cx, Instant::now());
+        };
+        let free = ("机器人已确认停止（手臂没有被托着）", Tone::Detail);
+        let red = ("停止未确认——请用机器人遥控器", Tone::Alarm);
+        // Before the first Enable, as in every session.
+        let mut live = live(HashMap::new());
+        let mut idle = lost_teleop();
+        idle.arm_mode = None;
+        live.show(idle.clone());
+        for _ in 0..2 {
+            estop_works(&mut live);
+            live.panel.render(&mut live.cx, Instant::now());
+            assert_eq!(line(&mut live.cx, &live.panel), None);
+            both(&mut live, nothing_frozen(), confirmed_free(), free);
+        }
+        live.clicks(ids!(reset));
+        settle(&mut live.panel);
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        // With the arm held it does not count, though the gate took it for an answer.
+        live.show(lost_teleop());
+        estop_works(&mut live);
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), None, "no flash");
+        both(&mut live, nothing_frozen(), says(UNCONFIRMED, true), red);
+        // Nor does another E-Stop end it, at no moment.
+        live.draw();
+        live.press();
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
+        live.release();
+        settle(&mut live.panel);
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
+        both(&mut live, nothing_frozen(), says(UNCONFIRMED, true), red);
+        // A hand-back that Studio sees done does.
+        let mut done = nothing_frozen();
+        done.handback = Some(HandbackReport {
+            id: "hb-1".into(),
+            status: "done".into(),
+            reason: None,
+        });
+        both(&mut live, done, confirmed_free(), free);
+        // So does Stand / Reset, and a fault has its own row.
+        live.show(lost_teleop());
+        live.show(nothing_frozen());
+        assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
+        let mut fault = nothing_frozen();
+        fault.robot_state = Some("FAULT".into());
+        report(&mut fault).fault = Some("write_failed".into());
+        live.show(fault);
+        let write_failed = says("Robot fault: write_failed", false);
+        assert_eq!(line(&mut live.cx, &live.panel), write_failed);
+        live.show(nothing_frozen());
+        assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
+        live.clicks(ids!(reset));
+        settle(&mut live.panel);
+        live.panel.render(&mut live.cx, Instant::now());
         assert_eq!(line(&mut live.cx, &live.panel), None);
     }
 
@@ -10151,10 +10235,19 @@ mod tests {
         parse_robot_state(state.to_string().as_bytes()).unwrap()
     }
 
-    /// Play a scenario through the page: when it said that the stop is confirmed. Studio starts at
-    /// `from`; later than 0 the clicks were another Studio's. The gate dies at `gate_dies`, if not
-    /// before. Panics if the text shows when the recording does not bear it out.
-    fn confirmed_in(events: &[Recorded], from: u64, gate_dies: u64) -> Vec<[u64; 2]> {
+    /// What the page says of a stop: rows 6, 6b and 2 (and 2b).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Says {
+        Confirmed,
+        NothingHeld,
+        NotConfirmed,
+    }
+
+    /// Play a scenario through the page: from when to when it said what of a stop. Studio starts
+    /// at `from`; later than 0 the clicks were another Studio's. The gate dies at `gate_dies`, if
+    /// not before. Panics if the recording does not bear out a confirmation, or if a stop that
+    /// froze nothing while the arm may be held is not shown as unconfirmed.
+    fn stops_in(events: &[Recorded], from: u64, gate_dies: u64) -> Vec<(Says, u64, u64)> {
         // Later than any real clock the page reads while this runs.
         let base = Instant::now() + Duration::from_secs(3600);
         let (mut cx, mut panel) = panel_fixture(base);
@@ -10178,38 +10271,54 @@ mod tests {
             refused: false,
         };
         let enable = || Some(ControlAction::Enable(TeleopMode::Named("arm_sdk".into())));
-        // From the recording alone: whether the newest message is a confirmed stop, since the last
+        // From the recording alone: what the newest message proves of a stop, since the last
         // E-Stop; whether that one failed; and until when Studio may take to notice that the
         // driver or the gate is dead.
-        let (mut proven, mut failed, mut dead) = (false, false, None);
+        let (mut proven, mut failed, mut dead) = (None, false, None);
+        // Whether the arm may be held, as far as Studio can know, and the last hand-back.
+        let (mut held, mut handback) = (false, String::new());
         let dies = |t: u64, words: &[&str]| match words {
             ["driver", "killed"] => Some(t + 1000),
             ["gate", "killed"] => Some(t + 2000),
             _ => None,
         };
-        let mut spans: Vec<[u64; 2]> = Vec::new();
-        let mut shown = false;
-        let mut look = |cx: &mut Cx,
-                        panel: &mut OrchestrationPanel,
-                        t: u64,
-                        now: Instant,
-                        (proven, failed, dead): (bool, bool, Option<u64>)| {
-            panel.render(cx, now);
-            let line = line(cx, panel);
-            let says = line == confirmed();
-            let is_dead = dead.is_some_and(|noticed| t > noticed);
-            assert!(!says || (proven && !failed && !is_dead), "{t}");
-            // A Studio that was just started hears nothing for a moment.
-            if is_dead && (from == 0 || t > from + 2000) {
-                assert_eq!(line.as_ref().unwrap().1, Tone::Alarm, "{t}: {line:?}");
-            }
-            match (shown, says) {
-                (false, true) => spans.push([t, t]),
-                (true, true) => spans.last_mut().unwrap()[1] = t,
-                _ => {}
-            }
-            shown = says;
-        };
+        let mut spans: Vec<(Says, u64, u64)> = Vec::new();
+        let mut shown = None;
+        let mut look =
+            |cx: &mut Cx,
+             panel: &mut OrchestrationPanel,
+             t: u64,
+             now: Instant,
+             (proven, failed, dead): (Option<Says>, bool, Option<u64>)| {
+                panel.render(cx, now);
+                let line = line(cx, panel);
+                let says = match &line {
+                    said if *said == confirmed() => Some(Says::Confirmed),
+                    said if *said == confirmed_free() => Some(Says::NothingHeld),
+                    Some((text, Tone::Alarm)) if text.starts_with("Stop NOT confirmed") => {
+                        Some(Says::NotConfirmed)
+                    }
+                    _ => None,
+                };
+                let is_dead = dead.is_some_and(|noticed| t > noticed);
+                if says.is_some_and(|says| says != Says::NotConfirmed) {
+                    assert!(says == proven && !failed && !is_dead, "{t}: {line:?}");
+                }
+                if proven == Some(Says::NotConfirmed) {
+                    let is_alarm = matches!(line, Some((_, Tone::Alarm)));
+                    assert!(is_alarm, "{t}: {line:?}");
+                }
+                // A Studio that was just started hears nothing for a moment.
+                if is_dead && (from == 0 || t > from + 2000) {
+                    assert_eq!(line.as_ref().unwrap().1, Tone::Alarm, "{t}: {line:?}");
+                }
+                match says {
+                    Some(_) if shown == says => spans.last_mut().unwrap().2 = t,
+                    Some(says) => spans.push((says, t, t)),
+                    None => {}
+                }
+                shown = says;
+            };
         let end = events.last().unwrap().0.min(gate_dies) + 3000;
         let (before, events) = events.split_at(events.partition_point(|(t, _)| *t < from));
         for (t, words) in before {
@@ -10232,14 +10341,28 @@ mod tests {
                 match *kind {
                     "state" => {
                         panel.apply_robot_state(&mut cx, recorded_state(words), now);
-                        proven = [words[0], words[2], words[8], words[9], words[11]]
-                            == ["ESTOPPED", "ESTOPPED", "confirmed", "-", "-"];
+                        if words[3] != "-" {
+                            held = true;
+                        } else if words[4] != handback && words[4].contains(":done:") {
+                            held = false;
+                        }
+                        handback = words[4].into();
+                        let is_stopped = [words[0], words[2], words[9], words[11]]
+                            == ["ESTOPPED", "ESTOPPED", "-", "-"];
+                        proven = match words[8] {
+                            "confirmed" if is_stopped => Some(Says::Confirmed),
+                            "-" if is_stopped && held => Some(Says::NotConfirmed),
+                            "-" if is_stopped => Some(Says::NothingHeld),
+                            _ => None,
+                        };
                     }
                     "note" if ["driver", "gate"].contains(&words[0]) => dead = dies(*t, words),
                     "note" | "event" | "reset" => {}
                     "stop" => {
-                        (proven, failed) = (false, false);
+                        failed = false;
+                        // Studio knows nothing of another one's click. Its own ends no alarm.
                         if from == 0 {
+                            proven = proven.filter(|says| *says == Says::NotConfirmed);
                             panel.model.latch_stop();
                             panel.model.arp = ArpState::Estopped;
                             panel.memory().stop_sent(now);
@@ -10252,7 +10375,10 @@ mod tests {
                         }
                     }
                     _ if from > 0 => {}
-                    "enable" => panel.memory().enable_sent(),
+                    "enable" => {
+                        held = true;
+                        panel.memory().enable_sent();
+                    }
                     "enable_pending" => {
                         let mut update = ended(enable(), ArpState::LeaseHeld, Ok(()));
                         update.pending_enable = Some(words[0].into());
@@ -10275,7 +10401,7 @@ mod tests {
                             "ok" => (ArpState::LeaseHeld, Ok(())),
                             _ => (ArpState::Estopped, Err("no answer")),
                         };
-                        proven &= result.is_err();
+                        proven = proven.filter(|_| result.is_err());
                         let update = ended(Some(ControlAction::Reset), state, result);
                         panel.apply_control_update(update, now);
                     }
@@ -10300,6 +10426,7 @@ mod tests {
     /// started later.
     #[test]
     fn recorded_robots_confirm_exactly_their_confirmed_stops() {
+        use Says::*;
         let mut scenarios: Vec<(&str, Vec<Recorded>)> = Vec::new();
         for line in crate::recorded::RECORDED.lines() {
             if let Some(name) = line.strip_prefix("# ") {
@@ -10312,38 +10439,80 @@ mod tests {
             events.push((t, words.collect()));
         }
         // To the last look before it ended; between messages the page is looked at every 100 ms.
-        let confirmed: HashMap<&str, Vec<[u64; 2]>> = HashMap::from([
+        let stops: HashMap<&str, Vec<(Says, u64, u64)>> = HashMap::from([
             // Until the driver is silent for a second.
-            ("driver_killed_after_confirmed_stop", vec![[2605, 5000]]),
+            (
+                "driver_killed_after_confirmed_stop",
+                vec![(Confirmed, 2605, 5000)],
+            ),
             // The plain stops in the fault confirm nothing, only the click that names the prompt.
-            ("cable_pulled", vec![[10590, 11590]]),
-            ("remote_then_estop", vec![[9570, 10570]]),
+            (
+                "cable_pulled",
+                vec![(NotConfirmed, 6605, 10590), (Confirmed, 10590, 11590)],
+            ),
+            (
+                "remote_then_estop",
+                vec![(NotConfirmed, 4105, 9570), (Confirmed, 9570, 10570)],
+            ),
             // Until the robot leaves the allowed mode.
-            ("estop_then_remote", vec![[2605, 4400]]),
-            ("handback_interrupted", vec![[3305, 4805]]),
+            (
+                "estop_then_remote",
+                vec![(Confirmed, 2605, 4400), (NotConfirmed, 4500, 10900)],
+            ),
+            ("handback_then_remote", vec![(NotConfirmed, 4805, 7800)]),
+            ("handback_interrupted", vec![(Confirmed, 3305, 4805)]),
             // Studio follows the gate's stop with its own, and waits for the next message.
-            ("vr_stop_healthy", vec![[2605, 2605], [3120, 4105]]),
-            // "driver_killed_following" has a confirmed stop too, after a restart of the driver:
-            // it holds nothing then, so it reports no freeze.
+            (
+                "vr_stop_healthy",
+                vec![(Confirmed, 2605, 2605), (Confirmed, 3120, 4105)],
+            ),
+            // The first E-Stop got no answer. The driver is back at 10100 and has nothing to
+            // freeze, so neither its reports nor the gate's answer to the second E-Stop at 12085
+            // end the alarm, only the reset.
+            (
+                "driver_killed_following",
+                vec![(NotConfirmed, 10100, 13090)],
+            ),
+            // The arm was never held, or is not held any more.
+            (
+                "stopped_before_the_first_enable",
+                vec![
+                    (NothingHeld, 1100, 2600),
+                    (NothingHeld, 3605, 3605),
+                    (NothingHeld, 4120, 5105),
+                ],
+            ),
+            ("stopped_after_a_handback", vec![(NothingHeld, 4605, 6105)]),
+            // The gateway accepted that Enable, and the gate took it back: to Studio the arm may
+            // be held.
+            (
+                "stopped_after_a_refused_enable",
+                vec![(NotConfirmed, 3600, 5100)],
+            ),
         ]);
-        assert_eq!(scenarios.len(), 13);
-        for name in confirmed.keys() {
+        assert_eq!(scenarios.len(), 16);
+        for name in stops.keys() {
             assert!(scenarios.iter().any(|(scenario, _)| scenario == name));
         }
         std::thread::scope(|scope| {
             for (name, events) in &scenarios {
-                let confirmed = confirmed.get(name).cloned().unwrap_or_default();
+                let stops = stops.get(name).cloned().unwrap_or_default();
                 scope.spawn(move || {
-                    assert_eq!(confirmed_in(events, 0, u64::MAX), confirmed, "{name}");
+                    assert_eq!(stops_in(events, 0, u64::MAX), stops, "{name}");
                     for (t, words) in events.iter().filter(|(_, words)| words[0] == "note") {
                         for later in [300, 1400] {
                             eprintln!("{name}, Studio started {later} ms after {words:?}");
-                            confirmed_in(events, t + later, u64::MAX);
+                            stops_in(events, t + later, u64::MAX);
                         }
                     }
                     if *name == "driver_killed_after_confirmed_stop" {
                         // The gate dies instead: its last message came at 3620.
-                        assert_eq!(confirmed_in(events, 0, 4105), [[2605, 4600]]);
+                        assert_eq!(stops_in(events, 0, 4105), [(Confirmed, 2605, 4600)]);
+                    }
+                    if *name == "driver_killed_following" {
+                        // T19-e: a Studio started after the driver cannot know of its arm.
+                        let late = [(NothingHeld, 10600, 13085)];
+                        assert_eq!(stops_in(events, 10385, u64::MAX), late);
                     }
                 });
             }
@@ -10450,11 +10619,12 @@ mod tests {
                 unknown.clone(),
                 lost.clone(),
                 latched(Some("confirmed")),
+                nothing_frozen(),
             ]
             .map(|state| (state, None));
             for (state, reason) in states.into_iter().chain(lost_because) {
                 live.panel.memories.clear();
-                let is_stopped = report(&mut state.clone()).freeze.as_deref() == Some("confirmed");
+                let is_stopped = [latched(Some("confirmed")), nothing_frozen()].contains(&state);
                 live.panel.model.arp = if is_stopped {
                     ArpState::Estopped
                 } else {

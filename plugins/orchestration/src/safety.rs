@@ -50,7 +50,10 @@ pub enum Safety {
         reason: Option<String>,
     },
     /// The robot says itself that it stopped. Nothing else means that, no text least of all.
-    StopConfirmed,
+    StopConfirmed {
+        /// Its driver had nothing to freeze, and Studio knows that it does not hold the arm.
+        nothing_held: bool,
+    },
 }
 
 /// How a text looks.
@@ -67,7 +70,7 @@ impl Safety {
     pub fn tone(&self) -> Tone {
         match self {
             Self::DriverSilent | Self::StopUnconfirmed { .. } => Tone::Alarm,
-            Self::StopConfirmed => Tone::Detail,
+            Self::StopConfirmed { .. } => Tone::Detail,
             _ => Tone::Warning,
         }
     }
@@ -138,8 +141,18 @@ impl Safety {
                     .map(|reason| format!("（{reason}）"))
                     .unwrap_or_default()
             ),
-            Self::StopConfirmed if english => "Stop confirmed by the robot".into(),
-            Self::StopConfirmed => "机器人已确认停止".into(),
+            Self::StopConfirmed {
+                nothing_held: false,
+            } if english => "Stop confirmed by the robot".into(),
+            Self::StopConfirmed {
+                nothing_held: false,
+            } => "机器人已确认停止".into(),
+            Self::StopConfirmed { nothing_held: true } if english => {
+                "Stop confirmed by the robot — it isn't holding the arms".into()
+            }
+            Self::StopConfirmed { nothing_held: true } => {
+                "机器人已确认停止（手臂没有被托着）".into()
+            }
         }
     }
 }
@@ -201,7 +214,13 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
     let freeze_unconfirmed = !facts.confirmed_since
         && state.is_some_and(is_latched)
         && report.is_some_and(|report| report.freeze.as_deref() == Some("unconfirmed"));
-    if (freeze_unconfirmed || facts.stop_unconfirmed) && !facts.confirming {
+    let stopped = facts
+        .state
+        .filter(|_| !facts.stop_changed)
+        .and_then(|(state, since)| reported_stop(state, since));
+    let proves = stopped.map(|stopped| stopped.proves(facts.arm));
+    let is_unconfirmed = freeze_unconfirmed || facts.stop_unconfirmed || proves == Some(false);
+    if is_unconfirmed && !facts.confirming {
         return Some(Safety::StopUnconfirmed {
             left_allowed_mode: report.is_some_and(left_allowed_mode),
         });
@@ -221,25 +240,45 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
             reason: facts.lost_because.and_then(plain_text),
         });
     }
-    stop_confirmed(facts).then_some(Safety::StopConfirmed)
+    stopped
+        .filter(|_| !is_unconfirmed)
+        .map(|stopped| Safety::StopConfirmed {
+            nothing_held: stopped == ReportedStop::NothingFrozen,
+        })
 }
 
-/// The robot itself says now, since the last E-Stop, that it stopped. A fault or an open prompt is
-/// another row's. Whatever is missing or not certain, the tester must not count on a stop.
-fn stop_confirmed(facts: &Facts) -> bool {
-    let Some((state, since)) = facts.state else {
-        return false;
-    };
-    let Some(report) = &state.robot else {
-        return false;
-    };
+/// The robot itself says that it stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportedStop {
+    /// Its driver froze the arm, and the robot took that.
+    Frozen,
+    /// Its driver commanded nothing, so there was nothing to freeze.
+    NothingFrozen,
+}
+
+impl ReportedStop {
+    /// A driver that has nothing to freeze although the `arm` was held is most likely a new one,
+    /// and the robot may still follow the last message of the one before.
+    fn proves(self, arm: Arm) -> bool {
+        self == Self::Frozen || arm == Arm::NotHeld
+    }
+}
+
+/// What a message that arrived `since` then says of a stop. A fault or an open prompt is another
+/// row's. Whatever is missing or not certain, the tester must not count on a stop.
+fn reported_stop(state: &RobotStateMsg, since: Duration) -> Option<ReportedStop> {
+    let report = state.robot.as_ref()?;
     let is_fresh = report.status_age != StatusAge::Unknown && !is_old(report.status_age, since);
-    is_fresh
-        && !facts.stop_changed
-        && !facts.stop_unconfirmed
+    let says_so = is_fresh
         && state.gate_state == GateState::Estopped
         && state.robot_state.as_deref() == Some("ESTOPPED")
-        && report.freeze.as_deref() == Some("confirmed")
+        && report.fault.is_none()
+        && report.recover_prompt.is_none();
+    match report.freeze.as_deref() {
+        Some("confirmed") if says_so => Some(ReportedStop::Frozen),
+        None if says_so => Some(ReportedStop::NothingFrozen),
+        _ => None,
+    }
 }
 
 /// The gate holds a recovery prompt open and the driver answers: the operator is asked for a
@@ -339,6 +378,8 @@ pub struct RobotMemory {
     handed_back: Option<String>,
     /// The result of an E-Stop is still to come.
     stop_awaited: bool,
+    /// What the last message said of a stop, unless a Stand / Reset got through since.
+    reported_stop: Option<ReportedStop>,
     /// When an E-Stop ended without a confirmation.
     unconfirmed_since: Option<Instant>,
     /// When one last ended with it.
@@ -411,11 +452,22 @@ impl RobotMemory {
         self.stop_changed_at = Some(now);
         self.enable_answered(false);
         self.stop_awaited = true;
+        // The alarm that the last message raised stays until something ends it.
+        if self.stop_is_proven() == Some(false) {
+            self.unconfirmed_since.get_or_insert(now);
+        }
+    }
+
+    /// Whether the stop that the robot reports proves that it stopped; none if it reports none.
+    fn stop_is_proven(&self) -> Option<bool> {
+        let stopped = self.reported_stop?;
+        Some(stopped.proves(self.arm()))
     }
 
     /// Stand / Reset got through.
     pub fn was_reset(&mut self, now: Instant) {
         self.stop_changed_at = Some(now);
+        self.reported_stop = None;
         self.stop_ended(true, now);
     }
 
@@ -439,14 +491,15 @@ impl RobotMemory {
         }
     }
 
-    /// An E-Stop of Studio's ended, `confirmed` by the robot or not.
+    /// An E-Stop of Studio's ended, `confirmed` by the robot or not. The gate takes the report of
+    /// any driver that stopped for a confirmation.
     pub fn stop_ended(&mut self, confirmed: bool, now: Instant) {
         self.stop_awaited = false;
-        if confirmed {
+        if !confirmed {
+            self.unconfirmed_since = Some(now);
+        } else if self.stop_is_proven() != Some(false) {
             self.unconfirmed_since = None;
             self.confirmed_at = Some(now);
-        } else {
-            self.unconfirmed_since = Some(now);
         }
     }
 
@@ -483,32 +536,16 @@ impl RobotMemory {
             // Once it is held only a hand-back counts: this may be from before the Enable.
             self.arm = Arm::NotHeld;
         }
-        if self
-            .unconfirmed_since
-            .is_some_and(|since| confirms_stop(state, received, since))
-        {
+        self.reported_stop = reported_stop(state, Duration::ZERO);
+        let measured_at = match report.map(|report| report.status_age) {
+            Some(StatusAge::Ms(age)) => received.checked_sub(Duration::from_millis(age)),
+            _ => None,
+        };
+        // Only a report from after that E-Stop ends its alarm.
+        if self.stop_is_proven() == Some(true) && measured_at > self.unconfirmed_since {
             self.unconfirmed_since = None;
         }
     }
-}
-
-/// The driver itself, after `since`, reported that it stopped.
-fn confirms_stop(state: &RobotStateMsg, received: Instant, since: Instant) -> bool {
-    let Some(RobotReport {
-        status_age: StatusAge::Ms(age),
-        fault: None,
-        freeze,
-        ..
-    }) = &state.robot
-    else {
-        return false;
-    };
-    let age = Duration::from_millis(*age);
-    state.gate_state == GateState::Estopped
-        && state.robot_state.as_deref() == Some("ESTOPPED")
-        && freeze.as_deref() != Some("unconfirmed")
-        && age <= DRIVER_SILENT
-        && received.checked_sub(age).is_some_and(|at| at > since)
 }
 
 #[cfg(test)]
@@ -519,6 +556,10 @@ mod tests {
     const UNCONFIRMED: Safety = Safety::StopUnconfirmed {
         left_allowed_mode: false,
     };
+    const CONFIRMED: Safety = Safety::StopConfirmed {
+        nothing_held: false,
+    };
+    const CONFIRMED_FREE: Safety = Safety::StopConfirmed { nothing_held: true };
     const UNCONFIRMED_OUT_OF_MODE: Safety = Safety::StopUnconfirmed {
         left_allowed_mode: true,
     };
@@ -756,7 +797,7 @@ mod tests {
             }))
         };
         let same = |_: &mut RobotStateMsg| {};
-        let says = Some(Safety::StopConfirmed);
+        let says = Some(CONFIRMED);
         assert_eq!(of(same, |facts| facts), says);
         // Whoever carries the arm, and without the gateway: the robot says it by itself.
         assert_eq!(
@@ -768,13 +809,11 @@ mod tests {
             says
         );
         // Anything missing, and nothing is said.
-        let changes: [fn(&mut RobotStateMsg); 7] = [
+        let changes: [fn(&mut RobotStateMsg); 6] = [
             |state| state.gate_state = GateState::Leased,
             |state| state.gate_state = GateState::Idle,
             |state| state.robot_state = Some("HOLDING".into()),
             |state| state.robot_state = None,
-            // Nothing was frozen, e.g. because the driver does not hold the arm.
-            |state| report(state).freeze = None,
             |state| report(state).freeze = Some("pending".into()),
             |state| report(state).status_age = StatusAge::Unknown,
         ];
@@ -855,6 +894,165 @@ mod tests {
             });
             assert_ne!(remembered, says);
         }
+    }
+
+    // T19-g.
+    #[test]
+    fn a_stop_with_nothing_to_freeze_is_confirmed_only_if_the_arm_is_not_held() {
+        let nothing_frozen = stopped(None);
+        let of = |change: fn(&mut RobotStateMsg), arm: Arm, facts: fn(Facts) -> Facts| {
+            let mut state = nothing_frozen.clone();
+            change(&mut state);
+            safety(&facts(Facts {
+                arm,
+                teleop_enabled: false,
+                ..self::facts(&state)
+            }))
+        };
+        let same = |_: &mut RobotStateMsg| {};
+        let arms = [
+            (Arm::NotHeld, Some(CONFIRMED_FREE)),
+            (Arm::Held, Some(UNCONFIRMED)),
+            (Arm::Unknown, Some(UNCONFIRMED)),
+        ];
+        for (arm, says) in arms.clone() {
+            assert_eq!(of(same, arm, |facts| facts), says, "{arm:?}");
+            // A freeze that the robot confirms counts whoever carries the arm.
+            let frozen =
+                |state: &mut RobotStateMsg| report(state).freeze = Some("confirmed".into());
+            assert_eq!(of(frozen, arm, |facts| facts), Some(CONFIRMED), "{arm:?}");
+            // What is missing here says nothing in either case, and raises nothing.
+            let changes: [fn(&mut RobotStateMsg); 5] = [
+                |state| state.gate_state = GateState::Leased,
+                |state| state.robot_state = Some("HOLDING".into()),
+                |state| state.robot_state = None,
+                |state| report(state).freeze = Some("pending".into()),
+                |state| report(state).status_age = StatusAge::Unknown,
+            ];
+            for (index, change) in changes.into_iter().enumerate() {
+                assert_eq!(of(change, arm, |facts| facts), None, "{arm:?} {index}");
+            }
+            // From before the newest E-Stop or Stand / Reset.
+            let before = of(same, arm, |facts| Facts {
+                stop_changed: true,
+                ..facts
+            });
+            assert_eq!(before, None, "{arm:?}");
+            // A confirming click is under way.
+            let confirming = of(same, arm, |facts| Facts {
+                confirming: true,
+                ..facts
+            });
+            assert_eq!(confirming, says.filter(|says| *says == CONFIRMED_FREE));
+            // The rows with a state of their own.
+            let old = |state: &mut RobotStateMsg| report(state).status_age = StatusAge::Ms(701);
+            assert_eq!(of(old, arm, |facts| facts), Some(Safety::DriverSilent));
+            let fault = |state: &mut RobotStateMsg| report(state).fault = Some("x".into());
+            assert_eq!(
+                of(fault, arm, |facts| facts),
+                Some(Safety::Fault("x".into()))
+            );
+            let prompt = |state: &mut RobotStateMsg| {
+                report(state).recover_prompt = Some("p-1".into());
+            };
+            assert_eq!(
+                of(prompt, arm, |facts| facts),
+                Some(Safety::Recoverable { keep_clear: false })
+            );
+        }
+        // The rank of row 2: above a lost teleop; that of row 6: below it.
+        for (arm, says) in [
+            (Arm::Held, UNCONFIRMED),
+            (Arm::NotHeld, Safety::TeleopStopped { reason: None }),
+        ] {
+            let lost = of(same, arm, |facts| Facts {
+                teleop_enabled: true,
+                ..facts
+            });
+            assert_eq!(lost, Some(says));
+        }
+    }
+
+    /// A driver that was restarted while it held the arm reports a stop, and the gate takes that
+    /// for an answer. It proves nothing about the arm.
+    #[test]
+    fn a_stop_with_nothing_to_freeze_ends_no_alarm_while_the_arm_may_be_held() {
+        let t0 = Instant::now();
+        let at = |after: u64| t0 + ms(after);
+        let mut nothing_frozen = stopped(None);
+        nothing_frozen.arm_mode = None;
+        // The first E-Stop failed, then the driver is back.
+        let alarmed = || {
+            let mut memory = RobotMemory::default();
+            memory.see(&healthy(), at(0));
+            memory.stop_sent(at(10));
+            memory.stop_ended(false, at(20));
+            memory.see(&nothing_frozen, at(1000));
+            assert!(memory.stop_unconfirmed(), "its report");
+            memory
+        };
+        let mut memory = alarmed();
+        memory.stop_sent(at(1100));
+        memory.stop_ended(true, at(1110));
+        assert!(memory.stop_unconfirmed(), "the answer to another one");
+        memory.see(&nothing_frozen, at(1600));
+        assert!(memory.stop_unconfirmed(), "its next report");
+        // A hand-back seen to be done, with the stop still latched.
+        let mut done = nothing_frozen.clone();
+        done.handback = handed_back("h-1", None).handback;
+        memory.see(&done, at(2100));
+        assert!(!memory.stop_unconfirmed());
+        assert_eq!(memory.arm(), Arm::NotHeld);
+        // Stand / Reset.
+        let mut memory = alarmed();
+        memory.was_reset(at(1100));
+        assert!(!memory.stop_unconfirmed());
+        // A new stop before the next message: that one is from before the reset.
+        memory.stop_sent(at(1110));
+        memory.stop_ended(true, at(1120));
+        assert!(!memory.stop_unconfirmed());
+        // The driver does freeze the arm.
+        let mut memory = alarmed();
+        memory.see(&stopped(Some("confirmed")), at(2000));
+        assert!(!memory.stop_unconfirmed());
+
+        // No E-Stop of Studio's failed, e.g. the gate stopped the robot by itself. Clicking E-Stop
+        // does not end the alarm that this raised either, whatever the gate answers.
+        let mut memory = RobotMemory::default();
+        memory.see(&healthy(), at(0));
+        memory.see(&nothing_frozen, at(1000));
+        assert!(!memory.stop_unconfirmed(), "the message says it by itself");
+        memory.stop_sent(at(1100));
+        assert!(memory.stop_unconfirmed());
+        memory.stop_ended(true, at(1110));
+        assert!(memory.stop_unconfirmed());
+        // But a first E-Stop raises nothing while the next message is on its way, nor one with the
+        // arm not held.
+        let mut memory = RobotMemory::default();
+        memory.see(&healthy(), at(0));
+        memory.stop_sent(at(100));
+        memory.stop_ended(true, at(110));
+        assert!(!memory.stop_unconfirmed());
+        let mut memory = RobotMemory::default();
+        for after in [0, 1000] {
+            memory.see(&nothing_frozen, at(after));
+            memory.stop_sent(at(after + 100));
+            assert!(!memory.stop_unconfirmed());
+            memory.stop_ended(false, at(after + 110));
+            assert!(memory.stop_unconfirmed());
+            memory.stop_ended(true, at(after + 120));
+            assert!(!memory.stop_unconfirmed());
+        }
+        // An Enable that is waiting may hold the arm by now; one that was refused does not.
+        memory.enable_sent();
+        memory.stop_sent(at(3000));
+        assert!(memory.stop_unconfirmed());
+        let mut memory = RobotMemory::default();
+        memory.see(&nothing_frozen, at(0));
+        memory.enable_sent();
+        memory.enable_answered(true);
+        memory.stop_sent(at(3000));
+        assert!(!memory.stop_unconfirmed());
     }
 
     #[test]
@@ -1230,10 +1428,16 @@ mod tests {
                 "遥操作已停止（stream_lost）——头显重连过就先重新标定，再点 Stand / Reset 和 Enable Teleop",
             ),
             (
-                Safety::StopConfirmed,
+                CONFIRMED,
                 Arm::Held,
                 "Stop confirmed by the robot",
                 "机器人已确认停止",
+            ),
+            (
+                CONFIRMED_FREE,
+                Arm::NotHeld,
+                "Stop confirmed by the robot — it isn't holding the arms",
+                "机器人已确认停止（手臂没有被托着）",
             ),
         ];
         for (state, arm, english, chinese) in cases {
@@ -1241,7 +1445,7 @@ mod tests {
             assert_eq!(state.text(Language::Chinese, arm), chinese);
             let tone = match state {
                 Safety::DriverSilent | UNCONFIRMED | UNCONFIRMED_OUT_OF_MODE => Tone::Alarm,
-                Safety::StopConfirmed => Tone::Detail,
+                Safety::StopConfirmed { .. } => Tone::Detail,
                 _ => Tone::Warning,
             };
             assert_eq!(state.tone(), tone, "{english}");
@@ -1565,11 +1769,13 @@ mod tests {
         memory.stop_ended(true, at(10));
         assert!(!memory.stop_unconfirmed());
         // The robot's own report, measured after the stop ended (it is 100 ms old here).
-        for freeze in [Some("confirmed"), None] {
+        let mut nothing_held = stopped(None);
+        nothing_held.arm_mode = None;
+        for state in [stopped(Some("confirmed")), nothing_held] {
             let mut memory = unconfirmed();
-            memory.see(&stopped(freeze), at(100));
+            memory.see(&state, at(100));
             assert!(memory.stop_unconfirmed(), "from before");
-            memory.see(&stopped(freeze), at(101));
+            memory.see(&state, at(101));
             assert!(!memory.stop_unconfirmed());
         }
         let confirmed = stopped(Some("confirmed"));
