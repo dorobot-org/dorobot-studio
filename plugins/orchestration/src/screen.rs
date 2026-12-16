@@ -1822,7 +1822,9 @@ impl OrchestrationPanel {
     }
 
     /// `RECORD_TOGGLE` (`toggle`) or `SKIP_EPISODE`. A `context` must still be what the recorder
-    /// itself last reported; what the gesture then does comes from Studio's own session.
+    /// itself last reported; what the gesture then does comes from Studio's own session. Unless
+    /// that has no take to decide on, it must be about that take: the recorder may report another
+    /// one meanwhile, such as an older take whose upload has just ended.
     fn toggle_gesture(
         &self,
         toggle: bool,
@@ -1832,6 +1834,18 @@ impl OrchestrationPanel {
         let recorder = context
             .map(|context| self.pressed_recorder_state(context, now))
             .transpose()?;
+        let ours = self
+            .model
+            .session
+            .as_ref()
+            .map(GuidedCollectionSession::episode_uuid);
+        let has_take = !matches!(
+            self.model.state(),
+            GuidedState::Idle | GuidedState::Uploaded
+        );
+        if context.is_some_and(|context| has_take && context.episode_uuid.as_deref() != ours) {
+            return Err("it was pressed on another episode".into());
+        }
         match (self.model.state(), toggle) {
             (GuidedState::Idle | GuidedState::Uploaded, true) => {
                 if let Some(busy) = recorder.filter(|state| {
@@ -6180,6 +6194,43 @@ mod tests {
                 assert!(panel.pending_episode.is_none(), "{state:?}");
                 let shown = shown.unwrap();
                 assert!(shown.contains("the recorder is busy ("), "{shown}");
+            }
+        }
+    }
+
+    /// I-3 of the final review. Take C is under review when the upload of an older take ends: an
+    /// older recorder then reports that one, and the headset shows it. A press on A or B is about
+    /// what the headset showed, never about C.
+    #[test]
+    fn a_press_on_another_takes_status_decides_nothing_about_studios_take() {
+        let now = Instant::now();
+        for ours in [GuidedState::ReviewReady, GuidedState::Error] {
+            for theirs in [RecorderState::Uploaded, RecorderState::Error] {
+                let (mut cx, mut panel, uuid) = panel_in(ours, now);
+                let commands = panel_with_commands(&mut panel);
+                let pressed = reported(&mut panel, theirs, "older-take", now);
+                assert_eq!(panel.model.state(), ours);
+                for name in ["RECORD_TOGGLE", "SKIP_EPISODE"] {
+                    let case = format!("{ours:?} {theirs:?} {name}");
+                    panel.apply_gesture(&pressed(name), None, now).unwrap();
+                    assert_eq!(next_command(&commands), None, "{case}");
+                    assert_eq!(
+                        refusal(&mut cx, &mut panel, now),
+                        Some(format!(
+                            "VR {name} ignored: it was pressed on another episode"
+                        )),
+                        "{case}"
+                    );
+                }
+                assert_eq!(panel.model.state(), ours);
+                // A recorder that keeps the status of the take under review.
+                let pressed = reported(&mut panel, RecorderState::ReviewReady, &uuid, now);
+                let skip = command_of(&panel, &pressed("SKIP_EPISODE"), None, now);
+                assert_eq!(skip, Some(GestureCommand::Discard), "{ours:?}");
+                if ours == GuidedState::ReviewReady {
+                    let toggle = command_of(&panel, &pressed("RECORD_TOGGLE"), None, now);
+                    assert_eq!(toggle, Some(GestureCommand::Upload));
+                }
             }
         }
     }
