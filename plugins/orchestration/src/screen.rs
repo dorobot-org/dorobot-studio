@@ -65,6 +65,8 @@ script_mod! {
     let Section = Label{draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
     let Detail = Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_META{}}}
     let Row = View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}}
+    // A row of buttons that goes on in the next line where the page is too narrow.
+    let Buttons = View{width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:8.0 align:Align{y:0.5}}
     let Action = mod.widgets.ux.ToolButton{}
     let Field = TextInput{width:Fill height:32.0}
     // `OrchestrationPage` limits the height, so an open list stays clear of the E-Stop bar.
@@ -154,7 +156,7 @@ script_mod! {
                 gateway_token := Field{empty_text:"ARP Bearer token" is_password:true}
                 robot_id := Field{empty_text:"ARP robot ID (defaults to device ID)"}
             }
-            Row{
+            Buttons{
                 arp_connect := Action{text:"Connect Robot"}
                 lease := Action{text:"Claim Control"}
                 reset := Action{text:"Stand / Reset"}
@@ -176,7 +178,7 @@ script_mod! {
             Section{text:"Guided Episode"}
             step := Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
             step_list := Detail{}
-            Row{
+            Buttons{
                 abnormal := CheckBox{text:"Abnormal episode"}
                 start := Action{text:"Start Recording"}
                 mark := Action{text:"Mark Step"}
@@ -7672,6 +7674,100 @@ mod tests {
             live.assert_hint_in_view();
             assert_eq!(live.click(), confirms("prompt-1"));
             assert_eq!(live.stops_of(tap), confirms("prompt-1"));
+        }
+    }
+
+    const EVERY: [&[LiveId]; 40] = [
+        ids!(cloud_url),
+        ids!(cloud_token),
+        ids!(project),
+        ids!(load),
+        ids!(task_picker),
+        ids!(device_id),
+        ids!(claim),
+        ids!(local_task),
+        ids!(local_steps),
+        ids!(local_create),
+        ids!(zenoh_endpoint),
+        ids!(link),
+        ids!(unlink),
+        ids!(gateway_url),
+        ids!(gateway_token),
+        ids!(robot_id),
+        ids!(arp_connect),
+        ids!(lease),
+        ids!(reset),
+        ids!(mode),
+        ids!(enable),
+        ids!(release),
+        ids!(handback),
+        ids!(tracking_lamp),
+        ids!(tracking_text),
+        ids!(source),
+        ids!(calibrate),
+        ids!(abnormal),
+        ids!(start),
+        ids!(mark),
+        ids!(stop),
+        ids!(retry),
+        ids!(abandon),
+        ids!(live_view),
+        ids!(camera),
+        ids!(scrub),
+        ids!(frame_count),
+        ids!(upload),
+        ids!(discard),
+        ids!(review),
+    ];
+
+    /// M-1 of the final review. The two rows of buttons go on in the next line where the page is
+    /// too narrow: from 490 px on, every control of the page is inside it. E-Stop and the texts
+    /// beside it stay where they are.
+    #[test]
+    fn every_control_is_inside_the_page_from_490_px_on() {
+        let alone = {
+            let (cx, panel, _) = offline();
+            panel.root.button(&cx, ids!(estop)).area().rect(&cx)
+        };
+        let mut beside = None;
+        for width in [PAGE.x, SMALL.x, 490.0] {
+            let mut live = Live::sized(dvec2(width, 3000.0));
+            live.show(latched_in_fault());
+            live.draw();
+            assert_eq!(live.rect(ids!(estop)), alone, "{width}");
+            // The hint takes more lines where the page is narrow; the line comes after it.
+            let (hint, line) = (
+                live.rect(ids!(recover_hint_text)),
+                live.rect(ids!(safety_line)),
+            );
+            let starts = (hint.pos, line.pos.x);
+            assert_eq!(*beside.get_or_insert(starts), starts, "{width}");
+            assert!(line.pos.y >= hint.pos.y + hint.size.y, "{width}");
+            // Every row is below the bar.
+            let bar = live.rect(ids!(estop_bar));
+            assert!(
+                live.rect(ids!(cloud_url)).pos.y >= bar.pos.y + bar.size.y,
+                "{width}"
+            );
+            if width == PAGE.x {
+                continue;
+            }
+            for path in EVERY {
+                let rect = live.rect(path);
+                let inside = rect.pos.x >= 0.0 && rect.pos.x + rect.size.x <= width;
+                assert!(rect.size.x > 0.0 && inside, "{width}: {path:?} at {rect:?}");
+            }
+            if width == 490.0 {
+                for (first, last) in [
+                    (ids!(arp_connect), ids!(handback)),
+                    (ids!(abnormal), ids!(abandon)),
+                ] {
+                    assert!(
+                        live.rect(last).pos.y > live.rect(first).pos.y,
+                        "{last:?} did not wrap"
+                    );
+                }
+            }
         }
     }
 
