@@ -3,9 +3,9 @@
 mod connection;
 mod live_preview;
 mod live_view;
-mod safety;
 #[cfg(test)]
 mod recorded;
+mod safety;
 #[cfg(test)]
 mod test_robot;
 

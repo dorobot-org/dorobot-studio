@@ -1005,6 +1005,8 @@ pub struct OrchestrationPanel {
     upload_wait_abandoned: bool,
     control: Option<ControlLink>,
     control_busy: bool,
+    /// The last request was a Stand / Reset or a Release Control.
+    ending_teleop: bool,
     command_sent_at: Option<Instant>,
     /// The recorder's newest status, for any episode, and when it arrived.
     last_recorder_status: Option<(RecorderStatus, Instant)>,
@@ -1072,6 +1074,7 @@ impl OrchestrationPanel {
             upload_wait_abandoned: false,
             control: None,
             control_busy: false,
+            ending_teleop: false,
             command_sent_at: None,
             last_recorder_status: None,
             session_status_seen: false,
@@ -1139,6 +1142,7 @@ impl OrchestrationPanel {
             confirming: self.confirming(now),
             teleop_enabled: self.model.arp == ArpState::TeleopEnabled,
             enable_pending: self.model.pending_enable.is_some(),
+            ending_teleop: self.control_busy && self.ending_teleop,
             lost_because: self
                 .mode_lost
                 .as_ref()
@@ -1410,6 +1414,7 @@ impl OrchestrationPanel {
     fn control_request(&mut self, action: ControlAction) -> Result<(), String> {
         let enables = matches!(action, ControlAction::Enable(_));
         let ends_handback = enables || matches!(action, ControlAction::Release);
+        let ends_teleop = matches!(action, ControlAction::Reset | ControlAction::Release);
         self.control
             .as_ref()
             .ok_or("Connect to the robot gateway first")?
@@ -1421,6 +1426,7 @@ impl OrchestrationPanel {
         if ends_handback {
             self.forget_handback();
         }
+        self.ending_teleop = ends_teleop;
         self.control_busy = true;
         self.control_status = "Waiting for the robot…".into();
         Ok(())
@@ -3239,6 +3245,7 @@ fn show_safety(cx: &mut Cx, root: &WidgetRef, path: &[LiveId], text: Option<Stri
 }
 
 fn discard_unconfirmed_text(language: Language, error: &str) -> String {
+    let error = plain_text(error).unwrap_or_else(|| "?".into());
     match language {
         Language::English => format!(
             "The recorder did not confirm the discard: {error}. The take may still exist. \
@@ -8535,7 +8542,7 @@ mod tests {
             panel.language = language;
             panel.apply_recorder_answer(
                 answer(json!({"state":"IDLE", "episode_uuid": uuid,
-                              "error": "unknown episode 'e'"})),
+                              "error": "unknown\n\tepisode \u{202e}'e'\u{7}"})),
                 now,
             );
             panel.render(&mut cx, now);
@@ -9396,6 +9403,35 @@ mod tests {
         live.panel.model.reset_until = Some(Instant::now());
         live.show(lost_teleop());
         assert_eq!(buttons(&live), [true, true]);
+    }
+
+    /// The gate leaves TELEOP before it answers: no teleop was lost, and nothing needs doing.
+    #[test]
+    fn studios_own_reset_or_release_never_reads_as_a_lost_teleop() {
+        for button in [ids!(reset) as &[LiveId], ids!(release)] {
+            let mut live = live(HashMap::new());
+            live.panel.model.arp = ArpState::TeleopEnabled;
+            live.show(teleop());
+            live.clicks(button);
+            live.show(lost_teleop());
+            assert_eq!(line(&mut live.cx, &live.panel), None, "{button:?}");
+            // A more urgent state shows as ever.
+            live.show(in_fault("write_failed", None));
+            let fault = says("Robot fault: write_failed", false);
+            assert_eq!(line(&mut live.cx, &live.panel), fault, "{button:?}");
+            settle(&mut live.panel);
+            live.show(lost_teleop());
+            assert_eq!(line(&mut live.cx, &live.panel), None, "{button:?}");
+            // It failed, or it is another request that waits: then teleop was lost.
+            live.panel.model.arp = ArpState::TeleopEnabled;
+            live.show(lost_teleop());
+            assert_eq!(line(&mut live.cx, &live.panel), says(STOPPED_TELEOP, false));
+            let request = live.panel.control_request(ControlAction::Handback);
+            request.unwrap();
+            live.show(lost_teleop());
+            assert_eq!(line(&mut live.cx, &live.panel), says(STOPPED_TELEOP, false));
+            settle(&mut live.panel);
+        }
     }
 
     /// The gateway never gets a confirmation from the robot.
@@ -10396,9 +10432,12 @@ mod tests {
         for size in [SMALL, dvec2(480.0, 320.0)] {
             let mut live = live(HashMap::new());
             live.window.size = size;
-            live.panel.model.arp = ArpState::TeleopEnabled;
+            live.panel.teleop_mode_id = Some("m-1".into());
             live.panel.model.estopped = true;
-            for state in [
+            // As long as a reason gets: 120 characters.
+            let reasons = ["x".repeat(120), "位".repeat(120), "word ".repeat(60)];
+            let lost_because = reasons.map(|reason| (lost.clone(), Some(reason)));
+            let states = [
                 aged(teleop(), 5000),
                 latched(Some("unconfirmed")),
                 in_fault(&"x".repeat(300), None),
@@ -10410,8 +10449,21 @@ mod tests {
                 aged(lost.clone(), 5000),
                 unknown.clone(),
                 lost.clone(),
-            ] {
+                latched(Some("confirmed")),
+            ]
+            .map(|state| (state, None));
+            for (state, reason) in states.into_iter().chain(lost_because) {
                 live.panel.memories.clear();
+                let is_stopped = report(&mut state.clone()).freeze.as_deref() == Some("confirmed");
+                live.panel.model.arp = if is_stopped {
+                    ArpState::Estopped
+                } else {
+                    ArpState::TeleopEnabled
+                };
+                live.panel.mode_lost = reason.as_ref().map(|reason| ModeLost {
+                    mode_id: "m-1".into(),
+                    reason: Some(reason.clone()),
+                });
                 for language in [Language::English, Language::Chinese] {
                     live.panel.language = language;
                     live.show(state.clone());
@@ -10419,6 +10471,16 @@ mod tests {
                     let case = format!("{size:?} {language:?} {state:?}");
                     assert_eq!(live.rect(ids!(estop)), alone, "{case}");
                     let line = line(&mut live.cx, &live.panel);
+                    assert_eq!(
+                        line.as_ref().is_some_and(|(_, tone)| *tone == Tone::Detail),
+                        is_stopped,
+                        "{case}"
+                    );
+                    if let Some(reason) = reason.as_deref().and_then(plain_text) {
+                        assert_eq!(reason.chars().count(), 120);
+                        let (text, _) = line.as_ref().unwrap();
+                        assert!(text.contains(&reason), "{case}");
+                    }
                     let hint = hint(&live.cx, &live.panel);
                     let mut shown: Vec<&[LiveId]> = Vec::new();
                     shown.extend(

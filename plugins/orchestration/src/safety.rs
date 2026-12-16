@@ -170,6 +170,8 @@ pub struct Facts<'a> {
     pub teleop_enabled: bool,
     /// Studio waits for the robot to grant an Enable.
     pub enable_pending: bool,
+    /// Studio waits for the answer to its own Stand / Reset or Release Control, which end teleop.
+    pub ending_teleop: bool,
     /// Why the gate stopped forwarding under Studio's Enable, if it said so.
     pub lost_because: Option<&'a str>,
 }
@@ -305,11 +307,13 @@ fn is_old(age: StatusAge, since: Duration) -> bool {
         }
 }
 
-/// Studio believes that teleop is enabled, but the gate forwards nothing and no Enable is starting.
+/// Studio believes that teleop is enabled and does not end it, but the gate forwards nothing and no
+/// Enable is starting.
 pub fn teleop_stopped(facts: &Facts) -> bool {
     facts.is_rnc1
         && facts.teleop_enabled
         && !facts.enable_pending
+        && !facts.ending_teleop
         && facts.fresh().is_some_and(|state| {
             state.mode.pending.is_none()
                 && (state.gate_state != GateState::Teleop || state.mode.granted.is_none())
@@ -552,6 +556,7 @@ mod tests {
             confirming: false,
             teleop_enabled: true,
             enable_pending: false,
+            ending_teleop: false,
             lost_because: None,
         }
     }
@@ -1043,6 +1048,11 @@ mod tests {
             },
             Facts {
                 teleop_enabled: false,
+                ..facts(&lost)
+            },
+            // Studio ends it itself: nothing was lost.
+            Facts {
+                ending_teleop: true,
                 ..facts(&lost)
             },
             // Too old to say anything of teleop.
