@@ -13,6 +13,8 @@ use dorobot_studio_core::{
         EnableRefused, RobotStateMsg,
     },
 };
+use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::VecDeque,
     sync::{
@@ -66,6 +68,42 @@ pub struct ArrivedGesture {
     pub received: Instant,
     /// The arrival on `CLOCK_MONOTONIC`, the clock of the event's `fired_ns` (same laptop).
     pub received_ns: Option<u64>,
+}
+
+/// A recorder status, and what only the answer to a discard adds to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecorderAnswer {
+    pub status: RecorderStatus,
+    pub kept: Option<KeptTake>,
+}
+
+/// The recorder moved a discarded take away instead of deleting it (`discard` with `kept`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptTake {
+    /// From when the recorder may delete it, RFC 3339; none if it never does.
+    pub until: Option<String>,
+    /// The command that brings it back.
+    pub recover: Option<String>,
+}
+
+impl RecorderAnswer {
+    pub fn parse(payload: &[u8]) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(flatten)]
+            status: RecorderStatus,
+            // Read leniently: a malformed one is dropped, not the status.
+            #[serde(default)]
+            discard: Value,
+        }
+        let Wire { status, discard } = serde_json::from_slice(payload).ok()?;
+        let text = |key: &str| discard[key].as_str().map(str::to_owned);
+        let kept = (discard["kept"] == true).then(|| KeptTake {
+            until: text("auto_delete_from"),
+            recover: text("recover"),
+        });
+        Some(Self { status, kept })
+    }
 }
 
 /// IDs become Zenoh key segments, so they must not carry separators or wildcards.
@@ -198,10 +236,11 @@ impl RecorderLink {
         })
     }
 
-    pub fn statuses(&self) -> impl Iterator<Item = RecorderStatus> + '_ {
+    pub fn statuses(&self) -> impl Iterator<Item = RecorderAnswer> + '_ {
         std::iter::from_fn(|| self.status.try_recv().ok().flatten())
             .take(32)
-            .filter_map(|sample| read_json(&sample, 64 * 1024))
+            .filter(|sample| sample.payload().len() <= 64 * 1024)
+            .filter_map(|sample| RecorderAnswer::parse(&sample.payload().to_bytes()))
     }
 
     pub fn tracking(&self) -> Option<TrackingStatus> {

@@ -1,5 +1,6 @@
 use crate::connection::{
-    background, poll, ArrivedGesture, ControlAction, ControlLink, ControlUpdate, RecorderLink,
+    background, poll, ArrivedGesture, ControlAction, ControlLink, ControlUpdate, KeptTake,
+    RecorderAnswer, RecorderLink,
 };
 use crate::live_preview::{LiveThumbnails, THUMB_SLOTS};
 use crate::live_view::{LiveView, LiveViewConfig, LiveViewStatus};
@@ -11,7 +12,10 @@ use dorobot_studio_core::{
         GestureContext, GuidedCollectionSession, GuidedState, RecorderCmd, RecorderState,
         RecorderStatus, SafetyState, TrackingState, TrackingStatus, XrGestureEvent,
     },
-    robot_state::{EnableRefused, GatePhase, GateState, HandbackReport, RobotStateMsg},
+    i18n::Language,
+    robot_state::{
+        local_time, plain_text, EnableRefused, GatePhase, GateState, HandbackReport, RobotStateMsg,
+    },
 };
 use dorobot_studio_plugin::{
     makepad_draw::{
@@ -187,6 +191,15 @@ script_mod! {
                 upload := Action{text:"Keep & Upload"}
                 discard := Action{text:"Discard & Retry"}
                 review := Action{text:"Open in Cloud Reviewer"}
+            }
+            kept_take := View{
+                visible:false width:Fill height:Fit flow:Down spacing:4.0
+                kept_take_text := Detail{}
+                // Read-only text can still be selected and copied.
+                kept_take_command := TextInput{
+                    width:Fill height:Fit flow:Flow.Right{wrap:true}
+                    is_multiline:true is_read_only:true empty_text:""
+                }
             }
             message := Detail{}
         }
@@ -606,7 +619,11 @@ impl PendingEpisode {
                 RecorderCmd::UploadEpisode { .. } => {
                     matches!(status.state, RecorderState::Uploaded | RecorderState::Error)
                 }
-                RecorderCmd::DiscardEpisode { .. } => status.state == RecorderState::Idle,
+                // With an error, IDLE only says that the recorder does not have the episode. The
+                // other commands' states prove by themselves that it was done.
+                RecorderCmd::DiscardEpisode { .. } => {
+                    status.state == RecorderState::Idle && status.error.is_none()
+                }
                 RecorderCmd::CalibrateXr { .. } => false,
             }
     }
@@ -966,6 +983,12 @@ pub struct OrchestrationPanel {
     handback_progress: Option<HandbackReport>,
     /// Why the last VR gesture was refused, and when.
     gesture_refusal: Option<(String, Instant)>,
+    /// The language of the host, as of its last sync.
+    language: Language,
+    /// The last discarded take, if the recorder kept it, until the next recording.
+    kept_take: Option<KeptTake>,
+    /// The recorder answered the Discard of this episode that it does not have it.
+    discard_unconfirmed: Option<String>,
 }
 
 impl OrchestrationPanel {
@@ -1009,6 +1032,9 @@ impl OrchestrationPanel {
             handback_id: None,
             handback_progress: None,
             gesture_refusal: None,
+            language: Language::default(),
+            kept_take: None,
+            discard_unconfirmed: None,
         }
     }
 
@@ -1704,6 +1730,7 @@ impl OrchestrationPanel {
             .ok_or("Connect telemetry for the claimed device first")?;
         self.sending = Some(link.publish(pending.command.clone())?);
         self.abandoned_start = None;
+        self.discard_unconfirmed = None;
         self.pending_episode = Some(pending);
         self.command_sent_at = Some(now);
         self.message = "Sending recorder command…".into();
@@ -1756,7 +1783,37 @@ impl OrchestrationPanel {
         ))
     }
 
+    /// The recorder does not have the take under review, so no Discard can end that review.
+    fn can_close_review(&self) -> bool {
+        self.pending_episode.is_none()
+            && matches!(
+                self.model.state(),
+                GuidedState::ReviewReady | GuidedState::Error
+            )
+            && self.discard_unconfirmed.as_deref()
+                == self
+                    .model
+                    .session
+                    .as_ref()
+                    .map(GuidedCollectionSession::episode_uuid)
+    }
+
     fn abandon_recorder_wait(&mut self) {
+        if self.can_close_review() {
+            // As after a Discard, but the recorder is not asked again.
+            if let Ok(discard) = self.model.prepare(EpisodeAction::Discard, Instant::now()) {
+                self.model.commit(discard, Instant::now());
+            }
+            self.discard_unconfirmed = None;
+            self.preview_dirty = true;
+            self.message = said(
+                self.language,
+                "Review closed in Studio only. The recorder did not confirm the discard",
+                "只在 Studio 里结束了这次审核。录制器没有确认丢弃",
+            )
+            .into();
+            return;
+        }
         if let Some(start) = self
             .pending_episode
             .take()
@@ -2118,7 +2175,7 @@ impl OrchestrationPanel {
             .flat_map(RecorderLink::statuses)
             .collect::<Vec<_>>();
         for status in statuses {
-            self.apply_recorder_status(status, now);
+            self.apply_recorder_answer(status, now);
         }
         self.settle_skipped_episode(now);
         self.abnormal_checked = self.root.check_box(cx, ids!(abnormal)).active(cx);
@@ -2174,6 +2231,20 @@ impl OrchestrationPanel {
         }
     }
 
+    /// A status that may be the answer to a discard: that one says whether the take was kept.
+    fn apply_recorder_answer(&mut self, answer: RecorderAnswer, now: Instant) {
+        let status = answer.status;
+        let is_answer = !status.repeat
+            && self.pending_episode.as_ref().is_some_and(|pending| {
+                matches!(pending.command, RecorderCmd::DiscardEpisode { .. })
+                    && pending.confirmed_by(&status)
+            });
+        self.apply_recorder_status(status, now);
+        if is_answer {
+            self.kept_take = answer.kept;
+        }
+    }
+
     fn apply_recorder_status(&mut self, status: RecorderStatus, now: Instant) {
         self.last_recorder_status = Some((status.clone(), now));
         // A repeat only says the recorder is still there. The first status about Studio's episode
@@ -2187,6 +2258,7 @@ impl OrchestrationPanel {
                 if let Some(pending) = self.pending_episode.take() {
                     if matches!(pending.command, RecorderCmd::StartEpisode { .. }) {
                         self.upload_wait_abandoned = false;
+                        self.kept_take = None;
                     }
                     self.model.commit(pending, now);
                 }
@@ -2196,10 +2268,17 @@ impl OrchestrationPanel {
                 self.preview_dirty = true;
             } else if pending.matches_episode(&status) {
                 if let Some(error) = &status.error {
+                    let unconfirmed = status.state == RecorderState::Idle
+                        && matches!(pending.command, RecorderCmd::DiscardEpisode { .. });
                     self.pending_episode = None;
                     self.sending = None;
                     self.command_sent_at = None;
-                    self.message = format!("Recorder rejected the request. {error}");
+                    self.message = if unconfirmed {
+                        self.discard_unconfirmed = Some(status.episode_uuid.clone());
+                        discard_unconfirmed_text(self.language, error)
+                    } else {
+                        format!("Recorder rejected the request. {error}")
+                    };
                 } else if status.state == RecorderState::Uploading {
                     self.message = if self.model.local {
                         "Saving locally…"
@@ -2219,6 +2298,7 @@ impl OrchestrationPanel {
             if let Some(start) = self.abandoned_start.take() {
                 self.model.commit(start, now);
                 self.upload_wait_abandoned = false;
+                self.kept_take = None;
                 self.message =
                     "The recorder started the episode after the wait was abandoned.".into();
             }
@@ -2357,6 +2437,7 @@ impl OrchestrationPanel {
         self.root
             .label(cx, ids!(message))
             .set_text(cx, &self.message);
+        self.render_kept_take(cx);
         let tracking = self.model.fresh_tracking(now);
         let (color, tracking_text) = tracking.map_or_else(
             || {
@@ -2595,7 +2676,9 @@ impl OrchestrationPanel {
             (ids!(retry), linked_task && self.can_retry(now)),
             (
                 ids!(abandon),
-                self.command_sent_at.is_some() || self.upload_observed_at.is_some(),
+                self.command_sent_at.is_some()
+                    || self.upload_observed_at.is_some()
+                    || self.can_close_review(),
             ),
             (
                 ids!(upload),
@@ -2666,6 +2749,25 @@ impl OrchestrationPanel {
         self.root
             .label(cx, ids!(recover_hint_text))
             .set_text(cx, RECOVER_HINT);
+    }
+
+    fn render_kept_take(&mut self, cx: &mut Cx) {
+        let kept = self.kept_take.as_ref();
+        self.root
+            .widget(cx, ids!(kept_take))
+            .set_visible(cx, kept.is_some());
+        let Some(kept) = kept else {
+            return;
+        };
+        self.root
+            .label(cx, ids!(kept_take_text))
+            .set_text(cx, &kept_take_text(self.language, kept));
+        let command = self.root.text_input(cx, ids!(kept_take_command));
+        let recover = kept.recover.as_deref().unwrap_or_default();
+        // Setting the same text again would drop the selection.
+        if command.text() != recover {
+            command.set_text(cx, recover);
+        }
     }
 
     fn render_thumbnails(&mut self, cx: &mut Cx, now: Instant) {
@@ -2810,8 +2912,9 @@ impl PluginPanel for OrchestrationPanel {
             || self.browser.is_some()
     }
 
-    fn sync(&mut self, cx: &mut Cx, _context: &PanelContext<'_>) {
+    fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
         let now = Instant::now();
+        self.language = context.language;
         self.poll_io(cx, now);
         self.render(cx, now);
     }
@@ -2850,6 +2953,46 @@ impl PluginPanel for OrchestrationPanel {
             }
         }
     }
+}
+
+/// The text in the host's language. The shell's own catalog translates only texts that never
+/// change; the page writes these anew with every sync.
+fn said(language: Language, english: &'static str, chinese: &'static str) -> &'static str {
+    match language {
+        Language::English => english,
+        Language::Chinese => chinese,
+    }
+}
+
+fn discard_unconfirmed_text(language: Language, error: &str) -> String {
+    match language {
+        Language::English => format!(
+            "The recorder did not confirm the discard: {error}. The take may still exist. \
+             Click Discard & Retry to ask again, or Abandon Wait to close this review"
+        ),
+        Language::Chinese => format!(
+            "录制器没有确认丢弃：{error}。这条录制可能还在。\
+             可以再点 Discard & Retry，或点 Abandon Wait 结束这次审核"
+        ),
+    }
+}
+
+/// What a discard left behind. The command that recovers it follows in its own field.
+fn kept_take_text(language: Language, kept: &KeptTake) -> String {
+    let until = kept.until.as_deref();
+    let until = until.and_then(|until| local_time(until).or_else(|| plain_text(until)));
+    let end = match (language, until) {
+        (Language::English, Some(until)) => format!("Take discarded, but kept until {until}. "),
+        (Language::English, None) => "Take discarded, but kept. ".into(),
+        (Language::Chinese, Some(until)) => format!("这条录制已丢弃，但会保留到 {until}。"),
+        (Language::Chinese, None) => "这条录制已丢弃，但仍然保留着。".into(),
+    };
+    let recover = said(
+        language,
+        "An engineer can recover it on the recorder's computer:",
+        "工程人员可以在录制电脑上恢复它：",
+    );
+    format!("{end}{recover}")
 }
 
 /// The state as the recorder and the gesture context spell it.
@@ -8069,5 +8212,268 @@ mod tests {
             panel.apply_recorder_status(episode_status(RecorderState::Uploading, &uuid), now);
             assert_eq!(panel.message, expected, "local={local}");
         }
+    }
+
+    // ---- P5 Task 19: what state the robot and the take are in ----
+
+    /// A recorder's answer as it is on the wire.
+    fn answer(payload: Value) -> RecorderAnswer {
+        let mut status = serde_json::to_value(episode_status(RecorderState::Idle, "")).unwrap();
+        let fields = payload.as_object().unwrap().clone();
+        status.as_object_mut().unwrap().extend(fields);
+        RecorderAnswer::parse(&serde_json::to_vec(&status).unwrap()).unwrap()
+    }
+
+    /// Studio waits for the answer to a Discard of the take under review.
+    fn discarding(now: Instant) -> (Cx, OrchestrationPanel, String) {
+        let (cx, mut panel, uuid) = panel_in(GuidedState::ReviewReady, now);
+        let discard = panel.model.prepare(EpisodeAction::Discard, now).unwrap();
+        panel.pending_episode = Some(discard);
+        panel.command_sent_at = Some(now);
+        (cx, panel, uuid)
+    }
+
+    fn text(cx: &Cx, panel: &OrchestrationPanel, path: &[LiveId]) -> String {
+        panel.root.widget(cx, path).text()
+    }
+
+    #[test]
+    fn a_recorder_error_never_reads_as_a_discarded_take() {
+        for (language, says) in [
+            (
+                Language::English,
+                "The recorder did not confirm the discard: unknown episode 'e'. The take may still \
+                 exist. Click Discard & Retry to ask again, or Abandon Wait to close this review",
+            ),
+            (
+                Language::Chinese,
+                "录制器没有确认丢弃：unknown episode 'e'。这条录制可能还在。\
+                 可以再点 Discard & Retry，或点 Abandon Wait 结束这次审核",
+            ),
+        ] {
+            let now = Instant::now();
+            let (mut cx, mut panel, uuid) = discarding(now);
+            panel.language = language;
+            panel.apply_recorder_answer(
+                answer(json!({"state":"IDLE", "episode_uuid": uuid,
+                              "error": "unknown episode 'e'"})),
+                now,
+            );
+            panel.render(&mut cx, now);
+            assert_eq!(text(&cx, &panel, ids!(message)), says);
+            assert!(!visible(&cx, &panel, ids!(kept_take)));
+            // Still under review: nothing says that the take is gone.
+            assert!(panel.pending_episode.is_none());
+            assert_eq!(panel.model.state(), GuidedState::ReviewReady);
+            assert_eq!(text(&cx, &panel, ids!(step)), "Ready for review");
+        }
+    }
+
+    #[test]
+    fn a_review_the_recorder_does_not_hold_can_be_closed_in_studio() {
+        let now = Instant::now();
+        let (mut cx, mut panel, uuid) = discarding(now);
+        let commands = panel_with_commands(&mut panel);
+        let refused =
+            || answer(json!({"state":"IDLE", "episode_uuid": uuid, "error": "unknown episode"}));
+        panel.apply_recorder_answer(refused(), now);
+        panel.render(&mut cx, now);
+        // Asking again is possible, and gives the same answer.
+        assert!(enabled(&cx, &panel, ids!(discard)));
+        panel.send_episode(EpisodeAction::Discard, now).unwrap();
+        assert_eq!(next_command(&commands).unwrap()["cmd"], "discard_episode");
+        panel.sending = None;
+        panel.apply_recorder_answer(refused(), now);
+        panel.render(&mut cx, now);
+        assert!(enabled(&cx, &panel, ids!(abandon)));
+        panel.abandon_recorder_wait();
+        panel.render(&mut cx, now);
+        assert_eq!(panel.model.state(), GuidedState::Idle);
+        assert_eq!(
+            text(&cx, &panel, ids!(message)),
+            "Review closed in Studio only. The recorder did not confirm the discard"
+        );
+        assert!(!enabled(&cx, &panel, ids!(abandon)));
+        assert!(next_command(&commands).is_none(), "nothing is sent for it");
+    }
+
+    #[test]
+    fn only_a_refusal_by_a_recorder_without_the_take_lets_its_review_be_closed() {
+        let now = Instant::now();
+        // The recorder still has the take: it stays under review.
+        let (mut cx, mut panel, uuid) = discarding(now);
+        panel.apply_recorder_answer(
+            answer(json!({"state":"REVIEW_READY", "episode_uuid": uuid,
+                          "error": "cannot discard episode 'e': busy"})),
+            now,
+        );
+        panel.render(&mut cx, now);
+        assert_eq!(
+            text(&cx, &panel, ids!(message)),
+            "Recorder rejected the request. cannot discard episode 'e': busy"
+        );
+        assert!(!enabled(&cx, &panel, ids!(abandon)));
+        // A review nobody tried to discard.
+        let (mut cx, mut panel, _) = panel_in(GuidedState::ReviewReady, now);
+        panel.render(&mut cx, now);
+        assert!(!enabled(&cx, &panel, ids!(abandon)));
+    }
+
+    /// Which answers to each command count as done although they carry an error: only those whose
+    /// state says by itself that the recorder did it.
+    #[test]
+    fn an_error_confirms_only_what_the_recorders_state_proves() {
+        let now = Instant::now();
+        let confirmed = |action: EpisodeAction, from: GuidedState, state: RecorderState, step| {
+            let (_cx, panel, uuid) = panel_in(from, now);
+            let pending = panel.model.prepare(action, now).unwrap();
+            let uuid = match &pending.command {
+                RecorderCmd::StartEpisode { episode_uuid, .. } => episode_uuid.clone(),
+                _ => uuid,
+            };
+            let mut status = episode_status(state, &uuid);
+            status.current_step_index = step;
+            let without = pending.confirmed_by(&status);
+            status.error = Some("no".into());
+            (without, pending.confirmed_by(&status))
+        };
+        use EpisodeAction::{Discard, Mark, Start, Stop, Upload};
+        use GuidedState::{Idle, Recording, ReviewReady};
+        use RecorderState as R;
+        // IDLE with an error says that the recorder does not have the episode: no command was done.
+        assert_eq!(confirmed(Discard, ReviewReady, R::Idle, 0), (true, false));
+        for (action, from) in [
+            (Start(false), Idle),
+            (Mark, Recording),
+            (Stop, Recording),
+            (Upload, ReviewReady),
+        ] {
+            assert_eq!(confirmed(action, from, R::Idle, 0), (false, false));
+        }
+        // A second Start of the episode being recorded, or a Mark of the step it is in.
+        assert_eq!(confirmed(Start(false), Idle, R::Recording, 0), (true, true));
+        assert_eq!(confirmed(Mark, Recording, R::Recording, 1), (true, true));
+        assert_eq!(confirmed(Mark, Recording, R::Recording, 0), (false, false));
+        // The recording ended, if only with an error, which the page then shows.
+        assert_eq!(confirmed(Stop, Recording, R::Error, 0), (true, true));
+        assert_eq!(confirmed(Stop, Recording, R::Recording, 0), (false, false));
+        assert_eq!(
+            confirmed(Upload, ReviewReady, R::ReviewReady, 0),
+            (false, false)
+        );
+        assert_eq!(confirmed(Upload, ReviewReady, R::Error, 0), (true, true));
+    }
+
+    const RECOVER: &str = "python -m dorobot.pipeline.discarded restore \
+                           0b6f0c5e-3c1d-4c53-9f1c-0a5c7f0f6a11 --root /data/dorobot/recordings";
+
+    #[test]
+    fn a_discarded_take_that_is_kept_says_until_when_and_how_to_recover_it() {
+        let until = local_time("2026-12-22T10:00:00+00:00").unwrap();
+        for (language, end, says) in [
+            (
+                Language::English,
+                json!("2026-12-22T10:00:00+00:00"),
+                format!(
+                    "Take discarded, but kept until {until}. \
+                     An engineer can recover it on the recorder's computer:"
+                ),
+            ),
+            (
+                Language::English,
+                Value::Null,
+                "Take discarded, but kept. \
+                 An engineer can recover it on the recorder's computer:"
+                    .into(),
+            ),
+            (
+                Language::Chinese,
+                json!("2026-12-22T10:00:00+00:00"),
+                format!("这条录制已丢弃，但会保留到 {until}。工程人员可以在录制电脑上恢复它："),
+            ),
+            (
+                Language::Chinese,
+                Value::Null,
+                "这条录制已丢弃，但仍然保留着。工程人员可以在录制电脑上恢复它：".into(),
+            ),
+        ] {
+            let now = Instant::now();
+            let (mut cx, mut panel, uuid) = discarding(now);
+            panel.language = language;
+            panel.apply_recorder_answer(
+                answer(json!({"state":"IDLE", "episode_uuid": uuid, "discard": {
+                    "kept": true, "folder": "/data/dorobot/recordings/discarded/e",
+                    "auto_delete_from": end, "recover": RECOVER,
+                }})),
+                now,
+            );
+            panel.render(&mut cx, now);
+            assert_eq!(panel.model.state(), GuidedState::Idle);
+            assert!(visible(&cx, &panel, ids!(kept_take)));
+            assert_eq!(text(&cx, &panel, ids!(kept_take_text)), says);
+            assert_eq!(text(&cx, &panel, ids!(kept_take_command)), RECOVER);
+            // A repeat says nothing new, and leaves it there.
+            panel.apply_recorder_answer(
+                answer(json!({"state":"IDLE", "episode_uuid": uuid, "repeat": true})),
+                now,
+            );
+            panel.render(&mut cx, now);
+            assert!(visible(&cx, &panel, ids!(kept_take)));
+        }
+    }
+
+    #[test]
+    fn a_take_that_is_gone_or_replaced_by_another_shows_nothing_about_keeping() {
+        let now = Instant::now();
+        let kept = json!({"kept": true, "folder": "f", "auto_delete_from": null, "recover": "r"});
+        // Where the recorder deletes at once, and before Task 20, as before.
+        for discard in [
+            Value::Null,
+            json!({"kept": false, "folder": null, "auto_delete_from": null, "recover": null}),
+            json!("kept"),
+        ] {
+            let (mut cx, mut panel, uuid) = discarding(now);
+            panel.apply_recorder_answer(
+                answer(json!({"state":"IDLE", "episode_uuid": uuid, "discard": discard})),
+                now,
+            );
+            panel.render(&mut cx, now);
+            assert_eq!(panel.model.state(), GuidedState::Idle);
+            assert!(!visible(&cx, &panel, ids!(kept_take)));
+            assert_eq!(text(&cx, &panel, ids!(message)), "");
+        }
+        // Another episode's answer, and a repeat, are not about the take that was discarded.
+        let (mut cx, mut panel, uuid) = discarding(now);
+        for (about, repeat) in [("another", false), (uuid.as_str(), true)] {
+            panel.apply_recorder_answer(
+                answer(
+                    json!({"state":"IDLE", "episode_uuid": about, "discard": kept,
+                              "repeat": repeat}),
+                ),
+                now,
+            );
+            panel.render(&mut cx, now);
+            assert!(!visible(&cx, &panel, ids!(kept_take)));
+        }
+        // The next recording is another take.
+        let (mut cx, mut panel, uuid) = discarding(now);
+        panel.apply_recorder_answer(
+            answer(json!({"state":"IDLE", "episode_uuid": uuid, "discard": kept})),
+            now,
+        );
+        panel.render(&mut cx, now);
+        assert!(visible(&cx, &panel, ids!(kept_take)));
+        let start = panel
+            .model
+            .prepare(EpisodeAction::Start(false), now)
+            .unwrap();
+        let RecorderCmd::StartEpisode { episode_uuid, .. } = &start.command else {
+            panic!()
+        };
+        let recording = episode_status(RecorderState::Recording, episode_uuid);
+        panel.pending_episode = Some(start);
+        panel.apply_recorder_status(recording, now);
+        panel.render(&mut cx, now);
+        assert!(!visible(&cx, &panel, ids!(kept_take)));
     }
 }
