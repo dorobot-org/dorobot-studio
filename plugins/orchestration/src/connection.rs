@@ -300,6 +300,12 @@ impl RecorderLink {
         Ok(())
     }
 
+    /// Follow no robot until the next `watch_robot`.
+    pub fn unwatch_robot(&mut self) {
+        self.robot = None;
+        self.safety = None;
+    }
+
     /// Drain the queued `robot.safety_event` messages the page reads, oldest first.
     pub fn gate_events(&self) -> Vec<GateEvent> {
         let Some(safety) = self.safety.as_ref() else {

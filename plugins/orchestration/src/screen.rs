@@ -4,7 +4,7 @@ use crate::connection::{
 };
 use crate::live_preview::{LiveThumbnails, THUMB_SLOTS};
 use crate::live_view::{LiveView, LiveViewConfig, LiveViewStatus};
-use crate::safety::{driver_silent, recoverable, safety, teleop_stopped};
+use crate::safety::{driver_silent, recoverable, safety, teleop_stopped, Tone};
 use crate::safety::{Arm, Facts, RobotMemory, Safety};
 use dorobot_studio_core::{
     api::Backend,
@@ -69,17 +69,19 @@ script_mod! {
     let Field = TextInput{width:Fill height:32.0}
     // `OrchestrationPage` limits the height, so an open list stays clear of the E-Stop bar.
     let Choice = DropDown{height:32.0 popup_menu_position:PopupMenuPosition.BelowInput}
-    // What the tester must act on: a warning, or like an active E-stop with `alarm`.
+    // What the tester must know: a warning, with `alarm` like an active E-stop, with `plain` like
+    // the other details.
     let Safety = Label{
         width:Fill max_lines:0
         draw_text +:{
             light:instance(0.0)
             alarm:instance(0.0)
+            plain:instance(0.0)
             text_style:mod.widgets.ux.TEXT_NAV{}
             get_color:fn(){
                 let dark = mix(#xFF9F0A, #xFF453A, self.alarm)
                 let light = mix(#x996300, #xD70015, self.alarm)
-                return mix(dark, light, self.light)
+                return mix(mix(dark, light, self.light), self.color, self.plain)
             }
         }
     }
@@ -1131,6 +1133,9 @@ impl OrchestrationPanel {
             confirmed_since: self.model.robot.as_ref().is_some_and(|(_, received)| {
                 self.remembers(|memory| memory.confirmed_since(*received))
             }),
+            stop_changed: self.model.robot.as_ref().is_some_and(|(_, received)| {
+                self.remembers(|memory| memory.stop_changed(*received))
+            }),
             confirming: self.confirming(now),
             teleop_enabled: self.model.arp == ArpState::TeleopEnabled,
             enable_pending: self.model.pending_enable.is_some(),
@@ -1490,21 +1495,28 @@ impl OrchestrationPanel {
                 Some(prompt) => control.confirm_stop(prompt),
                 None => control.stop(),
             }
-            self.memory().stop_sent();
+            self.memory().stop_sent(Instant::now());
             self.control_busy = true;
             self.control_status = "E-stop requested. Waiting for the robot to confirm…".into();
             Ok(())
         } else if let Some(link) = &self.recorder {
             let robot_id = self.robot_id(cx, link);
-            // Nothing answers this one: only the robot's own report can confirm it.
-            self.memories
-                .entry(robot_id.clone())
-                .or_default()
-                .stop_ended(false, Instant::now());
-            link.emergency_stop(robot_id).map(|pending| {
+            let sent = link.emergency_stop(robot_id.clone()).map(|pending| {
                 self.telemetry_stop = Some(pending);
                 self.control_status = "Sending E-stop over Zenoh…".into();
-            })
+            });
+            if robot_id != self.watched_robot {
+                // The page listened to another robot, whose word says nothing about this one.
+                if let Some(link) = &mut self.recorder {
+                    link.unwatch_robot();
+                }
+                self.watch(robot_id);
+            }
+            // Nothing answers this one: only the robot's own report can confirm it.
+            let now = Instant::now();
+            self.memory().stop_sent(now);
+            self.memory().stop_ended(false, now);
+            sent
         } else {
             Err("The robot stop is unconfirmed. Connect telemetry or use the robot's E-stop".into())
         };
@@ -2272,10 +2284,9 @@ impl OrchestrationPanel {
             Some(ControlAction::ConfirmEnable(mode_id)) if update.result.is_ok() => {
                 self.teleop_mode_id = Some(mode_id.clone());
             }
-            // A successful reset rearmed the gate, which needs a confirmed stop.
-            Some(ControlAction::Reset) if update.result.is_ok() => {
-                self.memory().stop_ended(true, now);
-            }
+            // The driver answered, and the robot holds its pose. Either the gate was latched, and
+            // rearming it took a confirmed stop, or an E-Stop over Zenoh alone never reached it.
+            Some(ControlAction::Reset) if update.result.is_ok() => self.memory().was_reset(now),
             Some(ControlAction::Estop) => {
                 // The last stop of a click ended: its result counts.
                 if self.estop_press.is_some_and(|press| press.naming.is_some()) {
@@ -2284,7 +2295,7 @@ impl OrchestrationPanel {
                 self.memory().stop_ended(update.result.is_ok(), now);
             }
             // The heartbeat failed, and the worker sends a stop.
-            None if update.stopping => self.memory().stop_sent(),
+            None if update.stopping => self.memory().stop_sent(now),
             // The lease was lost: the worker stopped the robot and nobody saw the result.
             None if update.result.is_err() && update.state == ArpState::Estopped => {
                 self.memory().stop_ended(false, now);
@@ -2974,9 +2985,9 @@ impl OrchestrationPanel {
         }
         hint.set_visible(cx, prompt.is_some());
         let text = state.as_ref().map(|state| state.text(self.language, arm));
-        let alarm = state.as_ref().is_some_and(Safety::is_alarm);
-        show_safety(cx, &self.root, ids!(recover_hint_text), ask, false);
-        show_safety(cx, &self.root, ids!(safety_line), text, alarm);
+        let tone = state.as_ref().map_or(Tone::Warning, Safety::tone);
+        show_safety(cx, &self.root, ids!(recover_hint_text), ask, Tone::Warning);
+        show_safety(cx, &self.root, ids!(safety_line), text, tone);
     }
 
     fn render_kept_take(&mut self, cx: &mut Cx) {
@@ -3200,24 +3211,30 @@ fn said(language: Language, english: &'static str, chinese: &'static str) -> &'s
 }
 
 /// Show `text` in its colour for the host's theme, or hide the label.
-fn show_safety(cx: &mut Cx, root: &WidgetRef, path: &[LiveId], text: Option<String>, alarm: bool) {
+fn show_safety(cx: &mut Cx, root: &WidgetRef, path: &[LiveId], text: Option<String>, tone: Tone) {
     let mut label = root.widget(cx, path);
     label.set_visible(cx, text.is_some());
     if let Some(text) = text {
         label.set_text(cx, &text);
     }
     // A new theme puts every instance back: compare with what the label has.
-    let want = [light_mode() as f32, f32::from(alarm)];
-    let has = label.borrow::<Label>().map(|label| {
-        let mut has = [want, want];
-        let draw = &label.draw_text.draw_vars;
-        draw.get_instance(cx, live_id!(light), &mut has[0][..1]);
-        draw.get_instance(cx, live_id!(alarm), &mut has[1][1..]);
-        [has[0][0], has[1][1]]
+    let want = [
+        (live_id!(light), light_mode()),
+        (live_id!(alarm), f64::from(tone == Tone::Alarm)),
+        (live_id!(plain), f64::from(tone == Tone::Detail)),
+    ];
+    let is_right = label.borrow::<Label>().is_some_and(|label| {
+        want.iter().all(|(name, want)| {
+            let mut has = [*want as f32];
+            label.draw_text.draw_vars.get_instance(cx, *name, &mut has);
+            has == [*want as f32]
+        })
     });
-    if has != Some(want) {
-        let [light, alarm] = want.map(f64::from);
-        script_apply_eval!(cx, label, { draw_text +:{ light: #(light) alarm: #(alarm) } });
+    if !is_right {
+        let [light, alarm, plain] = want.map(|(_, want)| want);
+        script_apply_eval!(cx, label, {
+            draw_text +:{ light: #(light) alarm: #(alarm) plain: #(plain) }
+        });
     }
 }
 
@@ -4725,7 +4742,10 @@ mod tests {
     use dorobot_studio_core::api::mock::MockBackend;
     use dorobot_studio_core::{
         arp_backend::{HandbackStarted, GENERIC_HANDBACK},
-        robot_state::{robot_safety_event_topic, GateMode, RobotReport, StatusAge},
+        robot_state::{
+            parse_robot_state, robot_safety_event_topic, robot_state_topic, GateMode, RobotReport,
+            StatusAge,
+        },
     };
     use makepad_draw::{
         cx_draw::CxDraw,
@@ -6006,7 +6026,7 @@ mod tests {
         // A fault that is not recoverable: its reason only.
         panel.apply_robot_state(cx, faulted(None), now);
         panel.render(cx, now);
-        let fault = Some(("Robot fault: telemetry_lost".into(), false));
+        let fault = says("Robot fault: telemetry_lost", false);
         assert_eq!(line(cx, panel), fault);
         assert_eq!(hint(cx, panel), None);
         // Feedback recovered: the gate opens a prompt and Studio asks the operator.
@@ -8747,10 +8767,16 @@ mod tests {
         value[0] == 1.0
     }
 
-    /// The safety line as shown: its text, and whether it has the colour of an active E-stop.
-    fn line(cx: &mut Cx, panel: &OrchestrationPanel) -> Option<(String, bool)> {
-        let alarm = lit(cx, panel, ids!(safety_line), live_id!(alarm));
-        visible(cx, panel, ids!(safety_line)).then(|| (text(cx, panel, ids!(safety_line)), alarm))
+    /// The safety line as shown: its text, and whose colour it has.
+    fn line(cx: &mut Cx, panel: &OrchestrationPanel) -> Option<(String, Tone)> {
+        let mut lit = |what| self::lit(cx, panel, ids!(safety_line), what);
+        let tone = match (lit(live_id!(alarm)), lit(live_id!(plain))) {
+            (true, false) => Tone::Alarm,
+            (false, false) => Tone::Warning,
+            (false, true) => Tone::Detail,
+            (true, true) => panic!("two colours"),
+        };
+        visible(cx, panel, ids!(safety_line)).then(|| (text(cx, panel, ids!(safety_line)), tone))
     }
 
     /// The recovery hint as shown.
@@ -8758,8 +8784,13 @@ mod tests {
         visible(cx, panel, ids!(recover_hint)).then(|| text(cx, panel, ids!(recover_hint_text)))
     }
 
-    fn says(text: &str, alarm: bool) -> Option<(String, bool)> {
-        Some((text.into(), alarm))
+    fn says(text: &str, alarm: bool) -> Option<(String, Tone)> {
+        let tone = if alarm { Tone::Alarm } else { Tone::Warning };
+        Some((text.into(), tone))
+    }
+
+    fn confirmed() -> Option<(String, Tone)> {
+        Some(("Stop confirmed by the robot".into(), Tone::Detail))
     }
 
     const SILENT: &str = "Robot driver not responding — use the robot's remote";
@@ -8911,11 +8942,17 @@ mod tests {
         use dorobot_studio_core::ui::frame::set_light_mode;
         let now = Instant::now();
         let (mut cx, mut panel) = following(now);
+        panel.model.arp = ArpState::Estopped;
         let recoverable = in_fault("telemetry_lost", Some("prompt-1"));
         let alarm = latched(Some("unconfirmed"));
+        let detail = latched(Some("confirmed"));
         for light in [1.0, 0.0] {
             set_light_mode(light);
-            for (state, is_alarm) in [(alarm.clone(), true), (recoverable.clone(), false)] {
+            for (state, is_alarm, is_detail) in [
+                (alarm.clone(), true, false),
+                (detail.clone(), false, true),
+                (recoverable.clone(), false, false),
+            ] {
                 panel.apply_robot_state(&mut cx, state, now);
                 panel.render(&mut cx, now);
                 for label in [ids!(safety_line), ids!(recover_hint_text)] as [&[LiveId]; 2] {
@@ -8925,7 +8962,22 @@ mod tests {
                     lit(&mut cx, &panel, ids!(safety_line), live_id!(alarm)),
                     is_alarm
                 );
+                assert_eq!(
+                    lit(&mut cx, &panel, ids!(safety_line), live_id!(plain)),
+                    is_detail
+                );
             }
+            // A detail has the text colour of the labels that set none.
+            let mut colour = |label: &[LiveId]| {
+                let label = panel.root.widget(&cx, label);
+                let label = label.borrow::<Label>().unwrap();
+                let mut colour = [f32::NAN; 4];
+                let draw = &label.draw_text.draw_vars;
+                draw.get_instance(&mut cx, live_id!(color), &mut colour);
+                assert!(colour.iter().all(|part| part.is_finite()));
+                colour
+            };
+            assert_eq!(colour(ids!(safety_line)), colour(ids!(control_status)));
         }
         panel.control.take().unwrap().shutdown();
     }
@@ -8962,7 +9014,7 @@ mod tests {
         panel.model.latch_stop();
         panel.apply_robot_state(&mut cx, latched(Some("confirmed")), now);
         panel.render(&mut cx, now);
-        assert_eq!(line(&mut cx, &panel), None);
+        assert_eq!(line(&mut cx, &panel), confirmed());
         let later = now + Duration::from_millis(1001);
         panel.render(&mut cx, later);
         assert_eq!(line(&mut cx, &panel), says(SILENT, true));
@@ -9319,7 +9371,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             live.panel.poll_io(&mut live.cx, Instant::now());
             live.show(lost_teleop());
-            assert_eq!(line(&mut live.cx, &live.panel), Some((says, false)));
+            assert_eq!(line(&mut live.cx, &live.panel), self::says(&says, false));
         }
         // A silent driver stops teleop too: the more urgent one shows, the lease line stays right.
         live.show(aged(lost_teleop(), 1001));
@@ -9390,7 +9442,7 @@ mod tests {
             live.panel
                 .apply_robot_state(&mut live.cx, latched(Some("confirmed")), now);
             live.panel.render(&mut live.cx, now);
-            assert_eq!(line(&mut live.cx, &live.panel), None, "{way}");
+            assert_eq!(line(&mut live.cx, &live.panel), confirmed(), "{way}");
         }
     }
 
@@ -9734,7 +9786,7 @@ mod tests {
         }
         settle(&mut live.panel);
         live.show(latched(Some("confirmed")));
-        assert_eq!(line(&mut live.cx, &live.panel), None);
+        assert_eq!(line(&mut live.cx, &live.panel), confirmed());
     }
 
     /// Each way that ends the alarm, without the driver's help.
@@ -9774,7 +9826,7 @@ mod tests {
         assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
         std::thread::sleep(Duration::from_millis(5));
         live.show(latched(Some("confirmed")));
-        assert_eq!(line(&mut live.cx, &live.panel), None);
+        assert_eq!(line(&mut live.cx, &live.panel), confirmed());
     }
 
     // ---- T15-h: the plain stop of a confirming click raises nothing ----
@@ -9835,7 +9887,7 @@ mod tests {
                 !live.panel.control_busy
             });
             live.show(latched(Some("confirmed")));
-            assert_eq!(line(&mut live.cx, &live.panel), None);
+            assert_eq!(line(&mut live.cx, &live.panel), confirmed());
             // A newer message that takes it back counts.
             live.show(latched(Some("unconfirmed")));
             assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
@@ -9914,6 +9966,352 @@ mod tests {
         live.show(fault);
         assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
         live.release();
+    }
+
+    // ---- T19-f: only a confirmed stop reads as one ----
+
+    /// Press and let go of E-Stop at a healthy gate, and wait for its answer.
+    fn estop_works(live: &mut Live) {
+        live.draw();
+        live.press();
+        live.release();
+        settle(&mut live.panel);
+    }
+
+    #[test]
+    fn the_robots_own_word_confirms_the_newest_stop_until_the_reset() {
+        let mut live = live(HashMap::new());
+        live.show(lost_teleop());
+        estop_works(&mut live);
+        // The gate's answer is not the robot's word.
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        live.show(latched(None));
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        live.show(latched(Some("confirmed")));
+        assert_eq!(line(&mut live.cx, &live.panel), confirmed());
+        live.panel.language = Language::Chinese;
+        live.show(latched(Some("confirmed")));
+        let chinese = Some(("机器人已确认停止".into(), Tone::Detail));
+        assert_eq!(line(&mut live.cx, &live.panel), chinese);
+        live.panel.language = Language::English;
+        // Another E-Stop: what the robot said before it does not answer it.
+        estop_works(&mut live);
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        live.show(latched(Some("confirmed")));
+        assert_eq!(line(&mut live.cx, &live.panel), confirmed());
+        // Stand / Reset ends it at once, whenever the gate's next message comes.
+        live.clicks(ids!(reset));
+        settle(&mut live.panel);
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        let mut rearmed = lost_teleop();
+        report(&mut rearmed).freeze = Some("confirmed".into());
+        live.show(rearmed);
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+    }
+
+    /// Nothing is known any more from the moment Studio or the robot lets go.
+    #[test]
+    fn a_remembered_or_old_confirmation_is_none() {
+        // With the link: the driver's age is added up, then it counts as silent.
+        let now = Instant::now();
+        let (mut cx, mut panel) = handback_ready(now);
+        panel.model.arp = ArpState::Estopped;
+        panel.apply_robot_state(&mut cx, latched(Some("confirmed")), now);
+        for (after, says) in [
+            (0, confirmed()),
+            (1000, confirmed()),
+            (1001, says(SILENT, true)),
+        ] {
+            panel.render(&mut cx, now + Duration::from_millis(after));
+            assert_eq!(line(&mut cx, &panel), says, "{after}");
+        }
+        panel.control.take().unwrap().shutdown();
+        // The message goes with the connection.
+        let acts: [fn(&mut Live); 2] = [
+            |live| live.clicks(ids!(unlink)),
+            |live| live.panel.connect_arp(&mut live.cx).unwrap(),
+        ];
+        for act in acts {
+            let mut live = live(HashMap::new());
+            live.show(lost_teleop());
+            estop_works(&mut live);
+            live.show(latched(Some("confirmed")));
+            assert_eq!(line(&mut live.cx, &live.panel), confirmed());
+            act(&mut live);
+            live.panel.render(&mut live.cx, Instant::now());
+            assert_eq!(line(&mut live.cx, &live.panel), None);
+        }
+    }
+
+    /// Without a gateway E-Stop goes to the robot ID on the page, whatever robot Studio listens to.
+    #[test]
+    fn one_robots_word_never_confirms_the_stop_of_another() {
+        use zenoh::Wait;
+        let mut live = live(HashMap::new());
+        let send = |live: &mut Live| {
+            let state = json!({
+                "stream": "robot.state", "schema": "robot.state.v1",
+                "payload": {"gate_state": "ESTOPPED", "phase": "NONE", "robot_state": "ESTOPPED",
+                            "arm_mode": "arm_sdk",
+                            "robot": {"status_age_ms": 0, "freeze": "confirmed"}},
+            });
+            let topic = robot_state_topic("g1-lab-01");
+            live.session.put(topic, state.to_string()).wait().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let now = Instant::now();
+            live.panel.poll_io(&mut live.cx, now);
+            live.panel.render(&mut live.cx, now);
+            line(&mut live.cx, &live.panel)
+        };
+        live.show(teleop());
+        live.panel.control.take().unwrap().shutdown();
+        live.panel.model.arp = ArpState::Disconnected;
+        assert_eq!(send(&mut live), confirmed());
+        let field = live.panel.root.text_input(&live.cx, ids!(robot_id));
+        // Studio knows the other one from before.
+        let memory = live.panel.memories.entry("g1-lab-02".into()).or_default();
+        memory.see(&teleop(), Instant::now());
+        field.set_text(&mut live.cx, "g1-lab-02");
+        live.draw();
+        live.press();
+        live.release();
+        for _ in 0..2 {
+            assert_eq!(send(&mut live), says(UNCONFIRMED, true));
+        }
+        // Back to the first one: its own stop is not confirmed either, only sent.
+        field.set_text(&mut live.cx, "g1-lab-01");
+        live.draw();
+        live.press();
+        live.release();
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
+    }
+
+    type Recorded = (u64, Vec<&'static str>);
+
+    fn recorded_state(words: &[&str]) -> RobotStateMsg {
+        let given = |word: &str| (word != "-").then(|| word.to_owned());
+        let handback = given(words[4]).map(|handback| {
+            let mut parts = handback.split(':').map(str::to_owned);
+            let mut part = || parts.next().filter(|part| part != "-");
+            json!({"id": part(), "status": part(), "reason": part()})
+        });
+        let state = json!({
+            "stream": "robot.state", "schema": "robot.state.v1",
+            "payload": {
+                "gate_state": words[0], "phase": words[1], "robot_state": given(words[2]),
+                "arm_mode": given(words[3]), "handback": handback,
+                "mode": {"pending": given(words[5]), "granted": given(words[6])},
+                "robot": {
+                    "status_age_ms": words[7].parse::<u64>().unwrap(), "freeze": given(words[8]),
+                    "fault": given(words[9]), "recoverable": words[10] == "yes",
+                    "recover_prompt": given(words[11]).map(|id| json!({"id": id})),
+                },
+            },
+        });
+        parse_robot_state(state.to_string().as_bytes()).unwrap()
+    }
+
+    /// Play a scenario through the page: when it said that the stop is confirmed. Studio starts at
+    /// `from`; later than 0 the clicks were another Studio's. The gate dies at `gate_dies`, if not
+    /// before. Panics if the text shows when the recording does not bear it out.
+    fn confirmed_in(events: &[Recorded], from: u64, gate_dies: u64) -> Vec<[u64; 2]> {
+        // Later than any real clock the page reads while this runs.
+        let base = Instant::now() + Duration::from_secs(3600);
+        let (mut cx, mut panel) = panel_fixture(base);
+        idle_control(&mut panel);
+        panel.model.arp = ArpState::Connected;
+        panel.model.capabilities = Some(handback_caps());
+        panel.model.robot = None;
+        panel.model.estopped = false;
+        panel.connected_at = Some(base + Duration::from_millis(from));
+        let ended = |action, state, result: Result<(), &str>| ControlUpdate {
+            action,
+            generation: 0,
+            state,
+            stopping: false,
+            result: result.map_err(Into::into),
+            connected: false,
+            capabilities: None,
+            pending_enable: None,
+            handback: None,
+            stop_unconfirmed: result.is_err(),
+            refused: false,
+        };
+        let enable = || Some(ControlAction::Enable(TeleopMode::Named("arm_sdk".into())));
+        // From the recording alone: whether the newest message is a confirmed stop, since the last
+        // E-Stop; whether that one failed; and until when Studio may take to notice that the
+        // driver or the gate is dead.
+        let (mut proven, mut failed, mut dead) = (false, false, None);
+        let dies = |t: u64, words: &[&str]| match words {
+            ["driver", "killed"] => Some(t + 1000),
+            ["gate", "killed"] => Some(t + 2000),
+            _ => None,
+        };
+        let mut spans: Vec<[u64; 2]> = Vec::new();
+        let mut shown = false;
+        let mut look = |cx: &mut Cx,
+                        panel: &mut OrchestrationPanel,
+                        t: u64,
+                        now: Instant,
+                        (proven, failed, dead): (bool, bool, Option<u64>)| {
+            panel.render(cx, now);
+            let line = line(cx, panel);
+            let says = line == confirmed();
+            let is_dead = dead.is_some_and(|noticed| t > noticed);
+            assert!(!says || (proven && !failed && !is_dead), "{t}");
+            // A Studio that was just started hears nothing for a moment.
+            if is_dead && (from == 0 || t > from + 2000) {
+                assert_eq!(line.as_ref().unwrap().1, Tone::Alarm, "{t}: {line:?}");
+            }
+            match (shown, says) {
+                (false, true) => spans.push([t, t]),
+                (true, true) => spans.last_mut().unwrap()[1] = t,
+                _ => {}
+            }
+            shown = says;
+        };
+        let end = events.last().unwrap().0.min(gate_dies) + 3000;
+        let (before, events) = events.split_at(events.partition_point(|(t, _)| *t < from));
+        for (t, words) in before {
+            if words[0] == "note" && words[1] == "driver" {
+                dead = dies(*t, &words[1..]);
+            }
+        }
+        let mut events = events.iter().peekable();
+        let mut order = 0;
+        for tick in (from..=end).step_by(100) {
+            while let Some((t, words)) = events.next_if(|(t, _)| *t <= tick) {
+                if *t >= gate_dies {
+                    dead = dead.or(dies(gate_dies, &["gate", "killed"]));
+                    continue;
+                }
+                // Later than whatever was recorded in the same millisecond before it.
+                order += 1;
+                let now = base + Duration::from_millis(*t) + Duration::from_micros(order);
+                let (kind, words) = words.split_first().unwrap();
+                match *kind {
+                    "state" => {
+                        panel.apply_robot_state(&mut cx, recorded_state(words), now);
+                        proven = [words[0], words[2], words[8], words[9], words[11]]
+                            == ["ESTOPPED", "ESTOPPED", "confirmed", "-", "-"];
+                    }
+                    "note" if ["driver", "gate"].contains(&words[0]) => dead = dies(*t, words),
+                    "note" | "event" | "reset" => {}
+                    "stop" => {
+                        (proven, failed) = (false, false);
+                        if from == 0 {
+                            panel.model.latch_stop();
+                            panel.model.arp = ArpState::Estopped;
+                            panel.memory().stop_sent(now);
+                            let naming = panel.control.as_ref().map(ControlLink::generation);
+                            panel.estop_press = (words[0] == "naming").then_some(EstopPress {
+                                at: now,
+                                was_unconfirmed: true,
+                                naming,
+                            });
+                        }
+                    }
+                    _ if from > 0 => {}
+                    "enable" => panel.memory().enable_sent(),
+                    "enable_pending" => {
+                        let mut update = ended(enable(), ArpState::LeaseHeld, Ok(()));
+                        update.pending_enable = Some(words[0].into());
+                        panel.apply_control_update(update, now);
+                    }
+                    "enable_confirmed" => {
+                        let action = Some(ControlAction::ConfirmEnable(words[0].into()));
+                        let update = ended(action, ArpState::TeleopEnabled, Ok(()));
+                        panel.apply_control_update(update, now);
+                    }
+                    "stop_ended" => {
+                        failed = words[0] != "confirmed";
+                        let result = if failed { Err("no answer") } else { Ok(()) };
+                        let action = Some(ControlAction::Estop);
+                        let update = ended(action, ArpState::Estopped, result);
+                        panel.apply_control_update(update, now);
+                    }
+                    "reset_ended" => {
+                        let (state, result) = match words[0] {
+                            "ok" => (ArpState::LeaseHeld, Ok(())),
+                            _ => (ArpState::Estopped, Err("no answer")),
+                        };
+                        proven &= result.is_err();
+                        let update = ended(Some(ControlAction::Reset), state, result);
+                        panel.apply_control_update(update, now);
+                    }
+                    "lease_lost" => {
+                        let mut update = ended(None, ArpState::Estopped, Err("no heartbeat"));
+                        update.stopping = true;
+                        panel.apply_control_update(update, now);
+                    }
+                    other => panic!("{other}"),
+                }
+                look(&mut cx, &mut panel, *t, now, (proven, failed, dead));
+            }
+            let now = base + Duration::from_millis(tick) + Duration::from_micros(order + 1);
+            look(&mut cx, &mut panel, tick, now, (proven, failed, dead));
+        }
+        panel.control.take().unwrap().shutdown();
+        spans
+    }
+
+    /// The real gate and driver: after a confirmed stop the text comes with the next message and
+    /// stays until the reset, a fault or silence; it never shows otherwise, nor in a Studio that is
+    /// started later.
+    #[test]
+    fn recorded_robots_confirm_exactly_their_confirmed_stops() {
+        let mut scenarios: Vec<(&str, Vec<Recorded>)> = Vec::new();
+        for line in crate::recorded::RECORDED.lines() {
+            if let Some(name) = line.strip_prefix("# ") {
+                scenarios.push((name, Vec::new()));
+                continue;
+            }
+            let mut words = line.split(' ');
+            let t = words.next().unwrap().parse().unwrap();
+            let (_, events) = scenarios.last_mut().unwrap();
+            events.push((t, words.collect()));
+        }
+        // To the last look before it ended; between messages the page is looked at every 100 ms.
+        let confirmed: HashMap<&str, Vec<[u64; 2]>> = HashMap::from([
+            // Until the driver is silent for a second.
+            ("driver_killed_after_confirmed_stop", vec![[2605, 5000]]),
+            // The plain stops in the fault confirm nothing, only the click that names the prompt.
+            ("cable_pulled", vec![[10590, 11590]]),
+            ("remote_then_estop", vec![[9570, 10570]]),
+            // Until the robot leaves the allowed mode.
+            ("estop_then_remote", vec![[2605, 4400]]),
+            ("handback_interrupted", vec![[3305, 4805]]),
+            // Studio follows the gate's stop with its own, and waits for the next message.
+            ("vr_stop_healthy", vec![[2605, 2605], [3120, 4105]]),
+            // "driver_killed_following" has a confirmed stop too, after a restart of the driver:
+            // it holds nothing then, so it reports no freeze.
+        ]);
+        assert_eq!(scenarios.len(), 13);
+        for name in confirmed.keys() {
+            assert!(scenarios.iter().any(|(scenario, _)| scenario == name));
+        }
+        std::thread::scope(|scope| {
+            for (name, events) in &scenarios {
+                let confirmed = confirmed.get(name).cloned().unwrap_or_default();
+                scope.spawn(move || {
+                    assert_eq!(confirmed_in(events, 0, u64::MAX), confirmed, "{name}");
+                    for (t, words) in events.iter().filter(|(_, words)| words[0] == "note") {
+                        for later in [300, 1400] {
+                            eprintln!("{name}, Studio started {later} ms after {words:?}");
+                            confirmed_in(events, t + later, u64::MAX);
+                        }
+                    }
+                    if *name == "driver_killed_after_confirmed_stop" {
+                        // The gate dies instead: its last message came at 3620.
+                        assert_eq!(confirmed_in(events, 0, 4105), [[2605, 4600]]);
+                    }
+                });
+            }
+        });
     }
 
     // ---- other robots, and the layout ----

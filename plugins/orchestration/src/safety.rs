@@ -49,12 +49,27 @@ pub enum Safety {
     TeleopStopped {
         reason: Option<String>,
     },
+    /// The robot says itself that it stopped. Nothing else means that, no text least of all.
+    StopConfirmed,
+}
+
+/// How a text looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// Like an active E-stop.
+    Alarm,
+    Warning,
+    /// Like the page's ordinary details.
+    Detail,
 }
 
 impl Safety {
-    /// Like an active E-stop; the others are warnings.
-    pub fn is_alarm(&self) -> bool {
-        matches!(self, Self::DriverSilent | Self::StopUnconfirmed { .. })
+    pub fn tone(&self) -> Tone {
+        match self {
+            Self::DriverSilent | Self::StopUnconfirmed { .. } => Tone::Alarm,
+            Self::StopConfirmed => Tone::Detail,
+            _ => Tone::Warning,
+        }
     }
 
     pub fn text(&self, language: Language, arm: Arm) -> String {
@@ -123,6 +138,8 @@ impl Safety {
                     .map(|reason| format!("（{reason}）"))
                     .unwrap_or_default()
             ),
+            Self::StopConfirmed if english => "Stop confirmed by the robot".into(),
+            Self::StopConfirmed => "机器人已确认停止".into(),
         }
     }
 }
@@ -143,6 +160,9 @@ pub struct Facts<'a> {
     pub stop_unconfirmed: bool,
     /// An E-Stop was confirmed after the newest `robot.state` arrived, which then cannot say yet.
     pub confirmed_since: bool,
+    /// An E-Stop was sent or a Stand / Reset got through after the newest `robot.state` arrived:
+    /// it may still say that the robot stopped, but not that it stopped this time.
+    pub stop_changed: bool,
     /// A confirming click on E-Stop is under way. Its first, plain stop is never confirmed by a
     /// robot in a fault: only its second one counts.
     pub confirming: bool,
@@ -194,9 +214,30 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
         let code = plain_text(fault).unwrap_or_else(|| "?".into());
         return Some(Safety::Fault(code));
     }
-    teleop_stopped(facts).then(|| Safety::TeleopStopped {
-        reason: facts.lost_because.and_then(plain_text),
-    })
+    if teleop_stopped(facts) {
+        return Some(Safety::TeleopStopped {
+            reason: facts.lost_because.and_then(plain_text),
+        });
+    }
+    stop_confirmed(facts).then_some(Safety::StopConfirmed)
+}
+
+/// The robot itself says now, since the last E-Stop, that it stopped. A fault or an open prompt is
+/// another row's. Whatever is missing or not certain, the tester must not count on a stop.
+fn stop_confirmed(facts: &Facts) -> bool {
+    let Some((state, since)) = facts.state else {
+        return false;
+    };
+    let Some(report) = &state.robot else {
+        return false;
+    };
+    let is_fresh = report.status_age != StatusAge::Unknown && !is_old(report.status_age, since);
+    is_fresh
+        && !facts.stop_changed
+        && !facts.stop_unconfirmed
+        && state.gate_state == GateState::Estopped
+        && state.robot_state.as_deref() == Some("ESTOPPED")
+        && report.freeze.as_deref() == Some("confirmed")
 }
 
 /// The gate holds a recovery prompt open and the driver answers: the operator is asked for a
@@ -298,6 +339,8 @@ pub struct RobotMemory {
     unconfirmed_since: Option<Instant>,
     /// When one last ended with it.
     confirmed_at: Option<Instant>,
+    /// When the last E-Stop was sent or Stand / Reset got through.
+    stop_changed_at: Option<Instant>,
 }
 
 /// Whether Studio had a message of the robot before the one that shows a new hand-back as done:
@@ -360,9 +403,21 @@ impl RobotMemory {
     }
 
     /// An E-Stop is on its way. It overtakes an Enable, whose answer is then never read.
-    pub fn stop_sent(&mut self) {
+    pub fn stop_sent(&mut self, now: Instant) {
+        self.stop_changed_at = Some(now);
         self.enable_answered(false);
         self.stop_awaited = true;
+    }
+
+    /// Stand / Reset got through.
+    pub fn was_reset(&mut self, now: Instant) {
+        self.stop_changed_at = Some(now);
+        self.stop_ended(true, now);
+    }
+
+    /// An E-Stop was sent or a Stand / Reset got through after `received`.
+    pub fn stop_changed(&self, received: Instant) -> bool {
+        self.stop_changed_at.is_some_and(|at| at > received)
     }
 
     /// Another connection follows this robot from now on.
@@ -493,6 +548,7 @@ mod tests {
             arm: Arm::Held,
             stop_unconfirmed: false,
             confirmed_since: false,
+            stop_changed: false,
             confirming: false,
             teleop_enabled: true,
             enable_pending: false,
@@ -539,15 +595,6 @@ mod tests {
             ..facts(&leased)
         };
         assert_eq!(safety(&idle), None);
-        // A stop the robot confirmed, also one with nothing to freeze.
-        for freeze in [Some("confirmed"), None] {
-            let state = stopped(freeze);
-            let facts = Facts {
-                teleop_enabled: false,
-                ..facts(&state)
-            };
-            assert_eq!(safety(&facts), None);
-        }
     }
 
     // Row 1.
@@ -689,6 +736,137 @@ mod tests {
         // The gate said that the driver is silent.
         let dead = Some((StatusAge::Never, 100));
         assert_eq!(of(Some(0), dead, Arm::NotHeld, false), silent);
+    }
+
+    // Row 6, T19-f.
+    #[test]
+    fn only_the_robots_own_fresh_word_confirms_a_stop() {
+        let confirmed = stopped(Some("confirmed"));
+        let of = |change: fn(&mut RobotStateMsg), facts: fn(Facts) -> Facts| {
+            let mut state = confirmed.clone();
+            change(&mut state);
+            safety(&facts(Facts {
+                teleop_enabled: false,
+                ..self::facts(&state)
+            }))
+        };
+        let same = |_: &mut RobotStateMsg| {};
+        let says = Some(Safety::StopConfirmed);
+        assert_eq!(of(same, |facts| facts), says);
+        // Whoever carries the arm, and without the gateway: the robot says it by itself.
+        assert_eq!(
+            of(same, |facts| Facts {
+                connected: None,
+                arm: Arm::NotHeld,
+                ..facts
+            }),
+            says
+        );
+        // Anything missing, and nothing is said.
+        let changes: [fn(&mut RobotStateMsg); 7] = [
+            |state| state.gate_state = GateState::Leased,
+            |state| state.gate_state = GateState::Idle,
+            |state| state.robot_state = Some("HOLDING".into()),
+            |state| state.robot_state = None,
+            // Nothing was frozen, e.g. because the driver does not hold the arm.
+            |state| report(state).freeze = None,
+            |state| report(state).freeze = Some("pending".into()),
+            |state| report(state).status_age = StatusAge::Unknown,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            assert_eq!(of(change, |facts| facts), None, "{index}");
+        }
+        let outdated: [fn(Facts) -> Facts; 2] = [
+            |facts| Facts {
+                stop_changed: true,
+                ..facts
+            },
+            // Row 2 waits for the end of the click.
+            |facts| Facts {
+                stop_unconfirmed: true,
+                confirming: true,
+                ..facts
+            },
+        ];
+        for (index, change) in outdated.into_iter().enumerate() {
+            assert_eq!(of(same, change), None, "{index}");
+        }
+        // Every other row comes first.
+        let silent = Some(Safety::DriverSilent);
+        let old: [fn(&mut RobotStateMsg); 2] = [
+            |state| report(state).status_age = StatusAge::Ms(701),
+            |state| report(state).status_age = StatusAge::Never,
+        ];
+        for change in old {
+            assert_eq!(of(change, |facts| facts), silent);
+        }
+        assert_eq!(
+            of(
+                |state| report(state).fault = Some("write_failed".into()),
+                |facts| facts
+            ),
+            Some(Safety::Fault("write_failed".into()))
+        );
+        assert_eq!(
+            of(
+                |state| report(state).recover_prompt = Some("p-1".into()),
+                |facts| facts
+            ),
+            Some(Safety::Recoverable { keep_clear: false })
+        );
+        assert_eq!(
+            of(same, |facts| Facts {
+                stop_unconfirmed: true,
+                ..facts
+            }),
+            Some(UNCONFIRMED)
+        );
+        assert_eq!(
+            of(same, |facts| Facts {
+                teleop_enabled: true,
+                ..facts
+            }),
+            Some(Safety::TeleopStopped { reason: None })
+        );
+        // Nor an old message where silence is nothing to report, as the arm is not held.
+        for (since, shown) in [(900, says.clone()), (901, silent), (2001, None)] {
+            let shut_down = safety(&Facts {
+                connected: None,
+                state: Some((&confirmed, ms(since))),
+                arm: Arm::NotHeld,
+                teleop_enabled: false,
+                ..facts(&confirmed)
+            });
+            assert_eq!(shut_down, shown, "{since}");
+        }
+        // Nothing that is only remembered: no message came since Connect.
+        for since in [0, 5000] {
+            let remembered = safety(&Facts {
+                state: None,
+                heard_before: Some((StatusAge::Ms(0), ms(since))),
+                arm: Arm::NotHeld,
+                teleop_enabled: false,
+                ..facts(&confirmed)
+            });
+            assert_ne!(remembered, says);
+        }
+    }
+
+    #[test]
+    fn a_message_from_before_a_stop_or_a_reset_confirms_nothing() {
+        let before = Instant::now();
+        let at = |ms: u64| before + self::ms(ms);
+        let mut memory = RobotMemory::default();
+        assert!(!memory.stop_changed(before));
+        memory.stop_sent(at(10));
+        assert!(memory.stop_changed(at(9)));
+        assert!(!memory.stop_changed(at(11)));
+        // Its answer changes nothing: the robot's own message may be here before.
+        memory.stop_ended(true, at(20));
+        assert!(!memory.stop_changed(at(11)));
+        memory.was_reset(at(30));
+        assert!(memory.stop_changed(at(29)));
+        assert!(!memory.stop_changed(at(31)));
     }
 
     // Row 2.
@@ -1041,13 +1219,22 @@ mod tests {
                  then Stand / Reset and Enable Teleop again",
                 "遥操作已停止（stream_lost）——头显重连过就先重新标定，再点 Stand / Reset 和 Enable Teleop",
             ),
+            (
+                Safety::StopConfirmed,
+                Arm::Held,
+                "Stop confirmed by the robot",
+                "机器人已确认停止",
+            ),
         ];
         for (state, arm, english, chinese) in cases {
             assert_eq!(state.text(Language::English, arm), english);
             assert_eq!(state.text(Language::Chinese, arm), chinese);
-            let alarms = [Safety::DriverSilent, UNCONFIRMED, UNCONFIRMED_OUT_OF_MODE];
-            let alarms = alarms.contains(&state);
-            assert_eq!(state.is_alarm(), alarms, "{english}");
+            let tone = match state {
+                Safety::DriverSilent | UNCONFIRMED | UNCONFIRMED_OUT_OF_MODE => Tone::Alarm,
+                Safety::StopConfirmed => Tone::Detail,
+                _ => Tone::Warning,
+            };
+            assert_eq!(state.tone(), tone, "{english}");
         }
     }
 
@@ -1335,7 +1522,7 @@ mod tests {
         assert_eq!(memory.arm(), Arm::Unknown);
         assert!(!memory.stop_unconfirmed());
         memory.enable_sent();
-        memory.stop_sent();
+        memory.stop_sent(now);
         memory.lost_touch(now);
         assert_eq!(memory.arm(), Arm::Held);
         assert!(memory.stop_unconfirmed());
@@ -1348,7 +1535,7 @@ mod tests {
         assert!(!memory.stop_unconfirmed());
         // A stop that overtakes an Enable: that one's answer is not read either.
         memory.enable_sent();
-        memory.stop_sent();
+        memory.stop_sent(now);
         memory.see(&handed_back("h-2", None), now);
         assert_eq!(memory.arm(), Arm::NotHeld);
     }

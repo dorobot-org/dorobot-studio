@@ -5,6 +5,8 @@ mod live_preview;
 mod live_view;
 mod safety;
 #[cfg(test)]
+mod recorded;
+#[cfg(test)]
 mod test_robot;
 
 use dorobot_studio_plugin::*;
