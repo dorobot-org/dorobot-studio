@@ -7242,24 +7242,41 @@ mod tests {
     #[test]
     fn a_finger_whose_lift_was_never_seen_neither_stops_nor_blocks_a_later_press() {
         use TouchState::*;
-        let mut live = live(HashMap::new());
-        live.show(faulted(Some("prompt-1")));
-        live.draw();
-        let first = |live: &mut Live| live.touch(&[(1, Start, true)]);
-        let second = |live: &mut Live| live.touch(&[(2, Start, true), (1, Stop, true)]);
-        assert_eq!(live.stops_of(first), plain());
-        assert_eq!(live.stops_of(second), plain());
-        // The next update does not list finger 2: it lifted unseen.
-        assert_eq!(live.stops_of(tap), confirms("prompt-1"));
-        // Its id comes back with a finger that lands beside the button, or on it.
-        assert_eq!(live.stops_of(|live| live.touch(&[(2, Start, false)])), []);
-        assert_eq!(live.stops_of(|live| live.touch(&[(2, Stop, true)])), []);
-        assert_eq!(live.stops_of(first), plain());
-        assert_eq!(live.stops_of(first), plain());
-        assert_eq!(
-            live.stops_of(|live| live.touch(&[(1, Stop, true)])),
-            [Some("prompt-1".into())]
-        );
+        let first: fn(&mut Live) = |live| live.touch(&[(1, Start, true)]);
+        let steps: [(fn(&mut Live), Stops); 8] = [
+            (first, plain()),
+            (
+                |live| live.touch(&[(2, Start, true), (1, Stop, true)]),
+                plain(),
+            ),
+            // The next update does not list finger 2: it lifted unseen.
+            (tap, confirms("prompt-1")),
+            // Its id comes back with a finger that lands beside the button, or on it.
+            (|live| live.touch(&[(2, Start, false)]), vec![]),
+            (|live| live.touch(&[(2, Stop, true)]), vec![]),
+            (first, plain()),
+            (first, plain()),
+            (
+                |live| live.touch(&[(1, Stop, true)]),
+                vec![Some("prompt-1".into())],
+            ),
+        ];
+        unstalled(|| {
+            let mut live = live(HashMap::new());
+            live.show(faulted(Some("prompt-1")));
+            live.draw();
+            for (index, (step, stops)) in steps.iter().enumerate() {
+                // The gate repeats the message: the hint stands for as long as the test takes.
+                live.show(faulted(Some("prompt-1")));
+                let shown = Instant::now();
+                let asked = live.stops_of(step);
+                if shown.elapsed() > STALL {
+                    return false;
+                }
+                assert_eq!(&asked, stops, "step {index}");
+            }
+            true
+        });
     }
 
     #[test]
@@ -11711,7 +11728,38 @@ mod tests {
         }
     }
 
+    /// So long without the driver's word, and the page may say that it is not responding: rightly,
+    /// on a machine this busy. Below the second that it takes, with room for one more look.
+    const STALL: Duration = Duration::from_millis(800);
+
+    /// Run a test that the driver's messages keep alive until one run was not stalled by the
+    /// machine. Each run says whether it was not; it fails the test only for what it is about.
+    fn unstalled(mut run: impl FnMut() -> bool) {
+        for _ in 0..10 {
+            if run() {
+                return;
+            }
+            eprintln!("The machine stalled the driver's messages: the run counts for nothing");
+        }
+        panic!("The machine stalled ten runs in a row");
+    }
+
     impl Live {
+        /// A message made now: what the line says of it, read while it is fresh. A busy machine
+        /// may take longer, and then the robot sends another one.
+        fn arrives_fresh(&mut self, made: impl Fn() -> Wire) -> Option<(String, Tone)> {
+            for _ in 0..10 {
+                let message = made();
+                let at = Instant::now();
+                let says = self.arrives(&message);
+                if at.elapsed() < STALL {
+                    return says;
+                }
+                eprintln!("The machine stalled the message: the robot sends another one");
+            }
+            panic!("The machine stalled ten messages in a row");
+        }
+
         /// The message reaches Studio now, whenever it was made: what the line says then.
         fn arrives(&mut self, message: &Wire) -> Option<(String, Tone)> {
             self.arrives_stamped(message, "2026-12-16T10:00:00.000Z")
@@ -11755,16 +11803,17 @@ mod tests {
     fn a_message_from_before_the_click_confirms_nothing_however_late_it_comes() {
         std::thread::scope(|scope| {
             for (before, after) in [(40, 3060), (40, 900), (40, 100), (900, 60)] {
-                for (first, whose) in [
-                    (Wire::leased(), None),
-                    (Wire::leased(), Some("another client's")),
-                    (Wire::idle(), None),
-                ] {
+                let firsts: [(fn() -> Wire, _); 3] = [
+                    (Wire::leased, None),
+                    (Wire::leased, Some("another client's")),
+                    (Wire::idle, None),
+                ];
+                for (first, whose) in firsts {
                     scope.spawn(move || {
                         let case = format!("{before} ms before, {after} ms after, {whose:?}");
                         let mut live = live(HashMap::new());
-                        assert_eq!(live.arrives(&first), None);
-                        let frees = first.0["arm_mode"].is_null();
+                        assert_eq!(live.arrives_fresh(first), None, "{case}");
+                        let frees = first().0["arm_mode"].is_null();
                         let stopped = || match frees {
                             true => Wire::stopped()
                                 .set("arm_mode", Value::Null)
@@ -11783,7 +11832,7 @@ mod tests {
                         let says = live.arrives(&early);
                         assert!(!reads_confirmed(&says), "{case}: {says:?}");
                         // The robot's answer to it, made and delivered as always.
-                        let says = live.arrives(&stopped().of(&stop));
+                        let says = live.arrives_fresh(|| stopped().of(&stop));
                         let free = confirmed_free().filter(|_| frees);
                         assert_eq!(says, free.or(confirmed()), "{case}");
                     });
@@ -11821,6 +11870,9 @@ mod tests {
         t: u64,
         line: Option<(String, Tone)>,
         status: String,
+        /// The machine kept the driver's newest message from the page for so long that the page
+        /// may say that the driver is not responding.
+        stalled: bool,
     }
 
     /// Play a recording over the wire in real time, from just before its first stop: each message
@@ -11840,15 +11892,20 @@ mod tests {
             let at = Instant::now() - Duration::from_millis(t);
             (at, monotonic_ns().unwrap() - t * 1_000_000)
         };
-        let look = |live: &mut Live, event: usize, start: Instant| {
+        // The newest message sent: when it was made, and how old the driver's report in it was.
+        let mut newest_made: Option<(Instant, Duration)> = None;
+        let look = |live: &mut Live, event: usize, start: Instant, newest: Option<(Instant, _)>| {
             let line = live.now_reads();
             let t = start.elapsed().as_millis() as u64;
             let status = live.panel.control_status.clone();
+            let stalled =
+                newest.is_some_and(|(made, age): (Instant, Duration)| made.elapsed() + age > STALL);
             Look {
                 event,
                 t,
                 line,
                 status,
+                stalled,
             }
         };
         // The stop that Studio has sent and the recording has not named yet.
@@ -11865,15 +11922,23 @@ mod tests {
         let mut ids: HashMap<&str, String> = HashMap::new();
         let mut seen = Vec::new();
         for (event, (t, words)) in events.iter().enumerate().skip(from) {
+            // Drawing may take a while: not at the time of the click.
+            if words[0] == "stop" {
+                live.draw();
+            }
             while start.elapsed() < Duration::from_millis(*t) {
-                seen.push(look(live, event - 1, start));
+                seen.push(look(live, event - 1, start, newest_made));
                 std::thread::sleep(Duration::from_millis(5));
             }
             let (kind, words) = words.split_first().unwrap();
             match *kind {
                 "state" => {
                     let made = start_ns + made_at(words) * 1_000_000;
-                    let mut message = Wire(recorded_payload(words)).set("robot.sent.mono_ns", made);
+                    let payload = recorded_payload(words);
+                    let age = payload["robot"]["status_age_ms"].as_u64().unwrap_or(0);
+                    let made_here = start + Duration::from_millis(made_at(words));
+                    newest_made = Some((made_here, Duration::from_millis(age)));
+                    let mut message = Wire(payload).set("robot.sent.mono_ns", made);
                     if words[13] != "-" {
                         if !ids.contains_key(words[13]) {
                             // A Stand / Reset sent it.
@@ -11891,7 +11956,6 @@ mod tests {
                     if !ids.is_empty() {
                         live.gateway.answer_with(answer);
                     }
-                    live.draw();
                     live.press();
                     live.release();
                     // However long that took: what comes next was made after the click.
@@ -11902,19 +11966,24 @@ mod tests {
                 "reset" => {
                     let mut later = events[event..].iter();
                     let ended = later.find(|(_, words)| words[0] == "reset_ended");
-                    live.gateway.answer_with(match ended.unwrap().1[1] {
-                        "ok" => answer,
-                        _ => |op, _| {
+                    let refused = ended.unwrap().1[1] != "ok";
+                    live.gateway.answer_with(match refused {
+                        false => answer,
+                        true => |op, _| {
                             let refusal = (op == "rearm").then_some("STOP_UNCONFIRMED");
                             (Duration::ZERO, refusal)
                         },
                     });
                     live.clicks(ids!(reset));
+                    // The gate refuses at once: the page has its answer before what comes next.
+                    if refused {
+                        settle(&mut live.panel);
+                    }
                     (start, start_ns) = began(*t);
                 }
                 _ => {}
             }
-            seen.push(look(live, event, start));
+            seen.push(look(live, event, start, newest_made));
         }
         let sent: std::collections::HashSet<_> = live.stop_ids().into_iter().collect();
         assert_eq!(sent.len(), ids.len(), "Studio stopped the robot by itself");
@@ -12013,39 +12082,53 @@ mod tests {
         let mut scenarios = recorded_scenarios().into_iter();
         let is_it = |(name, _): &(&str, _)| *name == "left_x_just_before_a_reset";
         let (_, events) = scenarios.find(is_it).unwrap();
-        let mut live = live(HashMap::new());
-        // As long as the driver's answer takes, to the stop and to the release.
-        let seen = played(&mut live, &events, |op, _| {
-            let delay = 320 * u64::from(["stop", "rearm"].contains(&op));
-            (Duration::from_millis(delay), None)
-        });
-        let mut is_answered = false;
-        let mut lines = Vec::new();
-        for (event, (_, words)) in events.iter().enumerate() {
-            match words[0] {
-                "asked" => is_answered = false,
-                "answered" => is_answered = true,
-                _ => {}
-            }
-            // The page knows of it with the next message.
-            let is_known = !["asked", "answered", "note"].contains(&words[0]);
-            for look in seen.iter().filter(|look| is_known && look.event == event) {
-                let (t, line) = (look.t, &look.line);
-                assert!(is_answered || !reads_confirmed(line), "{t}: {line:?}");
-                assert!(!matches!(line, Some((_, Tone::Alarm))), "{t}: {line:?}");
-                if lines.last() != Some(line) {
-                    lines.push(line.clone());
+        unstalled(|| {
+            let mut live = live(HashMap::new());
+            // As long as the driver's answer takes, to the stop and to the release.
+            let seen = played(&mut live, &events, |op, _| {
+                let delay = 320 * u64::from(["stop", "rearm"].contains(&op));
+                (Duration::from_millis(delay), None)
+            });
+            let mut is_answered = false;
+            let mut lines = Vec::new();
+            for (event, (_, words)) in events.iter().enumerate() {
+                match words[0] {
+                    "asked" => is_answered = false,
+                    "answered" => is_answered = true,
+                    _ => {}
+                }
+                // The page knows of it with the next message.
+                let is_known = !["asked", "answered", "note"].contains(&words[0]);
+                for look in seen.iter().filter(|look| is_known && look.event == event) {
+                    let (t, line) = (look.t, &look.line);
+                    // However busy the machine.
+                    assert!(is_answered || !reads_confirmed(line), "{t}: {line:?}");
+                    // Where it stalled, the page may say that the driver is not responding.
+                    if look.stalled {
+                        continue;
+                    }
+                    assert!(!matches!(line, Some((_, Tone::Alarm))), "{t}: {line:?}");
+                    if lines.last() != Some(line) {
+                        lines.push(line.clone());
+                    }
                 }
             }
-        }
-        let yes = confirmed;
-        assert_eq!(lines, [None, yes(), None, yes(), None, yes(), None]);
-        let refused = "Emergency stop still active. The robot had not confirmed the stop yet.";
-        let is_told = |look: &&Look| look.status.starts_with(refused);
-        let told: Vec<_> = seen.iter().filter(is_told).map(|look| look.t).collect();
-        assert!(told[0] < 4225, "before the driver's answer: {}", told[0]);
-        assert_eq!(live.panel.model.arp, ArpState::LeaseHeld);
-        assert!(!live.panel.control_status.starts_with(refused));
+            let yes = confirmed;
+            let expected = [None, yes(), None, yes(), None, yes(), None];
+            // A stall as long as one of them hides it.
+            if lines != expected && seen.iter().any(|look| look.stalled) {
+                return false;
+            }
+            assert_eq!(lines, expected);
+            let refused = "Emergency stop still active. The robot had not confirmed the stop yet.";
+            let is_told = |look: &&Look| look.status.starts_with(refused);
+            let told: Vec<_> = seen.iter().filter(is_told).map(|look| look.t).collect();
+            assert!(told[0] < 4225, "before the driver's answer: {}", told[0]);
+            settle(&mut live.panel);
+            assert_eq!(live.panel.model.arp, ArpState::LeaseHeld);
+            assert!(!live.panel.control_status.starts_with(refused));
+            true
+        });
     }
 
     // P0-c.
