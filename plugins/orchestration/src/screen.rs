@@ -7152,12 +7152,17 @@ mod tests {
         ];
         unstalled(|| {
             let mut live = live(HashMap::new());
+            let shown = Instant::now();
             live.show(faulted(Some("prompt-1")));
             live.draw();
+            if shown.elapsed() > STALL {
+                return false;
+            }
             for (index, (step, stops)) in steps.iter().enumerate() {
-                // The gate repeats the message: the hint stands for as long as the test takes.
-                live.show(faulted(Some("prompt-1")));
+                // The gate repeats the message: the hint stands for as long as the test takes. It
+                // is dated when `show` begins.
                 let shown = Instant::now();
+                live.show(faulted(Some("prompt-1")));
                 let asked = live.stops_of(step);
                 if shown.elapsed() > STALL {
                     return false;
