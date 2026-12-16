@@ -2904,7 +2904,7 @@ mod tests {
     };
 
     fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
-        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let mut cx = Cx::new(Box::new(hear));
         cx.init_cx_os();
         let mut panel = cx.with_vm(|vm| {
             dorobot_studio_core::register_ui(vm);
@@ -5731,6 +5731,95 @@ mod tests {
         assert_eq!(live.stops_of(press), plain());
         assert_eq!(live.stops_of(|live| live.touch(&[(7, Cancel, true)])), []);
         assert_eq!(live.stops_of(tap), confirms("prompt-1"));
+    }
+
+    type SharedLive = std::rc::Rc<std::cell::RefCell<Live>>;
+
+    thread_local! {
+        /// The page that gets the touches its `Cx` dispatches by itself.
+        static HEARS: std::cell::RefCell<Option<SharedLive>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn hear(cx: &mut Cx, event: &Event) {
+        let touched = matches!(event, Event::TouchUpdate(_) | Event::FingerCancel(_));
+        if let Some(live) = HEARS.with_borrow(|hears| hears.clone()).filter(|_| touched) {
+            let live = &mut *live.borrow_mut();
+            live.window.send(cx, &mut live.panel, event);
+        }
+    }
+
+    /// A finger on a page with a recovery hint, as Makepad's platform layer reports it: each phase
+    /// (`None`: cancelled) and whether it is over E-Stop. Gives the stops that follow.
+    fn reported_by_the_platform(reports: &[(Option<u32>, bool)]) -> Stops {
+        use dorobot_studio_plugin::makepad_draw::makepad_platform::{makepad_hal, WindowHandle};
+        use makepad_hal::{buffers::Wire, Hal, Id, OpenReq};
+
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        let mut cx = std::mem::replace(&mut live.cx, Cx::new(Box::new(|_, _| {})));
+        let estop = live.window.estop_center(&mut cx, &live.panel);
+        let live = SharedLive::new(live.into());
+        // Makepad's real layer, without a screen, a GPU or input devices.
+        let session = Hal::global().open(&OpenReq {
+            backend: makepad_hal::backend_id::HEADLESS,
+            app_key: 0,
+            flags: 0,
+            dpi_hint: 1.0,
+            parent: 0,
+        });
+        cx.hal_attach_session(session);
+        let window = WindowHandle::new(&mut cx).window_id();
+        assert!(cx.hal_session_turn(0, false));
+        Hal::global().with_events(session.session, |queue| {
+            for (phase, over) in reports {
+                let below = if *over { 0.0 } else { 1500.0 };
+                let touch = makepad_hal::TouchPoint {
+                    id: 7,
+                    phase: phase.unwrap_or(makepad_hal::input::touch::MOVE),
+                    x: estop.x as f32,
+                    y: (estop.y + below) as f32,
+                    force: 1.0,
+                };
+                let mut bytes = Vec::new();
+                touch.write(&mut bytes);
+                let window = Id::new(window.0 as u32, window.1 as u32);
+                match phase {
+                    Some(_) => queue.touch(window, 1, &bytes),
+                    None => queue.touch_cancel(window, 1, &bytes),
+                }
+            }
+        });
+        HEARS.set(Some(live.clone()));
+        assert!(cx.hal_session_turn(0, false));
+        HEARS.set(None);
+        cx.hal_close_session();
+        let live = &mut *live.borrow_mut();
+        settle(&mut live.panel);
+        let asked = live.window.take_stops();
+        assert_eq!(live.sent_after(0), asked);
+        asked
+    }
+
+    /// The reports are those that the tests in `vendor/makepad-hal` expect on Linux.
+    #[test]
+    fn a_finger_reported_by_the_platform_stops_and_only_its_lift_confirms() {
+        use dorobot_studio_plugin::makepad_draw::makepad_platform::makepad_hal::input::touch::{
+            MOVE, START, STOP,
+        };
+        let slid_off = [
+            (Some(START), true),
+            (Some(MOVE), false),
+            (Some(STOP), false),
+        ];
+        assert_eq!(reported_by_the_platform(&slid_off), plain());
+        let lifted_off = [(Some(START), true), (Some(STOP), false)];
+        assert_eq!(reported_by_the_platform(&lifted_off), plain());
+        let cancelled = [(Some(START), true), (None, true)];
+        assert_eq!(reported_by_the_platform(&cancelled), plain());
+        let lifted = [(Some(START), true), (Some(STOP), true)];
+        assert_eq!(reported_by_the_platform(&lifted), confirms("prompt-1"));
     }
 
     /// One finger taps E-Stop.
