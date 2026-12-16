@@ -9192,8 +9192,13 @@ mod tests {
         live.show(aged(lost_teleop(), 1001));
         assert_eq!(line(&mut live.cx, &live.panel), says(SILENT, true));
         assert_eq!(status(&live), "unitree_g1_23dof_dex1 · Teleop stopped");
-        // Stand / Reset ends it.
+        // The two buttons that it names, one after the other, are the way out.
+        let buttons = |live: &Live| {
+            [ids!(reset) as &[LiveId], ids!(enable)]
+                .map(|button| enabled(&live.cx, &live.panel, button))
+        };
         live.show(lost_teleop());
+        assert_eq!(buttons(&live), [true, false]);
         live.panel.control_request(ControlAction::Reset).unwrap();
         settle(&mut live.panel);
         live.show(lost_teleop());
@@ -9202,6 +9207,10 @@ mod tests {
             status(&live),
             "unitree_g1_23dof_dex1 · Exclusive lease held"
         );
+        // After the reset countdown.
+        live.panel.model.reset_until = Some(Instant::now());
+        live.show(lost_teleop());
+        assert_eq!(buttons(&live), [true, true]);
     }
 
     /// The gateway never gets a confirmation from the robot.
