@@ -656,15 +656,15 @@ pub const RECORDED: &str = "\
 2820 state ESTOPPED NONE ESTOPPED arm_sdk - - - 0 confirmed - no - yes s1 2820
 3320 state ESTOPPED NONE ESTOPPED arm_sdk - - - 100 confirmed - no - yes s1 3320
 3820 state ESTOPPED NONE ESTOPPED arm_sdk - - - 0 confirmed - no - yes s1 3820
+4305 note driver killed
 4320 state ESTOPPED NONE ESTOPPED arm_sdk - - - 100 confirmed - no - yes s1 4320
-4405 note driver killed
-4555 stop plain s2
-4555 state ESTOPPED NONE ESTOPPED arm_sdk - - - 335 confirmed - no - no s2 4555
-4555 stop_ended confirmed s2
-5060 state ESTOPPED NONE ESTOPPED arm_sdk - - - 840 confirmed - no - no s2 5060
-5560 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1340 confirmed - no - no s2 5560
-6060 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1840 confirmed - no - no s2 6060
-6560 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2340 confirmed - no - no s2 6560
+4455 stop plain s2
+4455 state ESTOPPED NONE ESTOPPED arm_sdk - - - 235 confirmed - no - no s2 4455
+4455 stop_ended confirmed s2
+4960 state ESTOPPED NONE ESTOPPED arm_sdk - - - 740 confirmed - no - no s2 4960
+5460 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1240 confirmed - no - no s2 5460
+5960 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1740 confirmed - no - no s2 5960
+6460 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2240 confirmed - no - no s2 6460
 # gate_restarted_and_driver_killed_while_latched
 20 state IDLE NONE HOLDING - - - - 0 - - no - no - 20
 20 state IDLE NONE HOLDING - - - - 0 - - no - no - 20
@@ -695,16 +695,16 @@ pub const RECORDED: &str = "\
 4220 state IDLE NONE ESTOPPED arm_sdk - - - 0 confirmed - no - no - 4220
 4720 state IDLE NONE ESTOPPED arm_sdk - - - 100 confirmed - no - no - 4720
 5220 state IDLE NONE ESTOPPED arm_sdk - - - 0 confirmed - no - no - 5220
-5405 note driver killed
-5455 stop plain s2
-5455 state ESTOPPED NONE ESTOPPED arm_sdk - - - 235 confirmed - no - no s2 5455
-5960 state ESTOPPED NONE ESTOPPED arm_sdk - - - 740 confirmed - no - no s2 5960
-6455 stop_ended unconfirmed s2
-6460 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1240 confirmed - no - no s2 6460
-6960 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1740 confirmed - no - no s2 6960
-7460 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2240 confirmed - no - no s2 7460
-7960 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2740 confirmed - no - no s2 7960
-8460 state ESTOPPED NONE ESTOPPED arm_sdk - - - 3240 confirmed - no - no s2 8460
+5305 note driver killed
+5355 stop plain s2
+5355 state ESTOPPED NONE ESTOPPED arm_sdk - - - 135 confirmed - no - no s2 5355
+5860 state ESTOPPED NONE ESTOPPED arm_sdk - - - 640 confirmed - no - no s2 5860
+6350 stop_ended unconfirmed s2
+6360 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1140 confirmed - no - no s2 6360
+6860 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1640 confirmed - no - no s2 6860
+7360 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2140 confirmed - no - no s2 7360
+7860 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2640 confirmed - no - no s2 7860
+8360 state ESTOPPED NONE ESTOPPED arm_sdk - - - 3140 confirmed - no - no s2 8360
 # driver_killed_while_latched_before_the_first_enable
 20 state IDLE NONE HOLDING - - - - 0 - - no - no - 20
 20 state IDLE NONE HOLDING - - - - 0 - - no - no - 20
@@ -719,14 +719,14 @@ pub const RECORDED: &str = "\
 1800 state ESTOPPED NONE ESTOPPED - - - - 100 - - no - yes s1 1800
 2300 state ESTOPPED NONE ESTOPPED - - - - 0 - - no - yes s1 2300
 2800 state ESTOPPED NONE ESTOPPED - - - - 100 - - no - yes s1 2800
-2900 note driver killed
-3050 stop plain s2
-3050 state ESTOPPED NONE ESTOPPED - - - - 150 - - no - no s2 3050
-3050 stop_ended confirmed s2
-3560 state ESTOPPED NONE ESTOPPED - - - - 660 - - no - no s2 3560
-4060 state ESTOPPED NONE ESTOPPED - - - - 1160 - - no - no s2 4060
-4560 state ESTOPPED NONE ESTOPPED - - - - 1660 - - no - no s2 4560
-5060 state ESTOPPED NONE ESTOPPED - - - - 2160 - - no - no s2 5060
+2800 note driver killed
+2950 stop plain s2
+2950 state ESTOPPED NONE ESTOPPED - - - - 250 - - no - no s2 2950
+2950 stop_ended confirmed s2
+3460 state ESTOPPED NONE ESTOPPED - - - - 760 - - no - no s2 3460
+3960 state ESTOPPED NONE ESTOPPED - - - - 1260 - - no - no s2 3960
+4460 state ESTOPPED NONE ESTOPPED - - - - 1760 - - no - no s2 4460
+4960 state ESTOPPED NONE ESTOPPED - - - - 2260 - - no - no s2 4960
 # stopped_again_by_others
 20 state IDLE NONE HOLDING - - - - 0 - - no - no - 20
 20 state IDLE NONE HOLDING - - - - 0 - - no - no - 20

@@ -702,6 +702,42 @@ mod tests {
     use super::*;
     use dorobot_studio_core::robot_state::{robot_state_topic, GatePhase, GateState};
 
+    /// Between two looks of the page the one that was made last counts, not the one that came last.
+    #[test]
+    fn the_inbox_keeps_the_message_that_was_made_last() {
+        let mut inbox = StateInbox::default();
+        let now = Instant::now();
+        let state = |mono_ns: u64, stop: &str| {
+            let state = serde_json::json!({
+                "stream": "robot.state", "schema": "robot.state.v1",
+                "payload": {
+                    "gate_state": "LEASED", "phase": "NONE", "robot_state": "HOLDING",
+                    "robot": {"stop_request": stop, "sent": {"boot": "one", "mono_ns": mono_ns}},
+                },
+            });
+            parse_robot_state(state.to_string().as_bytes()).unwrap()
+        };
+        for (mono_ns, stop) in [(1, "a"), (3, "b"), (2, "late"), (4, "b"), (5, "c")] {
+            inbox.put(state(mono_ns, stop), now, now);
+            let newest = inbox.unread.as_ref().unwrap();
+            assert_eq!(
+                newest.state == state(mono_ns, stop),
+                stop != "late",
+                "{mono_ns}"
+            );
+        }
+        assert_eq!(inbox.unread.take().unwrap().stops, ["a", "b", "c"]);
+        // The order holds after the page has read it, the stops are told once.
+        inbox.put(state(4, "late"), now, now);
+        assert!(inbox.unread.is_none());
+        for stop in 0..=STOPS_NAMED {
+            inbox.put(state(6, &stop.to_string()), now, now);
+        }
+        let stops = inbox.unread.take().unwrap().stops;
+        assert_eq!(stops.len(), STOPS_NAMED);
+        assert_eq!(stops.back().unwrap(), &STOPS_NAMED.to_string());
+    }
+
     #[test]
     fn robot_state_stream_yields_the_newest_gate_state() {
         let mut config = zenoh::Config::default();

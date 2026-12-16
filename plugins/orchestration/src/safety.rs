@@ -1189,6 +1189,15 @@ mod tests {
         for (index, change) in changes.into_iter().enumerate() {
             assert_eq!(of(change, |facts| facts), None, "{index}");
         }
+        // The driver holds the arm and froze nothing, whatever Studio remembers.
+        let mut held = stopped(None);
+        held.arm_mode = named("arm_sdk");
+        let held = Facts {
+            arm: Arm::NotHeld,
+            teleop_enabled: false,
+            ..facts(&held)
+        };
+        assert_eq!(safety(&held), None);
         // The driver may hold the arm, and nothing says that it froze it.
         let says_no_freeze = |state: &mut RobotStateMsg| report(state).freeze = Said::Unknown;
         assert_eq!(of(says_no_freeze, |facts| facts), Some(UNCONFIRMED));
@@ -1695,6 +1704,12 @@ mod tests {
         let mut idle = healthy();
         idle.gate_state = GateState::Idle;
         assert!(teleop_stopped(&facts(&idle)));
+        // A message that leaves it out doesn't say that the robot follows nobody.
+        let mut unsaid = lost.clone();
+        unsaid.mode.pending = Said::Unknown;
+        assert!(!teleop_stopped(&facts(&unsaid)));
+        ungranted.mode.granted = Said::Unknown;
+        assert!(!teleop_stopped(&facts(&ungranted)));
         // An Enable that is still starting, at the gate or in Studio, or granted and not following
         // yet; and a Studio that does not believe teleop is on.
         let mut starting = lost.clone();
@@ -2138,6 +2153,102 @@ mod tests {
         }
     }
 
+    /// T19-j: not held takes a message that leaves nothing out, from after the last Enable.
+    #[test]
+    fn what_frees_the_arm_is_whole_and_from_after_the_enable() {
+        let t0 = Instant::now();
+        let at = |after: u64| t0 + ms(after);
+        let held = || {
+            let mut memory = RobotMemory::default();
+            memory.see(&handed_back("h-0", Some("arm_sdk")), at(0));
+            assert_eq!(memory.arm(), Arm::Held);
+            memory
+        };
+        let changes: [fn(&mut RobotStateMsg); 11] = [
+            |state| state.arm_mode = Said::Unknown,
+            |state| state.arm_mode = named("releasing"),
+            |state| state.mode.pending = Said::Unknown,
+            |state| state.mode.pending = named("m-2"),
+            |state| state.mode.granted = Said::Unknown,
+            |state| state.mode.granted = named("m-2"),
+            |state| report(state).freeze = Said::Unknown,
+            |state| report(state).fault = Said::Unknown,
+            |state| report(state).recover_prompt = Said::Unknown,
+            |state| report(state).sent = None,
+            |state| report(state).sent.as_mut().unwrap().boot = None,
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut memory = held();
+            let mut state = handed_back("h-1", None);
+            change(&mut state);
+            memory.see(&state, at(10));
+            assert_eq!(memory.arm(), Arm::Held, "{index}");
+            let mut memory = RobotMemory::default();
+            let mut state = handed_back("h-1", None);
+            state.handback = Said::Null;
+            change(&mut state);
+            memory.see(&state, at(10));
+            assert_ne!(memory.arm(), Arm::NotHeld, "{index}");
+        }
+        // Sent at 10, answered at 20; what is made until then may not know of it yet.
+        for (made, refused, arm) in [
+            (9, false, Arm::Held),
+            (10, false, Arm::Held),
+            (15, false, Arm::Held),
+            (20, false, Arm::Held),
+            (21, false, Arm::NotHeld),
+            (9, true, Arm::Held),
+            (15, true, Arm::NotHeld),
+        ] {
+            let mut memory = held();
+            memory.enable_sent(at(10));
+            memory.enable_answered(refused, at(20));
+            memory.see(&handed_back("h-1", None), at(made));
+            assert_eq!(memory.arm(), arm, "{made} {refused}");
+        }
+    }
+
+    /// Whatever a message leaves out, the page goes on from what the last one said of it.
+    #[test]
+    fn what_a_message_leaves_out_is_not_over() {
+        let now = ticks();
+        // Out of the allowed motion mode.
+        let mut memory = RobotMemory::default();
+        let mut out_of_mode = faulted("fsm_left_allowlist:801", None);
+        memory.see(&out_of_mode, now());
+        report(&mut out_of_mode).fault = Said::Unknown;
+        memory.see(&out_of_mode, now());
+        assert!(memory.left_mode());
+        let of = |state: &RobotStateMsg, left_mode_before: bool| {
+            safety(&Facts {
+                left_mode_before,
+                teleop_enabled: false,
+                ..facts(state)
+            })
+        };
+        assert_eq!(of(&out_of_mode, true), Some(Safety::LeftAllowedMode));
+        assert_eq!(of(&out_of_mode, false), None);
+        report(&mut out_of_mode).fault = Said::Null;
+        assert_eq!(of(&out_of_mode, true), None);
+        memory.see(&out_of_mode, now());
+        assert!(!memory.left_mode());
+        // How old the driver's report is. A gate that dates its messages dates them all; another
+        // one may answer after the next Connect.
+        let mut undated = healthy();
+        report(&mut undated).sent = None;
+        let mut memory = RobotMemory::default();
+        let first = now();
+        memory.see(&healthy(), first);
+        let heard = memory.heard();
+        assert_eq!(heard, Some((StatusAge::Ms(100), first)));
+        memory.see(&undated, now());
+        assert_eq!(memory.heard(), heard);
+        memory.connects();
+        let later = now();
+        memory.see(&undated, later);
+        assert_eq!(memory.heard(), Some((StatusAge::Ms(100), later)));
+    }
+
     #[test]
     fn only_a_completed_handback_lets_go_of_the_arm() {
         let now = ticks();
@@ -2405,6 +2516,11 @@ mod tests {
             assert!(!memory.stop_unconfirmed());
         }
         let confirmed = stopped(Some("confirmed"));
+        let confirmed_but = |change: fn(&mut RobotReport)| {
+            let mut state = confirmed.clone();
+            change(report(&mut state));
+            state
+        };
         let broken = [
             stopped(Some("unconfirmed")),
             faulted("telemetry_lost", None),
@@ -2421,6 +2537,8 @@ mod tests {
                 robot: None,
                 ..confirmed.clone()
             },
+            confirmed_but(|report| report.fault = named("write_failed")),
+            confirmed_but(|report| report.recover_prompt = named("p-1")),
         ];
         let aged = [StatusAge::Ms(1001), StatusAge::Never, StatusAge::Unknown].map(|age| {
             let mut state = confirmed.clone();

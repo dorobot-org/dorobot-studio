@@ -1165,9 +1165,8 @@ impl OrchestrationPanel {
         self.estop_press.is_some_and(|press| {
             if let Some(answered) = press.answered {
                 let robot = self.model.robot.as_ref();
-                return !press.was_unconfirmed
-                    && now.saturating_duration_since(answered) <= ROBOT_STATE_FRESH
-                    && robot.is_none_or(|(_, at)| *at <= answered);
+                // If none comes, the robot's driver is silent soon.
+                return !press.was_unconfirmed && robot.is_none_or(|(_, at)| *at <= answered);
             }
             !press.was_unconfirmed
                 && match press.naming {
@@ -5470,7 +5469,12 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(3);
         type Change = fn(&mut OrchestrationPanel, Instant);
-        let cases: [(&str, Change); 11] = [
+        let cases: [(&str, Change); 12] = [
+            ("freeze_unknown", |panel, now| {
+                let mut robot = leased_arm(None);
+                report(&mut robot).freeze = Said::Unknown;
+                panel.model.robot = Some((robot, now));
+            }),
             ("teleop", |panel, _| {
                 panel.model.arp = ArpState::TeleopEnabled
             }),
@@ -10089,6 +10093,9 @@ mod tests {
         live.show(latched_in_fault());
         assert_eq!(line(&mut live.cx, &live.panel), None);
         settle(&mut live.panel);
+        // At once, and with the next message.
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
         live.show(latched_in_fault());
         assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
         // The hint stays: another click on E-Stop is the way out.
@@ -10945,11 +10952,11 @@ mod tests {
             // answers the next E-Stop with it: that one is not confirmed.
             (
                 "driver_killed_while_latched_then_estop",
-                vec![(Confirmed, 2605, 2605), (Confirmed, 2820, 4500)],
+                vec![(Confirmed, 2605, 2605), (Confirmed, 2820, 4400)],
             ),
             (
                 "driver_killed_while_latched_before_the_first_enable",
-                vec![(NothingHeld, 1100, 1100), (NothingHeld, 1300, 3000)],
+                vec![(NothingHeld, 1100, 1100), (NothingHeld, 1300, 2900)],
             ),
             // The gate restarts first, and does not know of the stop.
             (
