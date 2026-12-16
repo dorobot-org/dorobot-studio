@@ -472,8 +472,8 @@ pub struct ControlUpdate {
     pub stop_unconfirmed: bool,
     /// The action failed and certainly did nothing at the robot.
     pub refused: bool,
-    /// After an E-Stop the id of the one that `generation` began with. Otherwise that of the stop
-    /// which the worker sent by itself since the last update, if it did.
+    /// The id of the stop that the worker sent last, if it has sent one since the last update: the
+    /// E-Stop that this is the answer to, or one that the worker made by itself.
     pub stop_id: Option<String>,
 }
 
@@ -482,8 +482,6 @@ pub struct ControlUpdate {
 /// another. The lock is never held during I/O or a send that can block.
 struct Stops {
     fence: ArpMotionFence,
-    /// The id of the newest one, which the current generation began with.
-    newest: String,
     /// The id of the newest plain stop, which every request for it carries.
     plain: String,
     /// The worker still has to send that one.
@@ -499,7 +497,6 @@ impl Stops {
     fn new(fence: ArpMotionFence) -> Self {
         Self {
             fence,
-            newest: String::new(),
             plain: String::new(),
             plain_waits: false,
             confirm: None,
@@ -522,21 +519,19 @@ impl Stops {
     }
 
     fn put(&mut self, stop_id: String) {
-        self.newest.clone_from(&stop_id);
         self.plain = stop_id;
         self.plain_waits = true;
     }
 
     fn ask_confirming(&mut self, stop_id: String, recover_prompt: String) {
         self.fence.stop();
-        self.newest.clone_from(&stop_id);
         self.confirm = Some((stop_id, recover_prompt));
     }
 
-    /// The stop to send next, if one waits, and the prompt it names; the current generation, and
-    /// the id of the stop that it began with. The plain one first: it never waits for, or merges
-    /// with, a confirming one.
-    fn take(&mut self) -> (Option<(String, Option<String>)>, u64, String) {
+    /// The stop to send next, if one waits, and the prompt it names; and the current generation. The
+    /// plain one first: it never waits for, or merges with, a confirming one. So if none waits any
+    /// more, this one is sent last of all that were asked for until now.
+    fn take(&mut self) -> (Option<(String, Option<String>)>, u64) {
         let stop = if std::mem::take(&mut self.plain_waits) {
             Some((self.plain.clone(), None))
         } else {
@@ -547,7 +542,7 @@ impl Stops {
         if let (Some((stop_id, _)), Some(taken)) = (&stop, &mut self.taken) {
             taken(stop_id);
         }
-        (stop, self.fence.generation(), self.newest.clone())
+        (stop, self.fence.generation())
     }
 }
 
@@ -612,9 +607,8 @@ impl ControlLink {
             .spawn(move || {
                 let mut arp = ArpRemoteBackend::new(client);
                 loop {
-                    let (stop, generation, newest) = lock(&worker_stops).take();
-                    let is_stop = stop.is_some();
-                    let action = if is_stop {
+                    let (stop, generation) = lock(&worker_stops).take();
+                    let action = if stop.is_some() {
                         let _ = commands.try_recv();
                         Some(ControlAction::Estop)
                     } else {
@@ -666,7 +660,7 @@ impl ControlLink {
                     {
                         continue;
                     }
-                    let sent_stop = arp.take_sent_stop();
+                    let stop_id = arp.take_sent_stop();
                     let stop_unconfirmed = matches!(action, Some(ControlAction::Estop))
                         && matches!(result, Err(ArpError::StopUnconfirmed));
                     let refused = result.as_ref().is_err_and(ArpError::refused);
@@ -693,7 +687,7 @@ impl ControlLink {
                                 handback,
                                 stop_unconfirmed,
                                 refused,
-                                stop_id: is_stop.then_some(newest).or(sent_stop),
+                                stop_id,
                             })
                             .is_err()
                     {
@@ -776,9 +770,10 @@ mod tests {
         ControlLink::start(client).unwrap()
     }
 
-    /// The page takes an update of the newest generation for the answer to its newest stop.
+    /// The page takes an update of the newest generation for the answer to its newest stop. It
+    /// names the one that was sent last: the gate names that one too.
     #[test]
-    fn an_update_names_the_stop_that_its_generation_began_with() {
+    fn an_answer_names_the_stop_that_was_sent_last() {
         // `p` is a plain stop, `c` a confirming one. The worker has just taken the first one when
         // the others are asked for. It sends all of them, a waiting plain one first.
         let cases: [(&[&str], &[&str]); 7] = [
@@ -808,6 +803,9 @@ mod tests {
             drop(go_on);
             let next = || control.updates.recv_timeout(Duration::from_secs(1)).ok();
             let updates: Vec<_> = std::iter::from_fn(next).collect();
+            // A plain one asked for while a confirming one waited went first.
+            let sent_last = taken.last().map(|id| id.to_string());
+            began.insert(control.generation(), sent_last);
             for update in &updates {
                 assert!(matches!(update.action, Some(ControlAction::Estop)));
                 if began[&update.generation] != update.stop_id {

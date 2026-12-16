@@ -439,7 +439,8 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
     }
 
     /// The gateway `stop`: the control epoch once the robot confirmed ESTOPPED. When the gate is
-    /// already latched it latches nothing new and only confirms again.
+    /// already latched the epoch stays. A real G1 has to confirm the new stop too, so this fails if
+    /// its driver has just died.
     fn gateway_stop(&mut self) -> Result<String, ArpError> {
         self.name_stop(&new_stop_id());
         self.gateway_stop_naming(None)
@@ -487,7 +488,7 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
 
     /// Stand / Reset after a stop: give the old session back, rearm and claim a new lease. A
     /// latch the gate raised itself (VR stop gesture, deadman, lease expiry) or an E-stop whose
-    /// confirmation was lost leaves no epoch; an idempotent `stop` reads it back.
+    /// confirmation was lost leaves no epoch; one more `stop` reads it back.
     fn rearm_and_reclaim(&mut self) -> Result<(), ArpError> {
         self.release_lease()?;
         if self.rearm_epoch.is_none() {

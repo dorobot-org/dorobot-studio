@@ -1419,7 +1419,7 @@ mod tests {
         memory.stop_ended(true, at(1110));
         assert!(memory.stop_unconfirmed(), "the answer to another one");
         memory.see(&nothing_frozen("second"), at(1600));
-        assert!(memory.stop_unconfirmed(), "its next report");
+        assert!(memory.stop_unconfirmed(), "the driver's word on that one");
         // A hand-back seen to be done, with the stop still latched.
         let mut done = nothing_frozen("second");
         done.handback = handed_back("h-1", None).handback;
