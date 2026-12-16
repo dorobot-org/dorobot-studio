@@ -11386,7 +11386,7 @@ mod tests {
             }
             Some(sent)
         };
-        type Sent<'a> = Box<dyn Fn() -> Option<Value> + 'a>;
+        type Sent<'a> = Box<dyn Fn() -> Option<Value> + Sync + 'a>;
         let other = "00000000-0000-4000-8000-000000000000";
         let cases: Vec<(Dated, Sent)> = vec![
             (Here, Box::new(|| sent(boot(), now()))),
@@ -11407,7 +11407,7 @@ mod tests {
                 Box::new(|| sent(boot(), Some(json!(monotonic_ns().unwrap() + 5_000_000_000)))),
             ),
         ];
-        for (dated, sent) in &cases {
+        let check = |dated: &Dated, sent: &Sent| {
             let case = format!("{dated:?}: {:?}", sent());
             let send = |live: &mut Live, message: Wire| {
                 live.arrives(&message.change("robot.sent", sent()))
@@ -11462,7 +11462,13 @@ mod tests {
                 "{case}"
             );
             assert_eq!(silent.arrives(&Wire::leased()), None, "{case}");
-        }
+        };
+        std::thread::scope(|scope| {
+            for (dated, sent) in &cases {
+                let check = &check;
+                scope.spawn(move || check(dated, sent));
+            }
+        });
     }
 
     fn says_silent() -> Option<(String, Tone)> {
@@ -11735,6 +11741,117 @@ mod tests {
             says(UNCONFIRMED, true)
         );
         assert_eq!(live.arrives(&Wire::stopped().of(&stop)), confirmed());
+    }
+
+    /// Nobody clicked: the worker stops the robot by itself. What confirms an earlier stop doesn't
+    /// confirm that one.
+    #[test]
+    fn a_stop_that_the_worker_makes_is_the_newest_one_too() {
+        let refused = json!({"refused": "SAFETY_VETO", "msg": "estop"});
+        let no_beats = HashMap::from([("robot.heartbeat", refused)]);
+        type Cause = fn(&mut Live);
+        let causes: [(&str, HashMap<&'static str, Value>, Cause); 3] = [
+            // It reads the gateway's epoch with a stop, and fails.
+            ("Stand / Reset", HashMap::new(), |live| {
+                live.gateway.answer_with(gate_never_confirms);
+                live.stops();
+                let before = live.stop_ids();
+                live.arrives(&Wire::stopped().of(before.last().unwrap()));
+                live.clicks(ids!(reset));
+                settle(&mut live.panel);
+            }),
+            ("the lease is lost", HashMap::new(), |live| {
+                live.gateway.answer_with(|op, _| {
+                    let refusal = (op == "heartbeat").then_some("SESSION_EXPIRED");
+                    (Duration::ZERO, refusal)
+                });
+            }),
+            ("the robot's heartbeat fails", no_beats, |live| {
+                let mode = TeleopMode::Named("arm_sdk".into());
+                let enable = live.panel.control_request(ControlAction::Enable(mode));
+                enable.unwrap();
+            }),
+        ];
+        for (cause, replies, go) in causes {
+            let mut live = live(replies);
+            live.arrives(&Wire::leased());
+            let before = live.stop_ids();
+            go(&mut live);
+            wait_for(cause, || {
+                live.now_reads();
+                live.stop_ids().len() > before.len() && !live.panel.control_busy
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let stop = live.stop_ids().pop().unwrap();
+            let earlier = match live.stop_ids().iter().rfind(|id| **id != stop) {
+                Some(id) => id.clone(),
+                None => "an earlier one".into(),
+            };
+            for _ in 0..2 {
+                let says = live.arrives(&Wire::stopped().of(&earlier));
+                assert!(!reads_confirmed(&says), "{cause}: {says:?}");
+            }
+            let says = live.arrives(&Wire::stopped().of(&stop));
+            assert_eq!(says, confirmed(), "{cause}");
+        }
+    }
+
+    /// The page was hidden, or Zenoh was slow: too old to say how the robot is. But its driver has
+    /// taken the arm.
+    #[test]
+    fn a_very_old_message_still_says_that_the_arm_was_taken() {
+        for frees in [false, true] {
+            let mut live = live(HashMap::new());
+            live.arrives(&Wire::idle());
+            assert_eq!(live.panel.memory().arm(), Arm::NotHeld);
+            let mut late = Wire::leased();
+            if frees {
+                late = late.set("arm_mode", Value::Null);
+            }
+            std::thread::sleep(Duration::from_millis(2100));
+            assert_eq!(
+                live.arrives(&late),
+                says(SILENT_FREE, true).filter(|_| frees).or(says_silent())
+            );
+            let arm = if frees { Arm::NotHeld } else { Arm::Held };
+            assert_eq!(live.panel.memory().arm(), arm);
+        }
+    }
+
+    /// The gateway's answer can overtake the robot's message, but not stand in for it.
+    #[test]
+    fn a_confirming_click_waits_for_the_robots_next_word_and_no_longer() {
+        let fault = || {
+            Wire::stopped()
+                .set("robot_state", "FAULT")
+                .set("robot.fault", "telemetry_lost")
+                .set("robot.freeze", "unconfirmed")
+                .set("robot.recoverable", true)
+                .set("robot.stop_confirmed", false)
+                .set("robot.recover_prompt", json!({"id": "prompt-1"}))
+        };
+        let clicked = || {
+            let mut live = live(HashMap::new());
+            live.arrives(&Wire::leased());
+            live.arrives(
+                &fault()
+                    .set("gate_state", "LEASED")
+                    .set("robot.freeze", "confirmed"),
+            );
+            let stop = live.stops();
+            assert_eq!(live.now_reads(), None, "answered");
+            (live, stop)
+        };
+        // It is confirmed.
+        let (mut live, stop) = clicked();
+        assert_eq!(live.arrives(&Wire::stopped().of(&stop)), confirmed());
+        // It is not, after all.
+        let (mut live, stop) = clicked();
+        assert_eq!(live.arrives(&fault().of(&stop)), says(UNCONFIRMED, true));
+        // Nothing comes any more.
+        let (mut live, _) = clicked();
+        std::thread::sleep(ROBOT_STATE_FRESH);
+        assert_eq!(live.now_reads(), says_silent());
     }
 
     // ---- other robots, and the layout ----

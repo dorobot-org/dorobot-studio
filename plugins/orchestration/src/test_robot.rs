@@ -227,8 +227,10 @@ impl FakeRobot {
                 }
                 let data = match verb {
                     GET_CAPABILITIES => advert.clone(),
-                    "robot.heartbeat" => json!({"deadline_ms":500}),
-                    verb => replies.get(verb).cloned().unwrap_or_else(|| json!({})),
+                    verb => replies.get(verb).cloned().unwrap_or_else(|| match verb {
+                        "robot.heartbeat" => json!({"deadline_ms":500}),
+                        _ => json!({}),
+                    }),
                 };
                 let response = match data.get("refused") {
                     Some(code) => json!({"request_id":request["request_id"],"ok":false,
