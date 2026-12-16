@@ -98,6 +98,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test Studio workspace without video
         run: cargo test --locked --workspace --no-default-features
+      - name: Test the vendored Makepad platform layer
+        working-directory: vendor/makepad-hal
+        run: cargo test --locked --lib --target-dir ../../target
 
   nexus-worker:
     name: Studio Nexus worker
