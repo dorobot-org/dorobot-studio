@@ -9610,7 +9610,17 @@ mod tests {
                     let mut above = 0.0;
                     for path in shown {
                         assert!(live.in_view(path), "{case}");
-                        for row in rows_of(&live, path) {
+                        let rows = rows_of(&live, path);
+                        // Nothing is cut off: the last row ends with the text.
+                        let last = rows.last().unwrap();
+                        let end = last.pos + dvec2(last.size.x - 0.1, last.size.y * 0.5);
+                        let label = live.panel.root.widget(&live.cx, path);
+                        assert_eq!(
+                            label.selection_point_to_char_index(&live.cx, end),
+                            Some(label.text().len()),
+                            "{case}"
+                        );
+                        for row in rows {
                             assert!(
                                 page.contains(row.pos) && page.contains(row.pos + row.size),
                                 "{case}: {row:?}"
