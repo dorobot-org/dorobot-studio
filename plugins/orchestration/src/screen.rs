@@ -352,8 +352,8 @@ impl OrchestrationPage {
                             on_estop: false,
                             confirms: None,
                         }),
-                        // Of all that a finger does within a frame, only the last is reported: a tap
-                        // comes as its end alone, and a finger that lands and moves as a move.
+                        // The page wasn't told that it landed, so this counts as its landing. Only
+                        // a fallback: our copy of Makepad reports every landing on Linux.
                         _ if !known => landed.push((digit, touch.abs, false)),
                         _ => {}
                     }
@@ -5749,9 +5749,13 @@ mod tests {
         }
     }
 
-    /// A finger on a page with a recovery hint, as Makepad's platform layer reports it: each phase
-    /// (`None`: cancelled) and whether it is over E-Stop. Gives the stops that follow.
-    fn reported_by_the_platform(reports: &[(Option<u32>, bool)]) -> Stops {
+    /// The phase of every finger in a report of a cancel.
+    const CANCEL: u32 = u32::MAX;
+
+    /// Touches on a page with a recovery hint, as Makepad's platform layer reports them: each
+    /// finger's id, its phase and whether it is over E-Stop. Gives the stops that follow. No finger
+    /// is down in the end.
+    fn reported_by_the_platform(reports: &[&[(u32, u32, bool)]]) -> Stops {
         use dorobot_studio_plugin::makepad_draw::makepad_platform::{makepad_hal, WindowHandle};
         use makepad_hal::{buffers::Wire, Hal, Id, OpenReq};
 
@@ -5773,21 +5777,25 @@ mod tests {
         let window = WindowHandle::new(&mut cx).window_id();
         assert!(cx.hal_session_turn(0, false));
         Hal::global().with_events(session.session, |queue| {
-            for (phase, over) in reports {
-                let below = if *over { 0.0 } else { 1500.0 };
-                let touch = makepad_hal::TouchPoint {
-                    id: 7,
-                    phase: phase.unwrap_or(makepad_hal::input::touch::MOVE),
-                    x: estop.x as f32,
-                    y: (estop.y + below) as f32,
-                    force: 1.0,
-                };
+            let window = Id::new(window.0 as u32, window.1 as u32);
+            for fingers in reports {
                 let mut bytes = Vec::new();
-                touch.write(&mut bytes);
-                let window = Id::new(window.0 as u32, window.1 as u32);
-                match phase {
-                    Some(_) => queue.touch(window, 1, &bytes),
-                    None => queue.touch_cancel(window, 1, &bytes),
+                for (id, phase, over) in *fingers {
+                    let below = if *over { 0.0 } else { 1500.0 };
+                    let touch = makepad_hal::TouchPoint {
+                        id: *id,
+                        phase: *phase,
+                        x: estop.x as f32,
+                        y: (estop.y + below) as f32,
+                        force: 1.0,
+                    };
+                    touch.write(&mut bytes);
+                }
+                let count = fingers.len() as u32;
+                if fingers[0].1 == CANCEL {
+                    queue.touch_cancel(window, count, &bytes);
+                } else {
+                    queue.touch(window, count, &bytes);
                 }
             }
         });
@@ -5798,7 +5806,15 @@ mod tests {
         let live = &mut *live.borrow_mut();
         settle(&mut live.panel);
         let asked = live.window.take_stops();
-        assert_eq!(live.sent_after(0), asked);
+        // Plain ones that wait together go out as one.
+        let (mut sent, mut expected) = (live.sent_after(0), asked.clone());
+        sent.dedup();
+        expected.dedup();
+        assert_eq!(sent, expected, "the gateway got something else");
+        // A click confirms only while no finger holds E-Stop. A tap would too when a cancel got
+        // lost: the page drops the fingers that the next touch update doesn't list.
+        live.cx = cx;
+        assert_eq!(live.click(), confirms("prompt-1"), "E-Stop is still held");
         asked
     }
 
@@ -5806,20 +5822,26 @@ mod tests {
     #[test]
     fn a_finger_reported_by_the_platform_stops_and_only_its_lift_confirms() {
         use dorobot_studio_plugin::makepad_draw::makepad_platform::makepad_hal::input::touch::{
-            MOVE, START, STOP,
+            MOVE, STABLE, START, STOP,
         };
-        let slid_off = [
-            (Some(START), true),
-            (Some(MOVE), false),
-            (Some(STOP), false),
-        ];
-        assert_eq!(reported_by_the_platform(&slid_off), plain());
-        let lifted_off = [(Some(START), true), (Some(STOP), false)];
-        assert_eq!(reported_by_the_platform(&lifted_off), plain());
-        let cancelled = [(Some(START), true), (None, true)];
-        assert_eq!(reported_by_the_platform(&cancelled), plain());
-        let lifted = [(Some(START), true), (Some(STOP), true)];
-        assert_eq!(reported_by_the_platform(&lifted), confirms("prompt-1"));
+        let stops = reported_by_the_platform;
+        let (lands, lifts) = (&[(1, START, true)][..], &[(1, STOP, true)][..]);
+        assert_eq!(stops(&[lands, lifts]), confirms("prompt-1"));
+        // Within one frame.
+        let slides_off = &[(1, MOVE, false)][..];
+        let lifts_off = &[(1, STOP, false)][..];
+        assert_eq!(stops(&[lands, slides_off, lifts_off]), plain());
+        assert_eq!(stops(&[lands, lifts_off]), plain());
+        // The system takes the touch, also if the finger lifted in that frame.
+        let cancel = &[(1, CANCEL, true)][..];
+        assert_eq!(stops(&[lands, cancel]), plain());
+        let rests = &[(2, START, false)][..];
+        let lands_too = &[(1, START, true), (2, STABLE, false)][..];
+        let cancel_both = &[(1, CANCEL, true), (2, CANCEL, false)][..];
+        assert_eq!(stops(&[rests, lands_too, cancel_both]), plain());
+        // The next tap confirms.
+        let after = [plain(), confirms("prompt-1")].concat();
+        assert_eq!(stops(&[lands, cancel, lands, lifts]), after);
     }
 
     /// One finger taps E-Stop.
