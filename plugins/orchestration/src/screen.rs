@@ -1131,6 +1131,7 @@ impl OrchestrationPanel {
             heard_before: memory
                 .and_then(RobotMemory::heard)
                 .map(|(age, at)| (age, since(at))),
+            left_mode_before: self.remembers(RobotMemory::left_mode),
             arm: memory.map_or(Arm::Unknown, RobotMemory::arm),
             stop_unconfirmed: self.remembers(RobotMemory::stop_unconfirmed),
             confirmed_since: self.model.robot.as_ref().is_some_and(|(_, received)| {
@@ -10260,8 +10261,14 @@ mod tests {
             let silent = line(&mut live.cx, &live.panel).unwrap();
             assert_eq!(silent.1, Tone::Alarm, "{silent:?}");
             // The driver reports again.
-            live.show(stop);
+            live.show(stop.clone());
             assert_eq!(line(&mut live.cx, &live.panel), shown);
+            // Nor is a message from before Stand / Reset that comes after its answer.
+            std::thread::sleep(Duration::from_millis(20));
+            live.clicks(ids!(reset));
+            settle(&mut live.panel);
+            live.show(aged(stop, 190));
+            assert_eq!(line(&mut live.cx, &live.panel), None);
         }
         // Nor does such a report raise anything by itself.
         let mut live = live(HashMap::new());
@@ -10336,9 +10343,9 @@ mod tests {
         });
     }
 
-    /// A row 2 that only the last message raised, when that message is dropped.
+    /// A row 2 or 3b that only the last message raised, when that message is dropped.
     #[test]
-    fn a_stop_that_the_robot_did_not_confirm_stays_so_through_disconnect() {
+    fn an_unconfirmed_stop_and_keep_clear_stay_through_disconnect() {
         type Act = fn(&mut Live);
         let acts: [(&str, Act); 3] = [
             ("Disconnect", |live| live.clicks(ids!(unlink))),
@@ -10362,12 +10369,19 @@ mod tests {
         let mut not_held = unfrozen.clone();
         not_held.arm_mode = None;
         report(&mut unfrozen).fault = Some("write_failed".into());
+        let mut out_of_mode = unfrozen.clone();
+        report(&mut out_of_mode).fault = Some("fsm_left_allowlist:1".into());
+        let mut left = out_of_mode.clone();
+        left.gate_state = GateState::Leased;
+        left.robot_state = Some("FAULT".into());
         std::thread::scope(|scope| {
             for (act, go) in acts {
                 for (before, state) in [
                     (lost_teleop(), nothing_frozen()),
                     (lost_teleop(), unfrozen.clone()),
                     (not_held.clone(), not_held.clone()),
+                    (lost_teleop(), out_of_mode.clone()),
+                    (lost_teleop(), left.clone()),
                 ] {
                     scope.spawn(move || {
                         let mut live = live(HashMap::new());
@@ -10378,15 +10392,22 @@ mod tests {
                         live.panel.model.estopped = true;
                         live.show(state.clone());
                         assert!(!live.panel.memory().stop_unconfirmed());
-                        let red = line(&mut live.cx, &live.panel).unwrap();
-                        assert!(red.0.starts_with("Stop NOT confirmed"), "{red:?}");
+                        let shown = line(&mut live.cx, &live.panel);
+                        let (text, tone) = shown.clone().unwrap();
+                        let is_left = text.starts_with("Robot left the allowed motion mode");
+                        assert!(is_left || text.starts_with("Stop NOT confirmed"), "{text}");
+                        assert_eq!(tone == Tone::Alarm, !is_left);
                         go(&mut live);
+                        // The same text, then row 1 without a gap.
                         let seen = live.watches(Duration::from_millis(2600));
-                        for (_, line) in &seen {
-                            let is_alarm = matches!(line, Some((_, Tone::Alarm)));
-                            assert!(is_alarm, "{act}: {seen:?}");
-                        }
-                        assert_eq!(seen[0].1, Some(red), "{act}: {seen:?}");
+                        assert_eq!(seen[0].1, shown, "{act}: {seen:?}");
+                        assert_eq!(seen.len(), 2, "{act}: {seen:?}");
+                        let (silent, tone) = seen[1].1.clone().unwrap();
+                        assert!(
+                            silent.starts_with("Robot driver not responding"),
+                            "{seen:?}"
+                        );
+                        assert_eq!(tone, Tone::Alarm);
                     });
                 }
             }
@@ -10624,7 +10645,12 @@ mod tests {
                         };
                     }
                     "note" if ["driver", "gate"].contains(&words[0]) => dead = dies(*t, words),
-                    "note" | "reset" => {}
+                    "note" => {}
+                    "reset" => {
+                        // As `control_request` does.
+                        panel.control_busy = from == 0;
+                        panel.ending_teleop = from == 0;
+                    }
                     "event" if from == 0 && words[0] == "enable_refused" => {
                         if words[2].starts_with("fsm_not_allowed:") {
                             held = held_before;

@@ -168,6 +168,8 @@ pub struct Facts<'a> {
     pub state: Option<(&'a RobotStateMsg, Duration)>,
     /// What the last message before that said of the driver's age, and the time since it arrived.
     pub heard_before: Option<(StatusAge, Duration)>,
+    /// That message said that the robot had left the allowed motion mode.
+    pub left_mode_before: bool,
     pub arm: Arm,
     /// An E-Stop of Studio's ended without a confirmation, and none came since.
     pub stop_unconfirmed: bool,
@@ -220,15 +222,20 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
         .and_then(|(state, since)| reported_stop(state, since));
     let proves = stopped.map(|stopped| stopped.proves(facts.arm));
     let is_unconfirmed = freeze_unconfirmed || facts.stop_unconfirmed || proves == Some(false);
+    let left_allowed_mode = match facts.state {
+        Some(_) => report.is_some_and(left_allowed_mode),
+        // Keep clear, also just after Studio dropped the message that said so.
+        None => {
+            facts.left_mode_before && facts.heard_before.is_some_and(|(age, at)| !is_old(age, at))
+        }
+    };
     if is_unconfirmed && !facts.confirming {
-        return Some(Safety::StopUnconfirmed {
-            left_allowed_mode: report.is_some_and(left_allowed_mode),
-        });
+        return Some(Safety::StopUnconfirmed { left_allowed_mode });
     }
     if let Some(ask) = recoverable(facts) {
         return Some(ask);
     }
-    if report.is_some_and(left_allowed_mode) {
+    if left_allowed_mode {
         return Some(Safety::LeftAllowedMode);
     }
     if let Some(fault) = report.and_then(|report| report.fault.as_deref()) {
@@ -389,6 +396,8 @@ pub struct RobotMemory {
     sends_report: Option<bool>,
     /// The driver's age in the last message with a report, and when that arrived.
     heard: Option<(StatusAge, Instant)>,
+    /// The last message said that the robot had left the allowed motion mode.
+    left_mode: bool,
     seen: Seen,
     /// The last hand-back seen to be done: the gate repeats it in every later message.
     handed_back: Option<String>,
@@ -427,6 +436,10 @@ fn is_refused_before_the_arm(reason: &str) -> bool {
 impl RobotMemory {
     pub fn sends_report(&self) -> Option<bool> {
         self.sends_report
+    }
+
+    pub fn left_mode(&self) -> bool {
+        self.left_mode
     }
 
     pub fn heard(&self) -> Option<(StatusAge, Instant)> {
@@ -555,6 +568,7 @@ impl RobotMemory {
         let report = state.robot.as_ref();
         self.sends_report = Some(report.is_some());
         self.heard = report.map(|report| (report.status_age, received));
+        self.left_mode = report.is_some_and(left_allowed_mode);
         let is_fresh = report.is_some_and(|report| !is_old(report.status_age, Duration::ZERO));
         let saw_it = match std::mem::replace(&mut self.seen, Seen::SinceConnect) {
             Seen::SinceConnect => true,
@@ -633,6 +647,7 @@ mod tests {
             connected: Some(ms(60_000)),
             state: Some((state, ms(300))),
             heard_before: None,
+            left_mode_before: false,
             arm: Arm::Held,
             stop_unconfirmed: false,
             confirmed_since: false,
@@ -804,6 +819,111 @@ mod tests {
                 assert_eq!(gone(Arm::NotHeld, false, true, dropped), is_old, "{case}");
             }
         }
+    }
+
+    /// The warning to keep clear does not end because Studio drops the message that gave it.
+    #[test]
+    fn keep_clear_outlives_the_message_until_it_is_too_old() {
+        let of = |age: StatusAge, since: u64, arm: Arm, stop_unconfirmed: bool, said: bool| {
+            safety(&Facts {
+                connected: None,
+                state: None,
+                heard_before: Some((age, ms(since))),
+                left_mode_before: said,
+                arm,
+                stop_unconfirmed,
+                teleop_enabled: false,
+                ..facts(&healthy())
+            })
+        };
+        let silent = Some(Safety::DriverSilent);
+        for arm in [Arm::Held, Arm::Unknown, Arm::NotHeld] {
+            let fresh =
+                |stop_unconfirmed, said| of(StatusAge::Ms(100), 900, arm, stop_unconfirmed, said);
+            assert_eq!(fresh(false, true), Some(Safety::LeftAllowedMode));
+            assert_eq!(fresh(true, true), Some(UNCONFIRMED_OUT_OF_MODE));
+            assert_eq!(fresh(true, false), Some(UNCONFIRMED));
+            assert_eq!(fresh(false, false), None);
+            let old = |stop_unconfirmed| of(StatusAge::Ms(100), 901, arm, stop_unconfirmed, true);
+            assert_eq!(old(true), silent);
+            assert_eq!(old(false), silent.clone().filter(|_| arm != Arm::NotHeld));
+        }
+        // A new message speaks for itself.
+        let state = healthy();
+        let back = Facts {
+            left_mode_before: true,
+            teleop_enabled: false,
+            ..facts(&state)
+        };
+        assert_eq!(safety(&back), None);
+    }
+
+    /// Without a message, a click or a change of the link, no text comes and goes again within
+    /// 1.5 s, whatever the last message said.
+    #[test]
+    fn nothing_flashes_while_only_time_passes() {
+        let mut lost = healthy();
+        lost.gate_state = GateState::Leased;
+        lost.mode = GateMode::default();
+        let states = [
+            healthy(),
+            lost,
+            stopped(None),
+            stopped(Some("confirmed")),
+            stopped(Some("unconfirmed")),
+            faulted("write_failed", None),
+            faulted("write_failed", Some("p-1")),
+            faulted("fsm_left_allowlist:1", None),
+        ];
+        let ages = [0, 100, 600, 1000, 1001, 60_000].map(StatusAge::Ms);
+        let ages = ages
+            .into_iter()
+            .chain([StatusAge::Never, StatusAge::Unknown]);
+        let mut cases = 0;
+        for (age, state) in ages.flat_map(|age| states.iter().map(move |state| (age, state))) {
+            let mut state = state.clone();
+            report(&mut state).status_age = age;
+            // No link, an old one, or one that came up with or after the last message.
+            for link in [None, Some(60_000), Some(0), Some(-700), Some(-1600)] {
+                for arm in [Arm::Unknown, Arm::Held, Arm::NotHeld] {
+                    for flags in 0..8 {
+                        let [dropped, stop_unconfirmed, teleop_enabled] =
+                            [1, 2, 4].map(|flag| flags & flag != 0);
+                        let at = |since: i64| {
+                            let since = since as u64;
+                            safety(&Facts {
+                                connected: link.map(|link| ms((link + since as i64) as u64)),
+                                state: (!dropped).then_some((&state, ms(since))),
+                                heard_before: dropped.then_some((age, ms(since))),
+                                left_mode_before: dropped
+                                    && left_allowed_mode(state.robot.as_ref().unwrap()),
+                                arm,
+                                stop_unconfirmed,
+                                teleop_enabled,
+                                ..facts(&state)
+                            })
+                        };
+                        let start = link.map_or(0, |link: i64| (-link).max(0));
+                        let mut changes = vec![(start, at(start))];
+                        for since in (start..8000).step_by(50).map(|since| since + 1) {
+                            let shown = at(since);
+                            if shown != changes.last().unwrap().1 {
+                                changes.push((since, shown));
+                            }
+                        }
+                        cases += 1;
+                        // What shows first was raised by the message or the click.
+                        for pair in changes[1..].windows(2) {
+                            assert!(
+                                pair[0].1.is_none() || pair[1].0 - pair[0].0 >= 1500,
+                                "{link:?} {arm:?} {flags} {state:?}: {changes:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 8 * 8 * 5 * 3 * 8);
     }
 
     /// Connect and Disconnect drop the newest message: the one before it goes on counting.
