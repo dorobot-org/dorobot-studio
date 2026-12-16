@@ -1,5 +1,6 @@
 //! Studio's ARP control lease and the robot vendor commands bound to that lease.
 
+use crate::robot_state::plain_text;
 use chrono::{SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -197,30 +198,66 @@ pub enum ArpError {
     HeartbeatLost,
     #[error("The robot deadman tripped and the robot stopped")]
     DeadmanTripped,
-    #[error("The robot rejected the request ({0}). Check gateway permissions and robot state")]
-    Rejected(String),
+    #[error("The robot rejected the request ({code}{}). Check gateway permissions and robot state",
+        .reason.as_ref().map(|reason| format!(": {reason}")).unwrap_or_default())]
+    Rejected {
+        code: String,
+        /// The robot's own words, as plain text.
+        reason: Option<String>,
+    },
 }
 
 impl ArpError {
+    #[cfg(test)]
     fn rejected(code: &str) -> Self {
+        Self::rejected_with(code, None)
+    }
+
+    /// `message` is what the robot or the gateway says about its `code`. A code with a text of its
+    /// own keeps that.
+    fn rejected_with(code: &str, message: Option<&str>) -> Self {
         match code {
             "LEASE_CONFLICT" | "RESOURCE_BUSY" => Self::LeaseConflict,
             "CONTROLLER_BUSY" => Self::ControllerBusy,
             // A stop that latched but the robot did not confirm ESTOPPED in time.
             "STOP_UNCONFIRMED" => Self::StopUnconfirmed,
             "SESSION_EXPIRED" | "SESSION_UNAVAILABLE" => Self::LeaseRequired,
-            _ => Self::Rejected(
-                code.chars()
+            _ => Self::Rejected {
+                code: code
+                    .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                     .take(64)
                     .collect(),
-            ),
+                reason: message.and_then(plain_text).filter(|reason| reason != code),
+            },
+        }
+    }
+
+    /// The request certainly did nothing: the robot or the gateway answered no, or Studio did not
+    /// send it. After any other error the robot may have carried it out.
+    pub fn refused(&self) -> bool {
+        match self {
+            Self::Disconnected
+            | Self::LeaseRequired
+            | Self::LeaseConflict
+            | Self::ControllerBusy
+            | Self::Estopped
+            | Self::Configuration
+            | Self::TeleopActive
+            | Self::Rejected { .. } => true,
+            Self::StopUnconfirmed
+            | Self::ReleaseUnconfirmed
+            | Self::Unavailable
+            | Self::GatewayClosed
+            | Self::InvalidResponse
+            | Self::HeartbeatLost
+            | Self::DeadmanTripped => false,
         }
     }
 
     fn motion_denied(&self) -> bool {
         matches!(self, Self::ControllerBusy | Self::Estopped)
-            || matches!(self, Self::Rejected(code) if code == "INVALID_PARAMS")
+            || matches!(self, Self::Rejected { code, .. } if code == "INVALID_PARAMS")
     }
 }
 
@@ -943,7 +980,10 @@ impl ArpWsClient {
             .map(|(socket, _)| socket)
             .map_err(|error| match error {
                 tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => {
-                    ArpError::Rejected(format!("HTTP_{}", response.status().as_u16()))
+                    ArpError::Rejected {
+                        code: format!("HTTP_{}", response.status().as_u16()),
+                        reason: None,
+                    }
                 }
                 _ => ArpError::Unavailable,
             })
@@ -1064,9 +1104,22 @@ fn vendor_response(response: &Value) -> Result<Value, ArpError> {
         Some(true) => Ok(response["data"].clone()),
         Some(false) => response["code"]
             .as_str()
-            .map(|code| Err(ArpError::rejected(code)))
+            .map(|code| Err(ArpError::rejected_with(code, response["msg"].as_str())))
             .unwrap_or(Err(ArpError::InvalidResponse)),
         None => Err(ArpError::InvalidResponse),
+    }
+}
+
+/// The `outcome` of a robot-exec/1 reply.
+fn execution_outcome(outcome: &Value) -> Result<Value, ArpError> {
+    let error = &outcome["error"];
+    match outcome["status"].as_str() {
+        Some("ok") => Ok(outcome["value"].clone()),
+        Some("error") => error["code"]
+            .as_str()
+            .map(|code| Err(ArpError::rejected_with(code, error["message"].as_str())))
+            .unwrap_or(Err(ArpError::InvalidResponse)),
+        _ => Err(ArpError::InvalidResponse),
     }
 }
 
@@ -1191,14 +1244,7 @@ impl ArpTransport for ArpWsClient {
                 return Err(ArpError::InvalidResponse);
             }
             self.socket = Some(socket);
-            return match reply["outcome"]["status"].as_str() {
-                Some("ok") => Ok(reply["outcome"]["value"].clone()),
-                Some("error") => reply["outcome"]["error"]["code"]
-                    .as_str()
-                    .map(|code| Err(ArpError::rejected(code)))
-                    .unwrap_or(Err(ArpError::InvalidResponse)),
-                _ => Err(ArpError::InvalidResponse),
-            };
+            return execution_outcome(&reply["outcome"]);
         }
         Err(ArpError::Unavailable)
     }
@@ -1565,6 +1611,103 @@ mod tests {
         assert!(ArpError::rejected("VENDOR_UNREACHABLE")
             .to_string()
             .contains("VENDOR_UNREACHABLE"));
+    }
+
+    #[test]
+    fn a_rejected_request_shows_the_robots_own_reason() {
+        // robot_gate's `cmd/response` and robot-exec/1 answers.
+        let vendor = |code: &str, msg: Value| {
+            vendor_response(&json!({"ok":false,"code":code,"msg":msg}))
+                .unwrap_err()
+                .to_string()
+        };
+        let gateway = |code: &str, message: Value| {
+            execution_outcome(&json!({"status":"error","error":{"code":code,"message":message}}))
+                .unwrap_err()
+                .to_string()
+        };
+        for refused in [
+            vendor("NOT_READY", json!("source_missing")),
+            gateway("NOT_READY", json!("source_missing")),
+        ] {
+            assert_eq!(
+                refused,
+                "The robot rejected the request (NOT_READY: source_missing). \
+                 Check gateway permissions and robot state"
+            );
+        }
+        assert_eq!(
+            vendor("INVALID_PARAMS", json!("mode must be one of ['arm_sdk']")),
+            "The robot rejected the request (INVALID_PARAMS: mode must be one of ['arm_sdk']). \
+             Check gateway permissions and robot state"
+        );
+        // Plain text, one line, 120 characters.
+        assert!(gateway("NOT_READY", json!("gate\n\u{1b}is\u{202e} closed"))
+            .contains("(NOT_READY: gate is closed)"));
+        let long = vendor("NOT_READY", json!("x".repeat(5000)));
+        assert_eq!(long.matches('x').count(), 119);
+        assert!(long.contains("x\u{2026})"), "{long}");
+        // No reason, or one that only repeats the code: as before.
+        for nothing in [
+            json!(""),
+            Value::Null,
+            json!({"a":1}),
+            json!(" \n"),
+            json!("NOT_READY"),
+        ] {
+            for refused in [
+                vendor("NOT_READY", nothing.clone()),
+                gateway("NOT_READY", nothing.clone()),
+            ] {
+                assert_eq!(
+                    refused,
+                    "The robot rejected the request (NOT_READY). \
+                     Check gateway permissions and robot state"
+                );
+            }
+        }
+        // A code with its own text keeps it.
+        assert_eq!(
+            vendor(
+                "CONTROLLER_BUSY",
+                json!("auth.cmd_token must match the claimed session")
+            ),
+            ArpError::ControllerBusy.to_string()
+        );
+        assert!(matches!(
+            execution_outcome(&json!({"status":"error","error":{"message":"x"}})),
+            Err(ArpError::InvalidResponse)
+        ));
+        assert_eq!(
+            execution_outcome(&json!({"status":"ok","value":{"control_epoch":"9"}})).unwrap(),
+            json!({"control_epoch":"9"})
+        );
+    }
+
+    #[test]
+    fn only_an_answer_proves_that_a_request_did_nothing() {
+        for refused in [
+            ArpError::rejected("NOT_READY"),
+            ArpError::rejected("CONTROLLER_BUSY"),
+            ArpError::rejected("LEASE_CONFLICT"),
+            ArpError::LeaseRequired,
+            ArpError::Estopped,
+            ArpError::Disconnected,
+            ArpError::TeleopActive,
+        ] {
+            assert!(refused.refused(), "{refused}");
+        }
+        for doubtful in [
+            ArpError::Unavailable,
+            ArpError::InvalidResponse,
+            ArpError::HeartbeatLost,
+            ArpError::DeadmanTripped,
+            ArpError::StopUnconfirmed,
+            ArpError::ReleaseUnconfirmed,
+            ArpError::GatewayClosed,
+        ] {
+            assert!(!doubtful.refused(), "{doubtful}");
+        }
     }
 
     #[test]

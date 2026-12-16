@@ -4358,6 +4358,7 @@ mod tests {
                 recoverable: prompt.is_some(),
                 recover_prompt: prompt.map(Into::into),
                 freeze: Some("confirmed".into()),
+                ..RobotReport::default()
             }),
             ..RobotStateMsg::new(GateState::Leased, GatePhase::None, Some("FAULT".into()))
         }
