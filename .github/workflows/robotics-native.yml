@@ -62,7 +62,7 @@ jobs:
           mkdir -p tmp/native-ci
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev
-      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - uses: jdx/mise-action@fc42bcc7ddbf51124c30f95a877a0c5168a3bfde # v5.2.1
         with:
           install_args: python@3.12.16 rust@1.100.0
           cache: false
@@ -92,7 +92,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p tmp/native-ci
-      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - uses: jdx/mise-action@fc42bcc7ddbf51124c30f95a877a0c5168a3bfde # v5.2.1
         with:
           install_args: python@3.12.16 rust@1.100.0
           cache: false
@@ -146,7 +146,7 @@ jobs:
           mkdir -p tmp/native-ci
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang cmake pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev
-      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - uses: jdx/mise-action@fc42bcc7ddbf51124c30f95a877a0c5168a3bfde # v5.2.1
         with:
           install_args: python@3.12.16 rust@1.100.0
           cache: false
@@ -183,7 +183,7 @@ jobs:
           mkdir -p tmp/native-ci
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang cmake pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev
-      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - uses: jdx/mise-action@fc42bcc7ddbf51124c30f95a877a0c5168a3bfde # v5.2.1
         with:
           install_args: python@3.12.16 rust@1.100.0
           cache: false
