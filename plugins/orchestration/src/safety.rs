@@ -136,6 +136,8 @@ pub struct Facts<'a> {
     pub connected: Option<Duration>,
     /// The newest `robot.state` and the time since it arrived; none if none came since Connect.
     pub state: Option<(&'a RobotStateMsg, Duration)>,
+    /// What the last message before that said of the driver's age, and the time since it arrived.
+    pub heard_before: Option<(StatusAge, Duration)>,
     pub arm: Arm,
     /// An E-Stop of Studio's ended without a confirmation, and none came since.
     pub stop_unconfirmed: bool,
@@ -216,28 +218,46 @@ fn left_allowed_mode(report: &RobotReport) -> bool {
 }
 
 /// The gate measured the driver's age when it sent the message; the time since it arrived adds up.
-/// A gate that says nothing for two seconds knows nothing of the driver either.
+/// A gate that says nothing for two seconds knows nothing of the driver either. Nothing that
+/// Studio does itself ends that, only a message.
 pub fn driver_silent(facts: &Facts) -> bool {
     if !facts.is_rnc1 {
         return false;
     }
-    let Some((state, since)) = facts.state else {
-        return facts
-            .connected
-            .is_some_and(|connected| connected > ROBOT_STATE_FRESH);
+    let (heard, waited) = match facts.state {
+        Some((state, since)) => (
+            state
+                .robot
+                .as_ref()
+                .map(|report| (report.status_age, since)),
+            facts.connected.is_some(),
+        ),
+        // A new connection gets its first message in a moment.
+        None => (
+            facts.heard_before,
+            facts
+                .connected
+                .is_some_and(|connected| connected > ROBOT_STATE_FRESH),
+        ),
     };
-    let silent = state
-        .robot
-        .as_ref()
-        .is_some_and(|report| is_old(report, since));
-    // After the last hand-back the gate may be shut down while the page is still open.
-    silent && (facts.connected.is_some() || facts.arm != Arm::NotHeld)
+    let Some((age, since)) = heard else {
+        let matters = facts.arm == Arm::Held || facts.stop_unconfirmed;
+        return waited || (facts.connected.is_none() && matters);
+    };
+    // After the last hand-back the gate may be shut down while the page is still open. Then its
+    // messages stop; while they come, they say how the driver is.
+    let shut_down = since > ROBOT_STATE_FRESH
+        && !waited
+        && facts.arm == Arm::NotHeld
+        && !facts.stop_unconfirmed;
+    is_old(age, since) && !shut_down
 }
 
-/// `since` the message arrived, the driver's report is too old to say what the driver does now.
-fn is_old(report: &RobotReport, since: Duration) -> bool {
+/// `since` the message arrived, the driver's report, of this `age` then, is too old to say what
+/// the driver does now.
+fn is_old(age: StatusAge, since: Duration) -> bool {
     since > ROBOT_STATE_FRESH
-        || match report.status_age {
+        || match age {
             StatusAge::Ms(ms) => Duration::from_millis(ms).saturating_add(since) > DRIVER_SILENT,
             StatusAge::Never => true,
             StatusAge::Unknown => false,
@@ -265,8 +285,11 @@ pub struct RobotMemory {
     /// Without regard to an Enable that the robot has not answered yet.
     arm: Arm,
     enable_awaited: bool,
-    /// A message of the robot was seen.
-    has_seen: bool,
+    /// Its gate sends the driver's report; none until it or its advert said so.
+    sends_report: Option<bool>,
+    /// The driver's age in the last message with a report, and when that arrived.
+    heard: Option<(StatusAge, Instant)>,
+    seen: Seen,
     /// The last hand-back seen to be done: the gate repeats it in every later message.
     handed_back: Option<String>,
     /// The result of an E-Stop is still to come.
@@ -277,7 +300,33 @@ pub struct RobotMemory {
     confirmed_at: Option<Instant>,
 }
 
+/// Whether Studio had a message of the robot before the one that shows a new hand-back as done:
+/// else that hand-back may be older than what Studio knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Seen {
+    /// None, or none since an Enable of this connection.
+    #[default]
+    Never,
+    /// Only before Connect. Another program may have moved the arm since.
+    BeforeConnect,
+    SinceConnect,
+}
+
 impl RobotMemory {
+    pub fn sends_report(&self) -> Option<bool> {
+        self.sends_report
+    }
+
+    pub fn heard(&self) -> Option<(StatusAge, Instant)> {
+        self.heard
+    }
+
+    /// The robot's advert has what only a gate with the driver's report has. Its messages know
+    /// better.
+    pub fn advertises_report(&mut self) {
+        self.sends_report.get_or_insert(true);
+    }
+
     /// The robot may accept an Enable from the moment it is sent.
     pub fn arm(&self) -> Arm {
         if self.enable_awaited {
@@ -298,6 +347,9 @@ impl RobotMemory {
 
     pub fn enable_sent(&mut self) {
         self.enable_awaited = true;
+        if self.seen == Seen::BeforeConnect {
+            self.seen = Seen::Never;
+        }
     }
 
     /// Without this, or unless it certainly `refused`, the Enable may have been accepted.
@@ -311,6 +363,13 @@ impl RobotMemory {
     pub fn stop_sent(&mut self) {
         self.enable_answered(false);
         self.stop_awaited = true;
+    }
+
+    /// Another connection follows this robot from now on.
+    pub fn connects(&mut self) {
+        if self.seen == Seen::SinceConnect {
+            self.seen = Seen::BeforeConnect;
+        }
     }
 
     /// The link to the robot is gone, and with it the answer to whatever was on its way.
@@ -336,7 +395,15 @@ impl RobotMemory {
     pub fn see(&mut self, state: &RobotStateMsg, received: Instant) {
         // The gate neither starts an Enable nor forwards under one.
         let no_enable = state.mode == GateMode::default();
-        let has_seen = std::mem::replace(&mut self.has_seen, true);
+        let report = state.robot.as_ref();
+        self.sends_report = Some(report.is_some());
+        self.heard = report.map(|report| (report.status_age, received));
+        let is_fresh = report.is_some_and(|report| !is_old(report.status_age, Duration::ZERO));
+        let saw_it = match std::mem::replace(&mut self.seen, Seen::SinceConnect) {
+            Seen::SinceConnect => true,
+            Seen::BeforeConnect => is_fresh,
+            Seen::Never => false,
+        };
         if let Some(done) = state
             .handback
             .as_ref()
@@ -346,13 +413,11 @@ impl RobotMemory {
             if is_new {
                 self.handed_back = Some(done.id.clone());
             }
-            // Else it may be from before an Enable: Studio did not see it happen.
-            if is_new && has_seen && no_enable {
+            // Else it may be from before an Enable.
+            if is_new && saw_it && no_enable {
                 self.arm = Arm::NotHeld;
             }
         }
-        let report = state.robot.as_ref();
-        let is_fresh = report.is_some_and(|report| !is_old(report, Duration::ZERO));
         if state.arm_mode.is_some() {
             self.arm = Arm::Held;
         } else if self.arm == Arm::Unknown && no_enable && is_fresh {
@@ -424,6 +489,7 @@ mod tests {
             is_rnc1: true,
             connected: Some(ms(60_000)),
             state: Some((state, ms(300))),
+            heard_before: None,
             arm: Arm::Held,
             stop_unconfirmed: false,
             confirmed_since: false,
@@ -542,7 +608,8 @@ mod tests {
             assert_eq!(never(Some(2000), true, arm), None);
             assert_eq!(never(Some(2001), true, arm), Some(Safety::DriverSilent));
             assert_eq!(never(Some(60_000), false, arm), None);
-            assert_eq!(never(None, true, arm), None);
+            let held = (arm == Arm::Held).then_some(Safety::DriverSilent);
+            assert_eq!(never(None, true, arm), held);
         }
     }
 
@@ -562,6 +629,66 @@ mod tests {
         assert_eq!(gone(Arm::NotHeld), None);
         assert_eq!(gone(Arm::Held), Some(Safety::DriverSilent));
         assert_eq!(gone(Arm::Unknown), Some(Safety::DriverSilent));
+        // The gate still talks, and says itself that the driver does not.
+        let mut state = healthy();
+        report(&mut state).status_age = StatusAge::Ms(60_000);
+        let talks = |since: u64| {
+            safety(&Facts {
+                connected: None,
+                state: Some((&state, ms(since))),
+                arm: Arm::NotHeld,
+                teleop_enabled: false,
+                ..facts(&state)
+            })
+        };
+        assert_eq!(talks(2000), Some(Safety::DriverSilent));
+        assert_eq!(talks(2001), None);
+    }
+
+    /// Connect and Disconnect drop the newest message: the one before it goes on counting.
+    #[test]
+    fn without_a_message_the_last_one_before_counts() {
+        let of =
+            |connected: Option<u64>, heard: Option<(StatusAge, u64)>, arm, stop_unconfirmed| {
+                safety(&Facts {
+                    connected: connected.map(ms),
+                    state: None,
+                    heard_before: heard.map(|(age, since)| (age, ms(since))),
+                    arm,
+                    stop_unconfirmed,
+                    teleop_enabled: false,
+                    ..facts(&healthy())
+                })
+            };
+        let silent = Some(Safety::DriverSilent);
+        let gone = Some((StatusAge::Ms(0), 60_000));
+        for heard in [None, gone] {
+            // Held, or with a stop that nobody confirmed.
+            assert_eq!(of(None, heard, Arm::Held, false), silent);
+            assert_eq!(of(None, heard, Arm::Held, true), silent);
+            assert_eq!(of(None, heard, Arm::NotHeld, true), silent);
+            assert_eq!(of(None, heard, Arm::Unknown, true), silent);
+            assert_eq!(of(None, heard, Arm::NotHeld, false), None);
+            // With a new link, whoever carries the arm.
+            for arm in [Arm::Unknown, Arm::Held, Arm::NotHeld] {
+                assert_eq!(of(Some(2001), heard, arm, false), silent);
+            }
+            // A robot that is only being connected again says so itself in a moment.
+            assert_eq!(of(Some(2000), heard, Arm::NotHeld, false), None);
+        }
+        // Nothing was ever heard of a robot that nobody enabled; or it was silent before.
+        assert_eq!(of(None, None, Arm::Unknown, false), None);
+        assert_eq!(of(None, gone, Arm::Unknown, false), silent);
+        // The new link does not end what was true before it.
+        assert_eq!(of(Some(0), gone, Arm::Held, false), silent);
+        // A healthy robot, connected again at once.
+        let healthy = |since| Some((StatusAge::Ms(100), since));
+        assert_eq!(of(None, healthy(900), Arm::Held, false), None);
+        assert_eq!(of(Some(0), healthy(900), Arm::Held, false), None);
+        assert_eq!(of(Some(0), healthy(901), Arm::Held, false), silent);
+        // The gate said that the driver is silent.
+        let dead = Some((StatusAge::Never, 100));
+        assert_eq!(of(Some(0), dead, Arm::NotHeld, false), silent);
     }
 
     // Row 2.
@@ -1137,6 +1264,66 @@ mod tests {
         memory.enable_answered(false);
         memory.see(&done("h-1", StatusAge::Ms(100)), now);
         assert_eq!(memory.arm(), Arm::Held);
+    }
+
+    /// The robot's own messages decide whether it sends the driver's report, its advert only until
+    /// the first one.
+    #[test]
+    fn the_messages_know_better_than_the_advert() {
+        let now = Instant::now();
+        let mut memory = RobotMemory::default();
+        assert_eq!(memory.sends_report(), None);
+        memory.advertises_report();
+        assert_eq!(memory.sends_report(), Some(true));
+        assert_eq!(memory.heard(), None);
+        memory.see(&healthy(), now);
+        assert_eq!(memory.heard(), Some((StatusAge::Ms(100), now)));
+        let mut legacy = healthy();
+        legacy.robot = None;
+        memory.see(&legacy, now);
+        memory.advertises_report();
+        assert_eq!(memory.sends_report(), Some(false));
+        assert_eq!(memory.heard(), None);
+        memory.see(&healthy(), now);
+        memory.connects();
+        assert_eq!(memory.sends_report(), Some(true));
+        assert_eq!(memory.heard(), Some((StatusAge::Ms(100), now)));
+    }
+
+    /// Studio did not listen between two connections, e.g. while another robot was connected.
+    #[test]
+    fn a_handback_while_studio_did_not_listen_needs_a_fresh_report_too() {
+        let now = Instant::now();
+        let done = |age: StatusAge| {
+            let mut state = handed_back("h-1", None);
+            report(&mut state).status_age = age;
+            state
+        };
+        for (age, enabled, arm) in [
+            (StatusAge::Ms(60_000), false, Arm::Held),
+            (StatusAge::Never, false, Arm::Held),
+            // E.g. Studio's own, which ended while it connected again.
+            (StatusAge::Ms(100), false, Arm::NotHeld),
+            // An Enable after Connect: nothing says which was first.
+            (StatusAge::Ms(100), true, Arm::Held),
+        ] {
+            let mut memory = RobotMemory::default();
+            memory.see(&healthy(), now);
+            memory.connects();
+            if enabled {
+                memory.enable_sent();
+                memory.enable_answered(false);
+            }
+            for _ in 0..2 {
+                memory.see(&done(age), now);
+                assert_eq!(memory.arm(), arm, "{age:?} {enabled}");
+            }
+            // From then on Studio listens again.
+            let mut next = handed_back("h-2", None);
+            report(&mut next).status_age = age;
+            memory.see(&next, now);
+            assert_eq!(memory.arm(), Arm::NotHeld);
+        }
     }
 
     /// The robot link went away: no answer to what was on its way is ever read.

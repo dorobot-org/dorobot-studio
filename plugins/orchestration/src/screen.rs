@@ -1110,20 +1110,23 @@ impl OrchestrationPanel {
             .robot
             .as_ref()
             .map(|(state, at)| (state, since(*at)));
+        let memory = self.memories.get(&self.watched_robot);
         let teleop_mode_id = self.teleop_mode_id.as_deref();
         Facts {
-            // Before its first message, the advert tells such a robot from the others.
-            is_rnc1: state.map_or_else(
-                || self.model.supports_handback(),
-                |(state, _)| state.robot.is_some(),
-            ),
+            // Without a message since Connect, what the robot was before; at first its advert tells.
+            is_rnc1: match state {
+                Some((state, _)) => state.robot.is_some(),
+                None => memory
+                    .and_then(RobotMemory::sends_report)
+                    .unwrap_or_else(|| self.model.supports_handback()),
+            },
             connected: (self.model.arp != ArpState::Disconnected)
                 .then(|| self.connected_at.map_or(Duration::ZERO, since)),
             state,
-            arm: self
-                .memories
-                .get(&self.watched_robot)
-                .map_or(Arm::Unknown, RobotMemory::arm),
+            heard_before: memory
+                .and_then(RobotMemory::heard)
+                .map(|(age, at)| (age, since(at))),
+            arm: memory.map_or(Arm::Unknown, RobotMemory::arm),
             stop_unconfirmed: self.remembers(RobotMemory::stop_unconfirmed),
             confirmed_since: self.model.robot.as_ref().is_some_and(|(_, received)| {
                 self.remembers(|memory| memory.confirmed_since(*received))
@@ -1330,12 +1333,18 @@ impl OrchestrationPanel {
         self.memory().lost_touch(Instant::now());
         self.estop_press = None;
         self.control = Some(control);
-        // A new connection says which robot this is; forget the previous one.
+        self.watch(robot_id);
+        self.control_request(ControlAction::Connect)
+    }
+
+    /// The page is about this robot from now on. A new connection says itself what robot this is
+    /// and how it is; until then only what Studio remembers of it counts.
+    fn watch(&mut self, robot_id: String) {
         self.model.capabilities = None;
         self.model.robot = None;
-        self.watched_robot = robot_id;
         self.connected_at = None;
-        self.control_request(ControlAction::Connect)
+        self.watched_robot = robot_id;
+        self.memory().connects();
     }
 
     fn live_view_starting(&self) -> bool {
@@ -2158,6 +2167,9 @@ impl OrchestrationPanel {
         }
         if update.connected {
             self.model.capabilities = update.capabilities;
+            if self.model.supports_handback() {
+                self.memory().advertises_report();
+            }
         }
         // The worker's pending Enable is the one Studio settles; its timer starts when first seen.
         self.model.pending_enable = match (update.pending_enable, self.model.pending_enable.take())
@@ -3068,9 +3080,7 @@ impl OrchestrationPanel {
             self.forget_handback();
             self.model.arp = ArpState::Disconnected;
             self.model.tracking = None;
-            self.model.capabilities = None;
-            self.model.robot = None;
-            self.connected_at = None;
+            self.watch(self.watched_robot.clone());
             self.model.control_settled_at = None;
             self.control_status.clear();
             Ok(())
@@ -3124,10 +3134,17 @@ impl PluginPanel for OrchestrationPanel {
     }
 
     fn wants_periodic_sync(&self) -> bool {
+        // Without any link the safety line still changes when the last message gets too old.
+        let gets_old = self.remembers(|robot| {
+            robot
+                .heard()
+                .is_some_and(|(_, at)| at.elapsed() < 2 * ROBOT_STATE_FRESH)
+        });
         self.cloud.is_some()
             || self.opening_link.is_some()
             || self.recorder.is_some()
             || self.browser.is_some()
+            || gets_old
     }
 
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
@@ -9026,6 +9043,12 @@ mod tests {
             assert_eq!(line(&mut cx, &panel), None);
             panel.render(&mut cx, now + Duration::from_millis(2001));
             assert_eq!(line(&mut cx, &panel), says);
+            // An E-Stop fails, and the link goes: the advert was all that Studio ever got.
+            panel.memory().stop_ended(false, now);
+            panel.watch(panel.watched_robot.clone());
+            panel.model.arp = ArpState::Disconnected;
+            panel.render(&mut cx, now);
+            assert_eq!(line(&mut cx, &panel), says);
         }
     }
 
@@ -9371,20 +9394,12 @@ mod tests {
         }
     }
 
-    /// Nobody reads the answer to an E-Stop once its link is gone.
+    /// Nobody reads the answer to an E-Stop once its link is gone, and no `robot.state` comes.
     #[test]
     fn an_estop_whose_link_goes_first_is_unconfirmed() {
         let ways: [fn(&mut Live); 2] = [
             |live| {
-                let button = live.panel.root.button(&live.cx, ids!(unlink)).widget_uid();
-                let unlink = live.cx.capture_actions(|cx| {
-                    cx.widget_action(button, ButtonAction::Clicked(KeyModifiers::default()));
-                });
-                let now = Instant::now();
-                live.panel
-                    .action(&mut live.cx, &unlink, now)
-                    .unwrap()
-                    .unwrap();
+                live.clicks(ids!(unlink));
                 assert!(live.panel.recorder.is_none());
             },
             // The worker died.
@@ -9394,7 +9409,7 @@ mod tests {
                 live.panel.poll_arp(Instant::now());
             },
         ];
-        for go in ways {
+        for (index, go) in ways.into_iter().enumerate() {
             let mut live = live(HashMap::new());
             live.gateway.answer_with(|op, _| {
                 let wait = if op == "stop" { 500 } else { 0 };
@@ -9407,9 +9422,302 @@ mod tests {
             live.show(teleop());
             assert_eq!(line(&mut live.cx, &live.panel), None, "still waiting");
             go(&mut live);
-            live.show(teleop());
-            assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
+            // The last message is still fresh, then it is not any more.
+            let now = Instant::now();
+            live.panel.render(&mut live.cx, now);
+            let says = says(UNCONFIRMED, true);
+            assert_eq!(line(&mut live.cx, &live.panel), says, "{index}");
+            live.panel
+                .render(&mut live.cx, now + Duration::from_millis(2001));
+            let later = line(&mut live.cx, &live.panel);
+            assert_eq!(later, self::says(SILENT, true), "{index}");
         }
+    }
+
+    // ---- the gate is dead: whatever is clicked, no message comes any more ----
+
+    impl Live {
+        /// The gate and the robot behind it are gone; its last message arrived a while ago.
+        fn gate_dies(&mut self, last: RobotStateMsg) {
+            let before = Instant::now() - Duration::from_millis(2100);
+            self.panel.apply_robot_state(&mut self.cx, last, before);
+            let nobody = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            self.gateway = FakeGateway::start(nobody);
+            self.robot = FakeRobot::start(&self.session, "nobody", json!({}));
+        }
+
+        /// Teleop was released and `Return arm` not clicked; then the gate dies.
+        fn gate_dies_with_the_arm_held(&mut self) {
+            self.panel.control_request(ControlAction::Release).unwrap();
+            settle(&mut self.panel);
+            self.gate_dies(lost_teleop());
+            self.reads_silent("the gate died");
+        }
+
+        /// Click a button of the page that is there to be clicked.
+        fn clicks(&mut self, button: &[LiveId]) {
+            assert!(enabled(&self.cx, &self.panel, button), "{button:?}");
+            let button = self.panel.root.button(&self.cx, button).widget_uid();
+            let clicked = self.cx.capture_actions(|cx| {
+                cx.widget_action(button, ButtonAction::Clicked(KeyModifiers::default()));
+            });
+            let now = Instant::now();
+            self.panel
+                .action(&mut self.cx, &clicked, now)
+                .unwrap()
+                .unwrap();
+            self.panel.render(&mut self.cx, now);
+        }
+
+        /// The line as the page shows it now, in both languages.
+        fn reads_silent(&mut self, when: &str) {
+            for (language, text) in [
+                (Language::Chinese, "机器人驱动没有响应——请用机器人遥控器"),
+                (Language::English, SILENT),
+            ] {
+                self.panel.language = language;
+                self.panel.render(&mut self.cx, Instant::now());
+                let line = line(&mut self.cx, &self.panel);
+                assert_eq!(line, says(text, true), "{when}");
+            }
+        }
+
+        /// The same on every timer tick until `done`.
+        fn reads_silent_until(&mut self, when: &str, done: fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.reads_silent(when);
+                if done(self) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{when}: never done");
+                std::thread::sleep(Duration::from_millis(20));
+                self.panel.poll_io(&mut self.cx, Instant::now());
+            }
+        }
+
+        /// E-Stop, until it ended without a confirmation.
+        fn estop_fails(&mut self) {
+            self.draw();
+            self.press();
+            self.reads_silent("E-Stop pressed");
+            self.release();
+            self.reads_silent_until("E-Stop clicked", |live| {
+                !live.panel.control_busy && live.panel.telemetry_stop.is_none()
+            });
+            assert!(self.panel.memory().stop_unconfirmed());
+        }
+
+        fn connects_to(&mut self, robot: &str) {
+            let field = self.panel.root.text_input(&self.cx, ids!(robot_id));
+            field.set_text(&mut self.cx, robot);
+            self.clicks(ids!(arp_connect));
+        }
+    }
+
+    fn can_connect(live: &Live) -> bool {
+        enabled(&live.cx, &live.panel, ids!(arp_connect))
+    }
+
+    /// "Claim Control or Connect again to reconnect", says the robot control block.
+    #[test]
+    fn connecting_again_to_a_dead_gate_keeps_the_alarm() {
+        let mut live = live(HashMap::new());
+        live.gate_dies_with_the_arm_held();
+        live.reads_silent_until("the link went", can_connect);
+        live.clicks(ids!(arp_connect));
+        live.reads_silent_until("Connect clicked", can_connect);
+        live.estop_fails();
+        // It takes a message to end it.
+        live.show(teleop());
+        assert_ne!(line(&mut live.cx, &live.panel), says(SILENT, true));
+    }
+
+    #[test]
+    fn disconnecting_from_a_dead_gate_keeps_the_alarm() {
+        let mut live = live(HashMap::new());
+        live.gate_dies(teleop());
+        live.estop_fails();
+        live.clicks(ids!(unlink));
+        live.reads_silent("Disconnect clicked");
+        assert!(live.panel.control.is_none());
+        let link = RecorderLink::from_session(live.session.clone(), "g1-lab-01".into());
+        live.panel.recorder = Some(link.unwrap());
+        live.reads_silent("telemetry connected again");
+        // Over Zenoh only.
+        live.estop_fails();
+        live.clicks(ids!(arp_connect));
+        live.reads_silent_until("Connect clicked", can_connect);
+    }
+
+    /// The gate dies just as the tester disconnects: the alarm comes up without a link too.
+    #[test]
+    fn the_alarm_comes_up_after_disconnect() {
+        let mut live = live(HashMap::new());
+        live.show(teleop());
+        live.draw();
+        live.press();
+        live.release();
+        settle(&mut live.panel);
+        live.clicks(ids!(unlink));
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        // The host goes on ticking until then.
+        assert!(live.panel.wants_periodic_sync());
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(live.panel.wants_periodic_sync());
+        live.reads_silent("without a message");
+        std::thread::sleep(Duration::from_millis(2000));
+        assert!(!live.panel.wants_periodic_sync());
+        live.reads_silent("still");
+    }
+
+    /// Everything else that drops the last message or the capabilities, or might.
+    #[test]
+    fn nothing_that_is_clicked_ends_the_alarm_of_a_dead_gate() {
+        type Act = fn(&mut Live);
+        let acts: [(&str, Act); 9] = [
+            ("another robot and back", |live| {
+                live.reads_silent_until("the link went", can_connect);
+                live.connects_to("g1-lab-02");
+                // Studio knows nothing of that one.
+                assert_eq!(line(&mut live.cx, &live.panel), None);
+                wait_for("the other robot", || {
+                    live.panel.poll_io(&mut live.cx, Instant::now());
+                    live.panel.render(&mut live.cx, Instant::now());
+                    assert_eq!(line(&mut live.cx, &live.panel), None);
+                    can_connect(live)
+                });
+                live.connects_to("g1-lab-01");
+            }),
+            ("other gateway settings", |live| {
+                live.reads_silent_until("the link went", can_connect);
+                for (field, value) in [
+                    (ids!(gateway_url) as &[LiveId], "no address"),
+                    (ids!(gateway_token), ""),
+                ] {
+                    let field = live.panel.root.text_input(&live.cx, field);
+                    field.set_text(&mut live.cx, value);
+                    live.reads_silent(value);
+                }
+                assert!(live.panel.connect_arp(&mut live.cx).is_err());
+            }),
+            ("the worker died, then Connect", |live| {
+                let (_, updates) = std::sync::mpsc::channel();
+                live.panel.control.as_mut().unwrap().updates = updates;
+                live.panel.poll_arp(Instant::now());
+                live.reads_silent("the worker died");
+                live.clicks(ids!(arp_connect));
+            }),
+            ("Connect, then Claim Control", |live| {
+                live.reads_silent_until("the link went", can_connect);
+                live.clicks(ids!(arp_connect));
+                live.reads_silent_until("Connect clicked", can_connect);
+                live.clicks(ids!(lease));
+            }),
+            ("a gateway without the robot behind it", |live| {
+                live.reads_silent_until("the link went", can_connect);
+                live.clicks(ids!(arp_connect));
+                live.reads_silent_until("Connect clicked", can_connect);
+                for caps in [None, Some(generic_caps())] {
+                    let update = ControlUpdate {
+                        action: Some(ControlAction::Connect),
+                        generation: live.panel.control.as_ref().unwrap().generation(),
+                        state: ArpState::Connected,
+                        stopping: false,
+                        result: Ok(()),
+                        connected: true,
+                        capabilities: caps,
+                        pending_enable: None,
+                        handback: None,
+                        stop_unconfirmed: false,
+                        refused: false,
+                    };
+                    live.panel.apply_control_update(update, Instant::now());
+                    live.reads_silent("no hand-back in its advert");
+                }
+            }),
+            ("Release Control", |live| {
+                live.panel.control_request(ControlAction::Release).unwrap();
+            }),
+            ("Stand / Reset", |live| {
+                live.panel.control_request(ControlAction::Reset).unwrap();
+            }),
+            ("the device ID", |live| {
+                live.panel.change_device_id(&mut live.cx);
+            }),
+            // The page polls and draws only while it is shown.
+            ("the page was hidden", |_| {
+                std::thread::sleep(Duration::from_millis(500));
+            }),
+        ];
+        std::thread::scope(|scope| {
+            for (act, go) in acts {
+                scope.spawn(move || {
+                    let mut live = live(HashMap::new());
+                    live.gate_dies_with_the_arm_held();
+                    go(&mut live);
+                    live.reads_silent_until(act, |live| !live.panel.control_busy);
+                    live.estop_fails();
+                });
+            }
+        });
+    }
+
+    /// The lease goes with the gate: its worker stops the robot, and nobody confirms it.
+    #[test]
+    fn a_lease_lost_to_a_dead_gate_keeps_the_alarm() {
+        let mut live = live(HashMap::new());
+        live.gate_dies(teleop());
+        live.reads_silent_until("the lease was lost", |live| {
+            live.panel.model.arp == ArpState::Estopped && !live.panel.control_busy
+        });
+        live.clicks(ids!(unlink));
+        live.reads_silent("Disconnect clicked");
+    }
+
+    /// A healthy robot is not called silent because Studio connects to it again.
+    #[test]
+    fn connecting_again_to_a_healthy_robot_raises_nothing() {
+        let mut live = live(HashMap::new());
+        live.panel.control_request(ControlAction::Release).unwrap();
+        settle(&mut live.panel);
+        live.show(lost_teleop());
+        live.clicks(ids!(unlink));
+        let link = RecorderLink::from_session(live.session.clone(), "g1-lab-01".into());
+        live.panel.recorder = Some(link.unwrap());
+        live.panel.render(&mut live.cx, Instant::now());
+        live.clicks(ids!(arp_connect));
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        settle(&mut live.panel);
+        live.panel.render(&mut live.cx, Instant::now());
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        live.show(lost_teleop());
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+    }
+
+    /// A hand-back that Studio did not see, because another robot was connected.
+    #[test]
+    fn an_old_handback_proves_nothing_after_a_change_of_robot() {
+        let mut live = live(HashMap::new());
+        live.show(teleop());
+        for robot in ["g1-lab-02", "g1-lab-01"] {
+            live.panel.model.arp = ArpState::Disconnected;
+            live.panel.control_busy = false;
+            live.panel.render(&mut live.cx, Instant::now());
+            live.connects_to(robot);
+        }
+        let mut state = aged(lost_teleop(), 60_000);
+        state.arm_mode = None;
+        state.handback = Some(HandbackReport {
+            id: "hb-9".into(),
+            status: "done".into(),
+            reason: None,
+        });
+        live.show(state);
+        live.reads_silent("an old hand-back");
     }
 
     /// Two confirming clicks on end: neither's plain stop raises anything.
