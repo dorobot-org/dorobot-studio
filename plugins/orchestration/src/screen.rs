@@ -3025,9 +3025,12 @@ impl OrchestrationPanel {
             && self.control.is_some()
             && !matches!(self.model.arp, ArpState::Disconnected | ArpState::Connected)
             && !matches!(state, GuidedState::Recording | GuidedState::Stopping);
+        // Without the robot's answer to the capability request, the G1 verbs. A gate that sends
+        // the driver's report never damps the robot on Release Control.
+        let damps = self.model.verb_set() == VerbSet::G1 && !self.facts(now).is_rnc1;
         self.root
             .label(cx, ids!(release_warning))
-            .set_visible(cx, can_release && self.model.verb_set() == VerbSet::G1);
+            .set_visible(cx, can_release && damps);
         let timeout = self.recorder_timeout(now);
         let timeout_banner = self.root.label(cx, ids!(recorder_timeout));
         timeout_banner.set_visible(cx, timeout.is_some());
@@ -9979,6 +9982,27 @@ mod tests {
             .params("stop")
             .iter()
             .all(|stop| stop.get("recover_prompt").is_none()));
+    }
+
+    /// M-3 of the final review. A robot that does not answer the capability request at Connect is
+    /// taken for a G1 behind the old gate, whose Release Control damps it. Once `robot.state`
+    /// carries the driver's report, the page no longer says so.
+    #[test]
+    fn release_control_damps_nothing_where_the_driver_reports() {
+        for has_report in [true, false] {
+            let mut live = live(HashMap::new());
+            live.panel.model.capabilities = None;
+            live.panel.memories.clear();
+            live.panel.render(&mut live.cx, Instant::now());
+            assert!(visible(&live.cx, &live.panel, ids!(release_warning)));
+            let mut state = teleop();
+            if !has_report {
+                state.robot = None;
+            }
+            live.show(state);
+            let shown = visible(&live.cx, &live.panel, ids!(release_warning));
+            assert_eq!(shown, !has_report);
+        }
     }
 
     // Rule 7.
