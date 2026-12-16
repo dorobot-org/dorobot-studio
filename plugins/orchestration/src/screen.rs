@@ -1503,8 +1503,11 @@ impl OrchestrationPanel {
                 EstopAction::Confirm(prompt) => {
                     let robot = self.model.robot.as_ref();
                     let current = robot.and_then(|(robot, _)| robot.recover_prompt());
+                    // A message may have taken the hint away since it was drawn: once the robot
+                    // has left the allowed mode, nothing is confirmed.
+                    let asks = recoverable(&self.facts(Instant::now())).is_some();
                     // Only the gateway's stop can name a prompt.
-                    if current == Some(prompt.as_str()) && self.control.is_some() {
+                    if current == Some(prompt.as_str()) && asks && self.control.is_some() {
                         stopped = Some(self.stop_robot(cx, Some(prompt)));
                         let naming = self.control.as_ref().map(ControlLink::generation);
                         if let Some(press) = &mut self.estop_press {
@@ -3153,7 +3156,7 @@ impl OrchestrationPanel {
         let facts = self.facts(now);
         let arm = facts.arm;
         let ask = recoverable(&facts).map(|ask| ask.text(self.language, arm));
-        let state = safety(&facts).filter(|state| !matches!(state, Safety::Recoverable { .. }));
+        let state = safety(&facts).filter(|state| !matches!(state, Safety::Recoverable));
         let prompt = ask.as_ref().and_then(|_| self.model.shown_prompt(now));
         let hint = self.root.widget(cx, ids!(recover_hint));
         if let Some(mut hint) = hint.borrow_mut::<RecoverHint>() {
@@ -5084,13 +5087,14 @@ mod tests {
     fn named_by(panel: &OrchestrationPanel, actions: &Actions) -> Option<String> {
         let robot = panel.model.robot.as_ref();
         let current = robot.and_then(|(robot, _)| robot.recover_prompt());
+        let asks = recoverable(&panel.facts(Instant::now())).is_some();
         actions
             .filter_widget_actions_cast::<EstopAction>(panel.root.widget_uid())
             .find_map(|action| match action {
                 EstopAction::Confirm(prompt) => Some(prompt),
                 _ => None,
             })
-            .filter(|prompt| Some(prompt.as_str()) == current && panel.control.is_some())
+            .filter(|prompt| Some(prompt.as_str()) == current && asks && panel.control.is_some())
     }
 
     /// The page in a window without a screen: real draw passes, and the events a window sends.
@@ -9326,6 +9330,15 @@ mod tests {
                  请远离手臂，并叫工程人员",
                 false,
             ),
+            // Whatever prompt comes: no hint (ruling F-a).
+            (
+                in_fault(left, Some("prompt-1")),
+                "Robot left the allowed motion mode — the software no longer commands the arms; \
+                 they may still move. Keep clear, call the engineer",
+                "机器人离开了允许的运动模式——软件不再向手臂发命令，但手臂可能还会动。\
+                 请远离手臂，并叫工程人员",
+                false,
+            ),
             (
                 lost_teleop(),
                 STOPPED_TELEOP,
@@ -9345,20 +9358,12 @@ mod tests {
             assert_eq!(line(&mut cx, &panel), None, "after {english}");
         }
         // An open prompt is the hint's, which stands where the line would.
-        for (fault, english, chinese) in [
-            (
-                "telemetry_lost",
-                "Feedback recovered — click E-Stop (press and let go) to re-confirm, \
-                 then Stand / Reset",
-                "反馈已恢复——请点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
-            ),
-            (
-                left,
-                "Feedback recovered — keep clear of the arms, click E-Stop (press and let go) \
-                 to re-confirm, then Stand / Reset",
-                "反馈已恢复——请远离手臂，点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
-            ),
-        ] {
+        for (fault, english, chinese) in [(
+            "telemetry_lost",
+            "Feedback recovered — click E-Stop (press and let go) to re-confirm, \
+             then Stand / Reset",
+            "反馈已恢复——请点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
+        )] {
             panel.apply_robot_state(&mut cx, in_fault(fault, Some("prompt-1")), now);
             for (language, says) in [(Language::English, english), (Language::Chinese, chinese)] {
                 panel.language = language;
@@ -9709,16 +9714,43 @@ mod tests {
                 live.panel.language = language;
                 live.show(state.clone());
                 assert_eq!(line(&mut live.cx, &live.panel), says);
-                let hint = hint(&live.cx, &live.panel);
-                assert_eq!(hint.is_some(), prompt.is_some());
-                assert!(hint.is_none_or(|hint| {
-                    hint.contains("keep clear of the arms") || hint.contains("请远离手臂")
-                }));
+                assert_eq!(hint(&live.cx, &live.panel), None, "{prompt:?}");
             }
             live.panel.language = Language::English;
             live.show(aged(state, 1001));
             assert_eq!(line(&mut live.cx, &live.panel), says(SILENT, true));
         }
+    }
+
+    /// I-2 of the final review, ruling F-a. After the robot left the allowed mode a confirming
+    /// click would make the driver write to the arms of a robot that somebody has just damped. An
+    /// older driver may still open a prompt then: the page asks for no click, and a click names no
+    /// prompt, also if the hint was drawn just before the message came.
+    #[test]
+    fn after_the_robot_left_the_allowed_mode_no_click_confirms_anything() {
+        let left = || in_fault("fsm_left_allowlist:801", Some("prompt-1"));
+        let mode = "Robot left the allowed motion mode — the software no longer commands the \
+                    arms; they may still move. Keep clear, call the engineer";
+        let mut live = live(HashMap::new());
+        live.show(left());
+        assert_eq!(hint(&live.cx, &live.panel), None);
+        assert_eq!(line(&mut live.cx, &live.panel), says(mode, false));
+        live.draw();
+        assert_eq!(live.click(), plain());
+        assert_eq!(live.stops_of(tap), plain());
+        // The hint was drawn for another fault, and the message comes between two draw passes.
+        let mut live = self::live(HashMap::new());
+        live.show(in_fault("telemetry_lost", Some("prompt-1")));
+        live.draw();
+        let now = Instant::now();
+        let message = live.gate_knows(left(), now);
+        live.panel.apply_robot_state(&mut live.cx, message, now);
+        assert_eq!(live.click(), plain());
+        assert!(live
+            .gateway
+            .params("stop")
+            .iter()
+            .all(|stop| stop.get("recover_prompt").is_none()));
     }
 
     // Rule 7.
@@ -12711,10 +12743,10 @@ mod tests {
             let (cx, panel, _) = offline();
             panel.root.button(&cx, ids!(estop)).area().rect(&cx)
         };
-        let mut worst = latched_in_fault();
-        report(&mut worst).fault = named("fsm_left_allowlist:801");
+        // The hint and a red text below it.
+        let worst = latched_in_fault();
         let mut latched_out_of_mode = worst.clone();
-        report(&mut latched_out_of_mode).recover_prompt = Said::Null;
+        report(&mut latched_out_of_mode).fault = named("fsm_left_allowlist:801");
         let mut lost = lost_teleop();
         lost.arm_mode = Said::Null;
         // Nothing says who carries the arm: no fresh report, or an Enable that is starting.

@@ -46,10 +46,10 @@ pub enum Safety {
     },
     Fault(String),
     LeftAllowedMode,
-    /// A fault whose recovery prompt is open: a confirming click on E-Stop ends it.
-    Recoverable {
-        keep_clear: bool,
-    },
+    /// A fault whose recovery prompt is open: a confirming click on E-Stop ends it. Never once the
+    /// robot has left the allowed motion mode: the click would make the driver write to the arms
+    /// of a robot that somebody has just damped (ruling F-a).
+    Recoverable,
     /// Studio enabled teleop, but the gate forwards nothing any more.
     TeleopStopped {
         reason: Option<String>,
@@ -118,19 +118,12 @@ impl Safety {
             Self::LeftAllowedMode => "机器人离开了允许的运动模式——软件不再向手臂发命令，\
                                       但手臂可能还会动。请远离手臂，并叫工程人员"
                 .into(),
-            Self::Recoverable { keep_clear } if english => format!(
-                "Feedback recovered — {}click E-Stop (press and let go) to re-confirm, \
-                 then Stand / Reset",
-                if *keep_clear {
-                    "keep clear of the arms, "
-                } else {
-                    ""
-                }
-            ),
-            Self::Recoverable { keep_clear } => format!(
-                "反馈已恢复——请{}点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
-                if *keep_clear { "远离手臂，" } else { "" }
-            ),
+            Self::Recoverable if english => "Feedback recovered — click E-Stop (press and let go) \
+                                              to re-confirm, then Stand / Reset"
+                .into(),
+            Self::Recoverable => {
+                "反馈已恢复——请点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset".into()
+            }
             Self::TeleopStopped { reason } if english => format!(
                 "Teleop stopped{} — recalibrate if the headset reconnected, \
                  then Stand / Reset and Enable Teleop again",
@@ -336,15 +329,14 @@ fn is_reported_after(state: &RobotStateMsg, at: Instant, event: Option<Instant>)
 }
 
 /// The gate holds a recovery prompt open and the driver answers: the operator is asked for a
-/// confirming click, also while a more urgent state shows.
+/// confirming click, also while a more urgent state shows. Whatever prompt comes, not once the
+/// robot has left the allowed motion mode.
 pub fn recoverable(facts: &Facts) -> Option<Safety> {
-    if !facts.is_rnc1 || driver_silent(facts) {
+    if !facts.is_rnc1 || driver_silent(facts) || left_allowed_mode(facts) {
         return None;
     }
     facts.report()?.recover_prompt.value()?;
-    Some(Safety::Recoverable {
-        keep_clear: left_allowed_mode(facts),
-    })
+    Some(Safety::Recoverable)
 }
 
 /// None if the message does not say.
@@ -1266,7 +1258,7 @@ mod tests {
                 |state| report(state).recover_prompt = named("p-1"),
                 |facts| facts
             ),
-            Some(Safety::Recoverable { keep_clear: false })
+            Some(Safety::Recoverable)
         );
         assert_eq!(
             of(same, |facts| Facts {
@@ -1375,10 +1367,7 @@ mod tests {
             let prompt = |state: &mut RobotStateMsg| {
                 report(state).recover_prompt = named("p-1");
             };
-            assert_eq!(
-                of(prompt, arm, |facts| facts),
-                Some(Safety::Recoverable { keep_clear: false })
-            );
+            assert_eq!(of(prompt, arm, |facts| facts), Some(Safety::Recoverable));
         }
         // The rank of row 2: above a lost teleop; that of row 6: below it.
         for (arm, says) in [
@@ -1646,9 +1635,8 @@ mod tests {
         for prompt in [None, Some("prompt-1")] {
             let state = latched(LEFT, prompt);
             assert_eq!(safety(&facts(&state)), Some(UNCONFIRMED_OUT_OF_MODE));
-            // The hint of this fault stays beside it.
-            let hint = prompt.map(|_| Safety::Recoverable { keep_clear: true });
-            assert_eq!(recoverable(&facts(&state)), hint);
+            // No hint, whatever prompt comes (ruling F-a).
+            assert_eq!(recoverable(&facts(&state)), None);
             // The gate does not show the latch, but Studio's own E-Stop ended unconfirmed.
             let mut state = faulted(LEFT, prompt);
             let remembered = Facts {
@@ -1695,10 +1683,7 @@ mod tests {
             teleop_enabled: false,
             ..facts(&state)
         };
-        assert_eq!(
-            safety(&facts),
-            Some(Safety::Recoverable { keep_clear: false })
-        );
+        assert_eq!(safety(&facts), Some(Safety::Recoverable));
         facts.confirming = false;
         assert_eq!(safety(&facts), Some(UNCONFIRMED));
         // It hides nothing else.
@@ -1724,16 +1709,11 @@ mod tests {
             of("telemetry_lost", None),
             Some(Safety::Fault("telemetry_lost".into()))
         );
-        assert_eq!(
-            of("telemetry_lost", Some("p-1")),
-            Some(Safety::Recoverable { keep_clear: false })
-        );
+        assert_eq!(of("telemetry_lost", Some("p-1")), Some(Safety::Recoverable));
         for code in ["fsm_left_allowlist:801", "fsm_left_allowlist"] {
-            assert_eq!(of(code, None), Some(Safety::LeftAllowedMode));
-            assert_eq!(
-                of(code, Some("p-1")),
-                Some(Safety::Recoverable { keep_clear: true })
-            );
+            for prompt in [None, Some("p-1")] {
+                assert_eq!(of(code, prompt), Some(Safety::LeftAllowedMode));
+            }
         }
         assert_eq!(
             of("fsm_not_allowed", None),
@@ -1826,10 +1806,11 @@ mod tests {
         report(&mut other).fault = named("write_failed");
         assert_eq!(of(&other), Some(UNCONFIRMED));
         report(&mut state).freeze = named("confirmed");
-        assert_eq!(of(&state), Some(Safety::Recoverable { keep_clear: true }));
-        report(&mut state).recover_prompt = Said::Null;
+        // With the prompt still open: there is no hint after the robot left the allowed mode.
         assert_eq!(of(&state), Some(Safety::LeftAllowedMode));
         report(&mut state).fault = named("write_failed");
+        assert_eq!(of(&state), Some(Safety::Recoverable));
+        report(&mut state).recover_prompt = Said::Null;
         assert_eq!(of(&state), Some(Safety::Fault("write_failed".into())));
         report(&mut state).fault = Said::Null;
         assert_eq!(
@@ -1942,18 +1923,11 @@ mod tests {
                  请远离手臂，并叫工程人员",
             ),
             (
-                Safety::Recoverable { keep_clear: false },
+                Safety::Recoverable,
                 Arm::Held,
                 "Feedback recovered — click E-Stop (press and let go) to re-confirm, \
                  then Stand / Reset",
                 "反馈已恢复——请点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
-            ),
-            (
-                Safety::Recoverable { keep_clear: true },
-                Arm::Held,
-                "Feedback recovered — keep clear of the arms, click E-Stop (press and let go) to \
-                 re-confirm, then Stand / Reset",
-                "反馈已恢复——请远离手臂，点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
             ),
             (
                 Safety::TeleopStopped { reason: None },
