@@ -8,7 +8,9 @@ use crate::safety::{driver_silent, recoverable, safety, teleop_stopped, Tone};
 use crate::safety::{Arm, Facts, RobotMemory, Safety};
 use dorobot_studio_core::{
     api::Backend,
-    arp_backend::{new_stop_id, ArpState, ArpWsClient, RobotCapabilities, TeleopMode, VerbSet},
+    arp_backend::{
+        new_stop_id, ArpError, ArpState, ArpWsClient, RobotCapabilities, TeleopMode, VerbSet,
+    },
     collection_task_client::{build_reviewer_url, CloudTaskClient, CollectionTask, TaskFilters},
     guided_session::{
         GestureContext, GuidedCollectionSession, GuidedState, RecorderCmd, RecorderState,
@@ -37,6 +39,15 @@ use std::{
 use uuid::Uuid;
 
 const RECORDER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// What the control status says before the gateway's error, in English and Chinese.
+const STILL_ESTOPPED: [&str; 2] = ["Emergency stop still active.", "急停仍然有效。"];
+const ESTOP_INCOMPLETE: [&str; 2] = [
+    "E-stop confirmation incomplete. Check the robot and gateway.",
+    "急停确认未完成。请检查机器人和网关。",
+];
+/// `ArpError::StopUnconfirmed` in Chinese.
+const NOT_CONFIRMED_YET: &str =
+    "机器人当时还没有确认停止。等 E-Stop 旁边那一行显示机器人已确认停止，再点 Stand / Reset";
 pub(crate) const ROBOT_STATE_FRESH: Duration = Duration::from_secs(2);
 // A gesture that waited longer (e.g. while another page was shown) is dropped, not applied late.
 const GESTURE_MAX_AGE: Duration = Duration::from_secs(1);
@@ -2429,11 +2440,11 @@ impl OrchestrationPanel {
             }
             Err(error) if update.state == ArpState::Estopped && !update.stopping => {
                 match update.action {
-                    Some(ControlAction::Estop) | None => format!(
-                        "E-stop confirmation incomplete. Check the robot and gateway. {error}"
-                    ),
+                    Some(ControlAction::Estop) | None => {
+                        format!("{} {error}", ESTOP_INCOMPLETE[0])
+                    }
                     // E.g. a Stand / Reset that did not get through: retrying it is safe.
-                    Some(_) => format!("Emergency stop still active. {error}"),
+                    Some(_) => format!("{} {error}", STILL_ESTOPPED[0]),
                 }
             }
             Err(error) => error,
@@ -3127,8 +3138,17 @@ impl OrchestrationPanel {
         self.render_thumbnails(cx, now);
     }
 
-    /// The control status, which never calls teleop enabled when the gate stopped forwarding.
+    /// The control status, which never calls teleop enabled when the gate stopped forwarding. It is
+    /// in English, but for a stop that the robot had not confirmed.
     fn lease_line(&self, now: Instant) -> String {
+        let unconfirmed = ArpError::StopUnconfirmed.to_string();
+        for [english, chinese] in [STILL_ESTOPPED, ESTOP_INCOMPLETE] {
+            if self.language == Language::Chinese
+                && self.control_status == format!("{english} {unconfirmed}")
+            {
+                return format!("{chinese}{NOT_CONFIRMED_YET}");
+            }
+        }
         match self
             .control_status
             .strip_suffix(arp_label(ArpState::TeleopEnabled))
@@ -9000,6 +9020,67 @@ mod tests {
         );
     }
 
+    /// M-2 of the final review. The gate refused Stand / Reset, or did not confirm an E-Stop, while
+    /// the robot had not confirmed the stop. The page says what to wait for, also when the line
+    /// beside E-Stop already says that the robot has confirmed it.
+    #[test]
+    fn a_stop_the_robot_had_not_confirmed_says_what_to_wait_for() {
+        let now = Instant::now();
+        let english = "The robot had not confirmed the stop yet. Once the line beside E-Stop says \
+                       that it has, click Stand / Reset";
+        let chinese = "机器人当时还没有确认停止。等 E-Stop 旁边那一行显示机器人已确认停止，\
+                       再点 Stand / Reset";
+        // It quotes the line.
+        let confirmed = Safety::StopConfirmed {
+            nothing_held: false,
+        };
+        assert!(chinese.contains(&confirmed.text(Language::Chinese, Arm::Held)));
+        for is_reset in [true, false] {
+            let (mut cx, mut panel) = panel_fixture(now);
+            panel.apply_robot_state(&mut cx, latched(Some("confirmed")), now);
+            let (action, before) = if is_reset {
+                (ControlAction::Reset, STILL_ESTOPPED)
+            } else {
+                (ControlAction::Estop, ESTOP_INCOMPLETE)
+            };
+            let update = ControlUpdate {
+                action: Some(action),
+                generation: 0,
+                state: ArpState::Estopped,
+                stopping: false,
+                result: Err(ArpError::StopUnconfirmed.to_string()),
+                connected: false,
+                capabilities: None,
+                pending_enable: None,
+                handback: None,
+                stop_unconfirmed: !is_reset,
+                refused: is_reset,
+                stop_id: None,
+            };
+            panel.apply_control_update(update, now);
+            for (language, says) in [
+                (Language::English, format!("{} {english}", before[0])),
+                (Language::Chinese, format!("{}{chinese}", before[1])),
+            ] {
+                panel.language = language;
+                panel.render(&mut cx, now);
+                let status = text(&cx, &panel, ids!(control_status));
+                assert_eq!(status, says, "{is_reset}");
+                // Where a second click works. An E-Stop that ended unconfirmed raises its alarm.
+                if is_reset {
+                    let line = line(&mut cx, &panel);
+                    let says = confirmed.text(language, Arm::Held);
+                    assert_eq!(line, Some((says, Tone::Detail)));
+                }
+            }
+            // The rest of the control block is English only.
+            panel.control_status = "fake_arm · Exclusive lease held".into();
+            panel.render(&mut cx, now);
+            let status = text(&cx, &panel, ids!(control_status));
+            assert_eq!(status, "fake_arm · Exclusive lease held");
+        }
+    }
+
     #[test]
     fn autofilled_device_id_is_read_only_until_change() {
         let now = Instant::now();
@@ -11935,7 +12016,7 @@ mod tests {
         }
         let yes = confirmed;
         assert_eq!(lines, [None, yes(), None, yes(), None, yes(), None]);
-        let refused = "Emergency stop still active. The gateway stop was unconfirmed.";
+        let refused = "Emergency stop still active. The robot had not confirmed the stop yet.";
         let is_told = |look: &&Look| look.status.starts_with(refused);
         let told: Vec<_> = seen.iter().filter(is_told).map(|look| look.t).collect();
         assert!(told[0] < 4225, "before the driver's answer: {}", told[0]);

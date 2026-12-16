@@ -178,7 +178,10 @@ pub enum ArpError {
     ControllerBusy,
     #[error("Emergency stop is active. Use Stand / Reset after confirming the robot is safe")]
     Estopped,
-    #[error("The gateway stop was unconfirmed. Confirm the stop at the gateway before resetting")]
+    #[error(
+        "The robot had not confirmed the stop yet. Once the line beside E-Stop says that it has, \
+         click Stand / Reset"
+    )]
     StopUnconfirmed,
     #[error("Robot release is unconfirmed. Retry Release Control or use E-stop")]
     ReleaseUnconfirmed,
