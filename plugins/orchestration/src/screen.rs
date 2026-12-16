@@ -11907,6 +11907,49 @@ mod tests {
         }
     }
 
+    /// The second click comes just when the worker has taken the first stop. What comes of that one
+    /// answers only the first one.
+    #[test]
+    fn a_click_as_the_worker_takes_a_stop_is_the_newest_one() {
+        for heartbeat_fails in [false, true] {
+            let refused = json!({"refused": "SAFETY_VETO", "msg": "estop"});
+            let replies = heartbeat_fails.then_some(("robot.heartbeat", refused));
+            let mut live = live(replies.into_iter().collect());
+            live.arrives(&Wire::leased());
+            live.draw();
+            live.gateway.answer_with(|op, _| {
+                let delay = 600 * u64::from(op == "stop");
+                (Duration::from_millis(delay), None)
+            });
+            let (ids, go_on) = live.panel.control.as_ref().unwrap().pause_at_stops();
+            if heartbeat_fails {
+                let mode = TeleopMode::Named("arm_sdk".into());
+                let enable = live.panel.control_request(ControlAction::Enable(mode));
+                enable.unwrap();
+            } else {
+                live.press();
+                live.release();
+            }
+            let first = ids.recv_timeout(Duration::from_secs(3)).unwrap();
+            live.now_reads();
+            let case = format!("the first one is the heartbeat's: {heartbeat_fails}");
+            let says = live.arrives(&Wire::stopped().of(&first));
+            assert!(reads_confirmed(&says), "{case}: {says:?}");
+            live.press();
+            live.release();
+            drop(go_on);
+            let clicked = Instant::now();
+            while live.panel.control_busy || clicked.elapsed() < Duration::from_millis(1500) {
+                let says = live.arrives(&Wire::stopped().of(&first));
+                assert!(!reads_confirmed(&says), "{case}: {says:?}");
+            }
+            let second = ids.try_recv().unwrap();
+            assert_ne!(first, second);
+            let says = live.arrives(&Wire::stopped().of(&second));
+            assert_eq!(says, confirmed(), "{case}");
+        }
+    }
+
     /// The page was hidden, or Zenoh was slow: too old to say how the robot is. But its driver has
     /// taken the arm.
     #[test]

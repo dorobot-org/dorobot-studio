@@ -472,20 +472,90 @@ pub struct ControlUpdate {
     pub stop_unconfirmed: bool,
     /// The action failed and certainly did nothing at the robot.
     pub refused: bool,
-    /// The id of the newest stop that was sent to the robot since the last update, if any was.
+    /// After an E-Stop the id of the one that `generation` began with. Otherwise that of the stop
+    /// which the worker sent by itself since the last update, if it did.
     pub stop_id: Option<String>,
+}
+
+/// The stops asked for, behind one lock. Only here a stop begins a generation, and the worker takes
+/// a stop and reads the generation here: so no update about one stop passes for the answer to
+/// another. The lock is never held during I/O or a send that can block.
+struct Stops {
+    fence: ArpMotionFence,
+    /// The id of the newest one, which the current generation began with.
+    newest: String,
+    /// The id of the newest plain stop, which every request for it carries.
+    plain: String,
+    /// The worker still has to send that one.
+    plain_waits: bool,
+    /// A confirming stop that still has to be sent: its id, and the recovery prompt it names.
+    confirm: Option<(String, String)>,
+    /// Called with the id of each stop that the worker takes, before it reads the generation.
+    #[cfg(test)]
+    taken: Option<Box<dyn FnMut(&str) + Send>>,
+}
+
+impl Stops {
+    fn new(fence: ArpMotionFence) -> Self {
+        Self {
+            fence,
+            newest: String::new(),
+            plain: String::new(),
+            plain_waits: false,
+            confirm: None,
+            #[cfg(test)]
+            taken: None,
+        }
+    }
+
+    fn ask(&mut self, stop_id: String) {
+        self.fence.stop();
+        self.put(stop_id);
+    }
+
+    /// The same for a failure in this generation: none if another stop came first, else the
+    /// generation that it began.
+    fn ask_if_current(&mut self, generation: u64, stop_id: String) -> Option<u64> {
+        let began = self.fence.stop_if_current(generation)?;
+        self.put(stop_id);
+        Some(began)
+    }
+
+    fn put(&mut self, stop_id: String) {
+        self.newest.clone_from(&stop_id);
+        self.plain = stop_id;
+        self.plain_waits = true;
+    }
+
+    fn ask_confirming(&mut self, stop_id: String, recover_prompt: String) {
+        self.fence.stop();
+        self.newest.clone_from(&stop_id);
+        self.confirm = Some((stop_id, recover_prompt));
+    }
+
+    /// The stop to send next, if one waits, and the prompt it names; the current generation, and
+    /// the id of the stop that it began with. The plain one first: it never waits for, or merges
+    /// with, a confirming one.
+    fn take(&mut self) -> (Option<(String, Option<String>)>, u64, String) {
+        let stop = if std::mem::take(&mut self.plain_waits) {
+            Some((self.plain.clone(), None))
+        } else {
+            let confirm = self.confirm.take();
+            confirm.map(|(stop_id, prompt)| (stop_id, Some(prompt)))
+        };
+        #[cfg(test)]
+        if let (Some((stop_id, _)), Some(taken)) = (&stop, &mut self.taken) {
+            taken(stop_id);
+        }
+        (stop, self.fence.generation(), self.newest.clone())
+    }
 }
 
 pub struct ControlLink {
     requests: SyncSender<(ControlAction, u64)>,
     fence: ArpMotionFence,
     priority_stop: SyncSender<()>,
-    estop: Arc<AtomicBool>,
-    /// The id of the newest plain stop, which every request for it carries.
-    stop_id: Arc<Mutex<String>>,
-    /// The id of a confirming stop that still has to be sent, and the recovery prompt it names;
-    /// written only by `confirm_stop`.
-    confirm: Arc<Mutex<Option<(String, String)>>>,
+    stops: Arc<Mutex<Stops>>,
     shutting_down: Arc<AtomicBool>,
     worker: thread::JoinHandle<()>,
     pub updates: Receiver<ControlUpdate>,
@@ -497,33 +567,28 @@ impl ControlLink {
         let (updates, events) = mpsc::channel();
         let (priority_stop, urgent) = mpsc::sync_channel(1);
         let fence = client.motion_fence();
-        let worker_fence = fence.clone();
         let send_stop = client.emergency_sender();
-        let stop_id = Arc::new(Mutex::new(String::new()));
-        let urgent_id = Arc::clone(&stop_id);
+        let stops = Arc::new(Mutex::new(Stops::new(fence.clone())));
+        let urgent_stops = Arc::clone(&stops);
         thread::Builder::new()
             .name("orchestration-estop".into())
             .spawn(move || {
                 while urgent.recv().is_ok() {
-                    let stop_id = lock(&urgent_id).clone();
+                    let stop_id = lock(&urgent_stops).plain.clone();
                     let _ = send_stop(stop_id);
                 }
             })
             .map_err(|error| format!("Could not start the robot stop worker ({error})"))?;
-        let estop = Arc::new(AtomicBool::new(false));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let shutdown_requested = Arc::clone(&shutting_down);
-        let stop_requested = Arc::clone(&estop);
-        let heartbeat_stop = Arc::clone(&estop);
         let heartbeat_updates = updates.clone();
         let heartbeat_priority_stop = priority_stop.clone();
-        let heartbeat_fence = fence.clone();
-        let heartbeat_id = Arc::clone(&stop_id);
+        let heartbeat_stops = Arc::clone(&stops);
         client.on_heartbeat_failure(move |generation, error| {
-            // As in `stop`: the id belongs to the newest generation.
-            let mut stop_id = lock(&heartbeat_id);
-            if let Some(generation) = heartbeat_fence.stop_if_current(generation) {
-                *stop_id = new_stop_id();
+            let stop_id = new_stop_id();
+            // Held until the page has its update: the worker's answer to this stop comes after it.
+            let mut stops = lock(&heartbeat_stops);
+            if let Some(generation) = stops.ask_if_current(generation, stop_id.clone()) {
                 let _ = heartbeat_updates.send(ControlUpdate {
                     action: None,
                     generation,
@@ -536,30 +601,20 @@ impl ControlLink {
                     handback: None,
                     stop_unconfirmed: false,
                     refused: false,
-                    stop_id: Some(stop_id.clone()),
+                    stop_id: Some(stop_id),
                 });
-                heartbeat_stop.store(true, Ordering::Release);
                 let _ = heartbeat_priority_stop.try_send(());
             }
         });
-        let confirm = Arc::new(Mutex::new(None::<(String, String)>));
-        let to_confirm = Arc::clone(&confirm);
-        let plain_id = Arc::clone(&stop_id);
+        let worker_stops = Arc::clone(&stops);
         let worker = thread::Builder::new()
             .name("orchestration-arp".into())
             .spawn(move || {
                 let mut arp = ArpRemoteBackend::new(client);
                 loop {
-                    let mut generation = worker_fence.generation();
-                    // The plain stop first: it never waits for, or merges with, a confirming one.
-                    let stop = if stop_requested.swap(false, Ordering::AcqRel) {
-                        Some((lock(&plain_id).clone(), None))
-                    } else {
-                        let confirm = lock(&to_confirm).take();
-                        confirm.map(|(stop_id, prompt)| (stop_id, Some(prompt)))
-                    };
-                    let action = if stop.is_some() {
-                        generation = worker_fence.generation();
+                    let (stop, generation, newest) = lock(&worker_stops).take();
+                    let is_stop = stop.is_some();
+                    let action = if is_stop {
                         let _ = commands.try_recv();
                         Some(ControlAction::Estop)
                     } else {
@@ -606,9 +661,12 @@ impl ControlLink {
                         None => arp.maintain_lease(),
                     };
                     // The confirming stop goes next: its result counts, not this one.
-                    if matches!(action, Some(ControlAction::Estop)) && lock(&to_confirm).is_some() {
+                    if matches!(action, Some(ControlAction::Estop))
+                        && lock(&worker_stops).confirm.is_some()
+                    {
                         continue;
                     }
+                    let sent_stop = arp.take_sent_stop();
                     let stop_unconfirmed = matches!(action, Some(ControlAction::Estop))
                         && matches!(result, Err(ArpError::StopUnconfirmed));
                     let refused = result.as_ref().is_err_and(ArpError::refused);
@@ -635,7 +693,7 @@ impl ControlLink {
                                 handback,
                                 stop_unconfirmed,
                                 refused,
-                                stop_id: arp.take_sent_stop(),
+                                stop_id: is_stop.then_some(newest).or(sent_stop),
                             })
                             .is_err()
                     {
@@ -648,9 +706,7 @@ impl ControlLink {
             requests,
             fence,
             priority_stop,
-            estop,
-            stop_id,
-            confirm,
+            stops,
             shutting_down,
             worker,
             updates: events,
@@ -670,21 +726,27 @@ impl ControlLink {
     /// The plain stop: the vendor override at once, then the worker's E-stop. A press of E-Stop,
     /// a heartbeat failure and a gate latch come here and never name a prompt.
     pub fn stop(&self, stop_id: String) {
-        {
-            let mut newest = lock(&self.stop_id);
-            self.fence.stop();
-            *newest = stop_id;
-        }
-        self.estop.store(true, Ordering::Release);
+        lock(&self.stops).ask(stop_id);
         let _ = self.priority_stop.try_send(());
     }
 
     /// One more stop, whose gateway `stop` names the recovery prompt the operator confirmed. It is
     /// sent after a plain stop that still waits, or runs, and in addition to it.
     pub fn confirm_stop(&self, stop_id: String, recover_prompt: String) {
-        let mut confirm = lock(&self.confirm);
-        self.fence.stop();
-        *confirm = Some((stop_id, recover_prompt));
+        lock(&self.stops).ask_confirming(stop_id, recover_prompt);
+    }
+
+    /// The worker waits whenever it has taken a stop: it tells its id, then goes on when it is told
+    /// to, or after half a second. Whoever asks for another stop meanwhile may have to wait for it.
+    #[cfg(test)]
+    pub fn pause_at_stops(&self) -> (Receiver<String>, mpsc::Sender<()>) {
+        let (taken, ids) = mpsc::channel();
+        let (go_on, told) = mpsc::channel();
+        lock(&self.stops).taken = Some(Box::new(move |id| {
+            let _ = taken.send(id.to_owned());
+            let _ = told.recv_timeout(Duration::from_millis(500));
+        }));
+        (ids, go_on)
     }
 
     pub fn shutdown(self) {
@@ -702,6 +764,103 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use dorobot_studio_core::robot_state::{robot_state_topic, GatePhase, GateState};
+
+    /// A worker whose stops all fail at once: nobody listens.
+    fn unconnected() -> ControlLink {
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        let session = zenoh::open(config).wait().unwrap();
+        let client = ArpWsClient::new("ws://127.0.0.1:9", "token", "g1-lab-01", session).unwrap();
+        ControlLink::start(client).unwrap()
+    }
+
+    /// The page takes an update of the newest generation for the answer to its newest stop.
+    #[test]
+    fn an_update_names_the_stop_that_its_generation_began_with() {
+        // `p` is a plain stop, `c` a confirming one. The worker has just taken the first one when
+        // the others are asked for. It sends all of them, a waiting plain one first.
+        let cases: [(&[&str], &[&str]); 7] = [
+            (&["p1", "p2"], &["p1", "p2"]),
+            (&["p1", "c2"], &["p1", "c2"]),
+            (&["c1", "p2"], &["c1", "p2"]),
+            (&["c1", "c2"], &["c1", "c2"]),
+            (&["p1", "p2", "c3"], &["p1", "p2", "c3"]),
+            (&["p1", "c2", "p3"], &["p1", "p3", "c2"]),
+            (&["c1", "c2", "p3"], &["c1", "p3", "c2"]),
+        ];
+        let wrong = Mutex::new(Vec::new());
+        let check = |asked: &[&str], taken: &[&str]| {
+            let control = unconnected();
+            let (ids, go_on) = control.pause_at_stops();
+            let mut began = std::collections::HashMap::new();
+            let mut ask = |id: &str| {
+                match id.starts_with('p') {
+                    true => control.stop(id.into()),
+                    false => control.confirm_stop(id.into(), "prompt".into()),
+                }
+                began.insert(control.generation(), Some(id.to_owned()));
+            };
+            ask(asked[0]);
+            let mut order = vec![ids.recv_timeout(Duration::from_secs(3)).unwrap()];
+            asked[1..].iter().for_each(|id| ask(id));
+            drop(go_on);
+            let next = || control.updates.recv_timeout(Duration::from_secs(1)).ok();
+            let updates: Vec<_> = std::iter::from_fn(next).collect();
+            for update in &updates {
+                assert!(matches!(update.action, Some(ControlAction::Estop)));
+                if began[&update.generation] != update.stop_id {
+                    let expected = began[&update.generation].clone();
+                    lock(&wrong).push((asked.join(" "), expected, update.stop_id.clone()));
+                }
+            }
+            let is_newest = |update: &&ControlUpdate| update.generation == control.generation();
+            let answers = updates.iter().filter(is_newest).count();
+            if answers != 1 {
+                lock(&wrong).push((format!("{asked:?}: {answers} answers"), None, None));
+            }
+            order.extend(ids.try_iter());
+            assert_eq!(order, taken, "{asked:?}");
+            control.shutdown();
+        };
+        thread::scope(|scope| {
+            for (asked, taken) in cases {
+                let check = &check;
+                scope.spawn(move || check(asked, taken));
+            }
+        });
+        let mut wrong = wrong.into_inner().unwrap();
+        wrong.sort();
+        assert_eq!(wrong, []);
+    }
+
+    /// Else the worker could read a generation without the stop that began it.
+    #[test]
+    fn a_stop_begins_its_generation_behind_the_lock() {
+        let control = unconnected();
+        let asks: [fn(&ControlLink); 2] = [
+            |control| control.stop("p".into()),
+            |control| control.confirm_stop("c".into(), "prompt".into()),
+        ];
+        for ask in asks {
+            let stops = Arc::clone(&control.stops);
+            let (locked, is_locked) = mpsc::channel();
+            let holder = thread::spawn(move || {
+                let stops = lock(&stops);
+                let before = stops.fence.generation();
+                locked.send(()).unwrap();
+                thread::sleep(Duration::from_millis(100));
+                (before, stops.fence.generation())
+            });
+            is_locked.recv().unwrap();
+            ask(&control);
+            let (before, after) = holder.join().unwrap();
+            assert_eq!(before, after);
+            assert_eq!(control.generation(), before + 1);
+        }
+        control.shutdown();
+    }
 
     /// Between two looks of the page the one that was made last counts, not the one that came last.
     #[test]
