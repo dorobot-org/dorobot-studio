@@ -9095,17 +9095,23 @@ mod tests {
             silent(&mut accepted, Some("arm_sdk"), Some("hb-2")),
             says(SILENT, true)
         );
+        let connect = |live: &mut Live, robot: &str| {
+            let field = live.panel.root.text_input(&live.cx, ids!(robot_id));
+            field.set_text(&mut live.cx, robot);
+            live.panel.connect_arp(&mut live.cx).unwrap();
+            live.panel.model.arp = ArpState::Connected;
+        };
         for (robot, says) in [
             ("g1-lab-02", says(SILENT_UNKNOWN, true)),
             ("g1-lab-01", says(SILENT, true)),
             ("g1-lab-02", says(SILENT_UNKNOWN, true)),
         ] {
-            accepted.panel.watched_robot = robot.into();
-            assert_eq!(silent(&mut accepted, None, None), says);
+            connect(&mut accepted, robot);
+            assert_eq!(silent(&mut accepted, None, None), says, "{robot}");
         }
         accepted.show(idle());
         assert_eq!(silent(&mut accepted, None, None), free);
-        accepted.panel.watched_robot = "g1-lab-01".into();
+        connect(&mut accepted, "g1-lab-01");
         assert_eq!(silent(&mut accepted, None, None), says(SILENT, true));
     }
 
