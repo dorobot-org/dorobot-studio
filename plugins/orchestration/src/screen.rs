@@ -11702,32 +11702,49 @@ mod tests {
                     (Wire::idle, None),
                 ];
                 for (first, whose) in firsts {
+                    let case = format!("{before} ms before, {after} ms after, {whose:?}");
                     scope.spawn(move || {
-                        let case = format!("{before} ms before, {after} ms after, {whose:?}");
-                        let mut live = live(HashMap::new());
-                        assert_eq!(live.arrives_fresh(first), None, "{case}");
-                        let frees = first().0["arm_mode"].is_null();
-                        let stopped = || match frees {
-                            true => Wire::stopped()
-                                .set("arm_mode", Value::Null)
-                                .set("robot.freeze", Value::Null),
-                            false => Wire::stopped(),
-                        };
-                        let mut early = stopped();
-                        if let Some(whose) = whose {
-                            early = early.of(whose);
-                        }
-                        std::thread::sleep(Duration::from_millis(before));
-                        let clicked = Instant::now();
-                        let stop = live.stops();
-                        let delivered = clicked + Duration::from_millis(after);
-                        std::thread::sleep(delivered.saturating_duration_since(Instant::now()));
-                        let says = live.arrives(&early);
-                        assert!(!reads_confirmed(&says), "{case}: {says:?}");
-                        // The robot's answer to it, made and delivered as always.
-                        let says = live.arrives_fresh(|| stopped().of(&stop));
-                        let free = confirmed_free().filter(|_| frees);
-                        assert_eq!(says, free.or(confirmed()), "{case}");
+                        unstalled(|| {
+                            let mut live = live(HashMap::new());
+                            assert_eq!(live.arrives_fresh(first), None, "{case}");
+                            let frees = first().0["arm_mode"].is_null();
+                            let stopped = || match frees {
+                                true => Wire::stopped()
+                                    .set("arm_mode", Value::Null)
+                                    .set("robot.freeze", Value::Null),
+                                false => Wire::stopped(),
+                            };
+                            let mut early = stopped();
+                            if let Some(whose) = whose {
+                                early = early.of(whose);
+                            }
+                            let made = early.0["robot"]["sent"]["mono_ns"].as_u64();
+                            std::thread::sleep(Duration::from_millis(before));
+                            let clicked = Instant::now();
+                            let stop = live.stops();
+                            let delivered = clicked + Duration::from_millis(after);
+                            std::thread::sleep(delivered.saturating_duration_since(Instant::now()));
+                            let says = live.arrives(&early);
+                            assert!(!reads_confirmed(&says), "{case}: {says:?}");
+                            // The page took it in, unless it was under way for too long: as
+                            // the slowest case means it to be, or because the machine held the
+                            // click up. That one proves nothing, and the case runs again.
+                            let robot = live.panel.model.robot.as_ref();
+                            let sent = robot.and_then(|(state, _)| state.sent());
+                            let applied = sent.is_some_and(|sent| Some(sent.mono_ns) == made);
+                            let too_late =
+                                Duration::from_millis(before + after) > ROBOT_STATE_FRESH;
+                            if too_late {
+                                assert!(!applied, "{case}: taken in after more than 2 s");
+                            } else if !applied {
+                                return false;
+                            }
+                            // The robot's answer to it, made and delivered as always.
+                            let says = live.arrives_fresh(|| stopped().of(&stop));
+                            let free = confirmed_free().filter(|_| frees);
+                            assert_eq!(says, free.or(confirmed()), "{case}");
+                            true
+                        })
                     });
                 }
             }
