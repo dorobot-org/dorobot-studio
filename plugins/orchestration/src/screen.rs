@@ -33,7 +33,7 @@ use std::{
 use uuid::Uuid;
 
 const RECORDER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
-const ROBOT_STATE_FRESH: Duration = Duration::from_secs(2);
+pub(crate) const ROBOT_STATE_FRESH: Duration = Duration::from_secs(2);
 // A gesture that waited longer (e.g. while another page was shown) is dropped, not applied late.
 const GESTURE_MAX_AGE: Duration = Duration::from_secs(1);
 // Ignore an ESTOPPED sent before a Reset or rearm that only arrives after it.
