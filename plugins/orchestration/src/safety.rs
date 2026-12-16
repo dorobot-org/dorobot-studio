@@ -14,13 +14,31 @@ const DRIVER_SILENT: Duration = Duration::from_secs(1);
 /// number may follow.
 const LEFT_ALLOWED_MODE: &str = "fsm_left_allowlist";
 
+/// What Studio knows about who carries the arm. The remote is the right answer only while the
+/// driver holds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arm {
+    /// No evidence, e.g. after a restart of Studio with a driver that is silent from the start.
+    /// Someone who looks at the robot can tell.
+    #[default]
+    Unknown,
+    /// An Enable was or may have been accepted, or the driver said so.
+    Held,
+    /// Only on evidence: a fresh report of the driver, or a completed hand-back.
+    NotHeld,
+}
+
 /// The state of the robot that a tester must act on, the most urgent first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Safety {
     /// The robot's driver does not report: nothing Studio sends may reach the arm.
     DriverSilent,
     /// The robot was told to stop and has not confirmed it.
-    StopUnconfirmed,
+    StopUnconfirmed {
+        /// It is out of the allowed motion mode: the usual emergency, where the spotter damped it
+        /// with the remote before someone clicked E-Stop.
+        left_allowed_mode: bool,
+    },
     Fault(String),
     LeftAllowedMode,
     /// A fault whose recovery prompt is open: a confirming click on E-Stop ends it.
@@ -36,23 +54,37 @@ pub enum Safety {
 impl Safety {
     /// Like an active E-stop; the others are warnings.
     pub fn is_alarm(&self) -> bool {
-        matches!(self, Self::DriverSilent | Self::StopUnconfirmed)
+        matches!(self, Self::DriverSilent | Self::StopUnconfirmed { .. })
     }
 
-    /// The remote is the right answer only while the driver may hold the arm.
-    pub fn text(&self, language: Language, arm_may_be_held: bool) -> String {
+    pub fn text(&self, language: Language, arm: Arm) -> String {
         let english = language == Language::English;
-        let act = match (english, arm_may_be_held) {
-            (true, true) => "use the robot's remote",
-            (true, false) => "call the engineer",
-            (false, true) => "请用机器人遥控器",
-            (false, false) => "请叫工程人员",
+        let act = match (english, arm) {
+            (true, Arm::Held) => "use the robot's remote",
+            (true, Arm::NotHeld) => "call the engineer",
+            (true, Arm::Unknown) => {
+                "if the arms are held up, use the robot's remote; if not, call the engineer"
+            }
+            (false, Arm::Held) => "请用机器人遥控器",
+            (false, Arm::NotHeld) => "请叫工程人员",
+            (false, Arm::Unknown) => "手臂还被托着就用机器人遥控器，否则请叫工程人员",
         };
         match self {
             Self::DriverSilent if english => format!("Robot driver not responding — {act}"),
             Self::DriverSilent => format!("机器人驱动没有响应——{act}"),
-            Self::StopUnconfirmed if english => format!("Stop NOT confirmed — {act}"),
-            Self::StopUnconfirmed => format!("停止未确认——{act}"),
+            Self::StopUnconfirmed {
+                left_allowed_mode: true,
+            } if english => "Stop NOT confirmed — the software no longer commands the arms; \
+                 they may still move. Keep clear; if the robot moves, use its remote, \
+                 and call the engineer"
+                .into(),
+            Self::StopUnconfirmed {
+                left_allowed_mode: true,
+            } => "停止未确认——软件不再向手臂发命令，但手臂可能还会动。请远离手臂；\
+                  机器人还在动就用遥控器，并叫工程人员"
+                .into(),
+            Self::StopUnconfirmed { .. } if english => format!("Stop NOT confirmed — {act}"),
+            Self::StopUnconfirmed { .. } => format!("停止未确认——{act}"),
             Self::Fault(code) if english => format!("Robot fault: {code}"),
             Self::Fault(code) => format!("机器人故障：{code}"),
             Self::LeftAllowedMode if english => {
@@ -104,7 +136,7 @@ pub struct Facts<'a> {
     pub connected: Option<Duration>,
     /// The newest `robot.state` and the time since it arrived; none if none came since Connect.
     pub state: Option<(&'a RobotStateMsg, Duration)>,
-    pub arm_may_be_held: bool,
+    pub arm: Arm,
     /// An E-Stop of Studio's ended without a confirmation, and none came since.
     pub stop_unconfirmed: bool,
     /// An E-Stop was confirmed after the newest `robot.state` arrived, which then cannot say yet.
@@ -146,17 +178,19 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
         && state.is_some_and(is_latched)
         && report.is_some_and(|report| report.freeze.as_deref() == Some("unconfirmed"));
     if (freeze_unconfirmed || facts.stop_unconfirmed) && !facts.confirming {
-        return Some(Safety::StopUnconfirmed);
+        return Some(Safety::StopUnconfirmed {
+            left_allowed_mode: report.is_some_and(left_allowed_mode),
+        });
     }
     if let Some(ask) = recoverable(facts) {
         return Some(ask);
     }
+    if report.is_some_and(left_allowed_mode) {
+        return Some(Safety::LeftAllowedMode);
+    }
     if let Some(fault) = report.and_then(|report| report.fault.as_deref()) {
-        return Some(if fault.starts_with(LEFT_ALLOWED_MODE) {
-            Safety::LeftAllowedMode
-        } else {
-            Safety::Fault(plain_text(fault).unwrap_or_else(|| "?".into()))
-        });
+        let code = plain_text(fault).unwrap_or_else(|| "?".into());
+        return Some(Safety::Fault(code));
     }
     teleop_stopped(facts).then(|| Safety::TeleopStopped {
         reason: facts.lost_because.and_then(plain_text),
@@ -171,10 +205,14 @@ pub fn recoverable(facts: &Facts) -> Option<Safety> {
     }
     let report = facts.report()?;
     report.recover_prompt.as_ref()?;
-    let left = |fault: &String| fault.starts_with(LEFT_ALLOWED_MODE);
     Some(Safety::Recoverable {
-        keep_clear: report.fault.as_ref().is_some_and(left),
+        keep_clear: left_allowed_mode(report),
     })
+}
+
+fn left_allowed_mode(report: &RobotReport) -> bool {
+    let fault = report.fault.as_deref();
+    fault.is_some_and(|fault| fault.starts_with(LEFT_ALLOWED_MODE))
 }
 
 /// The gate measured the driver's age when it sent the message; the time since it arrived adds up.
@@ -188,17 +226,22 @@ pub fn driver_silent(facts: &Facts) -> bool {
             .connected
             .is_some_and(|connected| connected > ROBOT_STATE_FRESH);
     };
-    let age = state.robot.as_ref().map(|report| report.status_age);
-    let silent = since > ROBOT_STATE_FRESH
-        || match age {
-            Some(StatusAge::Ms(ms)) => {
-                Duration::from_millis(ms).saturating_add(since) > DRIVER_SILENT
-            }
-            Some(StatusAge::Never) => true,
-            Some(StatusAge::Unknown) | None => false,
-        };
+    let silent = state
+        .robot
+        .as_ref()
+        .is_some_and(|report| is_old(report, since));
     // After the last hand-back the gate may be shut down while the page is still open.
-    silent && (facts.connected.is_some() || facts.arm_may_be_held)
+    silent && (facts.connected.is_some() || facts.arm != Arm::NotHeld)
+}
+
+/// `since` the message arrived, the driver's report is too old to say what the driver does now.
+fn is_old(report: &RobotReport, since: Duration) -> bool {
+    since > ROBOT_STATE_FRESH
+        || match report.status_age {
+            StatusAge::Ms(ms) => Duration::from_millis(ms).saturating_add(since) > DRIVER_SILENT,
+            StatusAge::Never => true,
+            StatusAge::Unknown => false,
+        }
 }
 
 /// Studio believes that teleop is enabled, but the gate forwards nothing and no Enable is starting.
@@ -219,9 +262,9 @@ fn is_latched(state: &RobotStateMsg) -> bool {
 /// What Studio remembers of one robot, also while it is not connected to it.
 #[derive(Debug, Default)]
 pub struct RobotMemory {
-    arm_held: bool,
-    /// `arm_held` from before the Enable that the robot has not answered yet.
-    before_enable: Option<bool>,
+    /// Without regard to an Enable that the robot has not answered yet.
+    arm: Arm,
+    enable_awaited: bool,
     /// The last hand-back seen to be done: the gate repeats it in every later message.
     handed_back: Option<String>,
     /// The result of an E-Stop is still to come.
@@ -233,9 +276,13 @@ pub struct RobotMemory {
 }
 
 impl RobotMemory {
-    /// The driver may hold the arm. In doubt it does: only a completed hand-back says otherwise.
-    pub fn arm_may_be_held(&self) -> bool {
-        self.arm_held
+    /// The robot may accept an Enable from the moment it is sent.
+    pub fn arm(&self) -> Arm {
+        if self.enable_awaited {
+            Arm::Held
+        } else {
+            self.arm
+        }
     }
 
     pub fn stop_unconfirmed(&self) -> bool {
@@ -247,16 +294,14 @@ impl RobotMemory {
         self.confirmed_at.is_some_and(|at| at >= received)
     }
 
-    /// An Enable is on its way to the robot, which may accept it from now on.
     pub fn enable_sent(&mut self) {
-        self.before_enable = Some(self.arm_held);
-        self.arm_held = true;
+        self.enable_awaited = true;
     }
 
     /// Without this, or unless it certainly `refused`, the Enable may have been accepted.
     pub fn enable_answered(&mut self, refused: bool) {
-        if let Some(before) = self.before_enable.take() {
-            self.arm_held = before || !refused;
+        if std::mem::take(&mut self.enable_awaited) && !refused {
+            self.arm = Arm::Held;
         }
     }
 
@@ -287,6 +332,8 @@ impl RobotMemory {
 
     /// Learn from a `robot.state` that arrived at `received`.
     pub fn see(&mut self, state: &RobotStateMsg, received: Instant) {
+        // The gate neither starts an Enable nor forwards under one.
+        let no_enable = state.mode == GateMode::default();
         if let Some(done) = state
             .handback
             .as_ref()
@@ -296,12 +343,19 @@ impl RobotMemory {
             if is_new {
                 self.handed_back = Some(done.id.clone());
             }
-            // Else it is from before an Enable.
-            if is_new && self.before_enable.is_none() && state.mode == GateMode::default() {
-                self.arm_held = false;
+            // Else it may be from before an Enable.
+            if is_new && no_enable {
+                self.arm = Arm::NotHeld;
             }
         }
-        self.arm_held |= state.arm_mode.is_some();
+        let report = state.robot.as_ref();
+        let is_fresh = report.is_some_and(|report| !is_old(report, Duration::ZERO));
+        if state.arm_mode.is_some() {
+            self.arm = Arm::Held;
+        } else if self.arm == Arm::Unknown && no_enable && is_fresh {
+            // Once it is held only a hand-back counts: this may be from before the Enable.
+            self.arm = Arm::NotHeld;
+        }
         if self
             .unconfirmed_since
             .is_some_and(|since| confirms_stop(state, received, since))
@@ -335,6 +389,13 @@ mod tests {
     use super::*;
     use dorobot_studio_core::robot_state::{GatePhase, HandbackReport};
 
+    const UNCONFIRMED: Safety = Safety::StopUnconfirmed {
+        left_allowed_mode: false,
+    };
+    const UNCONFIRMED_OUT_OF_MODE: Safety = Safety::StopUnconfirmed {
+        left_allowed_mode: true,
+    };
+
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
     }
@@ -360,7 +421,7 @@ mod tests {
             is_rnc1: true,
             connected: Some(ms(60_000)),
             state: Some((state, ms(300))),
-            arm_may_be_held: true,
+            arm: Arm::Held,
             stop_unconfirmed: false,
             confirmed_since: false,
             confirming: false,
@@ -464,47 +525,50 @@ mod tests {
         assert_eq!(since(2000), None);
         assert_eq!(since(2001), Some(Safety::DriverSilent));
         // One that never came, counted from the connection.
-        let never = |connected: Option<u64>, is_rnc1: bool, held: bool| {
+        let never = |connected: Option<u64>, is_rnc1: bool, arm: Arm| {
             safety(&Facts {
                 is_rnc1,
                 connected: connected.map(ms),
                 state: None,
-                arm_may_be_held: held,
+                arm,
                 teleop_enabled: false,
                 ..facts(&healthy())
             })
         };
-        assert_eq!(never(Some(2000), true, false), None);
-        assert_eq!(never(Some(2001), true, false), Some(Safety::DriverSilent));
-        assert_eq!(never(Some(60_000), false, false), None);
-        assert_eq!(never(None, true, false), None);
+        for arm in [Arm::Unknown, Arm::Held, Arm::NotHeld] {
+            assert_eq!(never(Some(2000), true, arm), None);
+            assert_eq!(never(Some(2001), true, arm), Some(Safety::DriverSilent));
+            assert_eq!(never(Some(60_000), false, arm), None);
+            assert_eq!(never(None, true, arm), None);
+        }
     }
 
     /// The end of a session: the dataflow is stopped while the page is still open.
     #[test]
-    fn without_a_connection_silence_matters_only_while_the_arm_may_be_held() {
+    fn without_a_connection_silence_matters_unless_the_arm_is_not_held() {
         let state = healthy();
-        let gone = |held: bool| {
+        let gone = |arm: Arm| {
             safety(&Facts {
                 connected: None,
                 state: Some((&state, ms(5000))),
-                arm_may_be_held: held,
+                arm,
                 teleop_enabled: false,
                 ..facts(&state)
             })
         };
-        assert_eq!(gone(false), None);
-        assert_eq!(gone(true), Some(Safety::DriverSilent));
+        assert_eq!(gone(Arm::NotHeld), None);
+        assert_eq!(gone(Arm::Held), Some(Safety::DriverSilent));
+        assert_eq!(gone(Arm::Unknown), Some(Safety::DriverSilent));
     }
 
     // Row 2.
     #[test]
     fn a_latched_stop_without_a_confirmed_freeze_is_not_confirmed() {
         let mut state = stopped(Some("unconfirmed"));
-        assert_eq!(safety(&facts(&state)), Some(Safety::StopUnconfirmed));
+        assert_eq!(safety(&facts(&state)), Some(UNCONFIRMED));
         // The driver latched it, and the gate does not say so yet.
         state.gate_state = GateState::Leased;
-        assert_eq!(safety(&facts(&state)), Some(Safety::StopUnconfirmed));
+        assert_eq!(safety(&facts(&state)), Some(UNCONFIRMED));
         // Unconfirmed without a stop: a fault, or nothing.
         state.robot_state = Some("HOLDING".into());
         let idle = Facts {
@@ -518,7 +582,46 @@ mod tests {
             confirmed_since: true,
             ..facts(&state)
         };
-        assert_ne!(safety(&outdated), Some(Safety::StopUnconfirmed));
+        assert_ne!(safety(&outdated), Some(UNCONFIRMED));
+    }
+
+    // Row 2b.
+    #[test]
+    fn an_unconfirmed_stop_out_of_the_allowed_mode_has_its_own_text() {
+        const LEFT: &str = "fsm_left_allowlist:801";
+        let latched = |fault: &str, prompt: Option<&str>| {
+            let mut state = faulted(fault, prompt);
+            state.gate_state = GateState::Estopped;
+            state
+        };
+        for prompt in [None, Some("prompt-1")] {
+            let state = latched(LEFT, prompt);
+            assert_eq!(safety(&facts(&state)), Some(UNCONFIRMED_OUT_OF_MODE));
+            // The hint of this fault stays beside it.
+            let hint = prompt.map(|_| Safety::Recoverable { keep_clear: true });
+            assert_eq!(recoverable(&facts(&state)), hint);
+            // The gate does not show the latch, but Studio's own E-Stop ended unconfirmed.
+            let mut state = faulted(LEFT, prompt);
+            let remembered = Facts {
+                stop_unconfirmed: true,
+                ..facts(&state)
+            };
+            assert_eq!(safety(&remembered), Some(UNCONFIRMED_OUT_OF_MODE));
+            // Any other fault, and none.
+            let other = latched("telemetry_lost", prompt);
+            assert_eq!(safety(&facts(&other)), Some(UNCONFIRMED));
+            report(&mut state).fault = None;
+            let no_fault = Facts {
+                stop_unconfirmed: true,
+                ..facts(&state)
+            };
+            assert_eq!(safety(&no_fault), Some(UNCONFIRMED));
+            // A silent driver comes first.
+            let mut state = latched(LEFT, prompt);
+            report(&mut state).status_age = StatusAge::Ms(1001);
+            assert_eq!(safety(&facts(&state)), Some(Safety::DriverSilent));
+            assert_eq!(recoverable(&facts(&state)), None);
+        }
     }
 
     #[test]
@@ -528,7 +631,7 @@ mod tests {
                 stop_unconfirmed: true,
                 ..facts(&state)
             };
-            assert_eq!(safety(&facts), Some(Safety::StopUnconfirmed));
+            assert_eq!(safety(&facts), Some(UNCONFIRMED));
         }
     }
 
@@ -548,7 +651,7 @@ mod tests {
             Some(Safety::Recoverable { keep_clear: false })
         );
         facts.confirming = false;
-        assert_eq!(safety(&facts), Some(Safety::StopUnconfirmed));
+        assert_eq!(safety(&facts), Some(UNCONFIRMED));
         // It hides nothing else.
         report(&mut state).status_age = StatusAge::Ms(5000);
         let facts = Facts {
@@ -658,7 +761,10 @@ mod tests {
         };
         assert_eq!(of(&state), Some(Safety::DriverSilent));
         report(&mut state).status_age = StatusAge::Ms(0);
-        assert_eq!(of(&state), Some(Safety::StopUnconfirmed));
+        assert_eq!(of(&state), Some(UNCONFIRMED_OUT_OF_MODE));
+        let mut other = state.clone();
+        report(&mut other).fault = Some("write_failed".into());
+        assert_eq!(of(&other), Some(UNCONFIRMED));
         report(&mut state).freeze = Some("confirmed".into());
         assert_eq!(of(&state), Some(Safety::Recoverable { keep_clear: true }));
         report(&mut state).recover_prompt = None;
@@ -697,40 +803,79 @@ mod tests {
     // Rule 6, and the exact texts.
     #[test]
     fn every_state_reads_in_both_languages() {
+        let out_of_mode = (
+            "Stop NOT confirmed — the software no longer commands the arms; they may still move. \
+             Keep clear; if the robot moves, use its remote, and call the engineer",
+            "停止未确认——软件不再向手臂发命令，但手臂可能还会动。请远离手臂；\
+             机器人还在动就用遥控器，并叫工程人员",
+        );
         let cases = [
             (
                 Safety::DriverSilent,
-                true,
+                Arm::Held,
                 "Robot driver not responding — use the robot's remote",
                 "机器人驱动没有响应——请用机器人遥控器",
             ),
             (
                 Safety::DriverSilent,
-                false,
+                Arm::NotHeld,
                 "Robot driver not responding — call the engineer",
                 "机器人驱动没有响应——请叫工程人员",
             ),
             (
-                Safety::StopUnconfirmed,
-                true,
+                Safety::DriverSilent,
+                Arm::Unknown,
+                "Robot driver not responding — if the arms are held up, use the robot's remote; \
+                 if not, call the engineer",
+                "机器人驱动没有响应——手臂还被托着就用机器人遥控器，否则请叫工程人员",
+            ),
+            (
+                UNCONFIRMED,
+                Arm::Held,
                 "Stop NOT confirmed — use the robot's remote",
                 "停止未确认——请用机器人遥控器",
             ),
             (
-                Safety::StopUnconfirmed,
-                false,
+                UNCONFIRMED,
+                Arm::NotHeld,
                 "Stop NOT confirmed — call the engineer",
                 "停止未确认——请叫工程人员",
             ),
             (
+                UNCONFIRMED,
+                Arm::Unknown,
+                "Stop NOT confirmed — if the arms are held up, use the robot's remote; \
+                 if not, call the engineer",
+                "停止未确认——手臂还被托着就用机器人遥控器，否则请叫工程人员",
+            ),
+            // Whoever carries the arm.
+            (
+                UNCONFIRMED_OUT_OF_MODE,
+                Arm::Held,
+                out_of_mode.0,
+                out_of_mode.1,
+            ),
+            (
+                UNCONFIRMED_OUT_OF_MODE,
+                Arm::NotHeld,
+                out_of_mode.0,
+                out_of_mode.1,
+            ),
+            (
+                UNCONFIRMED_OUT_OF_MODE,
+                Arm::Unknown,
+                out_of_mode.0,
+                out_of_mode.1,
+            ),
+            (
                 Safety::Fault("telemetry_lost".into()),
-                true,
+                Arm::Held,
                 "Robot fault: telemetry_lost",
                 "机器人故障：telemetry_lost",
             ),
             (
                 Safety::LeftAllowedMode,
-                true,
+                Arm::Held,
                 "Robot left the allowed motion mode — the software no longer commands the arms; \
                  they may still move. Keep clear, call the engineer",
                 "机器人离开了允许的运动模式——软件不再向手臂发命令，但手臂可能还会动。\
@@ -738,21 +883,21 @@ mod tests {
             ),
             (
                 Safety::Recoverable { keep_clear: false },
-                true,
+                Arm::Held,
                 "Feedback recovered — click E-Stop (press and let go) to re-confirm, \
                  then Stand / Reset",
                 "反馈已恢复——请点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
             ),
             (
                 Safety::Recoverable { keep_clear: true },
-                true,
+                Arm::Held,
                 "Feedback recovered — keep clear of the arms, click E-Stop (press and let go) to \
                  re-confirm, then Stand / Reset",
                 "反馈已恢复——请远离手臂，点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
             ),
             (
                 Safety::TeleopStopped { reason: None },
-                true,
+                Arm::Held,
                 "Teleop stopped — recalibrate if the headset reconnected, \
                  then Stand / Reset and Enable Teleop again",
                 "遥操作已停止——头显重连过就先重新标定，再点 Stand / Reset 和 Enable Teleop",
@@ -761,16 +906,17 @@ mod tests {
                 Safety::TeleopStopped {
                     reason: Some("stream_lost".into()),
                 },
-                true,
+                Arm::Held,
                 "Teleop stopped (stream_lost) — recalibrate if the headset reconnected, \
                  then Stand / Reset and Enable Teleop again",
                 "遥操作已停止（stream_lost）——头显重连过就先重新标定，再点 Stand / Reset 和 Enable Teleop",
             ),
         ];
-        for (state, held, english, chinese) in cases {
-            assert_eq!(state.text(Language::English, held), english);
-            assert_eq!(state.text(Language::Chinese, held), chinese);
-            let alarms = matches!(state, Safety::DriverSilent | Safety::StopUnconfirmed);
+        for (state, arm, english, chinese) in cases {
+            assert_eq!(state.text(Language::English, arm), english);
+            assert_eq!(state.text(Language::Chinese, arm), chinese);
+            let alarms = [Safety::DriverSilent, UNCONFIRMED, UNCONFIRMED_OUT_OF_MODE];
+            let alarms = alarms.contains(&state);
             assert_eq!(state.is_alarm(), alarms, "{english}");
         }
     }
@@ -822,36 +968,36 @@ mod tests {
     }
 
     #[test]
-    fn the_arm_may_be_held_from_a_possibly_accepted_enable_to_a_completed_handback() {
+    fn the_arm_is_held_from_a_possibly_accepted_enable_to_a_completed_handback() {
         let now = Instant::now();
         let mut memory = RobotMemory::default();
-        assert!(!memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Unknown);
         // The robot said no: nothing changed.
         memory.enable_sent();
-        assert!(memory.arm_may_be_held(), "it may be accepted any moment");
+        assert_eq!(memory.arm(), Arm::Held, "it may be accepted any moment");
         memory.enable_answered(true);
-        assert!(!memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Unknown);
         // Accepted, or no answer.
         memory.enable_sent();
         memory.enable_answered(false);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
         // Later ones that are refused do not let go of the arm.
         memory.enable_sent();
         memory.enable_answered(true);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
         memory.see(&handed_back("h-1", None), now);
-        assert!(!memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::NotHeld);
         // The gate repeats the same hand-back in every later message.
         memory.enable_sent();
         memory.enable_answered(false);
         memory.see(&handed_back("h-1", None), now);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
         memory.see(&handed_back("h-2", None), now);
-        assert!(!memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::NotHeld);
         // No answer to an Enable ever comes when an E-Stop overtakes it.
         memory.enable_sent();
         memory.see(&handed_back("h-2", None), now);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
     }
 
     #[test]
@@ -860,32 +1006,97 @@ mod tests {
         // Studio was restarted: the robot itself says that it holds the arm.
         let mut memory = RobotMemory::default();
         memory.see(&healthy(), now);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
         // It says so no more, e.g. after a restart of the driver: not a hand-back.
         let mut without = healthy();
         without.arm_mode = None;
         memory.see(&without, now);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
         for status in ["pending", "failed", "interrupted"] {
             let mut state = handed_back("h-1", None);
             state.handback.as_mut().unwrap().status = status.into();
             memory.see(&state, now);
-            assert!(memory.arm_may_be_held(), "{status}");
+            assert_eq!(memory.arm(), Arm::Held, "{status}");
         }
         // That one becomes done.
         memory.see(&handed_back("h-1", None), now);
-        assert!(!memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::NotHeld);
         // One from before the arm was taken again, seen only now.
         let mut memory = RobotMemory::default();
         memory.see(&handed_back("h-0", Some("arm_sdk")), now);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
         memory.see(&handed_back("h-0", None), now);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
         // An Enable is on its way.
         let mut memory = RobotMemory::default();
         memory.enable_sent();
         memory.see(&handed_back("h-3", None), now);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
+    }
+
+    /// The driver's own word, but only while it is fresh.
+    #[test]
+    fn a_fresh_report_without_an_arm_mode_shows_that_the_arm_is_not_held() {
+        let now = Instant::now();
+        let idle = |age: StatusAge| {
+            let mut state = RobotStateMsg {
+                gate_state: GateState::Idle,
+                arm_mode: None,
+                mode: GateMode::default(),
+                ..healthy()
+            };
+            report(&mut state).status_age = age;
+            state
+        };
+        let fresh = idle(StatusAge::Ms(1000));
+        let after = |state: &RobotStateMsg| {
+            let mut memory = RobotMemory::default();
+            memory.see(state, now);
+            memory
+        };
+        let mut memory = after(&fresh);
+        assert_eq!(memory.arm(), Arm::NotHeld);
+        // It goes silent later: the gate relays its last word, and nothing has changed.
+        memory.see(&idle(StatusAge::Ms(60_000)), now);
+        assert_eq!(memory.arm(), Arm::NotHeld);
+        // Then someone takes the arm, or Studio tries to.
+        memory.see(&healthy(), now);
+        assert_eq!(memory.arm(), Arm::Held);
+        let mut memory = after(&fresh);
+        memory.enable_sent();
+        memory.enable_answered(false);
+        memory.see(&fresh, now);
+        assert_eq!(memory.arm(), Arm::Held, "the report may be from before");
+
+        // No evidence: the last word of a driver that was silent before Studio looked, a driver
+        // that never reported, an Enable that the gate is still starting, another robot's gate.
+        let mut starting = fresh.clone();
+        starting.mode.pending = Some("m-9".into());
+        let mut other = fresh.clone();
+        other.robot = None;
+        for state in [
+            idle(StatusAge::Ms(1001)),
+            idle(StatusAge::Never),
+            starting,
+            other,
+        ] {
+            let mut memory = after(&state);
+            assert_eq!(memory.arm(), Arm::Unknown, "{state:?}");
+            memory.see(&fresh, now);
+            assert_eq!(memory.arm(), Arm::NotHeld);
+        }
+        // A silent driver's last word is enough the other way round.
+        let mut held = healthy();
+        report(&mut held).status_age = StatusAge::Ms(60_000);
+        assert_eq!(after(&held).arm(), Arm::Held);
+
+        // Seen while an Enable is on its way, which is then refused.
+        let mut memory = RobotMemory::default();
+        memory.enable_sent();
+        memory.see(&fresh, now);
+        assert_eq!(memory.arm(), Arm::Held);
+        memory.enable_answered(true);
+        assert_eq!(memory.arm(), Arm::NotHeld);
     }
 
     /// The robot link went away: no answer to what was on its way is ever read.
@@ -894,16 +1105,16 @@ mod tests {
         let now = Instant::now();
         let mut memory = RobotMemory::default();
         memory.lost_touch(now);
-        assert!(!memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Unknown);
         assert!(!memory.stop_unconfirmed());
         memory.enable_sent();
         memory.stop_sent();
         memory.lost_touch(now);
-        assert!(memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::Held);
         assert!(memory.stop_unconfirmed());
         // Nothing of it is left over.
         memory.see(&handed_back("h-1", None), now);
-        assert!(!memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::NotHeld);
         memory.stop_ended(true, now);
         memory.lost_touch(now);
         assert!(!memory.stop_unconfirmed());
@@ -911,7 +1122,7 @@ mod tests {
         memory.enable_sent();
         memory.stop_sent();
         memory.see(&handed_back("h-2", None), now);
-        assert!(!memory.arm_may_be_held());
+        assert_eq!(memory.arm(), Arm::NotHeld);
     }
 
     #[test]

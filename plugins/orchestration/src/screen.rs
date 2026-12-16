@@ -5,7 +5,7 @@ use crate::connection::{
 use crate::live_preview::{LiveThumbnails, THUMB_SLOTS};
 use crate::live_view::{LiveView, LiveViewConfig, LiveViewStatus};
 use crate::safety::{driver_silent, recoverable, safety, teleop_stopped};
-use crate::safety::{Facts, RobotMemory, Safety};
+use crate::safety::{Arm, Facts, RobotMemory, Safety};
 use dorobot_studio_core::{
     api::Backend,
     arp_backend::{ArpState, ArpWsClient, RobotCapabilities, TeleopMode, VerbSet},
@@ -1120,7 +1120,10 @@ impl OrchestrationPanel {
             connected: (self.model.arp != ArpState::Disconnected)
                 .then(|| self.connected_at.map_or(Duration::ZERO, since)),
             state,
-            arm_may_be_held: self.remembers(RobotMemory::arm_may_be_held),
+            arm: self
+                .memories
+                .get(&self.watched_robot)
+                .map_or(Arm::Unknown, RobotMemory::arm),
             stop_unconfirmed: self.remembers(RobotMemory::stop_unconfirmed),
             confirmed_since: self.model.robot.as_ref().is_some_and(|(_, received)| {
                 self.remembers(|memory| memory.confirmed_since(*received))
@@ -1438,7 +1441,7 @@ impl OrchestrationPanel {
                     let before = safety(&self.facts(now));
                     self.estop_press = Some(EstopPress {
                         at: now,
-                        was_unconfirmed: before == Some(Safety::StopUnconfirmed),
+                        was_unconfirmed: matches!(before, Some(Safety::StopUnconfirmed { .. })),
                         naming: None,
                     });
                     stopped = Some(self.emergency_stop(cx));
@@ -2949,8 +2952,8 @@ impl OrchestrationPanel {
     /// the most urgent state, unless that is the hint's own.
     fn render_safety(&mut self, cx: &mut Cx, now: Instant) {
         let facts = self.facts(now);
-        let held = facts.arm_may_be_held;
-        let ask = recoverable(&facts).map(|ask| ask.text(self.language, held));
+        let arm = facts.arm;
+        let ask = recoverable(&facts).map(|ask| ask.text(self.language, arm));
         let state = safety(&facts).filter(|state| !matches!(state, Safety::Recoverable { .. }));
         let prompt = ask.as_ref().and_then(|_| self.model.shown_prompt(now));
         let hint = self.root.widget(cx, ids!(recover_hint));
@@ -2958,7 +2961,7 @@ impl OrchestrationPanel {
             hint.show(cx, prompt);
         }
         hint.set_visible(cx, prompt.is_some());
-        let text = state.as_ref().map(|state| state.text(self.language, held));
+        let text = state.as_ref().map(|state| state.text(self.language, arm));
         let alarm = state.as_ref().is_some_and(Safety::is_alarm);
         show_safety(cx, &self.root, ids!(recover_hint_text), ask, false);
         show_safety(cx, &self.root, ids!(safety_line), text, alarm);
@@ -8744,6 +8747,8 @@ mod tests {
 
     const SILENT: &str = "Robot driver not responding — use the robot's remote";
     const SILENT_FREE: &str = "Robot driver not responding — call the engineer";
+    const SILENT_UNKNOWN: &str = "Robot driver not responding — if the arms are held up, \
+                                  use the robot's remote; if not, call the engineer";
     const UNCONFIRMED: &str = "Stop NOT confirmed — use the robot's remote";
     const STOPPED_TELEOP: &str = "Teleop stopped — recalibrate if the headset reconnected, \
                                   then Stand / Reset and Enable Teleop again";
@@ -9011,8 +9016,8 @@ mod tests {
             refused: false,
         };
         for (caps, says) in [
-            // This session never enabled the robot.
-            (handback_caps(), says(SILENT_FREE, true)),
+            // Nothing says who carries the arm.
+            (handback_caps(), says(SILENT_UNKNOWN, true)),
             (generic_caps(), None),
         ] {
             let (mut cx, mut panel) = panel_fixture(now);
@@ -9048,8 +9053,15 @@ mod tests {
             let enable = ControlAction::Enable(mode);
             live.panel.control_request(enable).unwrap();
         };
+        // Seen idle before its driver went silent.
+        let idle = || {
+            let mut state = lost_teleop();
+            state.arm_mode = None;
+            state
+        };
         // A refused Enable leaves the arm with the robot, and its reason on screen (rule 9).
         let mut refused = live(replies);
+        refused.show(idle());
         assert_eq!(silent(&mut refused, None, None), says(SILENT_FREE, true));
         enable(&mut refused);
         assert_eq!(silent(&mut refused, None, None), says(SILENT, true));
@@ -9083,10 +9095,91 @@ mod tests {
             silent(&mut accepted, Some("arm_sdk"), Some("hb-2")),
             says(SILENT, true)
         );
-        accepted.panel.watched_robot = "g1-lab-02".into();
+        for (robot, says) in [
+            ("g1-lab-02", says(SILENT_UNKNOWN, true)),
+            ("g1-lab-01", says(SILENT, true)),
+            ("g1-lab-02", says(SILENT_UNKNOWN, true)),
+        ] {
+            accepted.panel.watched_robot = robot.into();
+            assert_eq!(silent(&mut accepted, None, None), says);
+        }
+        accepted.show(idle());
         assert_eq!(silent(&mut accepted, None, None), free);
         accepted.panel.watched_robot = "g1-lab-01".into();
         assert_eq!(silent(&mut accepted, None, None), says(SILENT, true));
+    }
+
+    /// Studio was restarted and finds a driver that is silent already, whatever its last word was.
+    #[test]
+    fn a_restarted_studio_does_not_claim_to_know_who_carries_the_arm() {
+        let chinese = "机器人驱动没有响应——手臂还被托着就用机器人遥控器，否则请叫工程人员";
+        for age in [StatusAge::Never, StatusAge::Ms(60_000)] {
+            let now = Instant::now();
+            let (mut cx, mut panel) = panel_fixture(now);
+            panel.model.arp = ArpState::Connected;
+            let mut state = lost_teleop();
+            state.arm_mode = None;
+            report(&mut state).status_age = age;
+            for (language, says) in [
+                (Language::English, says(SILENT_UNKNOWN, true)),
+                (Language::Chinese, says(chinese, true)),
+            ] {
+                panel.language = language;
+                panel.apply_robot_state(&mut cx, state.clone(), now);
+                panel.render(&mut cx, now);
+                assert_eq!(line(&mut cx, &panel), says, "{age:?}");
+            }
+            // The driver comes up and says so itself.
+            panel.language = Language::English;
+            report(&mut state).status_age = StatusAge::Ms(0);
+            panel.apply_robot_state(&mut cx, state.clone(), now);
+            panel.render(&mut cx, now);
+            assert_eq!(line(&mut cx, &panel), None);
+            report(&mut state).status_age = age;
+            panel.apply_robot_state(&mut cx, state, now);
+            panel.render(&mut cx, now);
+            assert_eq!(line(&mut cx, &panel), says(SILENT_FREE, true), "{age:?}");
+        }
+    }
+
+    /// The usual emergency: the spotter damps the robot with the remote, then someone clicks
+    /// E-Stop, which a robot in a fault does not confirm (row 2b).
+    #[test]
+    fn an_estop_after_the_remote_still_says_to_keep_clear() {
+        let mut live = live(HashMap::new());
+        live.gateway.answer_with(gate_never_confirms);
+        let left = |prompt: Option<&str>| in_fault("fsm_left_allowlist:801", prompt);
+        let mode = "Robot left the allowed motion mode — the software no longer commands the \
+                    arms; they may still move. Keep clear, call the engineer";
+        live.show(left(None));
+        assert_eq!(line(&mut live.cx, &live.panel), says(mode, false));
+        live.draw();
+        assert_eq!(live.click(), plain());
+        let english = "Stop NOT confirmed — the software no longer commands the arms; they may \
+                       still move. Keep clear; if the robot moves, use its remote, and call the \
+                       engineer";
+        let chinese = "停止未确认——软件不再向手臂发命令，但手臂可能还会动。请远离手臂；\
+                       机器人还在动就用遥控器，并叫工程人员";
+        for prompt in [None, Some("prompt-1")] {
+            let mut state = left(prompt);
+            state.gate_state = GateState::Estopped;
+            for (language, says) in [
+                (Language::English, says(english, true)),
+                (Language::Chinese, says(chinese, true)),
+            ] {
+                live.panel.language = language;
+                live.show(state.clone());
+                assert_eq!(line(&mut live.cx, &live.panel), says);
+                let hint = hint(&live.cx, &live.panel);
+                assert_eq!(hint.is_some(), prompt.is_some());
+                assert!(hint.is_none_or(|hint| {
+                    hint.contains("keep clear of the arms") || hint.contains("请远离手臂")
+                }));
+            }
+            live.panel.language = Language::English;
+            live.show(aged(state, 1001));
+            assert_eq!(line(&mut live.cx, &live.panel), says(SILENT, true));
+        }
     }
 
     // Rule 7.
@@ -9569,12 +9662,17 @@ mod tests {
         };
         let mut worst = latched_in_fault();
         report(&mut worst).fault = Some("fsm_left_allowlist:801".into());
+        let mut latched_out_of_mode = worst.clone();
+        report(&mut latched_out_of_mode).recover_prompt = None;
         let mut lost = lost_teleop();
         lost.arm_mode = None;
+        // Nothing says who carries the arm: no fresh report, or an Enable that is starting.
+        let mut unknown = latched(Some("unconfirmed"));
+        unknown.arm_mode = None;
+        unknown.mode.pending = Some("m-9".into());
         for size in [SMALL, dvec2(480.0, 320.0)] {
             let mut live = live(HashMap::new());
             live.window.size = size;
-            live.panel.memory().stop_ended(true, Instant::now());
             live.panel.model.arp = ArpState::TeleopEnabled;
             live.panel.model.estopped = true;
             for state in [
@@ -9584,9 +9682,13 @@ mod tests {
                 in_fault(&"word ".repeat(60), None),
                 in_fault("fsm_left_allowlist:801", None),
                 in_fault("fsm_left_allowlist:801", Some("prompt-1")),
+                latched_out_of_mode.clone(),
                 worst.clone(),
+                aged(lost.clone(), 5000),
+                unknown.clone(),
                 lost.clone(),
             ] {
+                live.panel.memories.clear();
                 for language in [Language::English, Language::Chinese] {
                     live.panel.language = language;
                     live.show(state.clone());
@@ -9607,6 +9709,18 @@ mod tests {
                         size,
                     };
                     let bar = live.rect(ids!(estop_bar));
+                    if hint.is_some() {
+                        // The line below it comes and goes without moving it.
+                        let with_line = live.rect(ids!(recover_hint_text));
+                        let mut recovering = state.clone();
+                        recovering.gate_state = GateState::Leased;
+                        live.show(recovering);
+                        live.draw();
+                        assert!(!visible(&live.cx, &live.panel, ids!(safety_line)));
+                        assert_eq!(live.rect(ids!(recover_hint_text)), with_line, "{case}");
+                        live.show(state.clone());
+                        live.draw();
+                    }
                     let mut above = 0.0;
                     for path in shown {
                         assert!(live.in_view(path), "{case}");
