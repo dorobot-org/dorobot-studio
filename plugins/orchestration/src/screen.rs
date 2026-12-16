@@ -1166,7 +1166,7 @@ impl OrchestrationPanel {
             if let Some(answered) = press.answered {
                 let robot = self.model.robot.as_ref();
                 // If none comes, the robot's driver is silent soon.
-                return !press.was_unconfirmed && robot.is_none_or(|(_, at)| *at <= answered);
+                return !press.was_unconfirmed && robot.is_some_and(|(_, at)| *at <= answered);
             }
             !press.was_unconfirmed
                 && match press.naming {
@@ -11334,6 +11334,13 @@ mod tests {
                     ("robot.freeze", None),
                     ("robot.freeze", Some(json!(""))),
                     ("robot.freeze", Some(json!(false))),
+                    ("robot.freeze", Some(json!("failed"))),
+                    ("robot.status_age_ms", None),
+                    ("robot.status_age_ms", Some(json!("0"))),
+                    ("robot.sent", None),
+                    ("robot.sent", Some(Value::Null)),
+                    ("robot.sent.mono_ns", None),
+                    ("robot.sent.boot", Some(json!(7))),
                     ("robot", None),
                 ],
             ),
@@ -11356,14 +11363,63 @@ mod tests {
             live.panel.model.estopped = true;
             live.arrives(&Wire::leased());
             let bad = || Wire::stopped().set("robot.stop_confirmed", false);
-            let alarm = live.arrives(&bad().change(field, raises));
-            assert_eq!(alarm.as_ref().unwrap().1, Tone::Alarm, "{alarm:?}");
-            for (field, value) in incomplete {
-                let says = live.arrives(&bad().change(field, value.clone()));
-                assert_eq!(says, alarm, "{field}: {value:?}");
+            for (missing, value) in incomplete {
+                let alarm = live.arrives(&bad().change(field, raises.clone()));
+                assert_eq!(alarm.as_ref().unwrap().1, Tone::Alarm, "{alarm:?}");
+                let says = live.arrives(&bad().change(missing, value.clone()));
+                assert_eq!(says, alarm, "{missing}: {value:?}");
+                // A whole one does.
+                let says = live.arrives(&Wire::stopped());
+                assert_eq!(says, confirmed(), "{missing}: {value:?}");
             }
-            // A whole one does.
+        }
+    }
+
+    /// The gate stops the robot no more, but its driver still has no frozen pose, or the message
+    /// doesn't say so.
+    #[test]
+    fn an_unconfirmed_or_missing_freeze_ends_no_alarm() {
+        for freeze in [Some(json!("unconfirmed")), None] {
+            let mut live = live(HashMap::new());
+            live.arrives(&Wire::leased());
+            let fault = || {
+                Wire::leased()
+                    .set("robot_state", "FAULT")
+                    .set("robot.fault", "write_failed")
+                    .set("robot.freeze", "unconfirmed")
+            };
+            // Nobody stopped it yet.
+            assert_ne!(live.arrives(&fault()), says(UNCONFIRMED, true));
+            let stopped = fault().set("gate_state", "ESTOPPED");
+            assert_eq!(live.arrives(&stopped), says(UNCONFIRMED, true));
+            let later = fault().change("robot.freeze", freeze.clone());
+            assert_eq!(live.arrives(&later), says(UNCONFIRMED, true), "{freeze:?}");
             assert_eq!(live.arrives(&Wire::stopped()), confirmed());
+        }
+    }
+
+    /// A gate that never says when it made its messages leaves that out of every one.
+    #[test]
+    fn a_gate_that_dates_no_message_can_end_an_alarm() {
+        let changes: [Change; 4] = [
+            ("robot.sent", None),
+            ("robot.status_age_ms", None),
+            ("robot.status_age_ms", Some(json!("0"))),
+            ("robot.freeze", Some(json!("failed"))),
+        ];
+        for (field, value) in changes {
+            let mut live = live(HashMap::new());
+            live.panel.model.estopped = true;
+            live.arrives(&Wire::leased().without("robot.sent"));
+            let bad = || {
+                Wire::stopped()
+                    .set("robot.stop_confirmed", false)
+                    .without("robot.sent")
+            };
+            let says_so = live.arrives(&bad().set("robot.freeze", "unconfirmed"));
+            assert_eq!(says_so, says(UNCONFIRMED, true));
+            let line = live.arrives(&bad().change(field, value.clone()));
+            assert_eq!(line, None, "{field}: {value:?}");
         }
     }
 
@@ -11803,6 +11859,54 @@ mod tests {
         }
     }
 
+    /// The gate can name the worker's stop before the worker tells the page about it.
+    #[test]
+    fn a_stop_that_the_gate_named_before_the_page_knew_it_counts_as_named() {
+        for is_early in [false, true] {
+            let mut live = live(HashMap::new());
+            live.arrives(&Wire::leased());
+            live.gateway.answer_with(|op, _| {
+                let is_stop = op == "stop";
+                let refusal = is_stop.then_some("STOP_UNCONFIRMED: robot did not report ESTOPPED");
+                (Duration::from_millis(800 * u64::from(is_stop)), refusal)
+            });
+            let stop = live.stops();
+            assert_eq!(live.arrives(&Wire::stopped().of(&stop)), confirmed());
+            assert_eq!(live.arrives(&Wire::stopped().of("theirs")), confirmed());
+            let before = live.stop_ids().len();
+            live.clicks(ids!(reset));
+            wait_for("its stop", || live.stop_ids().len() > before);
+            let reset = live.stop_ids().pop().unwrap();
+            assert_ne!(reset, stop);
+            let named = || {
+                let message = Wire::stopped().of(&reset);
+                message.set("robot.stop_confirmed", false)
+            };
+            if is_early {
+                assert!(live.panel.control_busy);
+                assert_eq!(live.arrives(&named()), None);
+                assert!(live.panel.control_busy, "the page knows it already");
+            }
+            settle(&mut live.panel);
+            if !is_early {
+                // The gate named only others, all from before it.
+                for of in [&stop, "theirs"] {
+                    assert_eq!(live.arrives(&Wire::stopped().of(of)), None, "{of}");
+                }
+                assert_eq!(live.arrives(&Wire::stopped()), None);
+                assert_eq!(live.arrives(&named()), None);
+            }
+            let says = live.arrives(&Wire::stopped().of("theirs too"));
+            assert_eq!(says, confirmed(), "{is_early}");
+            // What it named before the next click is not from after that.
+            live.stops();
+            for of in [&stop, &reset, "theirs", "theirs too"] {
+                let says = live.arrives(&Wire::stopped().of(of));
+                assert!(!reads_confirmed(&says), "{of}: {says:?}");
+            }
+        }
+    }
+
     /// The page was hidden, or Zenoh was slow: too old to say how the robot is. But its driver has
     /// taken the arm.
     #[test]
@@ -11855,6 +11959,15 @@ mod tests {
         // It is not, after all.
         let (mut live, stop) = clicked();
         assert_eq!(live.arrives(&fault().of(&stop)), says(UNCONFIRMED, true));
+        // Nor later, and Studio drops the message that says so.
+        let (mut live, stop) = clicked();
+        assert_eq!(live.arrives(&Wire::stopped().of(&stop)), confirmed());
+        assert_eq!(live.arrives(&fault().of(&stop)), says(UNCONFIRMED, true));
+        live.clicks(ids!(unlink));
+        for _ in 0..3 {
+            assert_eq!(live.now_reads(), says(UNCONFIRMED, true));
+            std::thread::sleep(Duration::from_millis(100));
+        }
         // Nothing comes any more.
         let (mut live, _) = clicked();
         std::thread::sleep(ROBOT_STATE_FRESH);
@@ -12011,6 +12124,8 @@ mod tests {
                         let with_line = live.rect(ids!(recover_hint_text));
                         let mut recovering = state.clone();
                         recovering.gate_state = GateState::Leased;
+                        // Else the alarm of the message before stays.
+                        live.panel.memories.clear();
                         live.show(recovering);
                         live.draw();
                         assert!(!visible(&live.cx, &live.panel, ids!(safety_line)));

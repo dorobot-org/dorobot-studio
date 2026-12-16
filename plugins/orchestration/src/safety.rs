@@ -1,14 +1,17 @@
 //! What a tester must know about the robot: one state, the most urgent, from the gate's
 //! `robot.state` and what Studio remembers of its own requests. No widgets here.
 
-use crate::screen::ROBOT_STATE_FRESH;
+use crate::{connection::STOPS_NAMED, screen::ROBOT_STATE_FRESH};
 use dorobot_studio_core::{
     i18n::Language,
     robot_state::{
         plain_text, GateState, NewestSent, RobotReport, RobotStateMsg, Said, Sent, StatusAge,
     },
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 /// The driver reports every 200 ms; the gate itself stops forwarding after a second without it.
 const DRIVER_SILENT: Duration = Duration::from_secs(1);
@@ -453,6 +456,9 @@ pub struct RobotMemory {
     raised: Option<StopAlarm>,
     /// Studio's newest stop, unless a Stand / Reset got through since.
     own_stop: Option<OwnStop>,
+    /// The last stops that the gate of this connection named as the newest one: Studio can learn
+    /// of its worker's stop later than that.
+    stops_named: VecDeque<String>,
     /// When an E-Stop ended without a confirmation.
     unconfirmed_since: Option<Instant>,
     /// When the last E-Stop was sent or Stand / Reset got through.
@@ -584,13 +590,19 @@ impl RobotMemory {
         if self.own_stop.as_ref().is_none_or(|stop| stop.id != stop_id) {
             self.own_stop = Some(OwnStop {
                 id: stop_id.to_owned(),
-                reached_gate: false,
+                reached_gate: self.stops_named.iter().any(|named| named == stop_id),
             });
         }
     }
 
     /// The gate said that this was the newest stop a client asked for.
     pub fn gate_named(&mut self, stop_id: &str) {
+        if self.stops_named.back().is_none_or(|last| last != stop_id) {
+            if self.stops_named.len() == STOPS_NAMED {
+                self.stops_named.pop_front();
+            }
+            self.stops_named.push_back(stop_id.to_owned());
+        }
         if let Some(stop) = self.own_stop.as_mut().filter(|stop| stop.id == stop_id) {
             stop.reached_gate = true;
         }
@@ -641,6 +653,7 @@ impl RobotMemory {
     /// Another connection follows this robot from now on.
     pub fn connects(&mut self) {
         self.dates_messages = false;
+        self.stops_named.clear();
         if self.seen == Seen::SinceConnect {
             self.seen = Seen::BeforeConnect;
         }
@@ -674,15 +687,31 @@ impl RobotMemory {
         if let Some(Said::Value(stop)) = report.map(|report| &report.stop_request) {
             self.gate_named(stop);
         }
-        // What the last message raised, one that leaves something out does not end.
-        if self.raises_alarm() && !state.is_whole() {
+        let raised = raised_alarm(state, Duration::ZERO);
+        // What the last message raised, one that leaves something out does not end. Nor does one
+        // whose freeze is something else than confirmed or none, if it doesn't raise it again.
+        let freeze = report.and_then(|report| report.freeze.text());
+        let is_unclear = self.dates_messages
+            && raised.is_none()
+            && freeze.is_some_and(|freeze| freeze != "confirmed");
+        if self.raises_alarm() && (is_unclear || self.leaves_out(state)) {
             self.keep_alarm(at);
         }
-        self.raised = raised_alarm(state, Duration::ZERO);
+        self.raised = raised;
         let confirmed = confirmed_stop(state, Duration::ZERO, self.arm());
         if confirmed.is_some() && self.answers_stop(state, at) {
             self.unconfirmed_since = None;
         }
+    }
+
+    /// The message lacks something that every one of this gate has. One that dates its messages
+    /// dates them all, and always says how old the driver's report is.
+    fn leaves_out(&self, state: &RobotStateMsg) -> bool {
+        let is_timed = state
+            .robot
+            .as_ref()
+            .is_some_and(|report| report.sent.is_some() && report.status_age != StatusAge::Unknown);
+        !state.is_whole() || (self.dates_messages && !is_timed)
     }
 
     /// The driver's age, if the message can say it. Otherwise what is known gets older: the gate
@@ -1517,6 +1546,42 @@ mod tests {
         assert!(!answers(&memory, Some("third"), 2100));
         assert!(answers(&memory, Some("third"), 2101));
         assert!(!memory.answers_stop(&elsewhere(Some("third")), at(5000)));
+    }
+
+    /// The page can learn of a stop after the gate named it: it looks among the last few.
+    #[test]
+    fn a_stop_that_the_gate_named_before_counts_as_named() {
+        let t0 = Instant::now();
+        let mut theirs = stopped(Some("confirmed"));
+        report(&mut theirs).stop_request = Some("theirs").into();
+        let counts_after = |memory: &mut RobotMemory, stop: &str| {
+            memory.newest_stop_is(stop);
+            memory.answers_stop(&theirs, t0 + ms(1000))
+        };
+        let mut memory = RobotMemory::default();
+        memory.gate_named("a");
+        assert!(counts_after(&mut memory, "a"));
+        assert!(!counts_after(&mut memory, "b"), "not that one");
+        // It repeats the newest one in every message. That crowds no other one out.
+        for _ in 0..100 {
+            memory.gate_named("b");
+        }
+        assert!(counts_after(&mut memory, "a"));
+        assert!(counts_after(&mut memory, "b"));
+        // Only the last few.
+        for stop in 1..STOPS_NAMED {
+            memory.gate_named(&stop.to_string());
+        }
+        assert!(counts_after(&mut memory, "b"));
+        assert!(!counts_after(&mut memory, "a"));
+        assert_eq!(memory.stops_named.len(), STOPS_NAMED);
+        // Only those of this connection.
+        memory.connects();
+        assert!(!counts_after(&mut memory, "1"));
+        // A click makes a new one.
+        memory.gate_named("theirs");
+        memory.stop_sent("clicked", t0);
+        assert!(!memory.answers_stop(&theirs, t0 + ms(1000)));
     }
 
     #[test]

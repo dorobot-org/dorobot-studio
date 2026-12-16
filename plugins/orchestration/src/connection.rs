@@ -81,7 +81,8 @@ pub struct ArrivedState {
     pub stops: VecDeque<String>,
 }
 
-const STOPS_NAMED: usize = 16;
+/// So many of them are kept: the last ones count.
+pub const STOPS_NAMED: usize = 16;
 
 #[derive(Default)]
 struct StateInbox {
