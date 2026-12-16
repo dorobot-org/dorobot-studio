@@ -14,7 +14,7 @@ use dorobot_studio_core::{
     robot_state::{EnableRefused, GatePhase, GateState, HandbackReport, RobotStateMsg},
 };
 use dorobot_studio_plugin::{
-    makepad_draw::event::{DigitId, TouchState},
+    makepad_draw::event::{DigitId, TouchState, TAP_COUNT_DISTANCE, TAP_COUNT_TIME},
     *,
 };
 use std::{
@@ -242,6 +242,8 @@ enum EstopPointer {
     Clicked,
     /// The press ended without a click, or something else touched the held button.
     Ended,
+    /// A press was let go on the button and Makepad reported no click for it.
+    Missed,
 }
 
 /// What holds the E-Stop button, until Makepad lets go of its capture.
@@ -255,17 +257,32 @@ enum EstopHold {
     Spoiled,
 }
 
+/// A pointer that pressed the E-Stop button and has not lifted yet.
+#[derive(Clone, Copy, Debug)]
+struct EstopPress {
+    digit: DigitId,
+    at: Vec2d,
+    time: f64,
+}
+
 /// The E-Stop button. Its own `ButtonAction`s pass through unchanged; `EstopPointer` comes with
-/// those one pointer alone made.
+/// those one pointer alone made, and with a click Makepad missed.
 ///
 /// While a pointer holds a button, Makepad reports every other pointer that lands anywhere as a
 /// press of it. So a press counts only if nothing held the button before it.
+///
+/// Makepad also gives a button one pointer at a time and one hit per event: a finger that lands
+/// in the same touch update can hide the lift of the one holding the button, and a second finger
+/// on the button never clicks it. So the button follows every pointer that pressed it itself: one
+/// that is let go on it always stops.
 #[derive(Script, ScriptHook, Widget)]
 pub struct EstopButton {
     #[deref]
     view: View,
     #[rust]
     hold: EstopHold,
+    #[rust]
+    presses: Vec<EstopPress>,
 }
 
 impl EstopButton {
@@ -294,6 +311,96 @@ impl EstopButton {
             .then(|| cx.fingers.find_digit_for_captured_area(area))
             .flatten()
     }
+
+    /// Whether another pointer is still on the button as this event's pointer lands. A touch
+    /// update lists the fingers that are down, so one it leaves out lifted unseen.
+    fn is_shared(&self, event: &Event) -> bool {
+        let Event::TouchUpdate(update) = event else {
+            return !self.presses.is_empty();
+        };
+        self.presses.iter().any(|press| {
+            press.digit == live_id!(mouse).into()
+                || update.touches.iter().any(|touch| {
+                    touch.state != TouchState::Start
+                        && press.digit == live_id_num!(touch, touch.uid).into()
+                })
+        })
+    }
+
+    /// Follow the pointers that press the button, after Makepad handled the event. Returns whether
+    /// one of them was let go on it.
+    fn follow(&mut self, cx: &Cx, event: &Event, area: Area) -> bool {
+        let rect = if area.is_valid(cx) {
+            area.clipped_rect(cx)
+        } else {
+            Rect::default()
+        };
+        // Not through an open menu, nor when another widget took the press.
+        let locked = cx.fingers.sweep_lock_area().is_some();
+        let lands = |at: Vec2d, taken: Area| {
+            !locked && rect.contains(at) && (taken.is_empty() || taken == area)
+        };
+        let mouse = live_id!(mouse).into();
+        match event {
+            Event::MouseDown(down) if down.button.is_primary() => {
+                self.take(mouse);
+                if lands(down.abs, down.handled.get()) {
+                    self.presses.push(EstopPress {
+                        digit: mouse,
+                        at: down.abs,
+                        time: down.time,
+                    });
+                }
+                false
+            }
+            Event::MouseUp(up) if up.button.is_primary() => {
+                self.take(mouse).is_some() && rect.contains(up.abs)
+            }
+            Event::TouchUpdate(update) => {
+                let mut stop = false;
+                for touch in &update.touches {
+                    let digit = live_id_num!(touch, touch.uid).into();
+                    match touch.state {
+                        TouchState::Start => {
+                            self.take(digit);
+                            if lands(touch.abs, touch.handled.get()) {
+                                self.presses.push(EstopPress {
+                                    digit,
+                                    at: touch.abs,
+                                    time: update.time,
+                                });
+                            }
+                        }
+                        TouchState::Stop => {
+                            stop |= self.take(digit).is_some_and(|press| {
+                                // As Makepad does: a tap that kept still counts, though the
+                                // button moved away under it.
+                                rect.contains(touch.abs)
+                                    || (update.time - press.time < TAP_COUNT_TIME
+                                        && (touch.abs - press.at).length() < TAP_COUNT_DISTANCE)
+                            });
+                        }
+                        TouchState::Cancel => {
+                            self.take(digit);
+                        }
+                        TouchState::Move | TouchState::Stable => {}
+                    }
+                }
+                stop
+            }
+            // The page also sends one when it scrolls along with the finger, which is still down.
+            Event::FingerCancel(cancel) if cx.fingers.press_taken_away(cancel.digit_id) => {
+                self.take(cancel.digit_id);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn take(&mut self, digit: DigitId) -> Option<EstopPress> {
+        let index = self.presses.iter().position(|press| press.digit == digit)?;
+        Some(self.presses.swap_remove(index))
+    }
 }
 
 impl Widget for EstopButton {
@@ -301,6 +408,7 @@ impl Widget for EstopButton {
         let button = self.view.button(cx, ids!(estop));
         let area = button.area();
         let captured = cx.fingers.is_area_captured(area);
+        let shared = self.is_shared(event);
         if !captured {
             self.set_hold(cx, EstopHold::Free);
         } else if let EstopHold::By(digit) = self.hold {
@@ -324,7 +432,7 @@ impl Widget for EstopButton {
         let released = button.released(&actions);
         cx.extend_actions(actions);
         if pressed {
-            match Self::landed(cx, event, area).filter(|_| !captured) {
+            match Self::landed(cx, event, area).filter(|_| !captured && !shared) {
                 Some(digit) => {
                     self.hold = EstopHold::By(digit);
                     cx.widget_action(self.widget_uid(), EstopPointer::Pressed);
@@ -340,6 +448,11 @@ impl Widget for EstopButton {
             } else {
                 self.set_hold(cx, EstopHold::Spoiled);
             }
+        }
+        let let_go = self.follow(cx, event, area);
+        let enabled = button.borrow().is_some_and(|button| button.enabled());
+        if let_go && !clicked && enabled {
+            cx.widget_action(self.widget_uid(), EstopPointer::Missed);
         }
     }
 
@@ -1096,23 +1209,27 @@ impl OrchestrationPanel {
         self.stop_robot(cx, StopBy::Studio)
     }
 
-    /// Follow the pointer on the E-Stop button, and stop the robot when it is clicked.
+    /// Follow the pointer on the E-Stop button, and stop the robot when it is clicked: once for
+    /// one event, also when several pointers let go of the button in it.
     ///
     /// The stop names the recovery prompt only when the click began with a pointer press, a draw
     /// pass before that press had shown the hint for it (P0-C), and it is still the gate's
-    /// current prompt. Every other click, and every keyboard one, is the plain E-stop.
+    /// current prompt. Every other click, every keyboard one, and every one Makepad missed, is the
+    /// plain E-stop.
     fn estop_actions(&mut self, cx: &mut Cx, actions: &Actions) -> Option<Result<(), String>> {
         let uid = self.root.widget(cx, ids!(estop_press)).widget_uid();
         let mut pressed = None;
+        let mut missed = false;
         for pointer in actions.filter_widget_actions_cast::<EstopPointer>(uid) {
             match pointer {
                 EstopPointer::Pressed => self.estop_press = self.drawn_prompt(cx),
                 EstopPointer::Clicked => pressed = self.estop_press.take(),
                 EstopPointer::Ended => self.estop_press = None,
+                EstopPointer::Missed => missed = true,
                 EstopPointer::None => {}
             }
         }
-        if !self.root.button(cx, ids!(estop)).clicked(actions) {
+        if !missed && !self.root.button(cx, ids!(estop)).clicked(actions) {
             return None;
         }
         let current = self
@@ -2738,6 +2855,7 @@ mod tests {
         collection_task_client::AtomicStep,
         guided_session::{recorder_command_topic, tracking_status_topic, xr_gesture_topic},
     };
+    use dorobot_studio_plugin::makepad_draw::event::FingerCancelEvent;
 
     fn panel_fixture(now: Instant) -> (Cx, OrchestrationPanel) {
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -4215,6 +4333,13 @@ mod tests {
         list: DrawList2d,
         press: Option<Event>,
         time: f64,
+        /// Seconds from one touch update to the next.
+        step: f64,
+        /// How far the page is moved down.
+        top: f64,
+        height: f64,
+        /// The area that took each touch before the page saw it.
+        taken: Area,
     }
 
     impl Window {
@@ -4224,17 +4349,29 @@ mod tests {
                 list: DrawList2d::new(cx),
                 press: None,
                 time: 0.0,
+                step: 0.5,
+                top: 0.0,
+                height: PAGE.y,
+                taken: Area::Empty,
             }
         }
 
         fn draw(&mut self, cx: &mut Cx, panel: &OrchestrationPanel) {
-            self.pass.set_size(cx, PAGE);
+            let size = dvec2(PAGE.x, self.height);
+            self.pass.set_size(cx, size);
             let event = DrawEvent::default();
             let mut draw = CxDraw::new(cx, &event);
             let mut cx2d = Cx2d::new(&mut draw);
             cx2d.begin_pass(&self.pass, None);
             self.list.begin_always(&mut cx2d);
-            cx2d.begin_root_turtle(PAGE, Layout::flow_down());
+            let layout = Layout {
+                padding: Inset {
+                    top: self.top,
+                    ..Inset::default()
+                },
+                ..Layout::flow_down()
+            };
+            cx2d.begin_root_turtle(size, layout);
             panel.root.draw_all(&mut cx2d, &mut Scope::empty());
             cx2d.end_pass_sized_turtle();
             self.list.end(&mut cx2d);
@@ -4306,7 +4443,10 @@ mod tests {
             self.send(cx, panel, &event);
             if let Some(event) = self.press.take() {
                 // The platform lets go by digit. The button's area is a new one after a redraw.
-                event.unhandle(cx, &panel.root.button(cx, ids!(estop)).area());
+                let area = panel.root.button(cx, ids!(estop)).area();
+                if cx.fingers.find_digit_for_captured_area(area) == Some(live_id!(mouse).into()) {
+                    event.unhandle(cx, &area);
+                }
             }
             cx.fingers.first_mouse_button = None;
             self.focus(cx, panel);
@@ -4320,22 +4460,36 @@ mod tests {
             fingers: &[(u64, TouchState, bool)],
         ) {
             let estop = self.estop_center(cx, panel);
-            self.time += 0.5;
+            let fingers = fingers
+                .iter()
+                .map(|(uid, state, over)| {
+                    let below = if *over { 0.0 } else { 1500.0 };
+                    (*uid, *state, estop + dvec2(0.0, below))
+                })
+                .collect::<Vec<_>>();
+            self.touch_at(cx, panel, &fingers);
+        }
+
+        /// One touch update, the way the platform dispatches it: a cancelled finger is taken away
+        /// and followed by its `FingerCancel`, and a lifted one lets go afterwards.
+        fn touch_at(
+            &mut self,
+            cx: &mut Cx,
+            panel: &mut OrchestrationPanel,
+            fingers: &[(u64, TouchState, Vec2d)],
+        ) {
+            self.time += self.step;
             let touches = fingers
                 .iter()
-                .map(|(uid, state, over)| TouchPoint {
+                .map(|(uid, state, abs)| TouchPoint {
                     state: *state,
-                    abs: if *over {
-                        estop
-                    } else {
-                        estop + dvec2(0.0, 1500.0)
-                    },
+                    abs: *abs,
                     time: self.time,
                     uid: *uid,
                     rotation_angle: 0.0,
                     force: 1.0,
                     radius: dvec2(1.0, 1.0),
-                    handled: std::cell::Cell::new(Area::Empty),
+                    handled: std::cell::Cell::new(self.taken),
                     sweep_lock: std::cell::Cell::new(Area::Empty),
                 })
                 .collect::<Vec<_>>();
@@ -4345,13 +4499,37 @@ mod tests {
                 modifiers: KeyModifiers::default(),
                 touches: touches.clone(),
             });
+            let cancelled = touches
+                .iter()
+                .filter(|touch| touch.state == TouchState::Cancel)
+                .map(|touch| (live_id_num!(touch, touch.uid).into(), touch));
+            for (digit, _) in cancelled.clone() {
+                cx.fingers.take_away_digit(digit);
+            }
             self.send(cx, panel, &event);
+            for (digit_id, touch) in cancelled {
+                cx.fingers.cancel_digit(digit_id);
+                let event = Event::FingerCancel(FingerCancelEvent {
+                    window_id: WINDOW,
+                    digit_id,
+                    device: DigitDevice::Touch { uid: touch.uid },
+                    abs: touch.abs,
+                    time: self.time,
+                    modifiers: KeyModifiers::default(),
+                });
+                self.send(cx, panel, &event);
+            }
+            // The presses a scrolling page took over.
+            for cancel in cx.fingers.take_pending_cancels(self.time) {
+                self.send(cx, panel, &Event::FingerCancel(cancel));
+            }
             cx.fingers.process_touch_update_end(&touches);
         }
 
         /// The mouse pressed far below E-Stop.
         fn mouse_down_elsewhere(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel) {
             self.time += 0.5;
+            cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, WINDOW));
             let event = Event::MouseDown(MouseDownEvent {
                 abs: self.estop_center(cx, panel) + dvec2(0.0, 1500.0),
                 button: MouseButton::PRIMARY,
@@ -5510,6 +5688,593 @@ mod tests {
         assert_eq!(live.stop_of(|live| live.touch(&[(1, Stop, true)])), plain());
         assert_eq!(live.stop_of(tap), named("prompt-1"));
         assert_eq!(live.click(), named("prompt-1"));
+    }
+
+    #[test]
+    fn a_second_finger_listed_before_the_first_ones_lift_never_loses_the_stop() {
+        use TouchState::*;
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        let stop = live.stop_of(|live| {
+            live.touch(&[(1, Start, true)]);
+            live.touch(&[(2, Start, false), (1, Stop, true)]);
+        });
+        assert_eq!(stop, plain());
+        live.touch(&[(2, Stop, false)]);
+        assert!(!live.panel.control_busy, "stopped twice");
+        assert_eq!(live.stop_of(tap), named("prompt-1"));
+    }
+
+    /// What the pointers do next; `true` is over E-Stop.
+    #[derive(Clone, Debug)]
+    enum Step {
+        Touch(Vec<(u64, TouchState, bool)>),
+        MouseDown(bool),
+        MouseUp(bool),
+        /// The page is drawn again, this far down.
+        Draw(f64),
+    }
+
+    impl Window {
+        fn step(&mut self, cx: &mut Cx, panel: &mut OrchestrationPanel, step: &Step) {
+            match step {
+                Step::Touch(fingers) => self.touch(cx, panel, fingers),
+                Step::MouseDown(true) => self.mouse_down(cx, panel),
+                Step::MouseDown(false) => self.mouse_down_elsewhere(cx, panel),
+                Step::MouseUp(over) => self.mouse_up(cx, panel, !over),
+                Step::Draw(top) => {
+                    self.top = *top;
+                    self.draw(cx, panel);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_press_let_go_on_estop_stops_once_whatever_the_other_pointers_do() {
+        use Step::{Draw, MouseDown, MouseUp};
+        use TouchState::*;
+        let touch = |fingers: &[(u64, TouchState, bool)]| Step::Touch(fingers.to_vec());
+        // Each step, and whether it is the one that stops.
+        type Case = (String, Vec<(Step, bool)>);
+        let mut cases: Vec<Case> = Vec::new();
+        for first in [true, false] {
+            // The second finger listed after the first, or before it.
+            let both = |one, two| {
+                let mut fingers = vec![one, two];
+                if !first {
+                    fingers.reverse();
+                }
+                Step::Touch(fingers)
+            };
+            for over in [true, false] {
+                let name = |what: &str| format!("{what}; first listed {first}; second over {over}");
+                let mut case =
+                    |what: &str, steps: Vec<(Step, bool)>| cases.push((name(what), steps));
+                case(
+                    "the second lands as the first lifts",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stop, true), (2, Start, over)), true),
+                        (touch(&[(2, Stop, over)]), over),
+                    ],
+                );
+                case(
+                    "the second stays as the first lifts",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stable, true), (2, Start, over)), false),
+                        (both((1, Stop, true), (2, Stable, over)), true),
+                        (touch(&[(2, Stop, over)]), over),
+                    ],
+                );
+                case(
+                    "the second moves as the first lifts",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stable, true), (2, Start, over)), false),
+                        (both((1, Stop, true), (2, Move, over)), true),
+                        (touch(&[(2, Stop, over)]), over),
+                    ],
+                );
+                case(
+                    "the second lifts first",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stable, true), (2, Start, over)), false),
+                        (both((1, Stable, true), (2, Stop, over)), over),
+                        (touch(&[(1, Stop, true)]), true),
+                    ],
+                );
+                case(
+                    "both lift at once",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stable, true), (2, Start, over)), false),
+                        (both((1, Stop, true), (2, Stop, over)), true),
+                    ],
+                );
+                case(
+                    "both land at once",
+                    vec![
+                        (both((1, Start, true), (2, Start, over)), false),
+                        (both((1, Stop, true), (2, Stable, over)), true),
+                        (touch(&[(2, Stop, over)]), over),
+                    ],
+                );
+                case(
+                    "the first slides off as the second lifts",
+                    vec![
+                        (both((1, Start, true), (2, Start, over)), false),
+                        (both((1, Stop, false), (2, Stop, over)), over),
+                    ],
+                );
+                case(
+                    "the second is cancelled as the first lifts",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stable, true), (2, Start, over)), false),
+                        (both((1, Stop, true), (2, Cancel, over)), true),
+                    ],
+                );
+                case(
+                    "the first is cancelled as the second lands",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Cancel, true), (2, Start, over)), false),
+                        (touch(&[(2, Stop, over)]), over),
+                    ],
+                );
+                case(
+                    "the first is cancelled as the second lifts",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stable, true), (2, Start, over)), false),
+                        (both((1, Cancel, true), (2, Stop, over)), over),
+                    ],
+                );
+                case(
+                    "both are cancelled",
+                    vec![
+                        (both((1, Start, true), (2, Start, over)), false),
+                        (both((1, Cancel, true), (2, Cancel, over)), false),
+                    ],
+                );
+                case(
+                    "the first slides off as the second lands",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stop, false), (2, Start, over)), false),
+                        (touch(&[(2, Stop, over)]), over),
+                    ],
+                );
+                case(
+                    "the second slides to the other side",
+                    vec![
+                        (touch(&[(1, Start, true)]), false),
+                        (both((1, Stop, true), (2, Start, over)), true),
+                        (touch(&[(2, Stop, !over)]), false),
+                    ],
+                );
+            }
+        }
+        for order in [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ] {
+            let lift = |id| (touch(&[(id, Stop, true)]), true);
+            let mut steps = vec![
+                (touch(&[(1, Start, true)]), false),
+                (touch(&[(1, Stable, true), (2, Start, true)]), false),
+                (touch(&[(3, Start, true), (1, Move, true)]), false),
+            ];
+            steps.extend(order.map(lift));
+            cases.push((format!("three fingers lift in the order {order:?}"), steps));
+        }
+        for (name, steps) in [
+            (
+                "a third finger taps after the first one's lift, the second still down",
+                vec![
+                    (touch(&[(1, Start, true)]), false),
+                    (touch(&[(2, Start, true), (1, Stop, true)]), true),
+                    (touch(&[(2, Stable, true), (3, Start, true)]), false),
+                    (touch(&[(2, Stable, true), (3, Stop, true)]), true),
+                    (touch(&[(2, Stop, true)]), true),
+                ],
+            ),
+            (
+                "the third lands as the first two lift",
+                vec![
+                    (touch(&[(1, Start, true), (2, Start, true)]), false),
+                    (
+                        touch(&[(3, Start, false), (2, Stop, true), (1, Stop, true)]),
+                        true,
+                    ),
+                    (touch(&[(3, Stop, true)]), false),
+                ],
+            ),
+            (
+                "the page is drawn again, and moves, under the held finger",
+                vec![
+                    (touch(&[(1, Start, true)]), false),
+                    (Draw(0.0), false),
+                    (Draw(200.0), false),
+                    (touch(&[(2, Start, false), (1, Stop, true)]), true),
+                    (touch(&[(2, Stop, true)]), false),
+                    (Draw(0.0), false),
+                ],
+            ),
+            (
+                "the mouse clicks while a finger holds it",
+                vec![
+                    (touch(&[(1, Start, true)]), false),
+                    (MouseDown(true), false),
+                    (MouseUp(true), true),
+                    (touch(&[(1, Stop, true)]), true),
+                ],
+            ),
+            (
+                "a finger lifts while the mouse holds it",
+                vec![
+                    (MouseDown(true), false),
+                    (touch(&[(1, Start, true)]), false),
+                    (touch(&[(1, Stop, true)]), true),
+                    (MouseUp(true), true),
+                ],
+            ),
+            (
+                "a finger holds it first, then the mouse outlasts the finger",
+                vec![
+                    (touch(&[(1, Start, true)]), false),
+                    (MouseDown(true), false),
+                    (touch(&[(1, Stop, true)]), true),
+                    (MouseUp(true), true),
+                ],
+            ),
+            (
+                "the mouse slides off while a finger holds it",
+                vec![
+                    (touch(&[(1, Start, true)]), false),
+                    (MouseDown(true), false),
+                    (MouseUp(false), false),
+                    (touch(&[(2, Start, false), (1, Stop, true)]), true),
+                    (touch(&[(2, Stop, false)]), false),
+                ],
+            ),
+            (
+                "the mouse is pressed while the second finger, left alone, holds it",
+                vec![
+                    (touch(&[(1, Start, true)]), false),
+                    (touch(&[(2, Start, true), (1, Stop, true)]), true),
+                    (MouseDown(true), false),
+                    (MouseUp(true), true),
+                    (touch(&[(2, Stop, true)]), true),
+                ],
+            ),
+        ] {
+            cases.push((name.into(), steps));
+        }
+
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        let mut wrong = Vec::new();
+        for (name, steps) in cases {
+            // A fresh robot.state keeps the hint on screen.
+            live.show(faulted(Some("prompt-1")));
+            live.draw();
+            for (index, (step, stops)) in steps.iter().enumerate() {
+                let before = live.gateway.params("stop").len();
+                live.window.step(&mut live.cx, &mut live.panel, step);
+                let stopped = live.panel.control_busy;
+                settle(&mut live.panel);
+                let sent = live.gateway.params("stop").split_off(before);
+                assert_eq!(sent.len(), usize::from(stopped), "{name}: {step:?}");
+                if stopped != *stops {
+                    wrong.push(format!("{name}: step {index} stopped {stopped}"));
+                } else if sent.iter().any(|stop| stop.get("recover_prompt").is_some()) {
+                    wrong.push(format!("{name}: step {index} named the prompt"));
+                }
+            }
+            // Nothing is left over: the next clean press names the prompt.
+            live.press();
+            if live.panel.estop_press.as_deref() != Some("prompt-1") {
+                wrong.push(format!("{name}: the next mouse press is not clean"));
+            }
+            live.window.mouse_up(&mut live.cx, &mut live.panel, true);
+            live.touch(&[(7, Start, true)]);
+            if live.panel.estop_press.as_deref() != Some("prompt-1") {
+                wrong.push(format!("{name}: the next touch is not clean"));
+            }
+            live.touch(&[(7, Cancel, true)]);
+            assert!(!live.panel.control_busy, "{name}");
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_finger_whose_lift_was_never_seen_neither_stops_nor_blocks_a_later_press() {
+        use TouchState::*;
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        live.touch(&[(1, Start, true)]);
+        let stop = live.stop_of(|live| live.touch(&[(2, Start, true), (1, Stop, true)]));
+        assert_eq!(stop, plain());
+        // Finger 2 lifts while the page is hidden. The next update does not list it.
+        assert_eq!(live.stop_of(tap), named("prompt-1"));
+        // Its id comes back with a finger that lands beside the button.
+        live.touch(&[(2, Start, false)]);
+        live.touch(&[(2, Stop, true)]);
+        assert!(!live.panel.control_busy);
+    }
+
+    #[test]
+    fn a_menu_opened_during_the_press_does_not_swallow_the_stop() {
+        use TouchState::*;
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        let menu = live.panel.root.button(&live.cx, ids!(load)).area();
+        let stop = live.stop_of(|live| {
+            live.touch(&[(1, Start, true)]);
+            live.cx.fingers.sweep_lock(menu);
+            live.touch(&[(1, Stop, true)]);
+        });
+        assert_eq!(stop, plain());
+        live.cx.fingers.sweep_unlock(menu);
+        assert_eq!(live.stop_of(tap), named("prompt-1"));
+    }
+
+    #[test]
+    fn a_mouse_press_the_host_cancels_neither_stops_nor_blocks_a_later_press() {
+        let mut live = live(HashMap::new());
+        live.show(faulted(Some("prompt-1")));
+        live.draw();
+        live.press();
+        let digit_id = live_id!(mouse).into();
+        live.cx.fingers.cancel_digit(digit_id);
+        let cancel = Event::FingerCancel(FingerCancelEvent {
+            window_id: WINDOW,
+            digit_id,
+            device: DigitDevice::Mouse {
+                button: MouseButton::PRIMARY,
+            },
+            abs: Vec2d::default(),
+            time: live.window.time,
+            modifiers: KeyModifiers::default(),
+        });
+        live.window.send(&mut live.cx, &mut live.panel, &cancel);
+        live.cx.fingers.first_mouse_button = None;
+        assert!(!live.panel.control_busy);
+        assert_eq!(live.stop_of(tap), named("prompt-1"));
+    }
+
+    #[test]
+    fn a_press_that_drags_the_page_along_stops_when_let_go_on_estop() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = offline();
+        window.height = 700.0;
+        for over in [true, false] {
+            window.draw(&mut cx, &panel);
+            let pressed = window.estop_center(&mut cx, &panel);
+            panel.control_busy = false;
+            window.touch_at(&mut cx, &mut panel, &[(1, Start, pressed)]);
+            for up in [15.0, 30.0, 45.0] {
+                let at = pressed - dvec2(0.0, up);
+                window.touch_at(&mut cx, &mut panel, &[(1, Move, at)]);
+            }
+            window.draw(&mut cx, &panel);
+            let moved = window.estop_center(&mut cx, &panel);
+            assert!(moved.y < pressed.y - 10.0, "the page did not scroll");
+            let area = panel.root.button(&cx, ids!(estop)).area();
+            assert!(
+                !cx.fingers.is_area_captured(area),
+                "the page did not take it"
+            );
+            assert!(!panel.control_busy);
+            let beside = if over { 0.0 } else { 100.0 };
+            let lift = moved + dvec2(0.0, beside);
+            window.touch_at(&mut cx, &mut panel, &[(1, Stop, lift)]);
+            assert_eq!(panel.control_busy, over);
+        }
+        panel.control.take().unwrap().shutdown();
+    }
+
+    /// A panel whose E-Stop is enabled, without a gateway behind it.
+    fn offline() -> (Cx, OrchestrationPanel, Window) {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        idle_control(&mut panel);
+        panel.render(&mut cx, now);
+        let mut window = Window::new(&mut cx);
+        window.draw(&mut cx, &panel);
+        assert!(enabled(&cx, &panel, ids!(estop)));
+        (cx, panel, window)
+    }
+
+    #[test]
+    fn random_pointers_stop_exactly_once_per_press_let_go_on_estop() {
+        std::thread::scope(|scope| {
+            for seed in 1..=4 {
+                scope.spawn(move || random_pointers(seed, 1000));
+            }
+        });
+    }
+
+    fn random_pointers(seed: u64, sequences: u32) {
+        use TouchState::*;
+        const MOUSE: u64 = 0;
+        let (mut cx, mut panel, mut window) = offline();
+        let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut below = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 16) % n
+        };
+        let (mut stops, mut shared) = (0, 0);
+        for sequence in 0..sequences {
+            // The pointers that are down, and whether each pressed inside the button.
+            let mut down: HashMap<u64, bool> = HashMap::new();
+            let mut trace = Vec::new();
+            let length = 4 + below(10);
+            for index in 0.. {
+                // At the end every pointer still down lifts somewhere.
+                let ending = index >= length;
+                if ending && down.is_empty() {
+                    break;
+                }
+                let over = below(3) > 0;
+                let mut lifted = 0;
+                let step = match below(24) {
+                    0 if !ending => Step::Draw(below(4) as f64 * 100.0),
+                    1..=6 if down.contains_key(&MOUSE) => {
+                        lifted += u64::from(down.remove(&MOUSE) == Some(true) && over);
+                        Step::MouseUp(over)
+                    }
+                    1..=3 if !ending => {
+                        down.insert(MOUSE, over);
+                        Step::MouseDown(over)
+                    }
+                    _ => {
+                        let mut fingers = Vec::new();
+                        for uid in 1..=3 {
+                            let over = below(3) > 0;
+                            let state = match (down.get(&uid), below(4)) {
+                                (None, 0 | 1) if !ending => Start,
+                                (None, _) => continue,
+                                (Some(_), 0) => Stable,
+                                (Some(_), 1) => Move,
+                                (Some(_), 2) => Stop,
+                                (Some(_), _) if below(3) == 0 => Cancel,
+                                (Some(_), _) => Stop,
+                            };
+                            match state {
+                                Start => {
+                                    down.insert(uid, over);
+                                }
+                                Stop => {
+                                    lifted += u64::from(down.remove(&uid) == Some(true) && over);
+                                }
+                                Cancel => {
+                                    down.remove(&uid);
+                                }
+                                _ => {}
+                            }
+                            let at = below(fingers.len() as u64 + 1) as usize;
+                            fingers.insert(at, (uid, state, over));
+                        }
+                        if fingers.is_empty() {
+                            continue;
+                        }
+                        Step::Touch(fingers)
+                    }
+                };
+                // As before: Makepad also clicks when the mouse is let go over a button a finger
+                // holds, wherever the mouse was pressed.
+                let area = panel.root.button(&cx, ids!(estop)).area();
+                let dragged_on =
+                    matches!(step, Step::MouseUp(true)) && cx.fingers.is_area_captured(area);
+                panel.control_busy = false;
+                trace.push(step.clone());
+                window.step(&mut cx, &mut panel, &step);
+                assert_eq!(
+                    panel.control_busy,
+                    lifted > 0 || dragged_on,
+                    "seed {seed}, sequence {sequence}, after {trace:?}"
+                );
+                stops += u32::from(panel.control_busy);
+                shared += u32::from(lifted > 1);
+            }
+        }
+        // The sequences reach what they are for.
+        assert!(
+            stops > sequences && shared > sequences / 20,
+            "{stops} stops, {shared} shared"
+        );
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn a_tap_on_a_moving_estop_stops_with_and_without_a_second_finger() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = offline();
+        let mut stopped = Vec::new();
+        for (step, second, stays) in [
+            (0.1, false, true),
+            (0.1, true, true),
+            (1.0, false, true),
+            (1.0, true, true),
+            (1.0, false, false),
+            (1.0, true, false),
+        ] {
+            window.step = step;
+            let pressed = window.estop_center(&mut cx, &panel);
+            window.touch_at(&mut cx, &mut panel, &[(1, Start, pressed)]);
+            window.top = 300.0;
+            window.draw(&mut cx, &panel);
+            let moved = window.estop_center(&mut cx, &panel);
+            assert!(moved.y > pressed.y + 100.0);
+            let lift = (1, Stop, if stays { pressed } else { moved });
+            let mut fingers = vec![lift];
+            if second {
+                fingers.insert(0, (2, Start, moved + dvec2(0.0, 900.0)));
+            }
+            panel.control_busy = false;
+            window.touch_at(&mut cx, &mut panel, &fingers);
+            stopped.push(panel.control_busy);
+            window.touch_at(&mut cx, &mut panel, &[(2, Stop, pressed)]);
+            window.top = 0.0;
+            window.draw(&mut cx, &panel);
+        }
+        // Makepad takes a short tap that kept still as a click, though the button moved away.
+        assert_eq!(stopped, [true, true, false, false, true, true]);
+        panel.control.take().unwrap().shutdown();
+    }
+
+    #[test]
+    fn a_press_estop_never_had_or_cannot_act_on_stops_nothing() {
+        use TouchState::*;
+        let (mut cx, mut panel, mut window) = offline();
+        let other = panel.root.button(&cx, ids!(load)).area();
+        assert!(!other.is_empty());
+        let mut press = |cx: &mut Cx, panel: &mut OrchestrationPanel, taken, locked, enabled| {
+            panel.control_busy = false;
+            window.taken = taken;
+            if locked {
+                cx.fingers.sweep_lock(other);
+            }
+            window.touch(cx, panel, &[(1, Start, true)]);
+            window.taken = Area::Empty;
+            cx.fingers.sweep_unlock(other);
+            panel.root.button(cx, ids!(estop)).set_enabled(cx, enabled);
+            // The second finger hides the lift from Makepad.
+            window.touch(cx, panel, &[(2, Start, false), (1, Stop, true)]);
+            window.touch(cx, panel, &[(2, Stop, false)]);
+            panel.root.button(cx, ids!(estop)).set_enabled(cx, true);
+            panel.control_busy
+        };
+        assert!(press(&mut cx, &mut panel, Area::Empty, false, true));
+        assert!(
+            !press(&mut cx, &mut panel, other, false, true),
+            "taken by another widget"
+        );
+        assert!(
+            !press(&mut cx, &mut panel, Area::Empty, true, true),
+            "under an open menu"
+        );
+        assert!(
+            !press(&mut cx, &mut panel, Area::Empty, false, false),
+            "disabled"
+        );
+        assert!(press(&mut cx, &mut panel, Area::Empty, false, true));
+        panel.control.take().unwrap().shutdown();
     }
 
     #[test]
