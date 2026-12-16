@@ -32,6 +32,9 @@ The tests are in `wayland/input/tests.rs` and `x11/touch/tests.rs`. For them,
 `Touch::contact` is split off `Touch::event`, and `x11/selection.rs` has a
 test-only constructor.
 
+Makepad's JIT runner (`tools/run_jit.sh`) has its own `makepad-hal`, without these
+fixes.
+
 Remove this copy and its `[patch]` entry once Studio is pinned to a Makepad
 revision that has these fixes.
 
@@ -48,13 +51,18 @@ target `linux_atspi`).
 
 ## Tests
 
-    cd vendor/makepad-hal && cargo test --lib
+    cd vendor/makepad-hal && cargo test --locked --lib
 
-The tests in `tests/` with `gl` or `vulkan` in their name need a GPU driver.
-Cargo does not run any of this from Studio's workspace. `Cargo.lock` serves
-these tests only.
+CI runs this too; Studio's own workspace tests leave it out. The tests in
+`tests/` with `gl` or `vulkan` in their name need a GPU driver. `Cargo.lock`
+serves these tests only.
 
 ## Moving Studio to another Makepad revision
 
 `rev` is written in `Cargo.toml` here too. Copy the crate again from the new
-revision and apply the changes above, unless it has them.
+revision and apply the changes above, unless it has them. This shows them all,
+given a checkout of Makepad at the current revision:
+
+    diff -r <makepad>/platform/hal vendor/makepad-hal
+
+Cargo keeps such a checkout in `~/.cargo/git/checkouts/makepad-*/44d8220`.

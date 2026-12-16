@@ -52,6 +52,10 @@ The default JIT launch omits FFmpeg. With FFmpeg installed, use
 `./tools/run_jit.sh --video` for video decoding. See [JIT setup and validation](docs/JIT.md)
 for runtime versions, source editing and tested limits.
 
+Build a Studio that operates a robot with Cargo. The JIT runner has its own
+`makepad-hal`, without this repository's fixes to Linux touch input: a finger that
+slides off E-Stop quickly may not stop the robot.
+
 ### Adora Nano preview
 
 [Nano 虚拟右臂遥操与数采（中文操作指南）](docs/NANO_RIGHT_ARM_TELEOP_ZH.md)

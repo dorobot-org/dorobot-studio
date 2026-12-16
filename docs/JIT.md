@@ -45,6 +45,9 @@ checkout at the exact pinned revision. Advanced users can set
 The launcher compiles the runner with Cargo, then compiles the Studio with
 Relax; it does not substitute a native Studio binary.
 
+The runner has its own `makepad-hal`, without the fixes to Linux touch input in
+`vendor/makepad-hal`. Build a Studio that operates a robot with Cargo.
+
 ## Validation and limits
 
 On Apple Silicon/macOS, the JIT check passes with zero application errors.
