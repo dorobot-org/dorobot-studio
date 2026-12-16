@@ -19,7 +19,8 @@ use zenoh::{handlers::RingChannel, Wait};
 /// The calls a fake received, oldest first: (op or verb, params).
 pub type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
-/// How long an answer to this op with these params takes, and the code it is refused with.
+/// How long an answer to this op with these params takes, and the code it is refused with, with
+/// the reason after it if it has one (`CODE: reason`).
 pub type Answer = fn(&str, &Value) -> (Duration, Option<&'static str>);
 
 /// Answers robot-exec/1 calls on `addr` until dropped: sessions, claims, heartbeats, releases.
@@ -132,7 +133,10 @@ fn serve(stream: TcpStream, stop: &AtomicBool, calls: &Calls, answer: &Mutex<Ans
             _ => json!({"released":true}),
         };
         let outcome = match refusal {
-            Some(code) => json!({"status":"error","error":{"code":code,"message":""}}),
+            Some(refusal) => {
+                let (code, message) = refusal.split_once(": ").unwrap_or((refusal, ""));
+                json!({"status":"error","error":{"code":code,"message":message}})
+            }
             None => json!({"status":"ok","value":value}),
         };
         let reply = json!({
@@ -159,7 +163,7 @@ impl FakeRobot {
     }
 
     /// Like `start`, answering the verbs in `replies` with their data, or refusing one whose
-    /// data is `{"refused": code}`.
+    /// data is `{"refused": code, "msg": reason}`.
     pub fn start_with(
         zenoh: &zenoh::Session,
         robot_id: &str,
@@ -198,7 +202,7 @@ impl FakeRobot {
                 };
                 let response = match data.get("refused") {
                     Some(code) => json!({"request_id":request["request_id"],"ok":false,
-                                         "code":code}),
+                                         "code":code,"msg":data["msg"]}),
                     None => json!({"request_id":request["request_id"],"ok":true,"data":data}),
                 };
                 zenoh.put(&responses, response.to_string()).wait().unwrap();

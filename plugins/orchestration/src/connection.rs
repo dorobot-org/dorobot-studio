@@ -9,8 +9,8 @@ use dorobot_studio_core::{
         TrackingStatus, XrGestureEvent,
     },
     robot_state::{
-        parse_enable_refused, parse_robot_state, robot_safety_event_topic, robot_state_topic,
-        EnableRefused, RobotStateMsg,
+        parse_enable_refused, parse_mode_lost, parse_robot_state, robot_safety_event_topic,
+        robot_state_topic, EnableRefused, ModeLost, RobotStateMsg,
     },
 };
 use serde::Deserialize;
@@ -70,6 +70,16 @@ pub struct ArrivedGesture {
     pub received_ns: Option<u64>,
 }
 
+/// The newest `robot.state` that nobody read yet, and when it reached Studio.
+type NewestState = Arc<Mutex<Option<(RobotStateMsg, Instant)>>>;
+
+/// What the page reads of the gate's `robot.safety_event` stream.
+#[derive(Clone, Debug)]
+pub enum GateEvent {
+    EnableRefused(EnableRefused),
+    ModeLost(ModeLost),
+}
+
 /// A recorder status, and what only the answer to a discard adds to it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecorderAnswer {
@@ -122,7 +132,7 @@ pub struct RecorderLink {
     preview: Subscription,
     _gesture: Subscriber<()>,
     gestures: GestureQueue,
-    robot: Option<Subscription>,
+    robot: Option<(Subscriber<()>, NewestState)>,
     safety: Option<Subscription>,
 }
 
@@ -264,38 +274,51 @@ impl RecorderLink {
                 "Enter a robot ID using letters, numbers, dots, hyphens or underscores".into(),
             );
         }
-        let declare = |key: String, depth| {
-            self.session
-                .declare_subscriber(key)
-                .with(RingChannel::new(depth))
-                .wait()
-                .map_err(|_| "Could not subscribe to the robot state".to_string())
-        };
-        let robot = declare(robot_state_topic(robot_id), 8)?;
-        let safety = declare(robot_safety_event_topic(robot_id), 16)?;
-        self.robot = Some(robot);
+        const FAILED: &str = "Could not subscribe to the robot state";
+        let newest = NewestState::default();
+        let arrived = Arc::clone(&newest);
+        let robot = self
+            .session
+            .declare_subscriber(robot_state_topic(robot_id))
+            .callback(move |sample| {
+                // Stamp the arrival: the panel polls only while it is shown.
+                let received = Instant::now();
+                if let Some(state) = parse_robot_state(&sample.payload().to_bytes()) {
+                    *lock(&arrived) = Some((state, received));
+                }
+            })
+            .wait()
+            .map_err(|_| FAILED.to_string())?;
+        let safety = self
+            .session
+            .declare_subscriber(robot_safety_event_topic(robot_id))
+            .with(RingChannel::new(16))
+            .wait()
+            .map_err(|_| FAILED.to_string())?;
+        self.robot = Some((robot, newest));
         self.safety = Some(safety);
         Ok(())
     }
 
-    /// Drain the queued `robot.safety_event` messages and return the `enable_refused` ones.
-    pub fn enable_refusals(&self) -> Vec<EnableRefused> {
+    /// Drain the queued `robot.safety_event` messages the page reads, oldest first.
+    pub fn gate_events(&self) -> Vec<GateEvent> {
         let Some(safety) = self.safety.as_ref() else {
             return Vec::new();
         };
         std::iter::from_fn(|| safety.try_recv().ok().flatten())
             .take(16)
-            .filter_map(|sample| parse_enable_refused(&sample.payload().to_bytes()))
+            .filter_map(|sample| {
+                let payload = sample.payload().to_bytes();
+                parse_enable_refused(&payload)
+                    .map(GateEvent::EnableRefused)
+                    .or_else(|| parse_mode_lost(&payload).map(GateEvent::ModeLost))
+            })
             .collect()
     }
 
-    /// Drain the queued `robot.state` messages and return the newest valid one.
-    pub fn robot_state(&self) -> Option<RobotStateMsg> {
-        let robot = self.robot.as_ref()?;
-        std::iter::from_fn(|| robot.try_recv().ok().flatten())
-            .take(8)
-            .filter_map(|sample| parse_robot_state(&sample.payload().to_bytes()))
-            .last()
+    /// The newest valid `robot.state` and its arrival, if one came since the last call.
+    pub fn robot_state(&self) -> Option<(RobotStateMsg, Instant)> {
+        lock(&self.robot.as_ref()?.1).take()
     }
 
     pub fn previews(&self) -> impl Iterator<Item = PreviewFrame> + '_ {
@@ -387,6 +410,8 @@ pub struct ControlUpdate {
     pub handback: Option<HandbackStarted>,
     /// A stop latched, but the robot did not confirm ESTOPPED (`STOP_UNCONFIRMED`).
     pub stop_unconfirmed: bool,
+    /// The action failed and certainly did nothing at the robot.
+    pub refused: bool,
 }
 
 pub struct ControlLink {
@@ -439,6 +464,7 @@ impl ControlLink {
                     pending_enable: None,
                     handback: None,
                     stop_unconfirmed: false,
+                    refused: false,
                 });
                 heartbeat_stop.store(true, Ordering::Release);
                 let _ = heartbeat_priority_stop.try_send(());
@@ -512,6 +538,7 @@ impl ControlLink {
                     }
                     let stop_unconfirmed = matches!(action, Some(ControlAction::Estop))
                         && matches!(result, Err(ArpError::StopUnconfirmed));
+                    let refused = result.as_ref().is_err_and(ArpError::refused);
                     // Opening the link reads the robot's advert again, e.g. when Studio
                     // started before the gate or the gate closed an idle link.
                     let connected = arp.state() != ArpState::Disconnected
@@ -534,6 +561,7 @@ impl ControlLink {
                                 pending_enable: arp.pending_enable().map(str::to_owned),
                                 handback,
                                 stop_unconfirmed,
+                                refused,
                             })
                             .is_err()
                     {
@@ -587,8 +615,8 @@ impl ControlLink {
     }
 }
 
-fn lock(prompt: &Mutex<Option<String>>) -> MutexGuard<'_, Option<String>> {
-    prompt.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -628,8 +656,11 @@ mod tests {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         let newest = loop {
-            if let Some(state) = link.robot_state() {
-                break state;
+            if let Some((state, received)) = link.robot_state() {
+                assert!(received.elapsed() < Duration::from_secs(1));
+                if state.phase == GatePhase::Follow {
+                    break state;
+                }
             }
             assert!(
                 std::time::Instant::now() < deadline,

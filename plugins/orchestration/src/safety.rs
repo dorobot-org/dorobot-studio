@@ -107,6 +107,8 @@ pub struct Facts<'a> {
     pub arm_may_be_held: bool,
     /// An E-Stop of Studio's ended without a confirmation, and none came since.
     pub stop_unconfirmed: bool,
+    /// An E-Stop was confirmed after the newest `robot.state` arrived, which then cannot say yet.
+    pub confirmed_since: bool,
     /// A confirming click on E-Stop is under way. Its first, plain stop is never confirmed by a
     /// robot in a fault: only its second one counts.
     pub confirming: bool,
@@ -124,6 +126,10 @@ impl Facts<'_> {
         let (state, since) = self.state?;
         (since <= ROBOT_STATE_FRESH).then_some(state)
     }
+
+    fn report(&self) -> Option<&RobotReport> {
+        self.fresh()?.robot.as_ref()
+    }
 }
 
 /// The most urgent state of the robot, if the tester must know any.
@@ -135,29 +141,39 @@ pub fn safety(facts: &Facts) -> Option<Safety> {
         return Some(Safety::DriverSilent);
     }
     let state = facts.fresh();
-    let report = state.and_then(|state| state.robot.as_ref());
-    let freeze_unconfirmed = state.is_some_and(is_latched)
+    let report = facts.report();
+    let freeze_unconfirmed = !facts.confirmed_since
+        && state.is_some_and(is_latched)
         && report.is_some_and(|report| report.freeze.as_deref() == Some("unconfirmed"));
     if (freeze_unconfirmed || facts.stop_unconfirmed) && !facts.confirming {
         return Some(Safety::StopUnconfirmed);
     }
-    if let Some(report) = report {
-        let fault = report.fault.as_deref();
-        let left = fault.is_some_and(|fault| fault.starts_with(LEFT_ALLOWED_MODE));
-        if report.recover_prompt.is_some() {
-            return Some(Safety::Recoverable { keep_clear: left });
-        }
-        if left {
-            return Some(Safety::LeftAllowedMode);
-        }
-        if let Some(fault) = fault {
-            return Some(Safety::Fault(
-                plain_text(fault).unwrap_or_else(|| "?".into()),
-            ));
-        }
+    if let Some(ask) = recoverable(facts) {
+        return Some(ask);
+    }
+    if let Some(fault) = report.and_then(|report| report.fault.as_deref()) {
+        return Some(if fault.starts_with(LEFT_ALLOWED_MODE) {
+            Safety::LeftAllowedMode
+        } else {
+            Safety::Fault(plain_text(fault).unwrap_or_else(|| "?".into()))
+        });
     }
     teleop_stopped(facts).then(|| Safety::TeleopStopped {
         reason: facts.lost_because.and_then(plain_text),
+    })
+}
+
+/// The gate holds a recovery prompt open and the driver answers: the operator is asked for a
+/// confirming click, also while a more urgent state shows.
+pub fn recoverable(facts: &Facts) -> Option<Safety> {
+    if !facts.is_rnc1 || driver_silent(facts) {
+        return None;
+    }
+    let report = facts.report()?;
+    report.recover_prompt.as_ref()?;
+    let left = |fault: &String| fault.starts_with(LEFT_ALLOWED_MODE);
+    Some(Safety::Recoverable {
+        keep_clear: report.fault.as_ref().is_some_and(left),
     })
 }
 
@@ -208,8 +224,12 @@ pub struct RobotMemory {
     before_enable: Option<bool>,
     /// The last hand-back seen to be done: the gate repeats it in every later message.
     handed_back: Option<String>,
+    /// The result of an E-Stop is still to come.
+    stop_awaited: bool,
     /// When an E-Stop ended without a confirmation.
     unconfirmed_since: Option<Instant>,
+    /// When one last ended with it.
+    confirmed_at: Option<Instant>,
 }
 
 impl RobotMemory {
@@ -220,6 +240,11 @@ impl RobotMemory {
 
     pub fn stop_unconfirmed(&self) -> bool {
         self.unconfirmed_since.is_some()
+    }
+
+    /// An E-Stop was confirmed after `received`.
+    pub fn confirmed_since(&self, received: Instant) -> bool {
+        self.confirmed_at.is_some_and(|at| at >= received)
     }
 
     /// An Enable is on its way to the robot, which may accept it from now on.
@@ -235,9 +260,29 @@ impl RobotMemory {
         }
     }
 
+    /// An E-Stop is on its way. It overtakes an Enable, whose answer is then never read.
+    pub fn stop_sent(&mut self) {
+        self.enable_answered(false);
+        self.stop_awaited = true;
+    }
+
+    /// The link to the robot is gone, and with it the answer to whatever was on its way.
+    pub fn lost_touch(&mut self, now: Instant) {
+        self.enable_answered(false);
+        if self.stop_awaited {
+            self.stop_ended(false, now);
+        }
+    }
+
     /// An E-Stop of Studio's ended, `confirmed` by the robot or not.
     pub fn stop_ended(&mut self, confirmed: bool, now: Instant) {
-        self.unconfirmed_since = (!confirmed).then_some(now);
+        self.stop_awaited = false;
+        if confirmed {
+            self.unconfirmed_since = None;
+            self.confirmed_at = Some(now);
+        } else {
+            self.unconfirmed_since = Some(now);
+        }
     }
 
     /// Learn from a `robot.state` that arrived at `received`.
@@ -317,6 +362,7 @@ mod tests {
             state: Some((state, ms(300))),
             arm_may_be_held: true,
             stop_unconfirmed: false,
+            confirmed_since: false,
             confirming: false,
             teleop_enabled: true,
             enable_pending: false,
@@ -466,6 +512,13 @@ mod tests {
             ..facts(&state)
         };
         assert_eq!(safety(&idle), None);
+        // The message is from before the confirmation of a later stop.
+        let state = stopped(Some("unconfirmed"));
+        let outdated = Facts {
+            confirmed_since: true,
+            ..facts(&state)
+        };
+        assert_ne!(safety(&outdated), Some(Safety::StopUnconfirmed));
     }
 
     #[test]
@@ -833,6 +886,32 @@ mod tests {
         memory.enable_sent();
         memory.see(&handed_back("h-3", None), now);
         assert!(memory.arm_may_be_held());
+    }
+
+    /// The robot link went away: no answer to what was on its way is ever read.
+    #[test]
+    fn what_was_on_its_way_when_the_link_went_counts_as_done_and_unconfirmed() {
+        let now = Instant::now();
+        let mut memory = RobotMemory::default();
+        memory.lost_touch(now);
+        assert!(!memory.arm_may_be_held());
+        assert!(!memory.stop_unconfirmed());
+        memory.enable_sent();
+        memory.stop_sent();
+        memory.lost_touch(now);
+        assert!(memory.arm_may_be_held());
+        assert!(memory.stop_unconfirmed());
+        // Nothing of it is left over.
+        memory.see(&handed_back("h-1", None), now);
+        assert!(!memory.arm_may_be_held());
+        memory.stop_ended(true, now);
+        memory.lost_touch(now);
+        assert!(!memory.stop_unconfirmed());
+        // A stop that overtakes an Enable: that one's answer is not read either.
+        memory.enable_sent();
+        memory.stop_sent();
+        memory.see(&handed_back("h-2", None), now);
+        assert!(!memory.arm_may_be_held());
     }
 
     #[test]
