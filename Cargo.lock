@@ -3678,7 +3678,6 @@ source = "git+https://github.com/OctoSense-org/makepad.git?rev=44d8220f12acfa461
 [[package]]
 name = "makepad-hal"
 version = "1.0.0"
-source = "git+https://github.com/OctoSense-org/makepad.git?rev=44d8220f12acfa46157019267e119e0866dd6b05#44d8220f12acfa46157019267e119e0866dd6b05"
 dependencies = [
  "fxhash",
  "makepad-a11y",

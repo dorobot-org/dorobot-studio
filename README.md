@@ -276,6 +276,7 @@ dorobot-studio/
 ├── runtime/                            # 原生 Dora 运行时，独立工作区
 ├── data/                               # 机器人描述与网格资源
 ├── vendor/makepad-urdf-player/          # URDF 模型加载与渲染
+├── vendor/makepad-hal/                  # Makepad 平台层，含 Linux 触摸输入修复
 ├── docs/PLUGINS.md                      # 插件开发指南
 └── tools/                              # 开发、验证与打包工具
 ```
