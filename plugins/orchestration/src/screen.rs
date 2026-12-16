@@ -6514,6 +6514,19 @@ mod tests {
                      back after {after}: its end may show the stop, Stand / Reset or Return arm"
                 )
             );
+            live.panel.language = Language::Chinese;
+            live.panel.render(&mut live.cx, Instant::now());
+            let after = match restarted {
+                true => "录制器没有结束它",
+                false => "点了 Abandon Wait ",
+            };
+            assert_eq!(
+                text(&live.cx, &live.panel, ids!(recorder_status)),
+                format!(
+                    "Ready for review · 7 frames · 5.0 ms max skew · 0 dropped · 这条录制在{after}之后\
+                     回来了：它的结尾可能录到了停止、Stand / Reset 或 Return arm"
+                )
+            );
         }
     }
 
@@ -7274,32 +7287,43 @@ mod tests {
         live.draw();
         let mut wrong = Vec::new();
         for (name, steps) in cases {
-            // A fresh robot.state keeps the hint on screen.
-            live.show(faulted(Some("prompt-1")));
-            live.draw();
-            for (index, step) in steps.iter().enumerate() {
-                let presses = match step {
-                    Step::Touch(fingers) => fingers
-                        .iter()
-                        .any(|(_, state, over)| *state == Start && *over),
-                    MouseDown(over) => *over,
-                    _ => false,
-                };
-                let stops = live.stops_of(|live| {
-                    live.window.step(&mut live.cx, &mut live.panel, step);
-                });
-                // Two pointers that press in one event stop once. None of these clicks is clean.
-                if stops != vec![None; usize::from(presses)] {
-                    wrong.push(format!("{name}: step {index} asked for {stops:?}"));
+            // A fresh robot.state keeps the hint on screen, if the case ends before the driver
+            // could be silent; else the case counts for nothing, and runs again.
+            unstalled(|| {
+                let mut found = Vec::new();
+                let shown = Instant::now();
+                live.show(faulted(Some("prompt-1")));
+                live.draw();
+                for (index, step) in steps.iter().enumerate() {
+                    let presses = match step {
+                        Step::Touch(fingers) => fingers
+                            .iter()
+                            .any(|(_, state, over)| *state == Start && *over),
+                        MouseDown(over) => *over,
+                        _ => false,
+                    };
+                    let stops = live.stops_of(|live| {
+                        live.window.step(&mut live.cx, &mut live.panel, step);
+                    });
+                    // Two pointers that press in one event stop once. None of these clicks is
+                    // clean.
+                    if stops != vec![None; usize::from(presses)] {
+                        found.push(format!("{name}: step {index} asked for {stops:?}"));
+                    }
                 }
-            }
-            // Nothing is left over: the next clean press confirms the prompt.
-            live.draw();
-            for (by, stops) in [("click", live.click()), ("tap", live.stops_of(tap))] {
-                if stops != confirms("prompt-1") {
-                    wrong.push(format!("{name}: the next {by} asked for {stops:?}"));
+                // Nothing is left over: the next clean press confirms the prompt.
+                live.draw();
+                for (by, stops) in [("click", live.click()), ("tap", live.stops_of(tap))] {
+                    if stops != confirms("prompt-1") {
+                        found.push(format!("{name}: the next {by} asked for {stops:?}"));
+                    }
                 }
-            }
+                if shown.elapsed() > STALL {
+                    return false;
+                }
+                wrong.extend(found);
+                true
+            });
         }
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
@@ -7889,59 +7913,86 @@ mod tests {
         };
         // As large as in the row it came from.
         assert!(alone.size.x >= 68.9 && alone.size.y >= 27.5, "{alone:?}");
+        // The gate repeats the message: each look and each press comes before the driver could be
+        // silent, or the run counts for nothing.
         for size in [SMALL, dvec2(480.0, 320.0), dvec2(320.0, 240.0)] {
-            let mut live = Live::sized(size);
-            assert!(
-                live.in_view(ids!(estop)),
-                "{size:?}: {:?}",
-                live.rect(ids!(estop))
-            );
-            // The hint coming up neither moves nor shrinks it.
-            assert_eq!(live.rect(ids!(estop)), alone, "{size:?}");
-            live.assert_hint_in_view();
-            for scrolled in [0.0, 150.0, 2000.0] {
-                live.scroll(ScrollPhase::None, scrolled);
+            unstalled(|| {
+                let mut live = live(HashMap::new());
+                live.window.size = size;
+                let shown = Instant::now();
+                live.show(faulted(Some("prompt-1")));
                 live.draw();
-                let estop = live.rect(ids!(estop));
-                let hint = live.rect(ids!(recover_hint));
-                assert!(!estop.intersects(hint));
-                for path in [
-                    ids!(cloud_url),
-                    ids!(load),
-                    ids!(task_picker),
-                    ids!(claim),
-                    ids!(task_progress),
-                    ids!(link),
-                    ids!(gateway_url),
-                    ids!(arp_connect),
-                    ids!(lease),
-                    ids!(reset),
-                    ids!(mode),
-                    ids!(enable),
-                    ids!(release),
-                    ids!(control_status),
-                    ids!(calibrate),
-                    ids!(start),
-                    ids!(stop),
-                    ids!(live_view),
-                    ids!(upload),
-                    ids!(review),
-                ] {
-                    let shown = live
-                        .panel
-                        .root
-                        .widget(&live.cx, path)
-                        .area()
-                        .clipped_rect(&live.cx);
-                    let empty = shown.size.x <= 0.0 || shown.size.y <= 0.0;
-                    assert!(
-                        empty || !(shown.intersects(estop) || shown.intersects(hint)),
-                        "{size:?}, scrolled by {scrolled}: {path:?} at {shown:?}"
-                    );
+                if shown.elapsed() > STALL {
+                    return false;
                 }
-            }
-            assert_eq!(live.click(), confirms("prompt-1"), "{size:?}");
-            assert_eq!(live.stops_of(tap), confirms("prompt-1"), "{size:?}");
+                assert!(
+                    live.in_view(ids!(estop)),
+                    "{size:?}: {:?}",
+                    live.rect(ids!(estop))
+                );
+                // The hint coming up neither moves nor shrinks it.
+                assert_eq!(live.rect(ids!(estop)), alone, "{size:?}");
+                live.assert_hint_in_view();
+                for scrolled in [0.0, 150.0, 2000.0] {
+                    let shown = Instant::now();
+                    live.show(faulted(Some("prompt-1")));
+                    live.scroll(ScrollPhase::None, scrolled);
+                    live.draw();
+                    if shown.elapsed() > STALL {
+                        return false;
+                    }
+                    let estop = live.rect(ids!(estop));
+                    let hint = live.rect(ids!(recover_hint));
+                    assert!(!estop.intersects(hint));
+                    for path in [
+                        ids!(cloud_url),
+                        ids!(load),
+                        ids!(task_picker),
+                        ids!(claim),
+                        ids!(task_progress),
+                        ids!(link),
+                        ids!(gateway_url),
+                        ids!(arp_connect),
+                        ids!(lease),
+                        ids!(reset),
+                        ids!(mode),
+                        ids!(enable),
+                        ids!(release),
+                        ids!(control_status),
+                        ids!(calibrate),
+                        ids!(start),
+                        ids!(stop),
+                        ids!(live_view),
+                        ids!(upload),
+                        ids!(review),
+                    ] {
+                        let shown = live
+                            .panel
+                            .root
+                            .widget(&live.cx, path)
+                            .area()
+                            .clipped_rect(&live.cx);
+                        let empty = shown.size.x <= 0.0 || shown.size.y <= 0.0;
+                        assert!(
+                            empty || !(shown.intersects(estop) || shown.intersects(hint)),
+                            "{size:?}, scrolled by {scrolled}: {path:?} at {shown:?}"
+                        );
+                    }
+                }
+                for press in [Live::click as fn(&mut Live) -> Stops, |live| {
+                    live.stops_of(tap)
+                }] {
+                    let shown = Instant::now();
+                    live.show(faulted(Some("prompt-1")));
+                    live.draw();
+                    let stops = press(&mut live);
+                    if shown.elapsed() > STALL {
+                        return false;
+                    }
+                    assert_eq!(stops, confirms("prompt-1"), "{size:?}");
+                }
+                true
+            });
         }
     }
 
@@ -10452,22 +10503,30 @@ mod tests {
     /// The gate dies just as the tester disconnects: the alarm comes up without a link too.
     #[test]
     fn the_alarm_comes_up_after_disconnect() {
-        let mut live = live(HashMap::new());
-        live.show(teleop());
-        live.draw();
-        live.press();
-        live.release();
-        settle(&mut live.panel);
-        live.clicks(ids!(unlink));
-        assert_eq!(line(&mut live.cx, &live.panel), None);
-        // The host goes on ticking until then.
-        assert!(live.panel.wants_periodic_sync());
-        std::thread::sleep(Duration::from_millis(2100));
-        assert!(live.panel.wants_periodic_sync());
-        live.reads_silent("without a message");
-        std::thread::sleep(Duration::from_millis(2000));
-        assert!(!live.panel.wants_periodic_sync());
-        live.reads_silent("still");
+        unstalled(|| {
+            let mut live = live(HashMap::new());
+            let shown = Instant::now();
+            live.show(teleop());
+            live.draw();
+            live.press();
+            live.release();
+            settle(&mut live.panel);
+            live.clicks(ids!(unlink));
+            let says = line(&mut live.cx, &live.panel);
+            if shown.elapsed() > STALL {
+                return false;
+            }
+            assert_eq!(says, None);
+            // The host goes on ticking until then.
+            assert!(live.panel.wants_periodic_sync());
+            std::thread::sleep(Duration::from_millis(2100));
+            assert!(live.panel.wants_periodic_sync());
+            live.reads_silent("without a message");
+            std::thread::sleep(Duration::from_millis(2000));
+            assert!(!live.panel.wants_periodic_sync());
+            live.reads_silent("still");
+            true
+        });
     }
 
     /// Everything else that drops the last message or the capabilities, or might.
@@ -10712,40 +10771,69 @@ mod tests {
             let (_, refusal) = gate_in_fault(op, params);
             (Duration::ZERO, refusal)
         }
+        // Each look comes before the driver could be silent, or the run counts for nothing.
         for waits in [true, false] {
-            // Slow: the plain stop still waits for its answer when E-Stop is let go.
-            let mut live = click_ready(if waits { gate_in_fault } else { quick });
-            live.press();
-            live.show(latched_in_fault());
-            assert_eq!(line(&mut live.cx, &live.panel), None);
-            if !waits {
-                plain_stop_ends(&mut live);
+            unstalled(|| {
+                // As `click_ready`, timed from the message that the press goes by.
+                let mut live = live(HashMap::new());
+                live.gateway
+                    .answer_with(if waits { gate_in_fault } else { quick });
+                let shown = Instant::now();
+                live.show(in_fault("telemetry_lost", Some("prompt-1")));
+                live.draw();
+                // Slow: the plain stop still waits for its answer when E-Stop is let go.
+                live.press();
                 live.show(latched_in_fault());
-                assert_eq!(line(&mut live.cx, &live.panel), None);
-            }
-            assert!(hint(&live.cx, &live.panel).is_some());
-            live.release();
-            live.show(latched_in_fault());
-            assert_eq!(line(&mut live.cx, &live.panel), None);
-            // The gate repeats its message until the robot confirms. Its answer to the stop can be
-            // here before the next one.
-            wait_for("the naming stop's answer", || {
-                live.show(latched_in_fault());
-                live.panel.poll_arp(Instant::now());
-                live.panel.render(&mut live.cx, Instant::now());
-                assert_eq!(line(&mut live.cx, &live.panel), None);
-                !live.panel.control_busy
+                let pressed = line(&mut live.cx, &live.panel);
+                if shown.elapsed() > STALL {
+                    return false;
+                }
+                assert_eq!(pressed, None);
+                if !waits {
+                    plain_stop_ends(&mut live);
+                    let Some(reads) = live.reads_in_time(latched_in_fault()) else {
+                        return false;
+                    };
+                    assert_eq!(reads, None);
+                }
+                assert!(hint(&live.cx, &live.panel).is_some());
+                live.release();
+                let Some(reads) = live.reads_in_time(latched_in_fault()) else {
+                    return false;
+                };
+                assert_eq!(reads, None);
+                // The gate repeats its message until the robot confirms. Its answer to the stop
+                // can be here before the next one.
+                let mut stalled = false;
+                wait_for("the naming stop's answer", || {
+                    let shown = Instant::now();
+                    live.show(latched_in_fault());
+                    live.panel.poll_arp(Instant::now());
+                    live.panel.render(&mut live.cx, Instant::now());
+                    let reads = line(&mut live.cx, &live.panel);
+                    stalled = shown.elapsed() > STALL;
+                    assert!(stalled || reads.is_none(), "{reads:?}");
+                    stalled || !live.panel.control_busy
+                });
+                if stalled {
+                    return false;
+                }
+                let Some(reads) = live.reads_in_time(latched(Some("confirmed"))) else {
+                    return false;
+                };
+                assert_eq!(reads, confirmed());
+                // A newer message that takes it back counts.
+                let Some(reads) = live.reads_in_time(latched(Some("unconfirmed"))) else {
+                    return false;
+                };
+                assert_eq!(reads, says(UNCONFIRMED, true));
+                assert_eq!(
+                    live.sent_after(0),
+                    confirms("prompt-1"),
+                    "the click confirmed nothing"
+                );
+                true
             });
-            live.show(latched(Some("confirmed")));
-            assert_eq!(line(&mut live.cx, &live.panel), confirmed());
-            // A newer message that takes it back counts.
-            live.show(latched(Some("unconfirmed")));
-            assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
-            assert_eq!(
-                live.sent_after(0),
-                confirms("prompt-1"),
-                "the click confirmed nothing"
-            );
         }
     }
 
@@ -11182,31 +11270,44 @@ mod tests {
                     (lost_teleop(), out_of_mode.clone()),
                     (lost_teleop(), left.clone()),
                 ] {
+                    // The first look after the act comes before the driver could be silent, or the
+                    // run counts for nothing.
                     scope.spawn(move || {
-                        let mut live = live(HashMap::new());
-                        live.show(before);
-                        live.panel.control_request(ControlAction::Release).unwrap();
-                        settle(&mut live.panel);
-                        // The gate stopped by itself.
-                        live.panel.model.estopped = true;
-                        live.show(state.clone());
-                        assert!(!live.panel.memory().stop_unconfirmed());
-                        let shown = line(&mut live.cx, &live.panel);
-                        let (text, tone) = shown.clone().unwrap();
-                        let is_left = text.starts_with("Robot left the allowed motion mode");
-                        assert!(is_left || text.starts_with("Stop NOT confirmed"), "{text}");
-                        assert_eq!(tone == Tone::Alarm, !is_left);
-                        go(&mut live);
-                        // The same text, then row 1 without a gap.
-                        let seen = live.watches(Duration::from_millis(2600));
-                        assert_eq!(seen[0].1, shown, "{act}: {seen:?}");
-                        assert_eq!(seen.len(), 2, "{act}: {seen:?}");
-                        let (silent, tone) = seen[1].1.clone().unwrap();
-                        assert!(
-                            silent.starts_with("Robot driver not responding"),
-                            "{seen:?}"
-                        );
-                        assert_eq!(tone, Tone::Alarm);
+                        unstalled(|| {
+                            let mut live = live(HashMap::new());
+                            live.show(before.clone());
+                            live.panel.control_request(ControlAction::Release).unwrap();
+                            settle(&mut live.panel);
+                            // The gate stopped by itself.
+                            live.panel.model.estopped = true;
+                            let at = Instant::now();
+                            live.show(state.clone());
+                            assert!(!live.panel.memory().stop_unconfirmed());
+                            let shown = line(&mut live.cx, &live.panel);
+                            if at.elapsed() > STALL {
+                                return false;
+                            }
+                            let (text, tone) = shown.clone().unwrap();
+                            let is_left = text.starts_with("Robot left the allowed motion mode");
+                            assert!(is_left || text.starts_with("Stop NOT confirmed"), "{text}");
+                            assert_eq!(tone == Tone::Alarm, !is_left);
+                            go(&mut live);
+                            // The same text, then row 1 without a gap.
+                            let watched = Instant::now();
+                            let seen = live.watches(Duration::from_millis(2600));
+                            if (watched + seen[0].0).duration_since(at) > STALL {
+                                return false;
+                            }
+                            assert_eq!(seen[0].1, shown, "{act}: {seen:?}");
+                            assert_eq!(seen.len(), 2, "{act}: {seen:?}");
+                            let (silent, tone) = seen[1].1.clone().unwrap();
+                            assert!(
+                                silent.starts_with("Robot driver not responding"),
+                                "{seen:?}"
+                            );
+                            assert_eq!(tone, Tone::Alarm);
+                            true
+                        })
                     });
                 }
             }
@@ -11827,6 +11928,15 @@ mod tests {
                 eprintln!("The machine stalled the message: the robot sends another one");
             }
             panic!("The machine stalled ten messages in a row");
+        }
+
+        /// The message, shown and read now: none if the machine took longer than `STALL` for that,
+        /// from before `show`, which dates it. The run then counts for nothing.
+        fn reads_in_time(&mut self, robot: RobotStateMsg) -> Option<Option<(String, Tone)>> {
+            let shown = Instant::now();
+            self.show(robot);
+            let says = line(&mut self.cx, &self.panel);
+            (shown.elapsed() <= STALL).then_some(says)
         }
 
         /// The message reaches Studio now, whenever it was made: what the line says then.
@@ -12493,61 +12603,76 @@ mod tests {
                 Box::new(|| sent(boot(), Some(json!(monotonic_ns().unwrap() + 5_000_000_000)))),
             ),
         ];
+        // A message that doesn't count leaves the page with the one before it, or with none: each
+        // look comes before the driver could be silent for that one, or the case counts for
+        // nothing. A message that counts is made and read at once (`arrives_fresh`).
         let check = |dated: &Dated, sent: &Sent| {
             let case = format!("{dated:?}: {:?}", sent());
-            let send = |live: &mut Live, message: Wire| {
-                live.arrives(&message.change("robot.sent", sent()))
-            };
+            let dated_so = |message: Wire| message.change("robot.sent", sent());
+            let send =
+                |live: &mut Live, made: &dyn Fn() -> Wire| live.arrives_fresh(|| dated_so(made()));
             let only = |is: bool, says: Option<(String, Tone)>| says.filter(|_| is);
-            // Studio's own stop: its id is enough, if the message is dated at all.
-            let mut own = live(HashMap::new());
-            own.arrives(&Wire::leased());
-            let stop = own.stops();
-            let says = send(&mut own, Wire::stopped().of(&stop));
             let counts = matches!(dated, Here | Elsewhere);
-            assert_eq!(says, only(counts, confirmed()), "{case}");
-            // A stop that Studio did not send: the time must say it, here after a reset too.
-            let mut theirs = live(HashMap::new());
-            theirs.panel.model.estopped = true;
-            for _ in 0..2 {
-                let says = send(&mut theirs, Wire::stopped());
-                assert_eq!(says, only(*dated == Here, confirmed()), "{case}");
-                theirs.clicks(ids!(reset));
-                settle(&mut theirs.panel);
+            unstalled(|| {
+                // Studio's own stop: its id is enough, if the message is dated at all.
+                let mut own = live(HashMap::new());
+                let shown = Instant::now();
+                own.arrives(&Wire::leased());
+                let stop = own.stops();
+                let says = own.arrives(&dated_so(Wire::stopped().of(&stop)));
+                if shown.elapsed() > STALL {
+                    return false;
+                }
+                assert_eq!(says, only(counts, confirmed()), "{case}");
+                // A stop that Studio did not send: the time must say it, here after a reset too.
+                let mut theirs = live(HashMap::new());
+                let connected = Instant::now();
                 theirs.panel.model.estopped = true;
-            }
-            // An arm that nothing is known of.
-            let mut unknown = live(HashMap::new());
-            send(&mut unknown, Wire::idle());
-            assert_eq!(
-                unknown.panel.memory().arm() == Arm::NotHeld,
-                *dated == Here,
-                "{case}"
-            );
-            // A hand-back seen to be done.
-            let mut held = live(HashMap::new());
-            held.arrives(&Wire::leased());
-            let done = json!({"id": "hb-1", "status": "done", "reason": null});
-            send(&mut held, Wire::idle().set("handback", done));
-            assert_eq!(
-                held.panel.memory().arm() == Arm::NotHeld,
-                *dated == Here,
-                "{case}"
-            );
-            // Row 1.
-            let mut silent = live(HashMap::new());
-            silent.arrives(&Wire::leased());
-            let old = Wire::leased().set("robot.status_age_ms", 1500);
-            assert_eq!(silent.arrives(&old), says_silent(), "{case}");
-            let says = send(&mut silent, Wire::leased());
-            assert_eq!(says, only(!counts, says_silent()), "{case}");
-            // It spoils nothing for the next one.
-            assert_eq!(
-                own.arrives(&Wire::stopped().of(&stop)),
-                confirmed(),
-                "{case}"
-            );
-            assert_eq!(silent.arrives(&Wire::leased()), None, "{case}");
+                for _ in 0..2 {
+                    let says = theirs.arrives(&dated_so(Wire::stopped()));
+                    if connected.elapsed() > STALL {
+                        return false;
+                    }
+                    assert_eq!(says, only(*dated == Here, confirmed()), "{case}");
+                    theirs.clicks(ids!(reset));
+                    settle(&mut theirs.panel);
+                    theirs.panel.model.estopped = true;
+                }
+                // An arm that nothing is known of.
+                let mut unknown = live(HashMap::new());
+                send(&mut unknown, &Wire::idle);
+                assert_eq!(
+                    unknown.panel.memory().arm() == Arm::NotHeld,
+                    *dated == Here,
+                    "{case}"
+                );
+                // A hand-back seen to be done.
+                let mut held = live(HashMap::new());
+                held.arrives_fresh(Wire::leased);
+                let done = json!({"id": "hb-1", "status": "done", "reason": null});
+                send(&mut held, &|| Wire::idle().set("handback", done.clone()));
+                assert_eq!(
+                    held.panel.memory().arm() == Arm::NotHeld,
+                    *dated == Here,
+                    "{case}"
+                );
+                // Row 1.
+                // Silent for the driver's age alone, never for the time that the message took.
+                let mut silent = live(HashMap::new());
+                silent.arrives_fresh(Wire::leased);
+                let old = || Wire::leased().set("robot.status_age_ms", 1500);
+                assert_eq!(silent.arrives_fresh(old), says_silent(), "{case}");
+                let says = send(&mut silent, &Wire::leased);
+                assert_eq!(says, only(!counts, says_silent()), "{case}");
+                // It spoils nothing for the next one.
+                assert_eq!(
+                    own.arrives_fresh(|| Wire::stopped().of(&stop)),
+                    confirmed(),
+                    "{case}"
+                );
+                assert_eq!(silent.arrives_fresh(Wire::leased), None, "{case}");
+                true
+            });
         };
         std::thread::scope(|scope| {
             for (dated, sent) in &cases {
@@ -12752,25 +12877,46 @@ mod tests {
 
     #[test]
     fn a_restarted_gate_confirms_only_what_it_saw() {
-        let mut live = live(HashMap::new());
-        live.arrives(&Wire::leased());
-        let stop = live.stops();
-        assert_eq!(live.arrives(&Wire::stopped().of(&stop)), confirmed());
-        // It knows of no stop, and has not heard of the driver.
-        let fresh = || Wire::idle().set("gate_state", "IDLE");
-        let started = fresh()
-            .set("robot_state", Value::Null)
-            .set("robot.status_age_ms", Value::Null);
-        assert_eq!(live.arrives(&started), says_silent());
-        assert_eq!(live.arrives(&fresh()), None);
-        // Left X stops it later.
-        assert_eq!(live.arrives(&Wire::stopped()), confirmed());
-        // A stop that only the one before it got is confirmed by nobody.
-        live.gateway.answer_with(gate_never_confirms);
-        let lost = live.stops();
-        assert_eq!(live.now_reads(), says(UNCONFIRMED, true));
-        assert_eq!(live.arrives(&Wire::stopped()), says(UNCONFIRMED, true));
-        assert_eq!(live.arrives(&Wire::stopped().of(&lost)), confirmed());
+        unstalled(|| {
+            let mut live = live(HashMap::new());
+            live.arrives_fresh(Wire::leased);
+            let stop = live.stops();
+            // It knows of no stop, and has not heard of the driver: silent for that alone, read
+            // before the driver could be silent for the message before it.
+            let fresh = || Wire::idle().set("gate_state", "IDLE");
+            let started = || {
+                fresh()
+                    .set("robot_state", Value::Null)
+                    .set("robot.status_age_ms", Value::Null)
+            };
+            let shown = Instant::now();
+            let stopped = live.arrives(&Wire::stopped().of(&stop));
+            let restarted = live.arrives(&started());
+            if shown.elapsed() > STALL {
+                return false;
+            }
+            assert_eq!(stopped, confirmed());
+            assert_eq!(restarted, says_silent());
+            assert_eq!(live.arrives_fresh(fresh), None);
+            // Left X stops it later. A stop that only the one before it got is confirmed by
+            // nobody: read at once after the click, or the run counts for nothing.
+            let shown = Instant::now();
+            let left_x = live.arrives(&Wire::stopped());
+            live.gateway.answer_with(gate_never_confirms);
+            let lost = live.stops();
+            let clicked = live.now_reads();
+            if shown.elapsed() > STALL {
+                return false;
+            }
+            assert_eq!(left_x, confirmed());
+            assert_eq!(clicked, says(UNCONFIRMED, true));
+            assert_eq!(live.arrives_fresh(Wire::stopped), says(UNCONFIRMED, true));
+            assert_eq!(
+                live.arrives_fresh(|| Wire::stopped().of(&lost)),
+                confirmed()
+            );
+            true
+        });
     }
 
     #[test]
@@ -13062,33 +13208,60 @@ mod tests {
                 .set("robot.stop_confirmed", false)
                 .set("robot.recover_prompt", json!({"id": "prompt-1"}))
         };
+        // The click, read at once after the robot's message, or again on a new page.
         let clicked = || {
-            let mut live = live(HashMap::new());
-            live.arrives(&Wire::leased());
-            live.arrives(
-                &fault()
-                    .set("gate_state", "LEASED")
-                    .set("robot.freeze", "confirmed"),
-            );
-            let stop = live.stops();
-            assert_eq!(live.now_reads(), None, "answered");
-            (live, stop)
+            let mut clicked = None;
+            unstalled(|| {
+                let mut live = live(HashMap::new());
+                live.arrives_fresh(Wire::leased);
+                let shown = Instant::now();
+                live.arrives(
+                    &fault()
+                        .set("gate_state", "LEASED")
+                        .set("robot.freeze", "confirmed"),
+                );
+                let stop = live.stops();
+                let answered = live.now_reads();
+                if shown.elapsed() > STALL {
+                    return false;
+                }
+                assert_eq!(answered, None, "answered");
+                clicked = Some((live, stop));
+                true
+            });
+            clicked.unwrap()
         };
         // It is confirmed.
         let (mut live, stop) = clicked();
-        assert_eq!(live.arrives(&Wire::stopped().of(&stop)), confirmed());
+        assert_eq!(
+            live.arrives_fresh(|| Wire::stopped().of(&stop)),
+            confirmed()
+        );
         // It is not, after all.
         let (mut live, stop) = clicked();
-        assert_eq!(live.arrives(&fault().of(&stop)), says(UNCONFIRMED, true));
-        // Nor later, and Studio drops the message that says so.
-        let (mut live, stop) = clicked();
-        assert_eq!(live.arrives(&Wire::stopped().of(&stop)), confirmed());
-        assert_eq!(live.arrives(&fault().of(&stop)), says(UNCONFIRMED, true));
-        live.clicks(ids!(unlink));
-        for _ in 0..3 {
-            assert_eq!(live.now_reads(), says(UNCONFIRMED, true));
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        assert_eq!(
+            live.arrives_fresh(|| fault().of(&stop)),
+            says(UNCONFIRMED, true)
+        );
+        // Nor later, and Studio drops the message that says so. Each look comes before the
+        // driver could be silent, or the run counts for nothing.
+        unstalled(|| {
+            let (mut live, stop) = clicked();
+            let shown = Instant::now();
+            let mut seen = vec![live.arrives(&Wire::stopped().of(&stop))];
+            seen.push(live.arrives(&fault().of(&stop)));
+            live.clicks(ids!(unlink));
+            for look in 0..3 {
+                std::thread::sleep(Duration::from_millis(100 * u64::from(look > 0)));
+                seen.push(live.now_reads());
+            }
+            if shown.elapsed() > STALL {
+                return false;
+            }
+            assert_eq!(seen[0], confirmed());
+            assert_eq!(seen[1..], vec![says(UNCONFIRMED, true); 4]);
+            true
+        });
         // Nothing comes any more.
         let (mut live, _) = clicked();
         std::thread::sleep(ROBOT_STATE_FRESH);
