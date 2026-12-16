@@ -1,4 +1,4 @@
-//! What a real robot gate (`GateCore`) and a real RNC/1 driver (`Rnc1G1Node`) sent in 16 scenarios,
+//! What a real robot gate (`GateCore`) and a real RNC/1 driver (`Rnc1G1Node`) sent in 19 scenarios,
 //! recorded in one process on a simulated clock, with a simulated arm behind the driver.
 //!
 //! Each line is a time in ms and what happened then:
@@ -599,4 +599,93 @@ pub const RECORDED: &str = "\
 5105 state LEASED NONE HOLDING - - - - 0 - - no -
 5105 reset_ended ok
 5620 state LEASED NONE HOLDING - - - - 100 - - no -
+# driver_killed_while_latched_then_estop
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+520 state IDLE NONE HOLDING - - - - 100 - - no -
+800 state LEASED NONE HOLDING - - - - 180 - - no -
+1100 enable
+1100 state LEASED NONE HOLDING - - m1 - 80 - - no -
+1100 state TELEOP NONE HOLDING arm_sdk - - m1 0 - - no -
+1100 enable_pending m1
+1105 enable_confirmed m1
+1120 state TELEOP APPROACH HOLDING arm_sdk - - m1 20 - - no -
+1140 state TELEOP APPROACH RUNNING arm_sdk - - m1 0 - - no -
+1640 state TELEOP APPROACH RUNNING arm_sdk - - m1 100 - - no -
+2140 state TELEOP APPROACH RUNNING arm_sdk - - m1 0 - - no -
+2460 state TELEOP FOLLOW RUNNING arm_sdk - - m1 120 - - no -
+2605 note following
+2605 stop plain
+2605 state ESTOPPED NONE RUNNING arm_sdk - - - 65 - - no -
+2605 state ESTOPPED NONE ESTOPPED arm_sdk - - - 0 confirmed - no -
+2605 stop_ended confirmed
+3120 state ESTOPPED NONE ESTOPPED arm_sdk - - - 100 confirmed - no -
+3620 state ESTOPPED NONE ESTOPPED arm_sdk - - - 0 confirmed - no -
+4120 state ESTOPPED NONE ESTOPPED arm_sdk - - - 100 confirmed - no -
+4305 note driver killed
+4455 stop plain
+4455 stop_ended confirmed
+4620 state ESTOPPED NONE ESTOPPED arm_sdk - - - 400 confirmed - no -
+5120 state ESTOPPED NONE ESTOPPED arm_sdk - - - 900 confirmed - no -
+5620 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1400 confirmed - no -
+6120 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1900 confirmed - no -
+6620 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2400 confirmed - no -
+# gate_restarted_and_driver_killed_while_latched
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+520 state IDLE NONE HOLDING - - - - 100 - - no -
+800 state LEASED NONE HOLDING - - - - 180 - - no -
+1100 enable
+1100 state LEASED NONE HOLDING - - m1 - 80 - - no -
+1100 state TELEOP NONE HOLDING arm_sdk - - m1 0 - - no -
+1100 enable_pending m1
+1105 enable_confirmed m1
+1120 state TELEOP APPROACH HOLDING arm_sdk - - m1 20 - - no -
+1140 state TELEOP APPROACH RUNNING arm_sdk - - m1 0 - - no -
+1640 state TELEOP APPROACH RUNNING arm_sdk - - m1 100 - - no -
+2140 state TELEOP APPROACH RUNNING arm_sdk - - m1 0 - - no -
+2460 state TELEOP FOLLOW RUNNING arm_sdk - - m1 120 - - no -
+2605 note following
+2605 stop plain
+2605 state ESTOPPED NONE RUNNING arm_sdk - - - 65 - - no -
+2605 state ESTOPPED NONE ESTOPPED arm_sdk - - - 0 confirmed - no -
+2605 stop_ended confirmed
+3120 state ESTOPPED NONE ESTOPPED arm_sdk - - - 100 confirmed - no -
+3620 state ESTOPPED NONE ESTOPPED arm_sdk - - - 0 confirmed - no -
+4105 note gate restarted
+4120 state IDLE NONE - - - - - - - - no -
+4220 state IDLE NONE ESTOPPED arm_sdk - - - 0 confirmed - no -
+4220 state IDLE NONE ESTOPPED arm_sdk - - - 0 confirmed - no -
+4720 state IDLE NONE ESTOPPED arm_sdk - - - 100 confirmed - no -
+5220 state IDLE NONE ESTOPPED arm_sdk - - - 0 confirmed - no -
+5305 note driver killed
+5355 stop plain
+5355 state ESTOPPED NONE ESTOPPED arm_sdk - - - 135 confirmed - no -
+5860 state ESTOPPED NONE ESTOPPED arm_sdk - - - 640 confirmed - no -
+6355 stop_ended unconfirmed
+6360 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1140 confirmed - no -
+6860 state ESTOPPED NONE ESTOPPED arm_sdk - - - 1640 confirmed - no -
+7360 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2140 confirmed - no -
+7860 state ESTOPPED NONE ESTOPPED arm_sdk - - - 2640 confirmed - no -
+8360 state ESTOPPED NONE ESTOPPED arm_sdk - - - 3140 confirmed - no -
+# driver_killed_while_latched_before_the_first_enable
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+20 state IDLE NONE HOLDING - - - - 0 - - no -
+520 state IDLE NONE HOLDING - - - - 100 - - no -
+800 state LEASED NONE HOLDING - - - - 180 - - no -
+1100 stop plain
+1100 state ESTOPPED NONE HOLDING - - - - 80 - - no -
+1100 state ESTOPPED NONE ESTOPPED - - - - 0 - - no -
+1100 stop_ended confirmed
+1600 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+2100 state ESTOPPED NONE ESTOPPED - - - - 0 - - no -
+2600 state ESTOPPED NONE ESTOPPED - - - - 100 - - no -
+2800 note driver killed
+2950 stop plain
+2950 stop_ended confirmed
+3100 state ESTOPPED NONE ESTOPPED - - - - 400 - - no -
+3600 state ESTOPPED NONE ESTOPPED - - - - 900 - - no -
+4100 state ESTOPPED NONE ESTOPPED - - - - 1400 - - no -
+4600 state ESTOPPED NONE ESTOPPED - - - - 1900 - - no -
+5100 state ESTOPPED NONE ESTOPPED - - - - 2400 - - no -
 ";

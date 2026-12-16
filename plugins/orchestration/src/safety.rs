@@ -173,8 +173,8 @@ pub struct Facts<'a> {
     pub stop_unconfirmed: bool,
     /// An E-Stop was confirmed after the newest `robot.state` arrived, which then cannot say yet.
     pub confirmed_since: bool,
-    /// An E-Stop was sent or a Stand / Reset got through after the newest `robot.state` arrived:
-    /// it may still say that the robot stopped, but not that it stopped this time.
+    /// An E-Stop was sent or a Stand / Reset got through after the driver's report in the newest
+    /// `robot.state`: it may still say that the robot stopped, but not that it stopped this time.
     pub stop_changed: bool,
     /// A confirming click on E-Stop is under way. Its first, plain stop is never confirmed by a
     /// robot in a fault: only its second one counts.
@@ -281,6 +281,19 @@ fn reported_stop(state: &RobotStateMsg, since: Duration) -> Option<ReportedStop>
     }
 }
 
+/// The driver's report in this message, which arrived at `received`, is from after `event`, if there
+/// was one. A new message is not enough: the gate repeats the last report of a dead driver.
+fn is_reported_after(state: &RobotStateMsg, received: Instant, event: Option<Instant>) -> bool {
+    let Some(event) = event else {
+        return true;
+    };
+    let Some(StatusAge::Ms(age)) = state.robot.as_ref().map(|report| report.status_age) else {
+        return false;
+    };
+    let reported = received.checked_sub(Duration::from_millis(age));
+    reported.is_some_and(|reported| reported > event)
+}
+
 /// The gate holds a recovery prompt open and the driver answers: the operator is asked for a
 /// confirming click, also while a more urgent state shows.
 pub fn recoverable(facts: &Facts) -> Option<Safety> {
@@ -326,9 +339,10 @@ pub fn driver_silent(facts: &Facts) -> bool {
         let matters = facts.arm == Arm::Held || facts.stop_unconfirmed;
         return waited || (facts.connected.is_none() && matters);
     };
-    // After the last hand-back the gate may be shut down while the page is still open. Then its
-    // messages stop; while they come, they say how the driver is.
-    let shut_down = since > ROBOT_STATE_FRESH
+    // After the last hand-back the gate may be shut down while the page is still open: the messages
+    // of a healthy robot stop, and that is no silence. While they come, they say how the driver is.
+    let was_healthy = !is_old(age, Duration::ZERO);
+    let shut_down = (was_healthy || since > ROBOT_STATE_FRESH)
         && !waited
         && facts.arm == Arm::NotHeld
         && !facts.stop_unconfirmed;
@@ -479,7 +493,7 @@ impl RobotMemory {
         self.stop_awaited = true;
         // The alarm that the last message raised stays until something ends it.
         if self.stop_is_proven() == Some(false) {
-            self.unconfirmed_since.get_or_insert(now);
+            self.keep_alarm(now);
         }
     }
 
@@ -496,9 +510,15 @@ impl RobotMemory {
         self.stop_ended(true, now);
     }
 
-    /// An E-Stop was sent or a Stand / Reset got through after `received`.
-    pub fn stop_changed(&self, received: Instant) -> bool {
-        self.stop_changed_at.is_some_and(|at| at > received)
+    /// An E-Stop was sent or a Stand / Reset got through, and the driver's report in this message,
+    /// which arrived at `received`, is not from after it.
+    pub fn stop_changed(&self, state: &RobotStateMsg, received: Instant) -> bool {
+        !is_reported_after(state, received, self.stop_changed_at)
+    }
+
+    /// The page shows an unconfirmed stop, and drops the message that may have raised it.
+    pub fn keep_alarm(&mut self, now: Instant) {
+        self.unconfirmed_since.get_or_insert(now);
     }
 
     /// Another connection follows this robot from now on.
@@ -564,12 +584,8 @@ impl RobotMemory {
             self.arm = Arm::NotHeld;
         }
         self.reported_stop = reported_stop(state, Duration::ZERO);
-        let measured_at = match report.map(|report| report.status_age) {
-            Some(StatusAge::Ms(age)) => received.checked_sub(Duration::from_millis(age)),
-            _ => None,
-        };
-        // Only a report from after that E-Stop ends its alarm.
-        if self.stop_is_proven() == Some(true) && measured_at > self.unconfirmed_since {
+        let is_news = is_reported_after(state, received, self.unconfirmed_since);
+        if self.stop_is_proven() == Some(true) && is_news {
             self.unconfirmed_since = None;
         }
     }
@@ -749,20 +765,45 @@ mod tests {
         assert_eq!(gone(Arm::NotHeld), None);
         assert_eq!(gone(Arm::Held), Some(Safety::DriverSilent));
         assert_eq!(gone(Arm::Unknown), Some(Safety::DriverSilent));
-        // The gate still talks, and says itself that the driver does not.
-        let mut state = healthy();
-        report(&mut state).status_age = StatusAge::Ms(60_000);
-        let talks = |since: u64| {
-            safety(&Facts {
-                connected: None,
-                state: Some((&state, ms(since))),
-                arm: Arm::NotHeld,
-                teleop_enabled: false,
-                ..facts(&state)
-            })
-        };
-        assert_eq!(talks(2000), Some(Safety::DriverSilent));
-        assert_eq!(talks(2001), None);
+        // From the first moment on: the last message had a fresh report. Else the gate said itself
+        // that the driver is silent, until it says nothing any more. With the message or, after
+        // Disconnect, only what is remembered of it.
+        let silent = Some(Safety::DriverSilent);
+        for (age, since, shown) in [
+            (StatusAge::Ms(0), 1001, None),
+            (StatusAge::Ms(1000), 0, None),
+            (StatusAge::Ms(1000), 1, None),
+            (StatusAge::Ms(1000), 2000, None),
+            (StatusAge::Ms(1001), 0, silent.clone()),
+            (StatusAge::Ms(1001), 2000, silent.clone()),
+            (StatusAge::Ms(1001), 2001, None),
+            (StatusAge::Never, 0, silent.clone()),
+            (StatusAge::Never, 2001, None),
+        ] {
+            let mut state = healthy();
+            report(&mut state).status_age = age;
+            let gone = |arm: Arm, stop_unconfirmed: bool, linked: bool, dropped: bool| {
+                safety(&Facts {
+                    connected: linked.then_some(ms(60_000)),
+                    state: (!dropped).then_some((&state, ms(since))),
+                    heard_before: dropped.then_some((age, ms(since))),
+                    arm,
+                    stop_unconfirmed,
+                    teleop_enabled: false,
+                    ..facts(&state)
+                })
+            };
+            for dropped in [false, true] {
+                let case = format!("{age:?} {since} {dropped}");
+                assert_eq!(gone(Arm::NotHeld, false, false, dropped), shown, "{case}");
+                // It matters all the same: the arm, a stop that nobody confirmed, or a link.
+                let is_old = is_old(age, ms(since)).then_some(Safety::DriverSilent);
+                assert_eq!(gone(Arm::Held, false, false, dropped), is_old, "{case}");
+                let stop = is_old.clone().or(Some(UNCONFIRMED));
+                assert_eq!(gone(Arm::NotHeld, true, false, dropped), stop, "{case}");
+                assert_eq!(gone(Arm::NotHeld, false, true, dropped), is_old, "{case}");
+            }
+        }
     }
 
     /// Connect and Disconnect drop the newest message: the one before it goes on counting.
@@ -900,7 +941,7 @@ mod tests {
             Some(Safety::TeleopStopped { reason: None })
         );
         // Nor an old message where silence is nothing to report, as the arm is not held.
-        for (since, shown) in [(900, says.clone()), (901, silent), (2001, None)] {
+        for (since, shown) in [(900, says.clone()), (901, None), (2001, None)] {
             let shut_down = safety(&Facts {
                 connected: None,
                 state: Some((&confirmed, ms(since))),
@@ -1087,16 +1128,25 @@ mod tests {
         let before = Instant::now();
         let at = |ms: u64| before + self::ms(ms);
         let mut memory = RobotMemory::default();
-        assert!(!memory.stop_changed(before));
+        // The driver's report in these is 100 ms old when they arrive.
+        let state = stopped(Some("confirmed"));
+        assert!(!memory.stop_changed(&state, before));
         memory.stop_sent(at(10));
-        assert!(memory.stop_changed(at(9)));
-        assert!(!memory.stop_changed(at(11)));
+        assert!(memory.stop_changed(&state, at(9)));
+        assert!(memory.stop_changed(&state, at(110)), "a report from before");
+        assert!(!memory.stop_changed(&state, at(111)));
         // Its answer changes nothing: the robot's own message may be here before.
-        memory.stop_ended(true, at(20));
-        assert!(!memory.stop_changed(at(11)));
-        memory.was_reset(at(30));
-        assert!(memory.stop_changed(at(29)));
-        assert!(!memory.stop_changed(at(31)));
+        memory.stop_ended(true, at(120));
+        assert!(!memory.stop_changed(&state, at(111)));
+        memory.was_reset(at(130));
+        assert!(memory.stop_changed(&state, at(230)));
+        assert!(!memory.stop_changed(&state, at(231)));
+        // Without an age it can be from any time.
+        for age in [StatusAge::Unknown, StatusAge::Never] {
+            let mut state = state.clone();
+            report(&mut state).status_age = age;
+            assert!(memory.stop_changed(&state, at(5000)), "{age:?}");
+        }
     }
 
     // Row 2.

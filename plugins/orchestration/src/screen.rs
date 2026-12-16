@@ -1136,8 +1136,8 @@ impl OrchestrationPanel {
             confirmed_since: self.model.robot.as_ref().is_some_and(|(_, received)| {
                 self.remembers(|memory| memory.confirmed_since(*received))
             }),
-            stop_changed: self.model.robot.as_ref().is_some_and(|(_, received)| {
-                self.remembers(|memory| memory.stop_changed(*received))
+            stop_changed: self.model.robot.as_ref().is_some_and(|(state, received)| {
+                self.remembers(|memory| memory.stop_changed(state, *received))
             }),
             confirming: self.confirming(now),
             teleop_enabled: self.model.arp == ArpState::TeleopEnabled,
@@ -1339,16 +1339,24 @@ impl OrchestrationPanel {
             .as_mut()
             .ok_or("Connect telemetry first")?
             .watch_robot(&robot_id)?;
-        self.memory().lost_touch(Instant::now());
+        let now = Instant::now();
+        self.memory().lost_touch(now);
         self.estop_press = None;
         self.control = Some(control);
-        self.watch(robot_id);
+        self.watch(robot_id, now);
         self.control_request(ControlAction::Connect)
     }
 
     /// The page is about this robot from now on. A new connection says itself what robot this is
     /// and how it is; until then only what Studio remembers of it counts.
-    fn watch(&mut self, robot_id: String) {
+    fn watch(&mut self, robot_id: String, now: Instant) {
+        // An unconfirmed stop stays so without the message that says it.
+        if matches!(
+            safety(&self.facts(now)),
+            Some(Safety::StopUnconfirmed { .. })
+        ) {
+            self.memory().keep_alarm(now);
+        }
         self.model.capabilities = None;
         self.model.robot = None;
         self.connected_at = None;
@@ -1506,6 +1514,7 @@ impl OrchestrationPanel {
             self.control_status = "E-stop requested. Waiting for the robot to confirm…".into();
             Ok(())
         } else if let Some(link) = &self.recorder {
+            let now = Instant::now();
             let robot_id = self.robot_id(cx, link);
             let sent = link.emergency_stop(robot_id.clone()).map(|pending| {
                 self.telemetry_stop = Some(pending);
@@ -1516,10 +1525,9 @@ impl OrchestrationPanel {
                 if let Some(link) = &mut self.recorder {
                     link.unwatch_robot();
                 }
-                self.watch(robot_id);
+                self.watch(robot_id, now);
             }
             // Nothing answers this one: only the robot's own report can confirm it.
-            let now = Instant::now();
             self.memory().stop_sent(now);
             self.memory().stop_ended(false, now);
             sent
@@ -3100,7 +3108,7 @@ impl OrchestrationPanel {
             self.forget_handback();
             self.model.arp = ArpState::Disconnected;
             self.model.tracking = None;
-            self.watch(self.watched_robot.clone());
+            self.watch(self.watched_robot.clone(), now);
             self.model.control_settled_at = None;
             self.control_status.clear();
             Ok(())
@@ -9113,7 +9121,7 @@ mod tests {
             assert_eq!(line(&mut cx, &panel), says);
             // An E-Stop fails, and the link goes: the advert was all that Studio ever got.
             panel.memory().stop_ended(false, now);
-            panel.watch(panel.watched_robot.clone());
+            panel.watch(panel.watched_robot.clone(), now);
             panel.model.arp = ArpState::Disconnected;
             panel.render(&mut cx, now);
             assert_eq!(line(&mut cx, &panel), says);
@@ -10218,6 +10226,173 @@ mod tests {
         }
     }
 
+    /// The driver dies while a stop is latched, and E-Stop is clicked: the gate's next message is
+    /// new, but what the driver says in it is from before the click.
+    #[test]
+    fn only_a_report_from_after_the_estop_confirms_it() {
+        let mut idle = lost_teleop();
+        idle.arm_mode = None;
+        let frozen = latched(Some("confirmed"));
+        for (before, stop, shown) in [
+            (&idle, nothing_frozen(), confirmed_free()),
+            (&idle, frozen.clone(), confirmed()),
+            (&lost_teleop(), frozen, confirmed()),
+        ] {
+            let mut live = live(HashMap::new());
+            live.show(before.clone());
+            estop_works(&mut live);
+            live.show(stop.clone());
+            assert_eq!(line(&mut live.cx, &live.panel), shown);
+            let died = Instant::now();
+            std::thread::sleep(Duration::from_millis(100));
+            estop_works(&mut live);
+            // A message every moment, until the report in it is too old.
+            loop {
+                let age = died.elapsed().as_millis() as u64;
+                if age > 950 {
+                    break;
+                }
+                live.show(aged(stop.clone(), age));
+                assert_eq!(line(&mut live.cx, &live.panel), None, "{age} ms");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            live.show(aged(stop.clone(), 1001));
+            let silent = line(&mut live.cx, &live.panel).unwrap();
+            assert_eq!(silent.1, Tone::Alarm, "{silent:?}");
+            // The driver reports again.
+            live.show(stop);
+            assert_eq!(line(&mut live.cx, &live.panel), shown);
+        }
+        // Nor does such a report raise anything by itself.
+        let mut live = live(HashMap::new());
+        live.show(lost_teleop());
+        estop_works(&mut live);
+        live.show(aged(nothing_frozen(), 900));
+        assert_eq!(line(&mut live.cx, &live.panel), None);
+        live.show(nothing_frozen());
+        assert_eq!(line(&mut live.cx, &live.panel), says(UNCONFIRMED, true));
+    }
+
+    impl Live {
+        /// The dataflow is stopped: no message comes any more, and nobody answers.
+        fn dataflow_stops(&mut self) {
+            let nobody = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            self.gateway = FakeGateway::start(nobody);
+            self.robot = FakeRobot::start(&self.session, "nobody", json!({}));
+        }
+
+        /// What the line says on every timer tick for this long, and since when; only the changes.
+        fn watches(&mut self, how_long: Duration) -> Vec<(Duration, Option<(String, Tone)>)> {
+            let start = Instant::now();
+            let mut seen: Vec<(Duration, Option<(String, Tone)>)> = Vec::new();
+            while start.elapsed() < how_long {
+                let now = Instant::now();
+                self.panel.poll_io(&mut self.cx, now);
+                self.panel.render(&mut self.cx, now);
+                let line = line(&mut self.cx, &self.panel);
+                if seen.last().is_none_or(|(_, last)| *last != line) {
+                    seen.push((start.elapsed(), line));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            seen
+        }
+    }
+
+    /// `Disconnect` after `Release Control`, or the dataflow is stopped with the page open.
+    #[test]
+    fn an_ordinary_end_of_a_session_raises_nothing() {
+        let mut idle = lost_teleop();
+        idle.arm_mode = None;
+        let ends: [(&str, fn(&mut Live)); 2] = [
+            ("Disconnect", |live| live.clicks(ids!(unlink))),
+            ("the dataflow stops", Live::dataflow_stops),
+        ];
+        std::thread::scope(|scope| {
+            for (end, ends) in ends {
+                for (state, held) in [(idle.clone(), false), (lost_teleop(), true)] {
+                    scope.spawn(move || {
+                        let mut live = live(HashMap::new());
+                        live.panel.control_request(ControlAction::Release).unwrap();
+                        settle(&mut live.panel);
+                        live.show(state);
+                        assert_eq!(line(&mut live.cx, &live.panel), None);
+                        ends(&mut live);
+                        let seen = live.watches(Duration::from_millis(4500));
+                        let texts: Vec<_> = seen.iter().map(|(_, line)| line.clone()).collect();
+                        if held {
+                            assert_eq!(texts, [None, says(SILENT, true)], "{end}: {seen:?}");
+                            let after = seen[1].0.as_millis();
+                            assert!((800..1500).contains(&after), "{end}: {seen:?}");
+                        } else {
+                            assert_eq!(texts, [None], "{end}: {seen:?}");
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// A row 2 that only the last message raised, when that message is dropped.
+    #[test]
+    fn a_stop_that_the_robot_did_not_confirm_stays_so_through_disconnect() {
+        type Act = fn(&mut Live);
+        let acts: [(&str, Act); 3] = [
+            ("Disconnect", |live| live.clicks(ids!(unlink))),
+            ("Connect", |live| {
+                live.panel.model.arp = ArpState::Disconnected;
+                live.panel.render(&mut live.cx, Instant::now());
+                live.clicks(ids!(arp_connect));
+            }),
+            ("an E-Stop of another robot, then back", |live| {
+                live.panel.control.take().unwrap().shutdown();
+                live.panel.model.arp = ArpState::Disconnected;
+                live.draw();
+                let field = live.panel.root.text_input(&live.cx, ids!(robot_id));
+                field.set_text(&mut live.cx, "g1-lab-02");
+                live.panel.stop_robot(&mut live.cx, None).unwrap();
+                field.set_text(&mut live.cx, "g1-lab-01");
+                live.panel.watch("g1-lab-01".into(), Instant::now());
+            }),
+        ];
+        let mut unfrozen = latched(Some("unconfirmed"));
+        let mut not_held = unfrozen.clone();
+        not_held.arm_mode = None;
+        report(&mut unfrozen).fault = Some("write_failed".into());
+        std::thread::scope(|scope| {
+            for (act, go) in acts {
+                for (before, state) in [
+                    (lost_teleop(), nothing_frozen()),
+                    (lost_teleop(), unfrozen.clone()),
+                    (not_held.clone(), not_held.clone()),
+                ] {
+                    scope.spawn(move || {
+                        let mut live = live(HashMap::new());
+                        live.show(before);
+                        live.panel.control_request(ControlAction::Release).unwrap();
+                        settle(&mut live.panel);
+                        // The gate stopped by itself.
+                        live.panel.model.estopped = true;
+                        live.show(state.clone());
+                        assert!(!live.panel.memory().stop_unconfirmed());
+                        let red = line(&mut live.cx, &live.panel).unwrap();
+                        assert!(red.0.starts_with("Stop NOT confirmed"), "{red:?}");
+                        go(&mut live);
+                        let seen = live.watches(Duration::from_millis(2600));
+                        for (_, line) in &seen {
+                            let is_alarm = matches!(line, Some((_, Tone::Alarm)));
+                            assert!(is_alarm, "{act}: {seen:?}");
+                        }
+                        assert_eq!(seen[0].1, Some(red), "{act}: {seen:?}");
+                    });
+                }
+            }
+        });
+    }
+
     /// Nothing is known any more from the moment Studio or the robot lets go.
     #[test]
     fn a_remembered_or_old_confirmation_is_none() {
@@ -10312,7 +10487,8 @@ mod tests {
                 "arm_mode": given(words[3]), "handback": handback,
                 "mode": {"pending": given(words[5]), "granted": given(words[6])},
                 "robot": {
-                    "status_age_ms": words[7].parse::<u64>().unwrap(), "freeze": given(words[8]),
+                    "status_age_ms": given(words[7]).map(|age| age.parse::<u64>().unwrap()),
+                    "freeze": given(words[8]),
                     "fault": given(words[9]), "recoverable": words[10] == "yes",
                     "recover_prompt": given(words[11]).map(|id| json!({"id": id})),
                 },
@@ -10361,6 +10537,7 @@ mod tests {
         // E-Stop; whether that one failed; and until when Studio may take to notice that the
         // driver or the gate is dead.
         let (mut proven, mut failed, mut dead) = (None, false, None);
+        let mut stopped_at = 0;
         // Whether the arm may be held, as far as Studio can know, also without the last Enable,
         // and the last hand-back.
         let (mut held, mut held_before, mut handback) = (false, false, String::new());
@@ -10434,8 +10611,11 @@ mod tests {
                             held = false;
                         }
                         handback = words[4].into();
+                        // The driver said so after that E-Stop.
+                        let age = words[7].parse::<u64>();
                         let is_stopped = [words[0], words[2], words[9], words[11]]
-                            == ["ESTOPPED", "ESTOPPED", "-", "-"];
+                            == ["ESTOPPED", "ESTOPPED", "-", "-"]
+                            && age.is_ok_and(|age| t.saturating_sub(age) >= stopped_at);
                         proven = match words[8] {
                             "confirmed" if is_stopped => Some(Says::Confirmed),
                             "-" if is_stopped && held => Some(Says::NotConfirmed),
@@ -10460,6 +10640,7 @@ mod tests {
                         // Studio knows nothing of another one's click. Its own ends no alarm.
                         if from == 0 {
                             proven = proven.filter(|says| *says == Says::NotConfirmed);
+                            stopped_at = *t;
                             panel.model.latch_stop();
                             panel.model.arp = ArpState::Estopped;
                             panel.memory().stop_sent(now);
@@ -10578,6 +10759,21 @@ mod tests {
                 "driver_killed_following",
                 vec![(NotConfirmed, 10100, 13090)],
             ),
+            // The driver dies while a stop is latched. The gate repeats its last report, and even
+            // answers the next E-Stop with it: that one is not confirmed.
+            (
+                "driver_killed_while_latched_then_estop",
+                vec![(Confirmed, 2605, 4400)],
+            ),
+            (
+                "driver_killed_while_latched_before_the_first_enable",
+                vec![(NothingHeld, 1100, 2900)],
+            ),
+            // The gate restarts first, and does not know of the stop.
+            (
+                "gate_restarted_and_driver_killed_while_latched",
+                vec![(Confirmed, 2605, 4105)],
+            ),
             // The arm was never held, or is not held any more.
             (
                 "stopped_before_the_first_enable",
@@ -10594,7 +10790,7 @@ mod tests {
                 vec![(NothingHeld, 3600, 5100)],
             ),
         ]);
-        assert_eq!(scenarios.len(), 16);
+        assert_eq!(scenarios.len(), 19);
         for name in stops.keys() {
             assert!(scenarios.iter().any(|(scenario, _)| scenario == name));
         }
