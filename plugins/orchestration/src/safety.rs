@@ -265,6 +265,8 @@ pub struct RobotMemory {
     /// Without regard to an Enable that the robot has not answered yet.
     arm: Arm,
     enable_awaited: bool,
+    /// A message of the robot was seen.
+    has_seen: bool,
     /// The last hand-back seen to be done: the gate repeats it in every later message.
     handed_back: Option<String>,
     /// The result of an E-Stop is still to come.
@@ -334,6 +336,7 @@ impl RobotMemory {
     pub fn see(&mut self, state: &RobotStateMsg, received: Instant) {
         // The gate neither starts an Enable nor forwards under one.
         let no_enable = state.mode == GateMode::default();
+        let has_seen = std::mem::replace(&mut self.has_seen, true);
         if let Some(done) = state
             .handback
             .as_ref()
@@ -343,8 +346,8 @@ impl RobotMemory {
             if is_new {
                 self.handed_back = Some(done.id.clone());
             }
-            // Else it may be from before an Enable.
-            if is_new && no_enable {
+            // Else it may be from before an Enable: Studio did not see it happen.
+            if is_new && has_seen && no_enable {
                 self.arm = Arm::NotHeld;
             }
         }
@@ -985,6 +988,7 @@ mod tests {
         memory.enable_sent();
         memory.enable_answered(true);
         assert_eq!(memory.arm(), Arm::Held);
+        memory.see(&healthy(), now);
         memory.see(&handed_back("h-1", None), now);
         assert_eq!(memory.arm(), Arm::NotHeld);
         // The gate repeats the same hand-back in every later message.
@@ -1099,6 +1103,42 @@ mod tests {
         assert_eq!(memory.arm(), Arm::NotHeld);
     }
 
+    /// It is done already in the first message: the arm may have been taken again since (T19-d).
+    #[test]
+    fn a_handback_from_before_studio_looked_needs_a_fresh_report() {
+        let now = Instant::now();
+        let done = |id: &str, age: StatusAge| {
+            let mut state = handed_back(id, None);
+            report(&mut state).status_age = age;
+            state
+        };
+        for silent in [StatusAge::Ms(60_000), StatusAge::Never] {
+            let mut memory = RobotMemory::default();
+            memory.see(&done("h-1", silent), now);
+            assert_eq!(memory.arm(), Arm::Unknown);
+            // The gate repeats it.
+            memory.see(&done("h-1", silent), now);
+            assert_eq!(memory.arm(), Arm::Unknown);
+            let mut later = RobotMemory::default();
+            later.see(&done("h-1", silent), now);
+            // One that Studio sees become done counts, even if the driver is silent by then.
+            memory.see(&done("h-2", silent), now);
+            assert_eq!(memory.arm(), Arm::NotHeld);
+            // The driver speaks up.
+            later.see(&done("h-1", StatusAge::Ms(100)), now);
+            assert_eq!(later.arm(), Arm::NotHeld);
+        }
+        let mut memory = RobotMemory::default();
+        memory.see(&done("h-1", StatusAge::Ms(100)), now);
+        assert_eq!(memory.arm(), Arm::NotHeld);
+        // Studio's own Enable went out before the first message: nothing says which was first.
+        let mut memory = RobotMemory::default();
+        memory.enable_sent();
+        memory.enable_answered(false);
+        memory.see(&done("h-1", StatusAge::Ms(100)), now);
+        assert_eq!(memory.arm(), Arm::Held);
+    }
+
     /// The robot link went away: no answer to what was on its way is ever read.
     #[test]
     fn what_was_on_its_way_when_the_link_went_counts_as_done_and_unconfirmed() {
@@ -1113,6 +1153,7 @@ mod tests {
         assert_eq!(memory.arm(), Arm::Held);
         assert!(memory.stop_unconfirmed());
         // Nothing of it is left over.
+        memory.see(&healthy(), now);
         memory.see(&handed_back("h-1", None), now);
         assert_eq!(memory.arm(), Arm::NotHeld);
         memory.stop_ended(true, now);

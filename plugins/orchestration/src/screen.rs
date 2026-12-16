@@ -9119,12 +9119,23 @@ mod tests {
     #[test]
     fn a_restarted_studio_does_not_claim_to_know_who_carries_the_arm() {
         let chinese = "机器人驱动没有响应——手臂还被托着就用机器人遥控器，否则请叫工程人员";
-        for age in [StatusAge::Never, StatusAge::Ms(60_000)] {
+        let done = HandbackReport {
+            id: "hb-1".into(),
+            status: "done".into(),
+            reason: None,
+        };
+        for (age, handback) in [
+            (StatusAge::Never, None),
+            (StatusAge::Ms(60_000), None),
+            // From before the restart: the arm may have been taken again since.
+            (StatusAge::Ms(60_000), Some(done)),
+        ] {
             let now = Instant::now();
             let (mut cx, mut panel) = panel_fixture(now);
             panel.model.arp = ArpState::Connected;
             let mut state = lost_teleop();
             state.arm_mode = None;
+            state.handback = handback;
             report(&mut state).status_age = age;
             for (language, says) in [
                 (Language::English, says(SILENT_UNKNOWN, true)),
