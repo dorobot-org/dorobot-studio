@@ -32,11 +32,20 @@ import subprocess
 import sys
 import sysconfig
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
 
 SUPPORTED_SOCS = ("Ascend310B1", "Ascend310P3")
+RESERVED_OFFLINE_SOCS = ("Ascend910B",)
+SOC_TIER_STATUS: MappingProxyType[str, MappingProxyType[str, Any]] = MappingProxyType(
+    {
+        "Ascend310B1": MappingProxyType({"enabled": True, "status": "ATC_TARGET", "evidence": "WAIT_DEVICE"}),
+        "Ascend310P3": MappingProxyType({"enabled": True, "status": "ATC_TARGET", "evidence": "WAIT_DEVICE"}),
+        "Ascend910B": MappingProxyType({"enabled": False, "status": "NOT_ONLINE", "evidence": "NOT_ONLINE"}),
+    }
+)
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -55,6 +64,11 @@ def build_atc_command(
     io_bindings: list[dict[str, Any]],
     precision_mode: str = "allow_fp32_to_fp16",
 ) -> str:
+    if soc_version in RESERVED_OFFLINE_SOCS:
+        raise ValueError(
+            f"soc_version={soc_version!r} is reserved with status=NOT_ONLINE "
+            "(disabled until real 910B hardware is provisioned)"
+        )
     if soc_version not in SUPPORTED_SOCS:
         raise ValueError(f"Unsupported soc_version={soc_version!r}")
     shape_parts = []
