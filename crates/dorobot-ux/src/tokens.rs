@@ -49,6 +49,20 @@ pub mod pal {
     pub const AMB_D: Vec4f = rgb(0xFF, 0x9F, 0x0A);
     pub const AMB_L: Vec4f = rgb(0x99, 0x63, 0x00);
 
+    // Strict no-new-hue environment & E-STOP tokens (REAL uses amber, NEVER green).
+    pub const REAL_BG_D: Vec4f = rgb(0x3A, 0x2A, 0x14);
+    pub const REAL_BG_L: Vec4f = rgb(0xFF, 0xF3, 0xDC);
+    pub const REAL_EDGE_D: Vec4f = rgb(0xA8, 0x74, 0x1F);
+    pub const REAL_EDGE_L: Vec4f = rgb(0xE2, 0xB1, 0x57);
+    pub const REAL_FG_D: Vec4f = AMB_D;
+    pub const REAL_FG_L: Vec4f = AMB_L;
+    pub const SIM_BG_D: Vec4f = rgb(0x19, 0x31, 0x4B);
+    pub const SIM_BG_L: Vec4f = rgb(0xDC, 0xEB, 0xFF);
+    pub const SIM_EDGE_D: Vec4f = rgb(0x34, 0x68, 0x9E);
+    pub const SIM_EDGE_L: Vec4f = rgb(0x97, 0xC3, 0xF8);
+    pub const ESTOP_BG_D: Vec4f = rgb(0xD9, 0x2D, 0x3A);
+    pub const ESTOP_BG_L: Vec4f = rgb(0xC6, 0x28, 0x28);
+
     // ----------------------------------------------------------- data series --
     // Categorical colours for plot series. Deliberately NOT the UI accents
     // above, which is a computed result rather than a preference: measured in
@@ -132,6 +146,24 @@ pub mod pal {
         }
         pub fn amb(&self) -> Vec4f {
             mixv(AMB_D, AMB_L, self.l)
+        }
+        pub fn real_bg(&self) -> Vec4f {
+            mixv(REAL_BG_D, REAL_BG_L, self.l)
+        }
+        pub fn real_fg(&self) -> Vec4f {
+            mixv(REAL_FG_D, REAL_FG_L, self.l)
+        }
+        pub fn real_edge(&self) -> Vec4f {
+            mixv(REAL_EDGE_D, REAL_EDGE_L, self.l)
+        }
+        pub fn sim_bg(&self) -> Vec4f {
+            mixv(SIM_BG_D, SIM_BG_L, self.l)
+        }
+        pub fn sim_edge(&self) -> Vec4f {
+            mixv(SIM_EDGE_D, SIM_EDGE_L, self.l)
+        }
+        pub fn estop_bg(&self) -> Vec4f {
+            mixv(ESTOP_BG_D, ESTOP_BG_L, self.l)
         }
 
         /// Categorical series colour by index, theme-stepped. Indices past
@@ -725,5 +757,33 @@ mod tests {
         // and interpolates between them rather than snapping
         let mid = Th { l: 0.5 }.void().x;
         assert!(mid > VOID_D.x && mid < VOID_L.x);
+    }
+
+    #[test]
+    fn real_environment_tokens_are_strictly_amber_never_green() {
+        for l in [0.0, 1.0] {
+            let th = Th { l };
+            for c in [th.real_fg(), th.real_bg(), th.real_edge()] {
+                assert!(
+                    c.x > c.y && c.x > c.z,
+                    "REAL token must remain amber-dominant (never green) at light={l}: {c:?}"
+                );
+            }
+            assert_ne!(th.real_fg(), th.ok());
+        }
+    }
+
+    #[test]
+    fn sim_and_real_tokens_remain_distinct_in_both_themes() {
+        for l in [0.0, 1.0] {
+            let th = Th { l };
+            assert_ne!(th.sim_bg(), th.real_bg());
+            assert_ne!(th.sim_edge(), th.real_edge());
+            let estop = th.estop_bg();
+            assert!(
+                estop.x > estop.y && estop.x > estop.z,
+                "E-STOP background must remain red-dominant at light={l}: {estop:?}"
+            );
+        }
     }
 }
