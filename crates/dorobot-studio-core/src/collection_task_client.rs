@@ -135,10 +135,15 @@ pub struct CloudRecord {
     pub episode_index: Option<i64>,
     #[serde(default)]
     pub num_frames: u64,
+    #[serde(default)]
     pub captured_at_ms: f64,
+    #[serde(default)]
     pub uploaded_at_ms: f64,
+    #[serde(default)]
     pub uploaded_by: String,
+    #[serde(default)]
     pub closure_sha256: String,
+    #[serde(default)]
     pub total_bytes: u64,
     #[serde(default)]
     pub files: Vec<CloudRecordFile>,
@@ -181,6 +186,10 @@ pub enum CloudTaskError {
     Unreachable,
     #[error("Cloud returned an invalid collection task response")]
     InvalidResponse,
+    #[error("Cloud download exceeded the {limit_bytes}-byte client limit")]
+    ResponseTooLarge { limit_bytes: u64 },
+    #[error("Downloaded file SHA-256 mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
 }
 
 pub struct CloudTaskClient {
@@ -301,6 +310,9 @@ impl CloudTaskClient {
         self.get_url(&self.record_url(Some(record_id)))
     }
 
+    /// Download the record's tar.gz archive, returning raw bytes, server `X-Closure-SHA256`,
+    /// and the locally computed `archive_sha256`. To cryptographically verify individual files
+    /// against `CloudRecord.files[].sha256`, use [`Self::download_record_file`].
     pub fn download_record(&self, record_id: &str) -> Result<CloudRecordDownload, CloudTaskError> {
         use sha2::{Digest, Sha256};
 
@@ -326,7 +338,9 @@ impl CloudTaskClient {
             .read_to_end(&mut bytes)
             .map_err(|_| CloudTaskError::InvalidResponse)?;
         if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-            return Err(CloudTaskError::InvalidResponse);
+            return Err(CloudTaskError::ResponseTooLarge {
+                limit_bytes: MAX_DOWNLOAD_BYTES,
+            });
         }
         let archive_sha256 = format!("{:x}", Sha256::digest(&bytes));
         Ok(CloudRecordDownload {
@@ -334,6 +348,56 @@ impl CloudTaskClient {
             closure_sha256,
             archive_sha256,
         })
+    }
+
+    /// Download a single file from a record and verify its computed SHA-256 against `expected_sha256`.
+    pub fn download_record_file(
+        &self,
+        record_id: &str,
+        rel_path: &str,
+        expected_sha256: &str,
+    ) -> Result<Vec<u8>, CloudTaskError> {
+        use sha2::{Digest, Sha256};
+
+        const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+        let mut url = self.record_url(Some(record_id));
+        {
+            let mut segs = url.path_segments_mut().expect("HTTP origin");
+            segs.push("files");
+            for part in rel_path.split('/').filter(|p| !p.is_empty()) {
+                segs.push(part);
+            }
+        }
+        let response = match self
+            .agent
+            .get(url.as_str())
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .call()
+        {
+            Ok(response) if response.status() == 200 => response,
+            Ok(response) => return Err(CloudTaskError::Http(response.status())),
+            Err(ureq::Error::Status(status, _)) => return Err(CloudTaskError::Http(status)),
+            Err(ureq::Error::Transport(_)) => return Err(CloudTaskError::Unreachable),
+        };
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_DOWNLOAD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| CloudTaskError::InvalidResponse)?;
+        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+            return Err(CloudTaskError::ResponseTooLarge {
+                limit_bytes: MAX_DOWNLOAD_BYTES,
+            });
+        }
+        let actual = format!("{:x}", Sha256::digest(&bytes));
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err(CloudTaskError::ChecksumMismatch {
+                expected: expected_sha256.to_ascii_lowercase(),
+                actual,
+            });
+        }
+        Ok(bytes)
     }
 
     fn record_url(&self, record_id: Option<&str>) -> Url {
@@ -540,15 +604,23 @@ mod tests {
     }
 
     #[test]
-    fn list_get_and_download_records_use_four_dim_filters_and_verify_sha() {
-        let record_json = r#"{"record_id":"rec_001","status":"REGISTERED","manifest_schema":"dorobot.upload-manifest/v1","project":"pilot1","scene":"retail_shelf","device_id":"g1-lab-01","task_id":"ctask_42","repo_id":"dorobot/g1","episode_index":0,"num_frames":30,"captured_at_ms":1000.0,"uploaded_at_ms":2000.0,"uploaded_by":"robot_device","closure_sha256":"abc123","total_bytes":16,"files":[{"path":"meta/info.json","bytes":16,"sha256":"def456"}]}"#;
+    fn list_get_and_download_records_verify_file_sha_and_reject_tamper() {
+        use sha2::{Digest, Sha256};
+
+        let file_body = b"verified-meta-info-json";
+        let file_sha = format!("{:x}", Sha256::digest(file_body));
+        let record_json = format!(
+            r#"{{"record_id":"rec_001","status":"REGISTERED","manifest_schema":"dorobot.upload-manifest/v1","project":"pilot1","scene":"retail_shelf","device_id":"g1-lab-01","task_id":"ctask_42","repo_id":"dorobot/g1","episode_index":0,"num_frames":30,"captured_at_ms":1000.0,"uploaded_at_ms":2000.0,"uploaded_by":"robot_device","closure_sha256":"abc123","total_bytes":{},"files":[{{"path":"meta/info.json","bytes":{},"sha256":"{file_sha}"}}]}}"#,
+            file_body.len(),
+            file_body.len()
+        );
         let archive_body = b"fake-tar-gz-bytes";
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
             let cases: Vec<(&str, Vec<u8>, &str, Option<&str>)> = vec![
                 (
-                    "GET /api/v1/records?project=pilot1&scene=retail_shelf&device_id=g1-lab-01&task_id=ctask_42 HTTP/1.1",
+                    "GET /api/v1/records?project=pilot1&scene=retail_shelf&device_id=g1-lab-01&task_id=ctask_42&limit=10&offset=0 HTTP/1.1",
                     format!(r#"{{"items":[{record_json}],"total":1}}"#).into_bytes(),
                     "application/json",
                     None,
@@ -564,6 +636,18 @@ mod tests {
                     archive_body.to_vec(),
                     "application/gzip",
                     Some("abc123"),
+                ),
+                (
+                    "GET /api/v1/records/rec_001/files/meta/info.json HTTP/1.1",
+                    file_body.to_vec(),
+                    "application/octet-stream",
+                    None,
+                ),
+                (
+                    "GET /api/v1/records/rec_001/files/meta/info.json HTTP/1.1",
+                    b"tampered-bytes".to_vec(),
+                    "application/octet-stream",
+                    None,
                 ),
             ];
             for (expected, body, ctype, closure) in cases {
@@ -601,7 +685,8 @@ mod tests {
                 scene: Some("retail_shelf"),
                 device_id: Some("g1-lab-01"),
                 task_id: Some("ctask_42"),
-                ..Default::default()
+                limit: Some(10),
+                offset: Some(0),
             })
             .unwrap();
         assert_eq!(listed.total, 1);
@@ -612,6 +697,14 @@ mod tests {
         assert_eq!(dl.bytes, archive_body);
         assert_eq!(dl.closure_sha256.as_deref(), Some("abc123"));
         assert_eq!(dl.archive_sha256.len(), 64);
+        let ok_file = client
+            .download_record_file("rec_001", "meta/info.json", &file_sha)
+            .unwrap();
+        assert_eq!(ok_file, file_body);
+        let err = client
+            .download_record_file("rec_001", "meta/info.json", &file_sha)
+            .unwrap_err();
+        assert!(matches!(err, CloudTaskError::ChecksumMismatch { .. }));
         server.join().unwrap();
     }
 }

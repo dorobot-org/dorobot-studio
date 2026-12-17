@@ -1,15 +1,15 @@
-//! Full-stack live integration test:
+//! Full-stack live integration test (sim/loopback or hardware):
 //! `dorobot-cloud` <-> `dorobot-studio-core` (`CloudTaskClient` + `ArpRemoteBackend` + `GuidedCollectionSession`)
 //! <-> `dorobot` (`robot_gate` `robot-exec/1` WS + `arp-sdk` Zenoh bridge + `RecorderController` + `CloudUploader`).
 //!
-//! Validates F-02.5 (#206), F-02.2 (#7), P-03.2 (#42), and F-02.3 (#8) against live services.
+//! Run with live services configured via `E2E_*` env vars (see `pilot1-acceptance` Batch 1 runner).
 
 use dorobot_studio_core::{
     arp_backend::{ArpRemoteBackend, ArpRemoteControl, ArpState, ArpWsClient, TeleopMode, VerbSet},
     collection_task_client::{CloudTaskClient, RecordFilters, TaskFilters},
     guided_session::{
         preview_topic, recorder_command_topic, recorder_status_topic, GuidedCollectionSession,
-        GuidedState, PreviewFrame, RecorderState, RecorderStatus,
+        GuidedState, PreviewFrame, RecorderCmd, RecorderState, RecorderStatus,
     },
 };
 use serde_json::json;
@@ -17,6 +17,7 @@ use std::{
     env, fs, thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use uuid::Uuid;
 use zenoh::Wait;
 
 fn open_zenoh_client(endpoint: &str) -> zenoh::Session {
@@ -41,6 +42,31 @@ fn now_ns() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos() as u64
+}
+
+/// Ensures ARP lease release and active episode discard even if an assertion panics mid-test.
+struct CleanupGuard {
+    arp: ArpRemoteBackend,
+    session: zenoh::Session,
+    cmd_topic: String,
+    active_episode: Option<String>,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ep) = self.active_episode.take() {
+            let cmd = RecorderCmd::DiscardEpisode { episode_uuid: ep };
+            if let Ok(bytes) = serde_json::to_vec(&cmd) {
+                let _ = self.session.put(&self.cmd_topic, bytes).wait();
+            }
+        }
+        if matches!(
+            self.arp.state(),
+            ArpState::TeleopEnabled | ArpState::LeaseHeld | ArpState::Estopped
+        ) {
+            let _ = self.arp.release_lease();
+        }
+    }
 }
 
 #[test]
@@ -80,26 +106,37 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
     let session = open_zenoh_client(&zenoh_endpoint);
     let arp_client =
         ArpWsClient::new(&ws_url, &gate_token, &robot_id, session.clone()).expect("ArpWsClient");
-    let mut arp = ArpRemoteBackend::new(arp_client);
-    arp.connect().expect("arp connect");
-    let caps = arp.capabilities().expect("capabilities").clone();
-    assert_eq!(arp.verb_set(), VerbSet::Generic);
-    arp.open_and_claim_lease().expect("claim arp lease");
-    arp.stand_up_reset().expect("stand_up_reset");
-    arp.enable_teleop(TeleopMode::Named("sim".into()))
+    let cmd_topic = recorder_command_topic(&robot_id);
+    let mut guard = CleanupGuard {
+        arp: ArpRemoteBackend::new(arp_client),
+        session: session.clone(),
+        cmd_topic: cmd_topic.clone(),
+        active_episode: None,
+    };
+
+    guard.arp.connect().expect("arp connect");
+    let caps = guard.arp.capabilities().expect("capabilities").clone();
+    assert_eq!(guard.arp.verb_set(), VerbSet::Generic);
+    guard.arp.open_and_claim_lease().expect("claim arp lease");
+    guard.arp.stand_up_reset().expect("stand_up_reset");
+    guard
+        .arp
+        .enable_teleop(TeleopMode::Named("sim".into()))
         .expect("enable teleop");
-    assert_eq!(arp.state(), ArpState::TeleopEnabled);
+    assert_eq!(guard.arp.state(), ArpState::TeleopEnabled);
 
     // Verify E-stop fence & rearm under live ARP lease
-    arp.emergency_stop().expect("estop");
-    assert_eq!(arp.state(), ArpState::Estopped);
-    arp.stand_up_reset().expect("rearm");
-    assert_eq!(arp.state(), ArpState::LeaseHeld);
-    arp.enable_teleop(TeleopMode::Named("sim".into()))
+    guard.arp.emergency_stop().expect("estop");
+    assert_eq!(guard.arp.state(), ArpState::Estopped);
+    guard.arp.stand_up_reset().expect("rearm");
+    assert_eq!(guard.arp.state(), ArpState::LeaseHeld);
+    guard
+        .arp
+        .enable_teleop(TeleopMode::Named("sim".into()))
         .expect("re-enable teleop");
-    assert_eq!(arp.state(), ArpState::TeleopEnabled);
+    assert_eq!(guard.arp.state(), ArpState::TeleopEnabled);
 
-    // 3. Studio GuidedCollectionSession drives real dorobot RecorderController over Zenoh (F-02.5 / F-02.2 / P-03.2)
+    // 3. Studio GuidedCollectionSession drives real dorobot RecorderController over Zenoh
     let status_sub = session
         .declare_subscriber(recorder_status_topic(&robot_id))
         .wait()
@@ -108,15 +145,15 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
         .declare_subscriber(preview_topic(&robot_id, "head_rgb"))
         .wait()
         .expect("subscribe preview");
-    let cmd_topic = recorder_command_topic(&robot_id);
 
     let mut guided = GuidedCollectionSession::new(
         &claimed.task_id,
         &claimed.dataset_id,
         claimed.atomic_steps.clone(),
     );
-    let episode_uuid = "ep_studio_arp_e2e_001";
-    let start_cmd = guided.start(episode_uuid, false).expect("start guided");
+    let episode_uuid = format!("ep_studio_arp_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let start_cmd = guided.start(&episode_uuid, false).expect("start guided");
+    guard.active_episode = Some(episode_uuid.clone());
     session
         .put(&cmd_topic, serde_json::to_vec(&start_cmd).unwrap())
         .wait()
@@ -127,7 +164,7 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
     let rec_start = Instant::now();
     let step_count = claimed.atomic_steps.len().saturating_sub(1);
     while rec_start.elapsed() < Duration::from_millis(1600) {
-        arp.maintain_lease().expect("maintain_lease");
+        guard.arp.maintain_lease().expect("maintain_lease");
         while let Ok(Some(sample)) = preview_sub.try_recv() {
             guided.push_preview(PreviewFrame {
                 camera: "head_rgb".into(),
@@ -153,11 +190,14 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
         .wait()
         .expect("publish stop_episode");
 
-    // Wait for ReviewReady from dorobot RecorderController
+    // Wait for ReviewReady (and fail fast on RecorderState::Error)
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut review_status: Option<RecorderStatus> = None;
     while Instant::now() < deadline {
-        arp.maintain_lease().expect("maintain_lease during stop");
+        guard
+            .arp
+            .maintain_lease()
+            .expect("maintain_lease during stop");
         while let Ok(Some(sample)) = preview_sub.try_recv() {
             guided.push_preview(PreviewFrame {
                 camera: "head_rgb".into(),
@@ -167,9 +207,12 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
         if let Ok(Some(sample)) = status_sub.recv_timeout(Duration::from_millis(50)) {
             if let Ok(st) = serde_json::from_slice::<RecorderStatus>(&sample.payload().to_bytes()) {
                 guided.apply_status(&st);
-                if st.state == RecorderState::ReviewReady && st.episode_uuid == episode_uuid {
+                if st.episode_uuid == episode_uuid && st.state == RecorderState::ReviewReady {
                     review_status = Some(st);
                     break;
+                }
+                if st.episode_uuid == episode_uuid && st.state == RecorderState::Error {
+                    panic!("recorder failed during finalization: {:?}", st.error);
                 }
             }
         }
@@ -192,15 +235,18 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut uploaded_status: Option<RecorderStatus> = None;
     while Instant::now() < deadline {
-        arp.maintain_lease().expect("maintain_lease during upload");
+        guard
+            .arp
+            .maintain_lease()
+            .expect("maintain_lease during upload");
         if let Ok(Some(sample)) = status_sub.recv_timeout(Duration::from_millis(50)) {
             if let Ok(st) = serde_json::from_slice::<RecorderStatus>(&sample.payload().to_bytes()) {
                 guided.apply_status(&st);
-                if st.state == RecorderState::Uploaded && st.episode_uuid == episode_uuid {
+                if st.episode_uuid == episode_uuid && st.state == RecorderState::Uploaded {
                     uploaded_status = Some(st);
                     break;
                 }
-                if st.state == RecorderState::Error && st.episode_uuid == episode_uuid {
+                if st.episode_uuid == episode_uuid && st.state == RecorderState::Error {
                     panic!("recorder reported upload error: {:?}", st.error);
                 }
             }
@@ -212,12 +258,14 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
         .clone()
         .expect("Uploaded status must carry Cloud record_id");
     assert_eq!(guided.state(), GuidedState::Uploaded);
+    guard.active_episode = None;
 
     // Release ARP lease cleanly
-    arp.release_lease().expect("release_lease");
-    assert_eq!(arp.state(), ArpState::Connected);
+    guard.arp.release_lease().expect("release_lease");
+    assert_eq!(guard.arp.state(), ArpState::Connected);
 
-    // 4. Studio CloudTaskClient verifies 4-dim record filtering, detail, and download + SHA-256 (F-02.3 #8)
+    // 4. Studio CloudTaskClient verifies 4-dim filtering returns the exact uploaded record
+    //    and cryptographically verifies every downloaded file's SHA-256 (F-02.3 #8)
     let all_records = cloud
         .list_records(&RecordFilters {
             project: Some(&project),
@@ -248,12 +296,31 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
         })
         .expect("list records by all 4 dims");
     assert!(
-        by_all_four.total >= 1,
-        "expected >= 1 record matching all 4 filters, got 0"
+        by_all_four
+            .items
+            .iter()
+            .any(|item| item.record_id == dataset_record_id),
+        "uploaded record {dataset_record_id} not found under 4-dim filter"
     );
-    let rec_id = by_all_four.items[0].record_id.clone();
-    let rec_detail = cloud.get_record(&rec_id).expect("get_record");
-    let rec_download = cloud.download_record(&rec_id).expect("download_record");
+
+    let rec_detail = cloud
+        .get_record(&dataset_record_id)
+        .expect("get_record for uploaded record");
+    assert_eq!(rec_detail.num_frames, review_st.frame_count);
+    assert!(!rec_detail.files.is_empty(), "record must list stored files");
+
+    let mut verified_files = 0usize;
+    for f in &rec_detail.files {
+        let bytes = cloud
+            .download_record_file(&dataset_record_id, &f.path, &f.sha256)
+            .expect("download_record_file SHA-256 verification");
+        assert_eq!(bytes.len() as u64, f.bytes);
+        verified_files += 1;
+    }
+
+    let rec_download = cloud
+        .download_record(&dataset_record_id)
+        .expect("download_record");
     assert_eq!(
         rec_download.closure_sha256.as_deref(),
         Some(rec_detail.closure_sha256.as_str())
@@ -265,6 +332,7 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
 
     let report = json!({
         "status": "PASS",
+        "backend_mode": "sim",
         "robot_model": caps.model,
         "robot_id": robot_id,
         "verb_set": "Generic",
@@ -282,8 +350,11 @@ fn studio_arp_cloud_guided_collection_and_records_e2e() {
             "by_scene_total": by_scene.total,
             "by_device_total": by_device.total,
             "by_all_four_dims_total": by_all_four.total,
-            "downloaded_record_id": rec_id,
-            "closure_sha256_matched": true,
+            "uploaded_record_found_in_4dim": true,
+            "num_frames_matched": rec_detail.num_frames == review_st.frame_count,
+            "verified_files_sha256_count": verified_files,
+            "downloaded_record_id": dataset_record_id,
+            "closure_header_matched": rec_download.closure_sha256.as_deref() == Some(rec_detail.closure_sha256.as_str()),
             "downloaded_bytes": rec_download.bytes.len(),
             "downloaded_archive_sha256": rec_download.archive_sha256,
         }
