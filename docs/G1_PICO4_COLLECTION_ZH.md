@@ -94,7 +94,7 @@ dorobot 命令都在 dorobot 仓库根目录执行。
 6. **头显**：照[进入头显页面](#进入头显页面)打开页面、进入 VR。
 7. **Studio**：`Load Tasks` → 选任务 → `Claim / Resume Task` → `Connect Telemetry` → `Connect Robot` → `Claim Control` →
    `Stand / Reset` → 等倒计时结束 → 操作员面朝前方站定、两个 Grip 都松开 → `Calibrate XR` → `Enable Teleop` → 等到 `Following`。
-8. 看 `E-Stop` 旁边那一行：应当是 `Release stop: on`。显示 OFF 时，松开 Grip 手臂不会停，照旧走完到最后目标的路。
+8. 看 `E-Stop` 旁边那一行：应当是 `Release stop: on`（中文界面 `松开即停：开`）。显示 OFF 时，松开 Grip 手臂不会停，照旧走完到最后目标的路。
 9. **录制**：短按右 A（或点 `Start Recording`，只在 Following 时能点）。按住 Grip 移动。先同时松开两个 Grip，再短按右 A
    → `Ready for review`。
 10. **审核**：短按右 A 或点 `Keep & Upload` 保留（`Uploaded to Cloud`）。进入审核 2 秒以后按住右 B 1 秒，或点
@@ -227,7 +227,7 @@ Studio 显示 `Release stop: OFF — current procedure`（中文界面 `松开�
 | `Discard & Retry` | 丢弃它 | `Ready to record`，以及 `Take discarded, but kept until <日期和时间>. …` 和一条找回命令 |
 | `Abandon Wait` | 不再等录制器没有结束的那一条。出现 `The recorder has not ended the take. …` 之前是灰的（停止以后约 5 秒） | `The take isn't confirmed as saved: …` |
 | `Retry Recorder Command` | 再向录制器发一次 | |
-| 松开即停那一行，在安全状态行下面 | 松开 Grip 手臂停不停 | `Release stop: on`、`Release stop: OFF — current procedure`（中文界面 `松开即停：关——照现行规程`）或 `Release stop: OFF (pending: <原因>)` |
+| 松开即停那一行，在安全状态行下面 | 松开 Grip 手臂停不停 | `Release stop: on`、`Release stop: OFF — current procedure` 或 `Release stop: OFF (pending: <原因>)`；中文界面是 `松开即停：开`、`松开即停：关——照现行规程` 或 `松开即停：关（待定：<原因>）`（原因照 gate 发来的原文） |
 
 确认恢复和停止不是一回事：Studio 显示
 `Feedback recovered — click E-Stop (press and let go) to re-confirm, then Stand / Reset` 时，确认要用鼠标在 `E-Stop` 上完整
@@ -264,7 +264,7 @@ Studio 显示 `Release stop: OFF — current procedure`（中文界面 `松开�
 |---|---|
 | `E-Stop` **一按下**就停；确认恢复仍要完整点一下（在按钮上按下再松开） | 停止绝不依赖点完；恢复绝不能来自误触 |
 | `E-Stop` 固定在滚动页面之外，旁边的文字说明机器人处于什么状态，例如只有那一次停止有了证据才显示 `Stop confirmed by the robot` | 安全员只看一个地方 |
-| 头部画面不是实时的（`GRIP REFUSED: NO LIVE HEAD PICTURE`），或机器人数据旧了（`GRIP REFUSED: OLD ROBOT DATA`），新的 Grip 不生效 | 操作员必须看得到手臂会怎样动 |
+| 头部画面不是实时的（`RIGHT GRIP REFUSED: NO LIVE HEAD PICTURE`，左手是 `LEFT`），或机器人数据旧了（`RIGHT GRIP REFUSED: OLD ROBOT DATA`），新的 Grip 不生效 | 操作员必须看得到手臂会怎样动 |
 | 手柄跳变保护：按着 Grip 时，位姿比上一次有效位姿移动超过 5 cm + 3 m/s × 间隔时间（最多算 40 ms，即最多 17 cm），或转过 60° 以上，这只手臂停止跟随（`CONTROLLER JUMPED`）。阈值在 R1 之前是暂定的 | 头显重新找到手柄或重置视角，不能带动手臂 |
 | 真机：驱动的活动范围盒对每只手腕分别判断；盒底在髋平面下 3 cm；被盒挡住过的手臂每个关节最快 0.3 rad/s 追上 | 手腕不会低于能到的底面，放开以后也不会猛冲 |
 | 真机：离开允许的运动模式是故障，停止清除不了：`Robot left the allowed motion mode — …`，没有恢复提示 | 机器人自己的控制器已经接管；只有完整重新开始（`g1-real-qa.md` §A.7）是安全的 |

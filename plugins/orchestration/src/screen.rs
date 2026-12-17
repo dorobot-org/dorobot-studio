@@ -3490,7 +3490,7 @@ fn shortened(mut text: String, chars: usize) -> String {
 /// the current procedure; a session that is still pending says why, shortened to fit.
 fn release_stop_text(msg: Option<&RobotStateMsg>, language: Language) -> String {
     if release_stop_is_on(msg) {
-        return "Release stop: on".into();
+        return said(language, "Release stop: on", "松开即停：开").into();
     }
     let pending = msg
         .filter(|msg| msg.mode.release_stop.is_null())
@@ -3498,7 +3498,10 @@ fn release_stop_text(msg: Option<&RobotStateMsg>, language: Language) -> String 
         .and_then(plain_text)
         .map(|reason| shortened(reason, PENDING_REASON_CHARS));
     match pending {
-        Some(reason) => format!("Release stop: OFF (pending: {reason})"),
+        Some(reason) => match language {
+            Language::English => format!("Release stop: OFF (pending: {reason})"),
+            Language::Chinese => format!("松开即停：关（待定：{reason}）"),
+        },
         None => said(
             language,
             "Release stop: OFF — current procedure",
@@ -13521,6 +13524,7 @@ mod tests {
     // ---- the stop on Grip release ----
 
     const RELEASE_ON: &str = "Release stop: on";
+    const RELEASE_ON_ZH: &str = "松开即停：开";
     const RELEASE_OFF: &str = "Release stop: OFF — current procedure";
     const RELEASE_OFF_ZH: &str = "松开即停：关——照现行规程";
 
@@ -13575,17 +13579,22 @@ mod tests {
             release_line(&mut cx, panel)
         };
         let on = || releasing(teleop(), named("on"), Said::Null);
-        let shown_on = Some((RELEASE_ON.to_owned(), Tone::Detail));
+        let shown_on = |language| {
+            Some((
+                said(language, RELEASE_ON, RELEASE_ON_ZH).to_owned(),
+                Tone::Detail,
+            ))
+        };
         for language in [Language::English, Language::Chinese] {
             assert_eq!(
                 shown(&mut panel, Some(on()), now, language),
-                shown_on,
+                shown_on(language),
                 "{language:?}"
             );
             let fresh = now + ROBOT_STATE_FRESH - Duration::from_millis(1);
             assert_eq!(
                 shown(&mut panel, None, fresh, language),
-                shown_on,
+                shown_on(language),
                 "{language:?}"
             );
             // The same message, too old to say how the robot is.
@@ -13660,10 +13669,17 @@ mod tests {
                 english,
                 "{case}"
             );
-            let chinese = match &english {
-                Some((text, _)) if text == RELEASE_OFF => off(Language::Chinese),
-                english => english.clone(),
-            };
+            // The same verdict in the Chinese UI, the reason as the gate gave it.
+            let chinese = english.clone().map(|(text, tone)| {
+                match text.strip_prefix("Release stop: OFF (pending: ") {
+                    Some(rest) => {
+                        let reason = rest.strip_suffix(')').unwrap();
+                        (format!("松开即停：关（待定：{reason}）"), tone)
+                    }
+                    None if text == RELEASE_OFF => off(Language::Chinese).unwrap(),
+                    None => (text, tone),
+                }
+            });
             assert_eq!(
                 shown(&mut panel, Some(state.clone()), now, Language::Chinese),
                 chinese,
@@ -13684,7 +13700,7 @@ mod tests {
             // A fresh `on` after it is on again.
             assert_eq!(
                 shown(&mut panel, Some(on()), now, Language::English),
-                shown_on,
+                shown_on(Language::English),
                 "{case}"
             );
         }
@@ -13692,7 +13708,10 @@ mod tests {
         for language in [Language::English, Language::Chinese] {
             let (text, _) = off(language).unwrap();
             assert_eq!(release_stop_text(None, language), text);
-            assert_eq!(release_stop_text(Some(&on()), language), RELEASE_ON);
+            assert_eq!(
+                release_stop_text(Some(&on()), language),
+                said(language, RELEASE_ON, RELEASE_ON_ZH)
+            );
         }
         // R51. Another robot, before its gate says anything: OFF, not silence.
         panel.watch("g1-lab-02".into(), now);
@@ -13764,7 +13783,8 @@ mod tests {
                 }
                 assert_eq!(lines[0], lines[1], "{case}");
                 let is_on = stop == "on";
-                assert_eq!(lines[1].as_ref().unwrap().0 == RELEASE_ON, is_on, "{case}");
+                let on_text = said(language, RELEASE_ON, RELEASE_ON_ZH);
+                assert_eq!(lines[1].as_ref().unwrap().0 == on_text, is_on, "{case}");
             }
         }
     }
@@ -13825,8 +13845,12 @@ mod tests {
                         if is_pending {
                             // Shortened, but it still says OFF and why.
                             let shown = text(&live.cx, &live.panel, path);
-                            assert!(shown.starts_with("Release stop: OFF (pending: "), "{case}");
-                            assert!(shown.ends_with("\u{2026})"), "{case}: {shown}");
+                            let (start, end) = match language {
+                                Language::English => ("Release stop: OFF (pending: ", "\u{2026})"),
+                                Language::Chinese => ("松开即停：关（待定：", "\u{2026}）"),
+                            };
+                            assert!(shown.starts_with(start), "{case}: {shown}");
+                            assert!(shown.ends_with(end), "{case}: {shown}");
                         }
                         // The texts above it stay where they are, whatever it says.
                         let above_it: [&[LiveId]; 2] = [ids!(recover_hint_text), ids!(safety_line)];

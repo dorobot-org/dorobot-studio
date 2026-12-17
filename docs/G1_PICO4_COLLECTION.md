@@ -103,7 +103,7 @@ collection venv (see those two documents for both). Run dorobot commands from th
 7. **Studio**: `Load Tasks` → pick the task → `Claim / Resume Task` → `Connect Telemetry` → `Connect Robot`
    → `Claim Control` → `Stand / Reset` → wait for the countdown → operator stands still, facing forward, both
    Grips released → `Calibrate XR` → `Enable Teleop` → wait for `Following`.
-8. Check the line beside `E-Stop`: it should read `Release stop: on`. If it reads OFF, the arm does not stop
+8. Check the line beside `E-Stop`: it should read `Release stop: on` (Chinese UI: `松开即停：开`). If it reads OFF, the arm does not stop
    when Grip is let go: it finishes the way to its last target, as before.
 9. **Record**: short press right A (or `Start Recording`, only clickable in Following). Hold Grip to move.
    Release both Grips, then short press right A again → `Ready for review`.
@@ -250,7 +250,7 @@ appear at the bottom of the page.
 | `Discard & Retry` | Discard it | `Ready to record` and `Take discarded, but kept until <date and time>. …` with a recover command |
 | `Abandon Wait` | Go on without a take the recorder never ended. Grey until the hint `The recorder has not ended the take. …` appears (about 5 s after the stop) | `The take isn't confirmed as saved: …` |
 | `Retry Recorder Command` | Ask the recorder again | |
-| Release-stop line, under the safety line | Whether the arm stops on Grip release | `Release stop: on`, `Release stop: OFF — current procedure` or `Release stop: OFF (pending: <reason>)` |
+| Release-stop line, under the safety line | Whether the arm stops on Grip release | `Release stop: on`, `Release stop: OFF — current procedure` or `Release stop: OFF (pending: <reason>)`; Chinese UI `松开即停：开`, `松开即停：关——照现行规程` or `松开即停：关（待定：<reason>）` (the reason stays as the gate sends it) |
 
 Confirming a recovery is different from stopping: when Studio shows
 `Feedback recovered — click E-Stop (press and let go) to re-confirm, then Stand / Reset`, the confirmation is
@@ -288,7 +288,7 @@ lagging measured position, which can give a quick jerk. This is not a rule yet.
 |---|---|
 | `E-Stop` stops on **press**; a recovery confirmation still needs a full click (press and let go on the button) | A stop must never depend on finishing a click; a recovery must never come from a slip |
 | `E-Stop` is pinned outside the scrolling page, and the text beside it says what state the robot is in, e.g. `Stop confirmed by the robot` only on evidence of that stop | The safety officer reads one place |
-| No new Grip while the head picture is not live (`GRIP REFUSED: NO LIVE HEAD PICTURE`) or the robot data is old (`GRIP REFUSED: OLD ROBOT DATA`) | The operator must see what the arm will do |
+| No new Grip while the head picture is not live (`RIGHT GRIP REFUSED: NO LIVE HEAD PICTURE`, `LEFT` for the left hand) or the robot data is old (`RIGHT GRIP REFUSED: OLD ROBOT DATA`) | The operator must see what the arm will do |
 | Controller-jump guard: while Grip is held, a pose that moves more than 5 cm + 3 m/s × the time since the last valid pose (at most 40 ms counted, so at most 17 cm), or turns more than 60°, stops that arm following (`CONTROLLER JUMPED`). Thresholds are provisional until R1 | A controller found again by the headset cameras or a re-centred view must not move the arm |
 | Real G1: each wrist is held by the driver's workspace box on its own; the box floor lies 3 cm below the hip plane; an arm the box held catches up at most 0.3 rad/s per joint | No wrist below the reachable floor, and no lunge when the arm is freed |
 | Real G1: leaving the allowed motion mode is a fault that a stop cannot clear: `Robot left the allowed motion mode — …`, no recovery prompt | The robot's own controller has taken over; only a full restart (`g1-real-qa.md` §A.7) is safe |
