@@ -130,6 +130,7 @@ script_mod! {
                     recover_hint_text := Safety{}
                 }
                 safety_line := Safety{visible:false}
+                release_stop_line := Safety{visible:false}
             }
         }
         ScrollYView{
@@ -3224,6 +3225,21 @@ impl OrchestrationPanel {
         let tone = state.as_ref().map_or(Tone::Warning, Safety::tone);
         show_safety(cx, &self.root, ids!(recover_hint_text), ask, Tone::Warning);
         show_safety(cx, &self.root, ids!(safety_line), text, tone);
+        self.render_release_stop(cx, now);
+    }
+
+    /// Under the safety line, whenever the page watches a robot: whether the arm stops when the
+    /// operator lets go of Grip. Before its gate's first message, that is OFF too (R51).
+    fn render_release_stop(&mut self, cx: &mut Cx, now: Instant) {
+        let fresh = self.model.fresh_robot(now);
+        let text =
+            (!self.watched_robot.is_empty()).then(|| release_stop_text(fresh, self.language));
+        let tone = if release_stop_is_on(fresh) {
+            Tone::Detail
+        } else {
+            Tone::Warning
+        };
+        show_safety(cx, &self.root, ids!(release_stop_line), text, tone);
     }
 
     fn render_kept_take(&mut self, cx: &mut Cx) {
@@ -3445,6 +3461,50 @@ fn said(language: Language, english: &'static str, chinese: &'static str) -> &'s
     match language {
         Language::English => english,
         Language::Chinese => chinese,
+    }
+}
+
+/// Whether the arm stops when the operator lets go of Grip, as far as Studio knows for certain:
+/// `msg` is the gate's newest message while it is fresh (`fresh_robot`). Only its `on` counts;
+/// which session that is the gate checks, so the rule is the same for every gate.
+fn release_stop_is_on(msg: Option<&RobotStateMsg>) -> bool {
+    msg.and_then(|msg| msg.mode.release_stop.text()) == Some("on")
+}
+
+/// How much of a pending reason the line beside E-Stop shows (R53). With the hint and a fault
+/// line above it, a longer one would push the line out of the smallest page (480x320); the
+/// gate's reasons are short codes (`partial_clutch_keys`) that fit whole.
+const PENDING_REASON_CHARS: usize = 32;
+
+/// `text` cut to at most `chars` characters, the last of them an ellipsis.
+fn shortened(mut text: String, chars: usize) -> String {
+    if let Some((cut, _)) = text.char_indices().nth(chars) {
+        text.truncate(cut);
+        text.pop();
+        text.push('\u{2026}');
+    }
+    text
+}
+
+/// The line under the safety line. Anything but a fresh `on` is OFF, and the operator follows
+/// the current procedure; a session that is still pending says why, shortened to fit.
+fn release_stop_text(msg: Option<&RobotStateMsg>, language: Language) -> String {
+    if release_stop_is_on(msg) {
+        return "Release stop: on".into();
+    }
+    let pending = msg
+        .filter(|msg| msg.mode.release_stop.is_null())
+        .and_then(|msg| msg.mode.release_mode_reason.text())
+        .and_then(plain_text)
+        .map(|reason| shortened(reason, PENDING_REASON_CHARS));
+    match pending {
+        Some(reason) => format!("Release stop: OFF (pending: {reason})"),
+        None => said(
+            language,
+            "Release stop: OFF — current procedure",
+            "松开即停：关——照现行规程",
+        )
+        .into(),
     }
 }
 
@@ -5090,6 +5150,7 @@ mod tests {
         GateMode {
             pending: Said::Null,
             granted: Said::Null,
+            ..GateMode::default()
         }
     }
 
@@ -5875,6 +5936,7 @@ mod tests {
             mode: GateMode {
                 pending: Said::Null,
                 granted: named(mode_id),
+                ..GateMode::default()
             },
             ..self::gate_state(gate_state, GatePhase::Approach, "RUNNING")
         }
@@ -13450,6 +13512,353 @@ mod tests {
                             assert!(row.pos.y >= above, "{case}: the rows overlap");
                             above = row.pos.y + row.size.y * 0.5;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- the stop on Grip release ----
+
+    const RELEASE_ON: &str = "Release stop: on";
+    const RELEASE_OFF: &str = "Release stop: OFF — current procedure";
+    const RELEASE_OFF_ZH: &str = "松开即停：关——照现行规程";
+
+    /// `state` with the gate's verdict on the stop on Grip release, and why it is pending.
+    fn releasing(mut state: RobotStateMsg, stop: Said, reason: Said) -> RobotStateMsg {
+        state.mode.release_stop = stop;
+        state.mode.release_mode_reason = reason;
+        state
+    }
+
+    /// The line under the safety line as shown: its text, and whose colour it has.
+    fn release_line(cx: &mut Cx, panel: &OrchestrationPanel) -> Option<(String, Tone)> {
+        let path = ids!(release_stop_line);
+        let mut lit = |what| self::lit(cx, panel, path, what);
+        let tone = match (lit(live_id!(alarm)), lit(live_id!(plain))) {
+            (true, false) => Tone::Alarm,
+            (false, false) => Tone::Warning,
+            (false, true) => Tone::Detail,
+            (true, true) => panic!("two colours"),
+        };
+        visible(cx, panel, path).then(|| (text(cx, panel, path), tone))
+    }
+
+    fn off(language: Language) -> Option<(String, Tone)> {
+        let text = said(language, RELEASE_OFF, RELEASE_OFF_ZH);
+        Some((text.into(), Tone::Warning))
+    }
+
+    /// `following`, on a page that watches the robot, as one connected to it does.
+    fn watching(now: Instant) -> (Cx, OrchestrationPanel) {
+        let (cx, mut panel) = following(now);
+        panel.watched_robot = "g1-lab-01".into();
+        (cx, panel)
+    }
+
+    /// Review Focus 1. The line says `on` only while the gate's newest message is fresh and says
+    /// `on`; anything else, and a message that got old, is OFF.
+    #[test]
+    fn release_stop_line_is_off_unless_fresh_on() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = watching(now);
+        // The message arrives `now` if there is one; the page is drawn `at`.
+        let mut shown = |panel: &mut OrchestrationPanel,
+                         state: Option<RobotStateMsg>,
+                         at: Instant,
+                         language: Language| {
+            panel.language = language;
+            if let Some(state) = state {
+                panel.apply_robot_state(&mut cx, state, now);
+            }
+            panel.render(&mut cx, at);
+            release_line(&mut cx, panel)
+        };
+        let on = || releasing(teleop(), named("on"), Said::Null);
+        let shown_on = Some((RELEASE_ON.to_owned(), Tone::Detail));
+        for language in [Language::English, Language::Chinese] {
+            assert_eq!(
+                shown(&mut panel, Some(on()), now, language),
+                shown_on,
+                "{language:?}"
+            );
+            let fresh = now + ROBOT_STATE_FRESH - Duration::from_millis(1);
+            assert_eq!(
+                shown(&mut panel, None, fresh, language),
+                shown_on,
+                "{language:?}"
+            );
+            // The same message, too old to say how the robot is.
+            assert_eq!(
+                shown(&mut panel, None, now + ROBOT_STATE_FRESH, language),
+                off(language)
+            );
+            assert_eq!(
+                shown(&mut panel, None, now + 60 * ROBOT_STATE_FRESH, language),
+                off(language)
+            );
+        }
+        let pending = |reason: &str| {
+            Some((
+                format!("Release stop: OFF (pending: {reason})"),
+                Tone::Warning,
+            ))
+        };
+        let long = "x".repeat(300);
+        for (stop, reason, english) in [
+            // The gate's other verdicts, with or without a reason.
+            (
+                named("legacy"),
+                named("no_clutch_keys"),
+                off(Language::English),
+            ),
+            (named("legacy"), Said::Null, off(Language::English)),
+            (named("unsupported"), Said::Null, off(Language::English)),
+            (Said::Null, Said::Null, off(Language::English)),
+            // A gate before the stop on release, or nothing readable.
+            (Said::Unknown, Said::Unknown, off(Language::English)),
+            (
+                Said::Unknown,
+                named("partial_clutch_keys"),
+                off(Language::English),
+            ),
+            (named("ON"), Said::Null, off(Language::English)),
+            (named("on "), Said::Null, off(Language::English)),
+            // Only a pending verdict says why.
+            (
+                Said::Null,
+                named("partial_clutch_keys"),
+                pending("partial_clutch_keys"),
+            ),
+            (
+                Said::Null,
+                named("malformed\u{202e}\u{200b}\n\u{1b}"),
+                pending("malformed"),
+            ),
+            (Said::Null, named("\u{200b}\u{0}\n"), off(Language::English)),
+            // R53. Shortened to 32 characters, the last an ellipsis; a 32 one is whole.
+            (
+                Said::Null,
+                named(&long),
+                pending(&format!("{}\u{2026}", "x".repeat(31))),
+            ),
+            (
+                Said::Null,
+                named(&"位".repeat(32)),
+                pending(&"位".repeat(32)),
+            ),
+            (
+                Said::Null,
+                named(&"位".repeat(33)),
+                pending(&format!("{}\u{2026}", "位".repeat(31))),
+            ),
+        ] {
+            let state = releasing(teleop(), stop.clone(), reason.clone());
+            let case = format!("{stop:?} {reason:?}");
+            assert_eq!(
+                shown(&mut panel, Some(state.clone()), now, Language::English),
+                english,
+                "{case}"
+            );
+            let chinese = match &english {
+                Some((text, _)) if text == RELEASE_OFF => off(Language::Chinese),
+                english => english.clone(),
+            };
+            assert_eq!(
+                shown(&mut panel, Some(state.clone()), now, Language::Chinese),
+                chinese,
+                "{case}"
+            );
+            // Whatever it says while fresh, it is OFF once old.
+            let later = now + ROBOT_STATE_FRESH;
+            assert_eq!(
+                shown(&mut panel, None, later, Language::English),
+                off(Language::English),
+                "{case}"
+            );
+            assert_eq!(
+                shown(&mut panel, None, later, Language::Chinese),
+                off(Language::Chinese),
+                "{case}"
+            );
+            // A fresh `on` after it is on again.
+            assert_eq!(
+                shown(&mut panel, Some(on()), now, Language::English),
+                shown_on,
+                "{case}"
+            );
+        }
+        // The same rule on its own: no fresh message is no fresh `on`.
+        for language in [Language::English, Language::Chinese] {
+            let (text, _) = off(language).unwrap();
+            assert_eq!(release_stop_text(None, language), text);
+            assert_eq!(release_stop_text(Some(&on()), language), RELEASE_ON);
+        }
+        // R51. Another robot, before its gate says anything: OFF, not silence.
+        panel.watch("g1-lab-02".into(), now);
+        for language in [Language::English, Language::Chinese] {
+            assert_eq!(shown(&mut panel, None, now, language), off(language));
+        }
+        // A page that watches no robot at all has no line.
+        let (mut cx, mut idle) = panel_fixture(now);
+        assert!(idle.watched_robot.is_empty());
+        idle.render(&mut cx, now);
+        assert_eq!(release_line(&mut cx, &idle), None);
+    }
+
+    /// #398 P1-1. The Isaac gate has no `robot` block, and its `on` counts like the RNC/1 gate's:
+    /// the same `mode` gives the same line.
+    #[test]
+    fn release_stop_line_rule_is_the_same_for_both_gates() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = watching(now);
+        let message = |payload: Value| {
+            let envelope = json!({
+                "stream": "robot.state", "schema": "robot.state.v1", "seq": 1,
+                "payload": payload,
+            });
+            parse_robot_state(&serde_json::to_vec(&envelope).unwrap()).unwrap()
+        };
+        for (stop, reason) in [
+            (json!("on"), Value::Null),
+            (json!("on"), json!("no_clutch_keys")),
+            (json!("legacy"), json!("no_forward_gen")),
+            (json!("unsupported"), Value::Null),
+            (Value::Null, json!("malformed")),
+            (Value::Null, Value::Null),
+            (json!(1), Value::Null),
+        ] {
+            let release = json!({
+                "release_stop": stop, "release_mode_reason": reason, "release_arms": [null, null],
+            });
+            let mut rnc1 = release.clone();
+            rnc1["pending"] = Value::Null;
+            rnc1["granted"] = json!("m-1");
+            let rnc1 = message(json!({
+                "gate_state": "TELEOP", "phase": "FOLLOW", "robot_state": "RUNNING",
+                "lease_holder": "studio", "arm_mode": "arm_sdk", "handback": null, "mode": rnc1,
+                "robot": {
+                    "backend": "arm_sdk", "device_id": "g1-mac:aa", "device_age_ms": 12,
+                    "boot_id": "boot-1", "epoch": 7, "freeze": null, "fault": null,
+                    "recoverable": false, "recover_prompt": null, "status_age_ms": 100,
+                },
+            }));
+            let isaac = message(json!({
+                "gate_state": "TELEOP", "phase": "FOLLOW", "robot_state": "RUNNING",
+                "lease_holder": "studio", "mode": release,
+            }));
+            assert!(rnc1.robot.is_some() && isaac.robot.is_none());
+            for language in [Language::English, Language::Chinese] {
+                panel.language = language;
+                let case = format!("{stop} {reason} {language:?}");
+                let mut lines = Vec::new();
+                for state in [&rnc1, &isaac] {
+                    assert_eq!(
+                        release_stop_text(Some(state), language),
+                        release_stop_text(Some(&rnc1), language),
+                        "{case}"
+                    );
+                    panel.apply_robot_state(&mut cx, state.clone(), now);
+                    panel.render(&mut cx, now);
+                    lines.push(release_line(&mut cx, &panel));
+                }
+                assert_eq!(lines[0], lines[1], "{case}");
+                let is_on = stop == "on";
+                assert_eq!(lines[1].as_ref().unwrap().0 == RELEASE_ON, is_on, "{case}");
+            }
+        }
+    }
+
+    /// Like `every_text_fits_beside_estop_in_a_small_window`: the line goes under the safety
+    /// line, and whatever it says, E-Stop and the texts above it stay where they are.
+    #[test]
+    fn release_stop_line_never_moves_e_stop() {
+        let alone = {
+            let (cx, panel, _) = offline();
+            panel.root.button(&cx, ids!(estop)).area().rect(&cx)
+        };
+        let mut lost = lost_teleop();
+        lost.arm_mode = Said::Null;
+        // R53. Reasons as long as one gets, wide and narrow: shortened, never out of view.
+        let longs = ["位".repeat(300), "x".repeat(300), "word ".repeat(60)];
+        for size in [PAGE, SMALL, dvec2(480.0, 320.0)] {
+            let mut live = live(HashMap::new());
+            live.window.size = size;
+            // R51. Connected, before the gate says anything: OFF already, E-Stop where it was.
+            live.panel.render(&mut live.cx, Instant::now());
+            live.draw();
+            assert_eq!(live.rect(ids!(estop)), alone, "{size:?}");
+            assert!(live.in_view(ids!(release_stop_line)), "{size:?}");
+            let first = text(&live.cx, &live.panel, ids!(release_stop_line));
+            assert_eq!(first, RELEASE_OFF, "{size:?}");
+            live.panel.teleop_mode_id = Some("m-1".into());
+            live.panel.model.estopped = true;
+            live.panel.model.arp = ArpState::TeleopEnabled;
+            // Nothing above it; the hint; the hint and a line; a line.
+            let states = [
+                teleop(),
+                faulted(Some("prompt-1")),
+                latched_in_fault(),
+                lost.clone(),
+            ];
+            for state in states {
+                for language in [Language::English, Language::Chinese] {
+                    live.panel.language = language;
+                    let mut above = None;
+                    let pending = longs.iter().map(|long| (Said::Null, named(long)));
+                    let others = [
+                        (named("on"), Said::Null),
+                        (named("legacy"), Said::Null),
+                        (Said::Unknown, Said::Unknown),
+                    ];
+                    for (stop, reason) in pending.chain(others) {
+                        let is_pending = stop.is_null();
+                        let case = format!("{size:?} {language:?} {stop:?} {reason:?} {state:?}");
+                        // Else the alarm of the message before stays.
+                        live.panel.memories.clear();
+                        live.show(releasing(state.clone(), stop, reason));
+                        live.draw();
+                        assert_eq!(live.rect(ids!(estop)), alone, "{case}");
+                        let path = ids!(release_stop_line);
+                        assert!(visible(&live.cx, &live.panel, path), "{case}");
+                        assert!(live.in_view(path), "{case}");
+                        if is_pending {
+                            // Shortened, but it still says OFF and why.
+                            let shown = text(&live.cx, &live.panel, path);
+                            assert!(shown.starts_with("Release stop: OFF (pending: "), "{case}");
+                            assert!(shown.ends_with("\u{2026})"), "{case}: {shown}");
+                        }
+                        // The texts above it stay where they are, whatever it says.
+                        let above_it: [&[LiveId]; 2] = [ids!(recover_hint_text), ids!(safety_line)];
+                        let texts: Vec<_> = above_it
+                            .into_iter()
+                            .filter(|path| visible(&live.cx, &live.panel, path))
+                            .map(|path| live.rect(path))
+                            .collect();
+                        assert_eq!(*above.get_or_insert(texts.clone()), texts, "{case}");
+                        let line = live.rect(path);
+                        for text in &texts {
+                            assert!(line.pos.y >= text.pos.y + text.size.y, "{case}");
+                        }
+                        // Whole, in the bar, and over nothing else.
+                        let bar = live.rect(ids!(estop_bar));
+                        let rows = rows_of(&live, path);
+                        let last = rows.last().unwrap();
+                        let end = last.pos + dvec2(last.size.x - 0.1, last.size.y * 0.5);
+                        let label = live.panel.root.widget(&live.cx, path);
+                        assert_eq!(
+                            label.selection_point_to_char_index(&live.cx, end),
+                            Some(label.text().len()),
+                            "{case}"
+                        );
+                        for row in rows {
+                            assert!(bar.contains(row.pos + row.size), "{case}: {row:?}");
+                            assert!(!row.intersects(alone), "{case}: {row:?}");
+                        }
+                        assert!(
+                            live.rect(ids!(cloud_url)).pos.y >= bar.pos.y + bar.size.y,
+                            "{case}"
+                        );
                     }
                 }
             }

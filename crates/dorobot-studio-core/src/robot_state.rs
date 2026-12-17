@@ -83,11 +83,17 @@ impl<T: Into<String>> From<Option<T>> for Said {
 }
 
 /// The gate's Enable bookkeeping (`mode`, RNC/1 profiles only): the mode request waiting for the
-/// robot's receipt, and the one whose receipt started forwarding.
+/// robot's receipt, and the one whose receipt started forwarding. Both gates add their verdict on
+/// the stop on Grip release; the Isaac gate's `mode` has only that.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GateMode {
     pub pending: Said,
     pub granted: Said,
+    /// `on`, `legacy`, `unsupported`, or null: no grant or scope, a session not decided yet, or
+    /// a driver status that is stale or another session's.
+    pub release_stop: Said,
+    /// Why the session is `legacy` or still pending; only from a status of the current session.
+    pub release_mode_reason: Said,
 }
 
 impl GateMode {
@@ -381,6 +387,8 @@ pub fn parse_robot_state(payload: &[u8]) -> Option<RobotStateMsg> {
         mode: GateMode {
             pending: Said::read(field(&payload.mode, "pending")),
             granted: Said::read(field(&payload.mode, "granted")),
+            release_stop: Said::read(field(&payload.mode, "release_stop")),
+            release_mode_reason: Said::read(field(&payload.mode, "release_mode_reason")),
         },
         handback: payload.handback(),
         robot: payload.robot(),
@@ -582,7 +590,8 @@ mod tests {
             msg.mode,
             GateMode {
                 pending: Said::Value("m-2".into()),
-                granted: Said::Null
+                granted: Said::Null,
+                ..GateMode::default()
             }
         );
         assert_eq!(
@@ -961,5 +970,84 @@ mod tests {
         let long = plain_text(&"\u{4f4d}".repeat(121)).unwrap();
         assert_eq!(long.chars().count(), 120);
         assert!(long.ends_with('\u{2026}'));
+    }
+
+    /// The gate's verdict on the stop on Grip release (`mode.release_stop`) and why it is still
+    /// pending (`mode.release_mode_reason`): both gates send them, the Isaac gate without `robot`.
+    #[test]
+    fn parses_release_stop_and_reason() {
+        let mut rnc1 = rnc1_payload();
+        rnc1["mode"] = json!({
+            "pending": null, "granted": "m-2",
+            "release_stop": "on", "release_mode_reason": null, "release_arms": ["held", null],
+        });
+        let msg = parse_robot_state(&envelope("robot.state", &rnc1)).unwrap();
+        assert_eq!(msg.mode.release_stop, Said::Value("on".into()));
+        assert_eq!(msg.mode.release_mode_reason, Said::Null);
+        // The Enable bookkeeping reads as before.
+        assert_eq!(msg.mode.pending, Said::Null);
+        assert_eq!(msg.mode.granted.text(), Some("m-2"));
+        assert!(msg.is_whole());
+
+        // The Isaac gate: a `mode` block of only the release fields, and no `robot`.
+        let isaac = json!({
+            "gate_state": "TELEOP", "phase": "FOLLOW", "robot_state": "RUNNING",
+            "lease_holder": "studio",
+            "mode": {
+                "release_stop": null, "release_mode_reason": "partial_clutch_keys",
+                "release_arms": [null, null],
+            },
+        });
+        let msg = parse_robot_state(&envelope("robot.state", &isaac)).unwrap();
+        assert_eq!(msg.robot, None);
+        assert_eq!(msg.mode.release_stop, Said::Null);
+        assert_eq!(
+            msg.mode.release_mode_reason,
+            Said::Value("partial_clutch_keys".into())
+        );
+        // Neither an Enable nor its absence is said.
+        assert!(msg.mode.pending.is_unknown() && msg.mode.granted.is_unknown());
+        assert!(!msg.mode.is_off());
+        for value in ["legacy", "unsupported"] {
+            let msg = changed("/mode/release_stop", Some(json!(value)));
+            assert_eq!(msg.mode.release_stop, Said::Value(value.into()));
+        }
+
+        // A gate before the stop on release says nothing of it, and its message stays whole.
+        let msg = parse_robot_state(&envelope("robot.state", &rnc1_payload())).unwrap();
+        assert!(msg.mode.release_stop.is_unknown());
+        assert!(msg.mode.release_mode_reason.is_unknown());
+        assert!(msg.is_whole());
+        let legacy = json!({"gate_state": "TELEOP", "phase": "FOLLOW", "robot_state": "RUNNING"});
+        let msg = parse_robot_state(&envelope("robot.state", &legacy)).unwrap();
+        assert_eq!(msg.mode, GateMode::default());
+
+        // Anything else is nothing Studio can read, never a verdict; the message stays.
+        type Field = fn(&RobotStateMsg) -> Said;
+        let fields: [(&str, Field); 2] = [
+            ("/mode/release_stop", |msg| msg.mode.release_stop.clone()),
+            ("/mode/release_mode_reason", |msg| {
+                msg.mode.release_mode_reason.clone()
+            }),
+        ];
+        for (at, field) in fields {
+            let read = |value: Option<Value>| field(&changed(at, value));
+            assert_eq!(read(Some(Value::Null)), Said::Null, "{at}");
+            for wrong in [
+                None,
+                Some(json!("")),
+                Some(json!(true)),
+                Some(json!(1)),
+                Some(json!(["on"])),
+                Some(json!({"value": "on"})),
+            ] {
+                assert_eq!(read(wrong.clone()), Said::Unknown, "{at}: {wrong:?}");
+            }
+        }
+        let mut odd = rnc1_payload();
+        odd["mode"] = json!("on");
+        let msg = parse_robot_state(&envelope("robot.state", &odd)).unwrap();
+        assert_eq!(msg.gate_state, GateState::Leased);
+        assert_eq!(msg.mode, GateMode::default());
     }
 }

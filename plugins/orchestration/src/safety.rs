@@ -802,6 +802,7 @@ mod tests {
         GateMode {
             pending: Said::Null,
             granted: Said::Null,
+            ..GateMode::default()
         }
     }
 
@@ -812,6 +813,7 @@ mod tests {
             mode: GateMode {
                 pending: Said::Null,
                 granted: named("m-1"),
+                ..GateMode::default()
             },
             handback: Said::Null,
             robot: Some(RobotReport {
