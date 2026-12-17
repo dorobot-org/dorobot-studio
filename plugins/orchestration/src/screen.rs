@@ -3228,15 +3228,12 @@ impl OrchestrationPanel {
         self.render_release_stop(cx, now);
     }
 
-    /// Under the safety line, once the gate of this robot has said anything: whether the arm
-    /// stops when the operator lets go of Grip.
+    /// Under the safety line, whenever the page watches a robot: whether the arm stops when the
+    /// operator lets go of Grip. Before its gate's first message, that is OFF too (R51).
     fn render_release_stop(&mut self, cx: &mut Cx, now: Instant) {
         let fresh = self.model.fresh_robot(now);
-        let text = self
-            .model
-            .robot
-            .is_some()
-            .then(|| release_stop_text(fresh, self.language));
+        let text =
+            (!self.watched_robot.is_empty()).then(|| release_stop_text(fresh, self.language));
         let tone = if release_stop_is_on(fresh) {
             Tone::Detail
         } else {
@@ -13536,12 +13533,19 @@ mod tests {
         Some((text.into(), Tone::Warning))
     }
 
+    /// `following`, on a page that watches the robot, as one connected to it does.
+    fn watching(now: Instant) -> (Cx, OrchestrationPanel) {
+        let (cx, mut panel) = following(now);
+        panel.watched_robot = "g1-lab-01".into();
+        (cx, panel)
+    }
+
     /// Review Focus 1. The line says `on` only while the gate's newest message is fresh and says
     /// `on`; anything else, and a message that got old, is OFF.
     #[test]
     fn release_stop_line_is_off_unless_fresh_on() {
         let now = Instant::now();
-        let (mut cx, mut panel) = following(now);
+        let (mut cx, mut panel) = watching(now);
         // The message arrives `now` if there is one; the page is drawn `at`.
         let mut shown = |panel: &mut OrchestrationPanel,
                          state: Option<RobotStateMsg>,
@@ -13663,9 +13667,16 @@ mod tests {
             assert_eq!(release_stop_text(None, language), text);
             assert_eq!(release_stop_text(Some(&on()), language), RELEASE_ON);
         }
-        // Before the gate of this robot says anything, the line says nothing.
+        // R51. Another robot, before its gate says anything: OFF, not silence.
         panel.watch("g1-lab-02".into(), now);
-        assert_eq!(shown(&mut panel, None, now, Language::English), None);
+        for language in [Language::English, Language::Chinese] {
+            assert_eq!(shown(&mut panel, None, now, language), off(language));
+        }
+        // A page that watches no robot at all has no line.
+        let (mut cx, mut idle) = panel_fixture(now);
+        assert!(idle.watched_robot.is_empty());
+        idle.render(&mut cx, now);
+        assert_eq!(release_line(&mut cx, &idle), None);
     }
 
     /// #398 P1-1. The Isaac gate has no `robot` block, and its `on` counts like the RNC/1 gate's:
@@ -13673,7 +13684,7 @@ mod tests {
     #[test]
     fn release_stop_line_rule_is_the_same_for_both_gates() {
         let now = Instant::now();
-        let (mut cx, mut panel) = following(now);
+        let (mut cx, mut panel) = watching(now);
         let message = |payload: Value| {
             let envelope = json!({
                 "stream": "robot.state", "schema": "robot.state.v1", "seq": 1,
@@ -13752,6 +13763,13 @@ mod tests {
             };
             let mut live = live(HashMap::new());
             live.window.size = size;
+            // R51. Connected, before the gate says anything: OFF already, E-Stop where it was.
+            live.panel.render(&mut live.cx, Instant::now());
+            live.draw();
+            assert_eq!(live.rect(ids!(estop)), alone, "{size:?}");
+            assert!(live.in_view(ids!(release_stop_line)), "{size:?}");
+            let first = text(&live.cx, &live.panel, ids!(release_stop_line));
+            assert_eq!(first, RELEASE_OFF, "{size:?}");
             live.panel.teleop_mode_id = Some("m-1".into());
             live.panel.model.estopped = true;
             live.panel.model.arp = ArpState::TeleopEnabled;
