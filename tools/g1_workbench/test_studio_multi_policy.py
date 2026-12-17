@@ -8,7 +8,11 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from studio_edge_export import _derive_profile_and_bindings
+from studio_edge_export import (
+    SOC_TIER_STATUS,
+    _derive_profile_and_bindings,
+    build_atc_command,
+)
 from studio_models import identify, validate
 from studio_multi_policy import (
     MULTI_POLICY_PROVIDERS,
@@ -144,6 +148,26 @@ class StudioMultiPolicyUnitTest(unittest.TestCase):
         # Validate rejects unsupported/missing contracts cleanly
         with self.assertRaises((ValueError, FileNotFoundError)):
             validate(ckpt, {}, {}, {})
+
+    def test_910b_reserved_not_online_and_310b1_310p3_supported(self):
+        self.assertFalse(SOC_TIER_STATUS["Ascend910B"]["enabled"])
+        self.assertEqual(SOC_TIER_STATUS["Ascend910B"]["status"], "NOT_ONLINE")
+        self.assertEqual(SOC_TIER_STATUS["Ascend910B"]["evidence"], "NOT_ONLINE")
+        for soc in ("Ascend310B1", "Ascend310P3"):
+            self.assertTrue(SOC_TIER_STATUS[soc]["enabled"])
+            self.assertEqual(SOC_TIER_STATUS[soc]["status"], "ATC_TARGET")
+            self.assertEqual(SOC_TIER_STATUS[soc]["evidence"], "WAIT_DEVICE")
+        with self.assertRaises(TypeError):
+            SOC_TIER_STATUS["Ascend310B1"] = {}  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            SOC_TIER_STATUS["Ascend310B1"]["status"] = "READY"  # type: ignore[index]
+        bindings = [{"name": "observation.state", "source": "robot_state", "shape": [1, 7]}]
+        with self.assertRaisesRegex(ValueError, "NOT_ONLINE"):
+            build_atc_command("model.onnx", "model", "Ascend910B", bindings)
+        cmd_310b1 = build_atc_command("model.onnx", "model", "Ascend310B1", bindings)
+        self.assertIn("--soc_version=Ascend310B1", cmd_310b1)
+        cmd_310p3 = build_atc_command("model.onnx", "model", "Ascend310P3", bindings)
+        self.assertIn("--soc_version=Ascend310P3", cmd_310p3)
 
 
 if __name__ == "__main__":
