@@ -170,7 +170,7 @@ script_mod! {
                 let idle = mix(#x232730, #xFFFFFF, self.light)
                 let hov = mix(#x2D3340, #xF1F4F8, self.light)
                 let sim_on = mix(#x0A84FF, #x0066D6, self.light)
-                let real_on = mix(#xC97A00, #x996300, self.light)
+                let real_on = mix(mod.widgets.nx.REAL_ACTIVE_BG_D, mod.widgets.nx.REAL_ACTIVE_BG_L, self.light)
                 let active_col = mix(sim_on, real_on, self.accent)
                 let base = mix(mix(idle, hov, self.hover), active_col, self.on)
                 let edge_idle = mix(#x3D4350, #xCED6E0, self.light)
@@ -191,7 +191,7 @@ script_mod! {
             get_color: fn() {
                 let idle = mix(#xCDD2DC, #x333842, self.light)
                 let sim_hi = mix(#x8CC8FF, #x004999, self.light)
-                let real_hi = mix(#xFFC66D, #x8A4E00, self.light)
+                let real_hi = mix(mod.widgets.nx.REAL_FG_D, mod.widgets.nx.REAL_FG_L, self.light)
                 let hi = mix(sim_hi, real_hi, self.accent)
                 return mix(idle, hi, max(self.on, self.hover * 0.5))
             }
@@ -204,7 +204,7 @@ script_mod! {
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
                 let idle = mix(#x22262E, #xFFFFFF, self.light)
                 let sim_on = mix(#x193757, #xD7E9FF, self.light)
-                let real_on = mix(#x3A2A14, #xFFF3DC, self.light)
+                let real_on = mix(mod.widgets.nx.REAL_BG_D, mod.widgets.nx.REAL_BG_L, self.light)
                 let active_fill = mix(sim_on, real_on, self.accent)
                 let sim_done = mix(#x1C2B3C, #xEEF5FF, self.light)
                 let real_done = mix(#x2B2011, #xFFF8EB, self.light)
@@ -212,7 +212,7 @@ script_mod! {
                 let base = mix(mix(idle, done_fill, self.done), active_fill, max(self.on, self.hover * 0.45))
                 let edge_idle = mix(#x373C48, #xD4DBE5, self.light)
                 let sim_edge = mix(#x4DA3FF, #x0066D6, self.light)
-                let real_edge = mix(#xFF9F0A, #x996300, self.light)
+                let real_edge = mix(mod.widgets.nx.REAL_EDGE_D, mod.widgets.nx.REAL_EDGE_L, self.light)
                 let active_edge = mix(sim_edge, real_edge, self.accent)
                 let edge = mix(edge_idle, active_edge, max(self.on, self.done * 0.35))
                 let focus_col = mix(#x64B5FF, #xFF9F0A, self.accent)
@@ -323,9 +323,9 @@ script_mod! {
                                         let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                                         sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 12.0)
                                         let sim_fill = mix(#x19314B, #xDCEBFF, self.light)
-                                        let real_fill = mix(#x3A2A14, #xFFF3DC, self.light)
+                                        let real_fill = mix(mod.widgets.nx.REAL_BG_D, mod.widgets.nx.REAL_BG_L, self.light)
                                         let sim_edge = mix(#x34689E, #x97C3F8, self.light)
-                                        let real_edge = mix(#xA8741F, #xE2B157, self.light)
+                                        let real_edge = mix(mod.widgets.nx.REAL_EDGE_D, mod.widgets.nx.REAL_EDGE_L, self.light)
                                         sdf.fill_keep(mix(sim_fill, real_fill, self.mode))
                                         sdf.stroke(mix(sim_edge, real_edge, self.mode), 1.0)
                                         return sdf.result
@@ -340,7 +340,7 @@ script_mod! {
                                         text_style: mod.widgets.ux.TEXT_CHIP{}
                                         get_color: fn() {
                                             let sim_c = mix(#x8CC8FF, #x084B9C, self.light)
-                                            let real_c = mix(#xFFC66D, #x8A4E00, self.light)
+                                            let real_c = mix(mod.widgets.nx.REAL_FG_D, mod.widgets.nx.REAL_FG_L, self.light)
                                             return mix(sim_c, real_c, self.mode)
                                         }
                                     }
@@ -1594,7 +1594,29 @@ mod navigation_tests {
         assert_eq!(app.plugins.selected(), Some("robotics_training_lab"));
         assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("SIM Source [2/4]"));
 
-        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+        // Re-sync REAL badge under light appearance (`light=1.0`) as well and assert shared tokens.
+        frame::set_light_mode(1.0);
+        app.flow_track = WorkflowTrack::Real;
+        app.activate_workflow_target(WorkflowTrack::Real.steps()[0].target);
+        app.sync_flow_bar(&mut cx);
+        frame::set_light_mode(0.0);
+
+        let flex_src = include_str!("dorobot-flex.rs");
+        let (prod_src, _) = flex_src.split_once("#[cfg(test)]").unwrap_or((flex_src, ""));
+        assert!(
+            !prod_src.contains("#xC97A00"),
+            "low-contrast dark amber must not reappear in production UI"
+        );
+        assert!(prod_src.contains("mod.widgets.nx.REAL_ACTIVE_BG_D"));
+
+        cx.with_vm(|vm| {
+            let hot = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                View{ estop := mod.widgets.nx.HotBtn{ text: "E-STOP" } }
+            });
+            let _ = WidgetRef::script_from_value(vm, hot);
+            assert!(vm.take_errors().is_empty());
+        });
     }
 }
 

@@ -50,18 +50,21 @@ pub mod pal {
     pub const AMB_L: Vec4f = rgb(0x99, 0x63, 0x00);
 
     // Strict no-new-hue environment & E-STOP tokens (REAL uses amber, NEVER green).
+    pub const REAL_ACTIVE_BG_D: Vec4f = rgb(0xA3, 0x62, 0x00);
+    pub const REAL_ACTIVE_BG_L: Vec4f = rgb(0x99, 0x63, 0x00);
     pub const REAL_BG_D: Vec4f = rgb(0x3A, 0x2A, 0x14);
     pub const REAL_BG_L: Vec4f = rgb(0xFF, 0xF3, 0xDC);
     pub const REAL_EDGE_D: Vec4f = rgb(0xA8, 0x74, 0x1F);
     pub const REAL_EDGE_L: Vec4f = rgb(0xE2, 0xB1, 0x57);
-    pub const REAL_FG_D: Vec4f = AMB_D;
-    pub const REAL_FG_L: Vec4f = AMB_L;
+    pub const REAL_FG_D: Vec4f = rgb(0xFF, 0xC6, 0x6D);
+    pub const REAL_FG_L: Vec4f = rgb(0x8A, 0x4E, 0x00);
     pub const SIM_BG_D: Vec4f = rgb(0x19, 0x31, 0x4B);
     pub const SIM_BG_L: Vec4f = rgb(0xDC, 0xEB, 0xFF);
     pub const SIM_EDGE_D: Vec4f = rgb(0x34, 0x68, 0x9E);
     pub const SIM_EDGE_L: Vec4f = rgb(0x97, 0xC3, 0xF8);
     pub const ESTOP_BG_D: Vec4f = rgb(0xD9, 0x2D, 0x3A);
     pub const ESTOP_BG_L: Vec4f = rgb(0xC6, 0x28, 0x28);
+    pub const ESTOP_FG: Vec4f = rgb(0xFF, 0xFF, 0xFF);
 
     // ----------------------------------------------------------- data series --
     // Categorical colours for plot series. Deliberately NOT the UI accents
@@ -147,6 +150,9 @@ pub mod pal {
         pub fn amb(&self) -> Vec4f {
             mixv(AMB_D, AMB_L, self.l)
         }
+        pub fn real_active_bg(&self) -> Vec4f {
+            mixv(REAL_ACTIVE_BG_D, REAL_ACTIVE_BG_L, self.l)
+        }
         pub fn real_bg(&self) -> Vec4f {
             mixv(REAL_BG_D, REAL_BG_L, self.l)
         }
@@ -164,6 +170,9 @@ pub mod pal {
         }
         pub fn estop_bg(&self) -> Vec4f {
             mixv(ESTOP_BG_D, ESTOP_BG_L, self.l)
+        }
+        pub fn estop_fg(&self) -> Vec4f {
+            ESTOP_FG
         }
 
         /// Categorical series colour by index, theme-stepped. Indices past
@@ -196,6 +205,19 @@ script_mod! {
     use mod.res.*
 
     mod.widgets.nx = {}
+
+    // Shared REAL (amber) & E-STOP (red) DSL colour constants matching `pal::*`.
+    mod.widgets.nx.REAL_ACTIVE_BG_D = #xA36200
+    mod.widgets.nx.REAL_ACTIVE_BG_L = #x996300
+    mod.widgets.nx.REAL_BG_D = #x3A2A14
+    mod.widgets.nx.REAL_BG_L = #xFFF3DC
+    mod.widgets.nx.REAL_EDGE_D = #xA8741F
+    mod.widgets.nx.REAL_EDGE_L = #xE2B157
+    mod.widgets.nx.REAL_FG_D = #xFFC66D
+    mod.widgets.nx.REAL_FG_L = #x8A4E00
+    mod.widgets.nx.ESTOP_BG_D = #xD92D3A
+    mod.widgets.nx.ESTOP_BG_L = #xC62828
+    mod.widgets.nx.ESTOP_FG = #xFFFFFF
 
     // Makepad uses cap-height metrics, not the rendered glyph bounds. PingFang
     // still sits low in compact faces; this optical correction is measured
@@ -412,17 +434,16 @@ script_mod! {
         draw_text +: {
             text_style: mod.widgets.nx.FONT_B{font_size: 10.5}
             get_color: fn() {
-                let hot = mix(#xFF453A, #xD70015, self.light)
-                return hot
+                return mod.widgets.nx.ESTOP_FG
             }
         }
         draw_bg +: {
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                let fill = mix(#x2C2C2E, #xFFFFFF, self.light)
+                let fill = mix(mod.widgets.nx.ESTOP_BG_D, mod.widgets.nx.ESTOP_BG_L, self.light)
                 let hot = mix(#xFF453A, #xD70015, self.light)
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mod.widgets.nx.BUTTON_RADIUS)
-                sdf.fill_keep(fill)
+                sdf.fill_keep(mix(fill, #xA51D2A, self.down * 0.6))
                 sdf.stroke(hot, 1.0)
                 return sdf.result
             }
@@ -712,6 +733,7 @@ pub fn script_mod_tokens(vm: &mut ScriptVm) -> ScriptValue {
 #[cfg(test)]
 mod tests {
     use super::pal::*;
+    use makepad_widgets::Vec4f;
 
     /// The ceiling is a measured property of the palette, not a preference, so
     /// it gets a test: raising SERIES_MAX without re-running the validator
@@ -759,31 +781,121 @@ mod tests {
         assert!(mid > VOID_D.x && mid < VOID_L.x);
     }
 
+    fn srgb_linear(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(c: Vec4f) -> f32 {
+        0.2126 * srgb_linear(c.x) + 0.7152 * srgb_linear(c.y) + 0.0722 * srgb_linear(c.z)
+    }
+
+    fn wcag_contrast(a: Vec4f, b: Vec4f) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn rgb_hue_deg(c: Vec4f) -> f32 {
+        let max_c = c.x.max(c.y).max(c.z);
+        let min_c = c.x.min(c.y).min(c.z);
+        let delta = max_c - min_c;
+        if delta <= 1e-6 {
+            return 0.0;
+        }
+        let raw = if (max_c - c.x).abs() <= 1e-6 {
+            60.0 * (((c.y - c.z) / delta) % 6.0)
+        } else if (max_c - c.y).abs() <= 1e-6 {
+            60.0 * (((c.z - c.x) / delta) + 2.0)
+        } else {
+            60.0 * (((c.x - c.y) / delta) + 4.0)
+        };
+        if raw < 0.0 {
+            raw + 360.0
+        } else {
+            raw
+        }
+    }
+
+    fn is_amber_hue(c: Vec4f) -> bool {
+        let h = rgb_hue_deg(c);
+        (25.0..=52.0).contains(&h) && c.x > c.y && c.y > c.z
+    }
+
+    fn is_estop_red(c: Vec4f) -> bool {
+        let h = rgb_hue_deg(c);
+        (h <= 12.0 || h >= 348.0) && c.x > 0.6 && (c.y / c.x) < 0.30
+    }
+
     #[test]
-    fn real_environment_tokens_are_strictly_amber_never_green() {
+    fn real_environment_tokens_are_strictly_amber_never_green_or_red() {
         for l in [0.0, 1.0] {
             let th = Th { l };
-            for c in [th.real_fg(), th.real_bg(), th.real_edge()] {
+            for c in [
+                th.real_active_bg(),
+                th.real_fg(),
+                th.real_bg(),
+                th.real_edge(),
+            ] {
                 assert!(
-                    c.x > c.y && c.x > c.z,
-                    "REAL token must remain amber-dominant (never green) at light={l}: {c:?}"
+                    is_amber_hue(c),
+                    "REAL token must stay in amber hue [25..52] at light={l}: {c:?} hue={}",
+                    rgb_hue_deg(c)
+                );
+                assert!(
+                    !is_estop_red(c),
+                    "REAL amber token must never match E-STOP red check at light={l}: {c:?}"
                 );
             }
             assert_ne!(th.real_fg(), th.ok());
+            assert_ne!(th.real_active_bg(), th.ok());
+
+            let white = rgb(0xFF, 0xFF, 0xFF);
+            let active_contrast = wcag_contrast(white, th.real_active_bg());
+            assert!(
+                active_contrast >= 4.5,
+                "REAL active button contrast {active_contrast:.2}:1 < 4.5:1 at light={l}"
+            );
+            let badge_contrast = wcag_contrast(th.real_fg(), th.real_bg());
+            assert!(
+                badge_contrast >= 4.5,
+                "REAL badge contrast {badge_contrast:.2}:1 < 4.5:1 at light={l}"
+            );
         }
     }
 
     #[test]
-    fn sim_and_real_tokens_remain_distinct_in_both_themes() {
+    fn sim_and_real_and_estop_tokens_stay_distinct_accessible_and_wired_in_dsl() {
         for l in [0.0, 1.0] {
             let th = Th { l };
             assert_ne!(th.sim_bg(), th.real_bg());
             assert_ne!(th.sim_edge(), th.real_edge());
-            let estop = th.estop_bg();
+            let estop_bg = th.estop_bg();
+            let estop_fg = th.estop_fg();
             assert!(
-                estop.x > estop.y && estop.x > estop.z,
-                "E-STOP background must remain red-dominant at light={l}: {estop:?}"
+                is_estop_red(estop_bg),
+                "E-STOP background must remain distinct red at light={l}: {estop_bg:?} hue={}",
+                rgb_hue_deg(estop_bg)
+            );
+            let estop_contrast = wcag_contrast(estop_fg, estop_bg);
+            assert!(
+                estop_contrast >= 4.5,
+                "E-STOP button contrast {estop_contrast:.2}:1 < 4.5:1 at light={l}"
             );
         }
+
+        // Verify the shared E-STOP widget (`HotBtn`) actually consumes ESTOP_* tokens in DSL source.
+        let src = include_str!("tokens.rs");
+        let hot_idx = src
+            .find("mod.widgets.nx.HotBtn =")
+            .expect("HotBtn definition");
+        let hot_block = &src[hot_idx..(hot_idx + 900).min(src.len())];
+        assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_D"));
+        assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_L"));
+        assert!(hot_block.contains("mod.widgets.nx.ESTOP_FG"));
     }
 }
