@@ -3471,8 +3471,23 @@ fn release_stop_is_on(msg: Option<&RobotStateMsg>) -> bool {
     msg.and_then(|msg| msg.mode.release_stop.text()) == Some("on")
 }
 
+/// How much of a pending reason the line beside E-Stop shows (R53). With the hint and a fault
+/// line above it, a longer one would push the line out of the smallest page (480x320); the
+/// gate's reasons are short codes (`partial_clutch_keys`) that fit whole.
+const PENDING_REASON_CHARS: usize = 32;
+
+/// `text` cut to at most `chars` characters, the last of them an ellipsis.
+fn shortened(mut text: String, chars: usize) -> String {
+    if let Some((cut, _)) = text.char_indices().nth(chars) {
+        text.truncate(cut);
+        text.pop();
+        text.push('\u{2026}');
+    }
+    text
+}
+
 /// The line under the safety line. Anything but a fresh `on` is OFF, and the operator follows
-/// the current procedure; a session that is still pending says why.
+/// the current procedure; a session that is still pending says why, shortened to fit.
 fn release_stop_text(msg: Option<&RobotStateMsg>, language: Language) -> String {
     if release_stop_is_on(msg) {
         return "Release stop: on".into();
@@ -3480,7 +3495,8 @@ fn release_stop_text(msg: Option<&RobotStateMsg>, language: Language) -> String 
     let pending = msg
         .filter(|msg| msg.mode.release_stop.is_null())
         .and_then(|msg| msg.mode.release_mode_reason.text())
-        .and_then(plain_text);
+        .and_then(plain_text)
+        .map(|reason| shortened(reason, PENDING_REASON_CHARS));
     match pending {
         Some(reason) => format!("Release stop: OFF (pending: {reason})"),
         None => said(
@@ -13620,10 +13636,21 @@ mod tests {
                 pending("malformed"),
             ),
             (Said::Null, named("\u{200b}\u{0}\n"), off(Language::English)),
+            // R53. Shortened to 32 characters, the last an ellipsis; a 32 one is whole.
             (
                 Said::Null,
                 named(&long),
-                pending(&plain_text(&long).unwrap()),
+                pending(&format!("{}\u{2026}", "x".repeat(31))),
+            ),
+            (
+                Said::Null,
+                named(&"位".repeat(32)),
+                pending(&"位".repeat(32)),
+            ),
+            (
+                Said::Null,
+                named(&"位".repeat(33)),
+                pending(&format!("{}\u{2026}", "位".repeat(31))),
             ),
         ] {
             let state = releasing(teleop(), stop.clone(), reason.clone());
@@ -13752,15 +13779,9 @@ mod tests {
         };
         let mut lost = lost_teleop();
         lost.arm_mode = Said::Null;
-        let long = "位".repeat(300);
+        // R53. Reasons as long as one gets, wide and narrow: shortened, never out of view.
+        let longs = ["位".repeat(300), "x".repeat(300), "word ".repeat(60)];
         for size in [PAGE, SMALL, dvec2(480.0, 320.0)] {
-            // Beside the hint and a red line, a reason as long as one gets is more than the
-            // smallest page holds; the gate's reasons are short codes.
-            let reason = if size.y < SMALL.y {
-                "partial_clutch_keys"
-            } else {
-                &long
-            };
             let mut live = live(HashMap::new());
             live.window.size = size;
             // R51. Connected, before the gate says anything: OFF already, E-Stop where it was.
@@ -13784,13 +13805,15 @@ mod tests {
                 for language in [Language::English, Language::Chinese] {
                     live.panel.language = language;
                     let mut above = None;
-                    for (stop, reason) in [
+                    let pending = longs.iter().map(|long| (Said::Null, named(long)));
+                    let others = [
                         (named("on"), Said::Null),
-                        (Said::Null, named(reason)),
                         (named("legacy"), Said::Null),
                         (Said::Unknown, Said::Unknown),
-                    ] {
-                        let case = format!("{size:?} {language:?} {stop:?} {state:?}");
+                    ];
+                    for (stop, reason) in pending.chain(others) {
+                        let is_pending = stop.is_null();
+                        let case = format!("{size:?} {language:?} {stop:?} {reason:?} {state:?}");
                         // Else the alarm of the message before stays.
                         live.panel.memories.clear();
                         live.show(releasing(state.clone(), stop, reason));
@@ -13799,6 +13822,12 @@ mod tests {
                         let path = ids!(release_stop_line);
                         assert!(visible(&live.cx, &live.panel, path), "{case}");
                         assert!(live.in_view(path), "{case}");
+                        if is_pending {
+                            // Shortened, but it still says OFF and why.
+                            let shown = text(&live.cx, &live.panel, path);
+                            assert!(shown.starts_with("Release stop: OFF (pending: "), "{case}");
+                            assert!(shown.ends_with("\u{2026})"), "{case}: {shown}");
+                        }
                         // The texts above it stay where they are, whatever it says.
                         let above_it: [&[LiveId]; 2] = [ids!(recover_hint_text), ids!(safety_line)];
                         let texts: Vec<_> = above_it
