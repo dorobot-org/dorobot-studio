@@ -37,12 +37,54 @@ pub fn xr_gesture_topic(device_id: &str) -> String {
     format!("dorobot/{device_id}/telemetry/xr_gesture")
 }
 
-/// A VR gesture forwarded verbatim from xr_teleop; only the name and target kind matter here.
+/// A VR gesture forwarded verbatim from xr_teleop.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct XrGestureEvent {
     pub gesture: String,
     #[serde(default)]
     pub target_type: String,
+    /// The recorder state xr_teleop saw when the button went down; none from older profiles.
+    #[serde(default)]
+    pub context: Option<GestureContext>,
+    /// When xr_teleop fired the gesture, on the laptop's `CLOCK_MONOTONIC` (see [`monotonic_ns`]).
+    #[serde(default)]
+    pub fired_ns: Option<u64>,
+    /// `button`, `hand` or `key`.
+    #[serde(default)]
+    pub origin: Option<String>,
+}
+
+/// The recorder status a recorder gesture was pressed against.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct GestureContext {
+    #[serde(default)]
+    pub recorder_state: Option<String>,
+    #[serde(default)]
+    pub episode_uuid: Option<String>,
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the clock xr_teleop stamps `fired_ns` with on the same
+/// laptop (Python's `time.monotonic_ns()` on Linux). `None` where it cannot be read.
+pub fn monotonic_ns() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid timespec for clock_gettime to fill.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+            return None;
+        }
+        u64::try_from(now.tv_sec)
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(u64::try_from(now.tv_nsec).ok()?)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 pub fn preview_topic(device_id: &str, camera: &str) -> String {
@@ -136,6 +178,9 @@ pub struct RecorderStatus {
     pub dataset_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The recorder says its last status again: it is still there, nothing happened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +499,7 @@ mod tests {
             record_id: None,
             dataset_id: None,
             error: None,
+            repeat: false,
         }
     }
 
@@ -555,6 +601,40 @@ mod tests {
         let bare: XrGestureEvent =
             serde_json::from_value(json!({"gesture": "SKIP_EPISODE"})).unwrap();
         assert_eq!(bare.target_type, "");
+        assert_eq!(
+            (bare.context, bare.fired_ns, bare.origin),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn xr_gesture_events_carry_the_pressed_recorder_context() {
+        let event: XrGestureEvent = serde_json::from_value(json!({
+            "gesture": "DISCARD_EPISODE", "target_type": "recorder", "origin": "button",
+            "context": {"recorder_state": "REVIEW_READY", "episode_uuid": "e-1"},
+            "pressed_ns": 1_000, "fired_ns": 2_000_000_000u64, "capture_monotonic_ns": 5
+        }))
+        .unwrap();
+        assert_eq!(
+            event.context,
+            Some(GestureContext {
+                recorder_state: Some("REVIEW_READY".into()),
+                episode_uuid: Some("e-1".into()),
+            })
+        );
+        assert_eq!(event.fired_ns, Some(2_000_000_000));
+        assert_eq!(event.origin.as_deref(), Some("button"));
+        let null: XrGestureEvent =
+            serde_json::from_value(json!({"gesture": "RECORD_TOGGLE", "context": null})).unwrap();
+        assert_eq!(null.context, None);
+    }
+
+    #[test]
+    fn monotonic_ns_reads_the_steady_clock() {
+        let first = monotonic_ns().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = monotonic_ns().unwrap();
+        assert!(second >= first + 5_000_000, "{first} {second}");
     }
 
     #[test]

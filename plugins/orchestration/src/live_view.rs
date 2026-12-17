@@ -920,15 +920,12 @@ mod tests {
                 record_id: None,
                 dataset_id: None,
                 error: None,
+                repeat: false,
             }
         }
 
         fn gate(phase: GatePhase) -> RobotStateMsg {
-            RobotStateMsg {
-                gate_state: GateState::Teleop,
-                phase,
-                robot_state: Some("RUNNING".into()),
-            }
+            RobotStateMsg::new(GateState::Teleop, phase, Some("RUNNING".into()))
         }
 
         #[test]
