@@ -169,7 +169,7 @@ script_mod! {
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
                 let idle = mix(#x232730, #xFFFFFF, self.light)
                 let hov = mix(#x2D3340, #xF1F4F8, self.light)
-                let sim_on = mix(#x0A84FF, #x0066D6, self.light)
+                let sim_on = mix(mod.widgets.nx.SIM_ACTIVE_BG_D, mod.widgets.nx.SIM_ACTIVE_BG_L, self.light)
                 let real_on = mix(mod.widgets.nx.REAL_ACTIVE_BG_D, mod.widgets.nx.REAL_ACTIVE_BG_L, self.light)
                 let active_col = mix(sim_on, real_on, self.accent)
                 let base = mix(mix(idle, hov, self.hover), active_col, self.on)
@@ -322,9 +322,9 @@ script_mod! {
                                     pixel: fn() {
                                         let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                                         sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 12.0)
-                                        let sim_fill = mix(#x19314B, #xDCEBFF, self.light)
+                                        let sim_fill = mix(mod.widgets.nx.SIM_BG_D, mod.widgets.nx.SIM_BG_L, self.light)
                                         let real_fill = mix(mod.widgets.nx.REAL_BG_D, mod.widgets.nx.REAL_BG_L, self.light)
-                                        let sim_edge = mix(#x34689E, #x97C3F8, self.light)
+                                        let sim_edge = mix(mod.widgets.nx.SIM_EDGE_D, mod.widgets.nx.SIM_EDGE_L, self.light)
                                         let real_edge = mix(mod.widgets.nx.REAL_EDGE_D, mod.widgets.nx.REAL_EDGE_L, self.light)
                                         sdf.fill_keep(mix(sim_fill, real_fill, self.mode))
                                         sdf.stroke(mix(sim_edge, real_edge, self.mode), 1.0)
@@ -1607,7 +1607,27 @@ mod navigation_tests {
             !prod_src.contains("#xC97A00"),
             "low-contrast dark amber must not reappear in production UI"
         );
-        assert!(prod_src.contains("mod.widgets.nx.REAL_ACTIVE_BG_D"));
+        for token in [
+            "mod.widgets.nx.REAL_ACTIVE_BG_D",
+            "mod.widgets.nx.REAL_ACTIVE_BG_L",
+            "mod.widgets.nx.REAL_BG_D",
+            "mod.widgets.nx.REAL_BG_L",
+            "mod.widgets.nx.REAL_EDGE_D",
+            "mod.widgets.nx.REAL_EDGE_L",
+            "mod.widgets.nx.REAL_FG_D",
+            "mod.widgets.nx.REAL_FG_L",
+            "mod.widgets.nx.SIM_ACTIVE_BG_D",
+            "mod.widgets.nx.SIM_ACTIVE_BG_L",
+            "mod.widgets.nx.SIM_BG_D",
+            "mod.widgets.nx.SIM_BG_L",
+            "mod.widgets.nx.SIM_EDGE_D",
+            "mod.widgets.nx.SIM_EDGE_L",
+        ] {
+            assert!(
+                prod_src.contains(token),
+                "dorobot-flex production DSL missing token {token}"
+            );
+        }
 
         cx.with_vm(|vm| {
             let hot = script_eval!(vm, {

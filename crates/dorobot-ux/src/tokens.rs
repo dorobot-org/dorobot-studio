@@ -49,23 +49,6 @@ pub mod pal {
     pub const AMB_D: Vec4f = rgb(0xFF, 0x9F, 0x0A);
     pub const AMB_L: Vec4f = rgb(0x99, 0x63, 0x00);
 
-    // Strict no-new-hue environment & E-STOP tokens (REAL uses amber, NEVER green).
-    pub const REAL_ACTIVE_BG_D: Vec4f = rgb(0xA3, 0x62, 0x00);
-    pub const REAL_ACTIVE_BG_L: Vec4f = rgb(0x99, 0x63, 0x00);
-    pub const REAL_BG_D: Vec4f = rgb(0x3A, 0x2A, 0x14);
-    pub const REAL_BG_L: Vec4f = rgb(0xFF, 0xF3, 0xDC);
-    pub const REAL_EDGE_D: Vec4f = rgb(0xA8, 0x74, 0x1F);
-    pub const REAL_EDGE_L: Vec4f = rgb(0xE2, 0xB1, 0x57);
-    pub const REAL_FG_D: Vec4f = rgb(0xFF, 0xC6, 0x6D);
-    pub const REAL_FG_L: Vec4f = rgb(0x8A, 0x4E, 0x00);
-    pub const SIM_BG_D: Vec4f = rgb(0x19, 0x31, 0x4B);
-    pub const SIM_BG_L: Vec4f = rgb(0xDC, 0xEB, 0xFF);
-    pub const SIM_EDGE_D: Vec4f = rgb(0x34, 0x68, 0x9E);
-    pub const SIM_EDGE_L: Vec4f = rgb(0x97, 0xC3, 0xF8);
-    pub const ESTOP_BG_D: Vec4f = rgb(0xD9, 0x2D, 0x3A);
-    pub const ESTOP_BG_L: Vec4f = rgb(0xC6, 0x28, 0x28);
-    pub const ESTOP_FG: Vec4f = rgb(0xFF, 0xFF, 0xFF);
-
     // ----------------------------------------------------------- data series --
     // Categorical colours for plot series. Deliberately NOT the UI accents
     // above, which is a computed result rather than a preference: measured in
@@ -150,30 +133,6 @@ pub mod pal {
         pub fn amb(&self) -> Vec4f {
             mixv(AMB_D, AMB_L, self.l)
         }
-        pub fn real_active_bg(&self) -> Vec4f {
-            mixv(REAL_ACTIVE_BG_D, REAL_ACTIVE_BG_L, self.l)
-        }
-        pub fn real_bg(&self) -> Vec4f {
-            mixv(REAL_BG_D, REAL_BG_L, self.l)
-        }
-        pub fn real_fg(&self) -> Vec4f {
-            mixv(REAL_FG_D, REAL_FG_L, self.l)
-        }
-        pub fn real_edge(&self) -> Vec4f {
-            mixv(REAL_EDGE_D, REAL_EDGE_L, self.l)
-        }
-        pub fn sim_bg(&self) -> Vec4f {
-            mixv(SIM_BG_D, SIM_BG_L, self.l)
-        }
-        pub fn sim_edge(&self) -> Vec4f {
-            mixv(SIM_EDGE_D, SIM_EDGE_L, self.l)
-        }
-        pub fn estop_bg(&self) -> Vec4f {
-            mixv(ESTOP_BG_D, ESTOP_BG_L, self.l)
-        }
-        pub fn estop_fg(&self) -> Vec4f {
-            ESTOP_FG
-        }
 
         /// Categorical series colour by index, theme-stepped. Indices past
         /// [`SERIES_MAX`] wrap, which is a bug at the call site rather than
@@ -206,7 +165,7 @@ script_mod! {
 
     mod.widgets.nx = {}
 
-    // Shared REAL (amber) & E-STOP (red) DSL colour constants matching `pal::*`.
+    // Single-source REAL (amber), SIM (blue) & E-STOP (red) DSL colour constants.
     mod.widgets.nx.REAL_ACTIVE_BG_D = #xA36200
     mod.widgets.nx.REAL_ACTIVE_BG_L = #x996300
     mod.widgets.nx.REAL_BG_D = #x3A2A14
@@ -215,6 +174,12 @@ script_mod! {
     mod.widgets.nx.REAL_EDGE_L = #xE2B157
     mod.widgets.nx.REAL_FG_D = #xFFC66D
     mod.widgets.nx.REAL_FG_L = #x8A4E00
+    mod.widgets.nx.SIM_ACTIVE_BG_D = #x0066D6
+    mod.widgets.nx.SIM_ACTIVE_BG_L = #x0066D6
+    mod.widgets.nx.SIM_BG_D = #x19314B
+    mod.widgets.nx.SIM_BG_L = #xDCEBFF
+    mod.widgets.nx.SIM_EDGE_D = #x34689E
+    mod.widgets.nx.SIM_EDGE_L = #x97C3F8
     mod.widgets.nx.ESTOP_BG_D = #xD92D3A
     mod.widgets.nx.ESTOP_BG_L = #xC62828
     mod.widgets.nx.ESTOP_FG = #xFFFFFF
@@ -831,69 +796,130 @@ mod tests {
         (h <= 12.0 || h >= 348.0) && c.x > 0.6 && (c.y / c.x) < 0.30
     }
 
+    fn dsl_rgb(prod_src: &str, name: &str) -> Vec4f {
+        let prefix = format!("mod.widgets.nx.{name} = #x");
+        let line = prod_src
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing production DSL token {prefix}"));
+        let hex = line[prefix.len()..].split_whitespace().next().unwrap_or("");
+        assert_eq!(hex.len(), 6, "expected 6-digit hex for {name}, got {hex:?}");
+        let v = u32::from_str_radix(hex, 16).expect("valid hex RGB");
+        rgb(
+            ((v >> 16) & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            (v & 0xFF) as u8,
+        )
+    }
+
     #[test]
     fn real_environment_tokens_are_strictly_amber_never_green_or_red() {
-        for l in [0.0, 1.0] {
-            let th = Th { l };
-            for c in [
-                th.real_active_bg(),
-                th.real_fg(),
-                th.real_bg(),
-                th.real_edge(),
-            ] {
+        let src = include_str!("tokens.rs");
+        let (prod_src, _) = src.split_once("#[cfg(test)]").expect("test module marker");
+        let white = rgb(0xFF, 0xFF, 0xFF);
+        for (tag, active, fg, bg, edge, ok_col) in [
+            (
+                "dark",
+                dsl_rgb(prod_src, "REAL_ACTIVE_BG_D"),
+                dsl_rgb(prod_src, "REAL_FG_D"),
+                dsl_rgb(prod_src, "REAL_BG_D"),
+                dsl_rgb(prod_src, "REAL_EDGE_D"),
+                OK_D,
+            ),
+            (
+                "light",
+                dsl_rgb(prod_src, "REAL_ACTIVE_BG_L"),
+                dsl_rgb(prod_src, "REAL_FG_L"),
+                dsl_rgb(prod_src, "REAL_BG_L"),
+                dsl_rgb(prod_src, "REAL_EDGE_L"),
+                OK_L,
+            ),
+        ] {
+            for c in [active, fg, bg, edge] {
                 assert!(
                     is_amber_hue(c),
-                    "REAL token must stay in amber hue [25..52] at light={l}: {c:?} hue={}",
+                    "REAL DSL token must stay in amber hue [25..52] ({tag}): {c:?} hue={}",
                     rgb_hue_deg(c)
                 );
                 assert!(
                     !is_estop_red(c),
-                    "REAL amber token must never match E-STOP red check at light={l}: {c:?}"
+                    "REAL amber DSL token must never match E-STOP red check ({tag}): {c:?}"
                 );
             }
-            assert_ne!(th.real_fg(), th.ok());
-            assert_ne!(th.real_active_bg(), th.ok());
+            assert_ne!(fg, ok_col);
+            assert_ne!(active, ok_col);
 
-            let white = rgb(0xFF, 0xFF, 0xFF);
-            let active_contrast = wcag_contrast(white, th.real_active_bg());
+            let active_contrast = wcag_contrast(white, active);
             assert!(
                 active_contrast >= 4.5,
-                "REAL active button contrast {active_contrast:.2}:1 < 4.5:1 at light={l}"
+                "REAL active button contrast {active_contrast:.2}:1 < 4.5:1 ({tag})"
             );
-            let badge_contrast = wcag_contrast(th.real_fg(), th.real_bg());
+            let badge_contrast = wcag_contrast(fg, bg);
             assert!(
                 badge_contrast >= 4.5,
-                "REAL badge contrast {badge_contrast:.2}:1 < 4.5:1 at light={l}"
+                "REAL badge contrast {badge_contrast:.2}:1 < 4.5:1 ({tag})"
             );
         }
     }
 
     #[test]
     fn sim_and_real_and_estop_tokens_stay_distinct_accessible_and_wired_in_dsl() {
-        for l in [0.0, 1.0] {
-            let th = Th { l };
-            assert_ne!(th.sim_bg(), th.real_bg());
-            assert_ne!(th.sim_edge(), th.real_edge());
-            let estop_bg = th.estop_bg();
-            let estop_fg = th.estop_fg();
+        let src = include_str!("tokens.rs");
+        let (prod_src, _) = src.split_once("#[cfg(test)]").expect("test module marker");
+        let white = rgb(0xFF, 0xFF, 0xFF);
+        let estop_fg = dsl_rgb(prod_src, "ESTOP_FG");
+
+        for (tag, sim_active, sim_bg, sim_edge, real_bg, real_edge, estop_bg) in [
+            (
+                "dark",
+                dsl_rgb(prod_src, "SIM_ACTIVE_BG_D"),
+                dsl_rgb(prod_src, "SIM_BG_D"),
+                dsl_rgb(prod_src, "SIM_EDGE_D"),
+                dsl_rgb(prod_src, "REAL_BG_D"),
+                dsl_rgb(prod_src, "REAL_EDGE_D"),
+                dsl_rgb(prod_src, "ESTOP_BG_D"),
+            ),
+            (
+                "light",
+                dsl_rgb(prod_src, "SIM_ACTIVE_BG_L"),
+                dsl_rgb(prod_src, "SIM_BG_L"),
+                dsl_rgb(prod_src, "SIM_EDGE_L"),
+                dsl_rgb(prod_src, "REAL_BG_L"),
+                dsl_rgb(prod_src, "REAL_EDGE_L"),
+                dsl_rgb(prod_src, "ESTOP_BG_L"),
+            ),
+        ] {
+            let sim_active_contrast = wcag_contrast(white, sim_active);
+            assert!(
+                sim_active_contrast >= 4.5,
+                "SIM active button contrast {sim_active_contrast:.2}:1 < 4.5:1 ({tag})"
+            );
+            assert_ne!(sim_bg, real_bg);
+            assert_ne!(sim_edge, real_edge);
             assert!(
                 is_estop_red(estop_bg),
-                "E-STOP background must remain distinct red at light={l}: {estop_bg:?} hue={}",
+                "E-STOP background must remain distinct red ({tag}): {estop_bg:?} hue={}",
                 rgb_hue_deg(estop_bg)
             );
             let estop_contrast = wcag_contrast(estop_fg, estop_bg);
             assert!(
                 estop_contrast >= 4.5,
-                "E-STOP button contrast {estop_contrast:.2}:1 < 4.5:1 at light={l}"
+                "E-STOP button contrast {estop_contrast:.2}:1 < 4.5:1 ({tag})"
+            );
+            let pressed_bg = mixv(estop_bg, rgb(0xA5, 0x1D, 0x2A), 0.6);
+            let pressed_contrast = wcag_contrast(estop_fg, pressed_bg);
+            assert!(
+                pressed_contrast >= 4.5,
+                "E-STOP pressed button contrast {pressed_contrast:.2}:1 < 4.5:1 ({tag})"
             );
         }
 
-        // Verify the shared E-STOP widget (`HotBtn`) actually consumes ESTOP_* tokens in DSL source.
-        let src = include_str!("tokens.rs");
-        let hot_idx = src
+        // Verify the shared E-STOP widget (`HotBtn`) consumes ESTOP_* tokens in production DSL.
+        let hot_idx = prod_src
             .find("mod.widgets.nx.HotBtn =")
             .expect("HotBtn definition");
-        let hot_block = &src[hot_idx..(hot_idx + 900).min(src.len())];
+        let hot_block = &prod_src[hot_idx..(hot_idx + 900).min(prod_src.len())];
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_D"));
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_L"));
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_FG"));
