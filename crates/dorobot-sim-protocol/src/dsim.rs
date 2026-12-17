@@ -203,8 +203,23 @@ pub fn decode_frame(buf: &[u8]) -> Result<(DsimFrame, usize), DsimError> {
 
 /// Read one complete [`DsimFrame`] from any blocking stream (e.g. `std::net::TcpStream`).
 pub fn read_frame<R: Read>(reader: &mut R) -> Result<DsimFrame, DsimError> {
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first)?;
+    read_frame_with_first_byte(reader, first[0])
+}
+
+/// Complete reading a [`DsimFrame`] after the first header byte has already been read.
+///
+/// This allows callers (such as [`crate::StudioSimClient::try_read_next_frame`]) to use a short
+/// poll timeout while waiting for frame arrival without risking a mid-frame timeout that would
+/// discard partial payload bytes and break stream alignment.
+pub fn read_frame_with_first_byte<R: Read>(
+    reader: &mut R,
+    first_byte: u8,
+) -> Result<DsimFrame, DsimError> {
     let mut hdr = [0u8; DSIM_HEADER_SIZE];
-    reader.read_exact(&mut hdr)?;
+    hdr[0] = first_byte;
+    reader.read_exact(&mut hdr[1..])?;
     let (tag, meta_len, blob_len) = parse_header(&hdr)?;
 
     let mut meta = vec![0u8; meta_len];

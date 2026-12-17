@@ -7,8 +7,9 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::dsim::{
-    decode_wire_image_meta, decode_wire_joint_state, decode_wire_time, read_frame, write_frame,
-    DsimError, DsimFrame, WireImageMeta, WireJointState, TAG_IMAGE, TAG_JOINT_STATE, TAG_TIME,
+    decode_wire_image_meta, decode_wire_joint_state, decode_wire_time, read_frame,
+    read_frame_with_first_byte, write_frame, DsimError, DsimFrame, WireImageMeta, WireJointState,
+    TAG_IMAGE, TAG_JOINT_STATE, TAG_TIME,
 };
 use crate::sim_control::{
     BackendDescriptor, ControlAction, ControlResponse, ControlSnapshot, SimControlClient,
@@ -222,13 +223,18 @@ impl StudioSimClient {
 
     /// Poll for one `DSIM` frame with a short read timeout suitable for UI supervisor loops.
     ///
-    /// Returns `Ok(None)` when no frame arrives within `poll_timeout` (e.g. simulator paused)
-    /// without latching a fault. Any true peer EOF, broken pipe, reset, or malformed header/payload
-    /// still immediately latches `ClientState::FaultDisconnected` fail-closed.
+    /// Only the initial byte wait uses `poll_timeout`: if no byte arrives, returns `Ok(None)`
+    /// cleanly without consuming any bytes or latching a fault. Once the first byte of a frame
+    /// arrives, the full stream timeout is immediately restored before reading the rest of the
+    /// header, metadata, and blob so large payloads on loaded hosts or LAN links can never be
+    /// torn by a short poll timeout. Any true peer EOF, broken pipe, reset, or malformed header/
+    /// payload immediately latches `ClientState::FaultDisconnected` fail-closed.
     pub fn try_read_next_frame(
         &mut self,
         poll_timeout: Duration,
     ) -> Result<Option<DsimFrame>, ClientError> {
+        use std::io::Read;
+
         if let ClientState::FaultDisconnected { reason } = &self.state {
             return Err(ClientError::FaultDisconnected(reason.clone()));
         }
@@ -237,9 +243,21 @@ impl StudioSimClient {
             Some(stream) => {
                 let prev = stream.read_timeout().ok().flatten();
                 let _ = stream.set_read_timeout(Some(poll_timeout));
-                let res = read_frame(stream);
+                let mut first = [0u8; 1];
+                let first_res = loop {
+                    match stream.read(&mut first) {
+                        Ok(0) => break Err(DsimError::UnexpectedEof),
+                        Ok(_) => break Ok(first[0]),
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => break Err(DsimError::Io(err)),
+                    }
+                };
+                // Always restore full blocking read timeout before reading the remaining frame bytes.
                 let _ = stream.set_read_timeout(prev);
-                res
+                match first_res {
+                    Ok(first_byte) => read_frame_with_first_byte(stream, first_byte),
+                    Err(err) => Err(err),
+                }
             }
             None => Err(DsimError::UnexpectedEof),
         };
@@ -433,6 +451,48 @@ mod tests {
         let err = client.read_next_frame().unwrap_err();
         assert!(matches!(err, ClientError::FaultDisconnected(_)));
         assert!(client.fault_reason().unwrap().contains("invalid DSIM magic"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn try_read_next_frame_preserves_framing_across_slow_payload() {
+        use crate::dsim::encode_frame;
+        let http_port = start_mock_http();
+        let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let data_port = data_listener.local_addr().unwrap().port();
+
+        // Build two frames: first frame dripped slowly across a 60ms pause (longer than 15ms poll!),
+        // followed by a second valid frame to prove stream alignment stays intact.
+        let frame1 = DsimFrame::new(0x11223344, b"meta-1".to_vec(), vec![0xAB; 4096]);
+        let frame2 = DsimFrame::new(0x11223344, b"meta-2".to_vec(), vec![0xCD; 64]);
+        let raw1 = encode_frame(&frame1).unwrap();
+        let raw2 = encode_frame(&frame2).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = data_listener.accept().unwrap();
+            // Send first 5 bytes of header, pause 60ms (> 15ms poll_timeout), then send the rest + frame2.
+            conn.write_all(&raw1[..5]).unwrap();
+            conn.flush().unwrap();
+            thread::sleep(Duration::from_millis(60));
+            conn.write_all(&raw1[5..]).unwrap();
+            conn.write_all(&raw2).unwrap();
+            conn.flush().unwrap();
+        });
+
+        let mut client =
+            StudioSimClient::connect("127.0.0.1", data_port, http_port, Duration::from_secs(2))
+                .expect("connect should succeed");
+        let got1 = client
+            .try_read_next_frame(Duration::from_millis(15))
+            .expect("slow payload must not fault")
+            .expect("frame 1 must complete cleanly");
+        assert_eq!(got1, frame1);
+        let got2 = client
+            .try_read_next_frame(Duration::from_millis(50))
+            .expect("frame 2 must remain aligned")
+            .expect("frame 2 must arrive");
+        assert_eq!(got2, frame2);
+        assert!(!client.is_faulted());
         server.join().unwrap();
     }
 }

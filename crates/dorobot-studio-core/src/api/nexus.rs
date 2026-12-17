@@ -299,29 +299,18 @@ impl NexusRuntime {
         }
         self.next_id = 0;
         self.pending = None;
-        let remote_ep = settings
-            .remote_endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("DOROBOT_SIM_ENDPOINT")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+        // Remote SimControlV1/DSIM backend only applies to live Capture sessions so setting
+        // DOROBOT_SIM_ENDPOINT never breaks local Train or Rollout jobs.
+        let remote_ep = if kind == NexusKind::Capture {
+            resolve_remote_endpoint(&settings)
+        } else {
+            None
+        };
         let spawn = thread::Builder::new()
             .name("nexus-supervisor".into())
             .spawn(move || {
                 let result = if let Some(ep) = remote_ep {
-                    if kind == NexusKind::Capture {
-                        supervise_remote(&ep, receiver, &shared)
-                    } else {
-                        Err(invalid(
-                            "Remote SimControlV1/DSIM endpoint currently supports live Capture sessions.",
-                        ))
-                    }
+                    supervise_remote(&ep, receiver, &shared)
                 } else {
                     launch(&settings, kind, &folder)
                         .and_then(|child| supervise(child, &folder, receiver, &shared))
@@ -744,6 +733,21 @@ fn parse_remote_endpoint(endpoint: &str) -> io::Result<(String, u16, u16)> {
     Ok((host.to_string(), control_port, data_port))
 }
 
+fn resolve_remote_endpoint(settings: &NexusSettings) -> Option<String> {
+    settings
+        .remote_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("DOROBOT_SIM_ENDPOINT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 fn map_remote_action(action: &str) -> Option<dorobot_sim_protocol::ControlAction> {
     use dorobot_sim_protocol::ControlAction;
     match action {
@@ -756,6 +760,7 @@ fn map_remote_action(action: &str) -> Option<dorobot_sim_protocol::ControlAction
         "save" => Some(ControlAction::Save),
         "discard" => Some(ControlAction::Discard),
         "estop" => Some(ControlAction::Estop),
+        "rearm" => Some(ControlAction::Rearm),
         "stop" => Some(ControlAction::Stop),
         _ => None,
     }
@@ -765,11 +770,13 @@ fn apply_control_snapshot(
     target: &mut NexusSnapshot,
     ctrl: &dorobot_sim_protocol::ControlSnapshot,
     backend_id: &str,
+    ui_ack: u64,
 ) {
     target.version = ctrl.version;
     target.phase = ctrl.phase.clone();
     target.message = ctrl.message.clone();
-    target.ack = ctrl.ack;
+    // Keep Studio's per-session UI command ack monotonic & isolated from server ack counters.
+    target.ack = ui_ack;
     target.frames = ctrl.recorded_frames;
     target.steps = ctrl.sim_tick;
     target.task_success = ctrl.task_success;
@@ -792,6 +799,7 @@ fn supervise_remote(
 
     let backend_id = client.descriptor().backend_id.clone();
     let robot_id = client.descriptor().robot_id.clone();
+    let mut ui_ack: u64 = 0;
     let mut status = NexusSnapshot {
         version: 1,
         phase: "starting".into(),
@@ -801,7 +809,7 @@ fn supervise_remote(
     };
 
     if let Ok(ctrl) = client.get_status() {
-        apply_control_snapshot(&mut status, &ctrl, &backend_id);
+        apply_control_snapshot(&mut status, &ctrl, &backend_id, ui_ack);
     }
     let mut logs = vec![format!(
         "[sim-protocol] connected backend={backend_id} robot={robot_id} joints={} data_port={}",
@@ -819,39 +827,69 @@ fn supervise_remote(
 
     loop {
         let mut should_stop = false;
-        for (id, action_str) in commands.try_iter() {
-            if let Some(action) = map_remote_action(action_str) {
-                match client.send_control(action) {
-                    Ok(resp) => {
-                        apply_control_snapshot(&mut status, &resp.snapshot, &backend_id);
-                        status.ack = status.ack.max(id);
-                        if !resp.ok {
-                            if let Some(reason) = &resp.reason {
-                                status.message = format!("{}: {reason}", resp.code);
+        loop {
+            match commands.try_recv() {
+                Ok((id, action_str)) => {
+                    if let Some(action) = map_remote_action(action_str) {
+                        let is_estop = matches!(action, dorobot_sim_protocol::ControlAction::Estop);
+                        match client.send_control(action) {
+                            Ok(resp) => {
+                                if is_estop && !resp.ok {
+                                    let reason = resp
+                                        .reason
+                                        .unwrap_or_else(|| resp.code.clone());
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        format!("fail-closed: remote estop rejected ({reason})"),
+                                    ));
+                                }
+                                ui_ack = ui_ack.max(id);
+                                apply_control_snapshot(&mut status, &resp.snapshot, &backend_id, ui_ack);
+                                if !resp.ok {
+                                    if let Some(reason) = &resp.reason {
+                                        status.message = format!("{}: {reason}", resp.code);
+                                    }
+                                    logs.push(format!("[sim-protocol] {action_str} rejected: {}", status.message));
+                                }
                             }
-                            logs.push(format!("[sim-protocol] {action_str} rejected: {}", status.message));
+                            Err(dorobot_sim_protocol::ClientError::Control(
+                                ref ce @ (dorobot_sim_protocol::SimControlError::UnsupportedCapability { .. }
+                                | dorobot_sim_protocol::SimControlError::CommandRejected { .. }),
+                            )) if !is_estop => {
+                                // Soft capability/policy rejection for non-safety actions: acknowledge UI
+                                // command and keep the live session running.
+                                ui_ack = ui_ack.max(id);
+                                status.ack = ui_ack;
+                                status.message = ce.to_string();
+                                logs.push(format!("[sim-protocol] {ce}"));
+                            }
+                            Err(err) => {
+                                // Fail closed on transport errors AND any estop rejection/unsupported error.
+                                return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                            }
                         }
+                    } else {
+                        // Never leave command_pending stuck on an unmapped UI action.
+                        ui_ack = ui_ack.max(id);
+                        status.ack = ui_ack;
+                        status.message = format!("Action '{action_str}' is not supported by remote backend");
+                        logs.push(format!("[sim-protocol] unmapped action '{action_str}'"));
                     }
-                    Err(dorobot_sim_protocol::ClientError::Control(
-                        ref ce @ (dorobot_sim_protocol::SimControlError::UnsupportedCapability { .. }
-                        | dorobot_sim_protocol::SimControlError::CommandRejected { .. }),
-                    )) => {
-                        // Soft capability/policy rejection: acknowledge UI command and keep the live session running.
-                        status.ack = status.ack.max(id);
-                        status.message = ce.to_string();
-                        logs.push(format!("[sim-protocol] {ce}"));
-                    }
-                    Err(err) => {
-                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
+                    if action_str == "stop" {
+                        should_stop = true;
                     }
                 }
-            }
-            if action_str == "stop" {
-                should_stop = true;
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Studio runtime dropped/restarted without explicit Stop: send best-effort Stop and exit cleanly.
+                    let _ = client.send_control(dorobot_sim_protocol::ControlAction::Stop);
+                    return Ok(());
+                }
             }
         }
 
-        // Drain available DSIM frames with a short 20ms poll window (non-blocking when paused)
+        // Drain available DSIM frames with a short 20ms poll window (non-blocking when paused;
+        // partial frames are read to completion using the full socket timeout).
         let mut latest_preview: Option<Arc<NexusPreview>> = None;
         for _ in 0..8 {
             match client.try_read_next_frame(Duration::from_millis(20)) {
@@ -866,10 +904,15 @@ fn supervise_remote(
                         }
                     } else if frame.tag == dorobot_sim_protocol::TAG_IMAGE {
                         if let Some((meta, blob)) = client.latest_image() {
-                            if meta.width > 0
+                            let expected = (meta.width as usize)
+                                .checked_mul(meta.height as usize)
+                                .and_then(|px| px.checked_mul(3));
+                            if meta.encoding == "rgb8"
+                                && meta.width > 0
                                 && meta.height > 0
                                 && meta.width <= u16::MAX as u32
                                 && meta.height <= u16::MAX as u32
+                                && expected == Some(blob.len())
                             {
                                 preview_seq += 1;
                                 latest_preview = Some(Arc::new(NexusPreview {
@@ -893,7 +936,7 @@ fn supervise_remote(
         if last_status_poll.elapsed() >= Duration::from_millis(250) {
             last_status_poll = Instant::now();
             match client.get_status() {
-                Ok(ctrl) => apply_control_snapshot(&mut status, &ctrl, &backend_id),
+                Ok(ctrl) => apply_control_snapshot(&mut status, &ctrl, &backend_id, ui_ack),
                 Err(err) => {
                     return Err(io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
                 }
@@ -964,5 +1007,32 @@ mod tests {
             ("127.0.0.1".into(), 18401, 18400)
         );
         assert!(parse_remote_endpoint("invalid_no_port").is_err());
+    }
+
+    #[test]
+    fn remote_control_snapshot_isolates_ui_ack_from_server_counter() {
+        let mut snap = NexusSnapshot::default();
+        let ctrl = dorobot_sim_protocol::ControlSnapshot {
+            version: 1,
+            phase: "ready".into(),
+            message: "ok".into(),
+            ack: 99,
+            control_epoch: 1,
+            reset_id: 1,
+            sim_tick: 12,
+            paused: false,
+            estop_latched: false,
+            recorded_frames: 5,
+            saved_episodes: 0,
+            task_success: None,
+        };
+        apply_control_snapshot(&mut snap, &ctrl, "dora-nexus", 2);
+        assert_eq!(snap.ack, 2);
+        assert_eq!(snap.phase, "ready");
+        assert_eq!(snap.frames, 5);
+        assert_eq!(
+            map_remote_action("rearm"),
+            Some(dorobot_sim_protocol::ControlAction::Rearm)
+        );
     }
 }
