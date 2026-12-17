@@ -304,7 +304,13 @@ impl NexusRuntime {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("DOROBOT_SIM_ENDPOINT")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
         let spawn = thread::Builder::new()
             .name("nexus-supervisor".into())
             .spawn(move || {
