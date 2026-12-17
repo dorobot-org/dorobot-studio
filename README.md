@@ -7,6 +7,8 @@ with the **Makepad** UI framework.
 
 **AISLE Studio** · [Nano and G1 simulation workbench, requirements, UX and verification](docs/product/aisle-studio/README.md)
 
+**G1 + PICO 4 controller collection** · [operator guide (Isaac Sim and real G1)](docs/G1_PICO4_COLLECTION.md) · [中文](docs/G1_PICO4_COLLECTION_ZH.md)
+
 **SO-101 on Linux:** [live follower mirror](#physical-teleop-and-live-follower-mirror) ·
 [Nexus collection, training and inference](#leader-driven-nexus-collection-training-and-inference)
 
