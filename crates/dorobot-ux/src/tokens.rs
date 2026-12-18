@@ -165,7 +165,8 @@ script_mod! {
 
     mod.widgets.nx = {}
 
-    // Single-source REAL (amber), SIM (blue) & E-STOP (red) DSL colour constants.
+    // Primary REAL (amber), SIM (blue) & E-STOP (red) fill/edge/text/focus DSL colour constants
+    // (secondary bar/done tints remain widget-local).
     mod.widgets.nx.REAL_ACTIVE_BG_D = #xA36200
     mod.widgets.nx.REAL_ACTIVE_BG_L = #x996300
     mod.widgets.nx.REAL_BG_D = #x3A2A14
@@ -174,12 +175,16 @@ script_mod! {
     mod.widgets.nx.REAL_EDGE_L = #xE2B157
     mod.widgets.nx.REAL_FG_D = #xFFC66D
     mod.widgets.nx.REAL_FG_L = #x8A4E00
+    mod.widgets.nx.REAL_FOCUS_D = #xFF9F0A
+    mod.widgets.nx.REAL_FOCUS_L = #xB86E00
     mod.widgets.nx.SIM_ACTIVE_BG_D = #x0066D6
     mod.widgets.nx.SIM_ACTIVE_BG_L = #x0066D6
     mod.widgets.nx.SIM_BG_D = #x19314B
     mod.widgets.nx.SIM_BG_L = #xDCEBFF
     mod.widgets.nx.SIM_EDGE_D = #x34689E
     mod.widgets.nx.SIM_EDGE_L = #x97C3F8
+    mod.widgets.nx.SIM_FOCUS_D = #x64B5FF
+    mod.widgets.nx.SIM_FOCUS_L = #x0066D6
     mod.widgets.nx.ESTOP_BG_D = #xD92D3A
     mod.widgets.nx.ESTOP_BG_L = #xC62828
     mod.widgets.nx.ESTOP_FG = #xFFFFFF
@@ -791,6 +796,11 @@ mod tests {
         (25.0..=52.0).contains(&h) && c.x > c.y && c.y > c.z
     }
 
+    fn is_blue_hue(c: Vec4f) -> bool {
+        let h = rgb_hue_deg(c);
+        (195.0..=230.0).contains(&h) && c.z > c.y && c.y > c.x
+    }
+
     fn is_estop_red(c: Vec4f) -> bool {
         let h = rgb_hue_deg(c);
         (h <= 12.0 || h >= 348.0) && c.x > 0.6 && (c.y / c.x) < 0.30
@@ -923,5 +933,70 @@ mod tests {
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_D"));
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_L"));
         assert!(hot_block.contains("mod.widgets.nx.ESTOP_FG"));
+    }
+
+    #[test]
+    fn focus_ring_tokens_meet_wcag_1411_and_are_wired_in_dorobot_flex() {
+        let src = include_str!("tokens.rs");
+        let (prod_src, _) = src.split_once("#[cfg(test)]").expect("test module marker");
+        let flex_src = include_str!("../../../dorobot-flex/src/bin/dorobot-flex.rs");
+
+        let white = rgb(0xFF, 0xFF, 0xFF);
+        let dark_idle = rgb(0x23, 0x27, 0x30);
+
+        let real_focus_d = dsl_rgb(prod_src, "REAL_FOCUS_D");
+        let real_focus_l = dsl_rgb(prod_src, "REAL_FOCUS_L");
+        let sim_focus_d = dsl_rgb(prod_src, "SIM_FOCUS_D");
+        let sim_focus_l = dsl_rgb(prod_src, "SIM_FOCUS_L");
+
+        let real_bg_d = dsl_rgb(prod_src, "REAL_BG_D");
+        let real_bg_l = dsl_rgb(prod_src, "REAL_BG_L");
+        let sim_bg_d = dsl_rgb(prod_src, "SIM_BG_D");
+        let sim_bg_l = dsl_rgb(prod_src, "SIM_BG_L");
+
+        for (name, c) in [("REAL_FOCUS_D", real_focus_d), ("REAL_FOCUS_L", real_focus_l)] {
+            assert!(
+                is_amber_hue(c),
+                "{name} must stay in amber hue [25..52]: {c:?} hue={}",
+                rgb_hue_deg(c)
+            );
+            assert!(!is_estop_red(c), "{name} must never match E-STOP red");
+        }
+        for (name, c) in [("SIM_FOCUS_D", sim_focus_d), ("SIM_FOCUS_L", sim_focus_l)] {
+            assert!(
+                is_blue_hue(c),
+                "{name} must stay in blue hue [195..230]: {c:?} hue={}",
+                rgb_hue_deg(c)
+            );
+        }
+
+        for (name, fg, bg_a, bg_b) in [
+            ("REAL_FOCUS_D", real_focus_d, dark_idle, real_bg_d),
+            ("REAL_FOCUS_L", real_focus_l, white, real_bg_l),
+            ("SIM_FOCUS_D", sim_focus_d, dark_idle, sim_bg_d),
+            ("SIM_FOCUS_L", sim_focus_l, white, sim_bg_l),
+        ] {
+            let ca = wcag_contrast(fg, bg_a);
+            let cb = wcag_contrast(fg, bg_b);
+            assert!(
+                ca >= 3.0 && cb >= 3.0,
+                "{name} WCAG 1.4.11 non-text contrast failed: {ca:.2}:1 / {cb:.2}:1 (< 3.0:1)"
+            );
+        }
+
+        // S1: confirm every focus token and deduped colour token has production callers in dorobot-flex.rs.
+        for sym in [
+            "mod.widgets.nx.REAL_FOCUS_D",
+            "mod.widgets.nx.REAL_FOCUS_L",
+            "mod.widgets.nx.SIM_FOCUS_D",
+            "mod.widgets.nx.SIM_FOCUS_L",
+            "mod.widgets.nx.SIM_ACTIVE_BG_L",
+            "mod.widgets.nx.REAL_EDGE_L",
+        ] {
+            assert!(
+                flex_src.contains(sym),
+                "missing production caller for {sym} in dorobot-flex.rs"
+            );
+        }
     }
 }

@@ -56,7 +56,7 @@ script_mod! {
             error: instance(0.0)
             get_color: fn() {
                 let ink = mix(#xF5F5F7, #x1C1C1E, self.light)   // INK_D, INK_L
-                let red = mix(#xFF453A, #xD70015, self.light)    // the HotBtn's red
+                let red = mix(#xFF453A, #xD70015, self.light)    // error receipt red
                 return mix(ink, red, self.error)
             }
         }
