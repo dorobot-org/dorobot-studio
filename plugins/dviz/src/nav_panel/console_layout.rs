@@ -72,12 +72,12 @@ pub(super) fn create(vm: &mut ScriptVm) -> ScriptValue {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 8.0)
                 let stripe = step(0.5, fract((self.pos.x * self.rect_size.x + self.pos.y * self.rect_size.y) / 20.0))
-                let red = mix(#xB91724, #xDE2B37, stripe)
-                sdf.fill_keep(mix(red, #xAD1320, self.down))
+                let red = mix(mod.widgets.nx.ESTOP_BG_L, mod.widgets.nx.ESTOP_BG_D, stripe)
+                sdf.fill_keep(mix(red, #xA51D2A, self.down * 0.6))
                 sdf.stroke(#xFF8790, 1.0)
                 return sdf.result
             }}
-            draw_text +: {get_color: fn() {return #xFFFFFF}}
+            draw_text +: {get_color: fn() {return mod.widgets.nx.ESTOP_FG}}
         }
 
         View{width: Fill height: Fill flow: Down spacing: 9.0
