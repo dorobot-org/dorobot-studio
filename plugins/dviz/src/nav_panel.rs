@@ -1194,4 +1194,16 @@ mod tests {
         let text = nav_status_text(Some(&example()), Some(Duration::from_secs(2)));
         assert!(!text.starts_with("Stale"), "{text}");
     }
+
+    #[test]
+    fn emergency_button_uses_shared_estop_tokens() {
+        let layout_src = include_str!("nav_panel/console_layout.rs");
+        let idx = layout_src
+            .find("let Emergency =")
+            .expect("Emergency button definition in console_layout.rs");
+        let block: String = layout_src[idx..].chars().take(900).collect();
+        assert!(block.contains("mod.widgets.nx.ESTOP_BG_L"));
+        assert!(block.contains("mod.widgets.nx.ESTOP_BG_D"));
+        assert!(block.contains("mod.widgets.nx.ESTOP_FG"));
+    }
 }

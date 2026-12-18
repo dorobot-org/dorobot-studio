@@ -177,7 +177,9 @@ script_mod! {
                 let edge = mix(edge_idle, active_col, self.on)
                 let sim_focus = mix(mod.widgets.nx.SIM_FOCUS_D, mod.widgets.nx.SIM_FOCUS_L, self.light)
                 let real_focus = mix(mod.widgets.nx.REAL_FOCUS_D, mod.widgets.nx.REAL_FOCUS_L, self.light)
-                let focus_col = mix(sim_focus, real_focus, self.accent)
+                let focus_idle = mix(sim_focus, real_focus, self.accent)
+                let focus_on = mix(mod.widgets.nx.FOCUS_ACTIVE_D, mod.widgets.nx.FOCUS_ACTIVE_L, self.light)
+                let focus_col = mix(focus_idle, focus_on, self.on)
                 sdf.fill_keep(base)
                 sdf.stroke(mix(edge, focus_col, self.focus), 1.0)
                 return sdf.result
@@ -213,13 +215,15 @@ script_mod! {
                 let done_fill = mix(sim_done, real_done, self.accent)
                 let base = mix(mix(idle, done_fill, self.done), active_fill, max(self.on, self.hover * 0.45))
                 let edge_idle = mix(#x373C48, #xD4DBE5, self.light)
-                let sim_edge = mix(#x4DA3FF, mod.widgets.nx.SIM_ACTIVE_BG_L, self.light)
+                let sim_edge = mix(mod.widgets.nx.SIM_EDGE_D, mod.widgets.nx.SIM_EDGE_L, self.light)
                 let real_edge = mix(mod.widgets.nx.REAL_EDGE_D, mod.widgets.nx.REAL_EDGE_L, self.light)
                 let active_edge = mix(sim_edge, real_edge, self.accent)
                 let edge = mix(edge_idle, active_edge, max(self.on, self.done * 0.35))
                 let sim_focus = mix(mod.widgets.nx.SIM_FOCUS_D, mod.widgets.nx.SIM_FOCUS_L, self.light)
                 let real_focus = mix(mod.widgets.nx.REAL_FOCUS_D, mod.widgets.nx.REAL_FOCUS_L, self.light)
-                let focus_col = mix(sim_focus, real_focus, self.accent)
+                let focus_idle = mix(sim_focus, real_focus, self.accent)
+                let focus_on = mix(mod.widgets.nx.FOCUS_ACTIVE_D, mod.widgets.nx.FOCUS_ACTIVE_L, self.light)
+                let focus_col = mix(focus_idle, focus_on, self.on)
                 sdf.fill_keep(base)
                 sdf.stroke(mix(edge, focus_col, self.focus), mix(1.0, 1.5, self.on))
                 return sdf.result
@@ -1641,6 +1645,190 @@ mod navigation_tests {
             let _ = WidgetRef::script_from_value(vm, hot);
             assert!(vm.take_errors().is_empty());
         });
+    }
+
+    #[test]
+    fn flow_buttons_wire_all_focus_and_mode_tokens_with_wcag_1411_contrast() {
+        fn parse_dsl_rgb(prod: &str, name: &str) -> [f64; 3] {
+            let prefix = format!("mod.widgets.nx.{name} = #x");
+            let line = prod
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing DSL token {prefix}"));
+            let hex = line[prefix.len()..].split_whitespace().next().unwrap_or("");
+            let v = u32::from_str_radix(hex, 16).expect("valid 6-digit hex");
+            [
+                ((v >> 16) & 0xFF) as f64 / 255.0,
+                ((v >> 8) & 0xFF) as f64 / 255.0,
+                (v & 0xFF) as f64 / 255.0,
+            ]
+        }
+        fn hex(v: u32) -> [f64; 3] {
+            [
+                ((v >> 16) & 0xFF) as f64 / 255.0,
+                ((v >> 8) & 0xFF) as f64 / 255.0,
+                (v & 0xFF) as f64 / 255.0,
+            ]
+        }
+        fn mix_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        }
+        fn lum(c: [f64; 3]) -> f64 {
+            fn lin(x: f64) -> f64 {
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        }
+        fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+            let (la, lb) = (lum(a), lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+
+        let flex_src = include_str!("dorobot-flex.rs");
+        let (flex_prod, _) = flex_src
+            .split_once("#[cfg(test)]")
+            .expect("flex test marker");
+        let tokens_src = include_str!("../../../crates/dorobot-ux/src/tokens.rs");
+        let (tokens_prod, _) = tokens_src
+            .split_once("#[cfg(test)]")
+            .expect("tokens test marker");
+
+        for sym in [
+            "mod.widgets.nx.REAL_ACTIVE_BG_D",
+            "mod.widgets.nx.REAL_ACTIVE_BG_L",
+            "mod.widgets.nx.REAL_BG_D",
+            "mod.widgets.nx.REAL_BG_L",
+            "mod.widgets.nx.REAL_EDGE_D",
+            "mod.widgets.nx.REAL_EDGE_L",
+            "mod.widgets.nx.REAL_FG_D",
+            "mod.widgets.nx.REAL_FG_L",
+            "mod.widgets.nx.REAL_FOCUS_D",
+            "mod.widgets.nx.REAL_FOCUS_L",
+            "mod.widgets.nx.SIM_ACTIVE_BG_D",
+            "mod.widgets.nx.SIM_ACTIVE_BG_L",
+            "mod.widgets.nx.SIM_BG_D",
+            "mod.widgets.nx.SIM_BG_L",
+            "mod.widgets.nx.SIM_EDGE_D",
+            "mod.widgets.nx.SIM_EDGE_L",
+            "mod.widgets.nx.SIM_FOCUS_D",
+            "mod.widgets.nx.SIM_FOCUS_L",
+            "mod.widgets.nx.FOCUS_ACTIVE_D",
+            "mod.widgets.nx.FOCUS_ACTIVE_L",
+        ] {
+            assert!(
+                flex_prod.contains(sym),
+                "dorobot-flex production DSL missing {sym}"
+            );
+        }
+
+        let real_act_d = parse_dsl_rgb(tokens_prod, "REAL_ACTIVE_BG_D");
+        let real_act_l = parse_dsl_rgb(tokens_prod, "REAL_ACTIVE_BG_L");
+        let real_bg_d = parse_dsl_rgb(tokens_prod, "REAL_BG_D");
+        let real_bg_l = parse_dsl_rgb(tokens_prod, "REAL_BG_L");
+        let real_edge_d = parse_dsl_rgb(tokens_prod, "REAL_EDGE_D");
+        let real_edge_l = parse_dsl_rgb(tokens_prod, "REAL_EDGE_L");
+        let real_focus_d = parse_dsl_rgb(tokens_prod, "REAL_FOCUS_D");
+        let real_focus_l = parse_dsl_rgb(tokens_prod, "REAL_FOCUS_L");
+        let sim_act_d = parse_dsl_rgb(tokens_prod, "SIM_ACTIVE_BG_D");
+        let sim_act_l = parse_dsl_rgb(tokens_prod, "SIM_ACTIVE_BG_L");
+        let sim_edge_d = parse_dsl_rgb(tokens_prod, "SIM_EDGE_D");
+        let sim_edge_l = parse_dsl_rgb(tokens_prod, "SIM_EDGE_L");
+        let sim_focus_d = parse_dsl_rgb(tokens_prod, "SIM_FOCUS_D");
+        let sim_focus_l = parse_dsl_rgb(tokens_prod, "SIM_FOCUS_L");
+        let focus_active_d = parse_dsl_rgb(tokens_prod, "FOCUS_ACTIVE_D");
+        let focus_active_l = parse_dsl_rgb(tokens_prod, "FOCUS_ACTIVE_L");
+
+        let mut evaluated = 0usize;
+        for (theme, light) in [("dark", 0.0f64), ("light", 1.0f64)] {
+            let bar_bg = mix_rgb(hex(0x1C1C1E), hex(0xF5F5F7), light);
+            let focus_on = mix_rgb(focus_active_d, focus_active_l, light);
+            for (acc_name, acc) in [("SIM", 0.0f64), ("REAL", 1.0f64)] {
+                let focus_idle = mix_rgb(
+                    mix_rgb(sim_focus_d, sim_focus_l, light),
+                    mix_rgb(real_focus_d, real_focus_l, light),
+                    acc,
+                );
+                // FlowModeBtn states
+                let m_idle = mix_rgb(hex(0x232730), hex(0xFFFFFF), light);
+                let m_hov = mix_rgb(hex(0x2D3340), hex(0xF1F4F8), light);
+                let m_edge_idle = mix_rgb(hex(0x3D4350), hex(0xCED6E0), light);
+                let m_act = mix_rgb(
+                    mix_rgb(sim_act_d, sim_act_l, light),
+                    mix_rgb(real_act_d, real_act_l, light),
+                    acc,
+                );
+                for on in [0.0f64, 1.0f64] {
+                    for hov in [0.0f64, 1.0f64] {
+                        let base = mix_rgb(mix_rgb(m_idle, m_hov, hov), m_act, on);
+                        let edge = mix_rgb(m_edge_idle, m_act, on);
+                        let fcol = mix_rgb(focus_idle, focus_on, on);
+                        assert!(
+                            contrast(fcol, base) >= 3.0
+                                && contrast(fcol, bar_bg) >= 3.0
+                                && contrast(fcol, edge) >= 3.0,
+                            "FlowModeBtn WCAG 1.4.11 failure ({theme} {acc_name} on={on} hov={hov}): \
+                            fill={:.2} bar={:.2} edge={:.2}",
+                            contrast(fcol, base),
+                            contrast(fcol, bar_bg),
+                            contrast(fcol, edge)
+                        );
+                        evaluated += 1;
+                    }
+                }
+                // FlowStepBtn states
+                let s_idle = mix_rgb(hex(0x22262E), hex(0xFFFFFF), light);
+                let s_edge_idle = mix_rgb(hex(0x373C48), hex(0xD4DBE5), light);
+                let s_act_fill = mix_rgb(
+                    mix_rgb(hex(0x193757), hex(0xD7E9FF), light),
+                    mix_rgb(real_bg_d, real_bg_l, light),
+                    acc,
+                );
+                let s_done_fill = mix_rgb(
+                    mix_rgb(hex(0x1C2B3C), hex(0xEEF5FF), light),
+                    mix_rgb(hex(0x2B2011), hex(0xFFF8EB), light),
+                    acc,
+                );
+                let s_act_edge = mix_rgb(
+                    mix_rgb(sim_edge_d, sim_edge_l, light),
+                    mix_rgb(real_edge_d, real_edge_l, light),
+                    acc,
+                );
+                for on in [0.0f64, 1.0f64] {
+                    for done in [0.0f64, 1.0f64] {
+                        for hov in [0.0f64, 1.0f64] {
+                            let base = mix_rgb(
+                                mix_rgb(s_idle, s_done_fill, done),
+                                s_act_fill,
+                                on.max(hov * 0.45),
+                            );
+                            let edge = mix_rgb(s_edge_idle, s_act_edge, on.max(done * 0.35));
+                            let fcol = mix_rgb(focus_idle, focus_on, on);
+                            assert!(
+                                contrast(fcol, base) >= 3.0
+                                    && contrast(fcol, bar_bg) >= 3.0
+                                    && contrast(fcol, edge) >= 3.0,
+                                "FlowStepBtn WCAG 1.4.11 failure ({theme} {acc_name} on={on} done={done} hov={hov}): \
+                                fill={:.2} bar={:.2} edge={:.2}",
+                                contrast(fcol, base),
+                                contrast(fcol, bar_bg),
+                                contrast(fcol, edge)
+                            );
+                            evaluated += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(evaluated, 48);
     }
 }
 
