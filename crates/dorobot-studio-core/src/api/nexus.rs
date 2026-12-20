@@ -39,13 +39,19 @@ pub struct NexusSettings {
 impl Default for NexusSettings {
     fn default() -> Self {
         let env = |key| std::env::var(key).unwrap_or_default();
-        let remote_endpoint = std::env::var("DOROBOT_SIM_ENDPOINT")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let leader_port = env("DOROBOT_SO101_LEADER");
+        // Never auto-enable remote sim endpoint when a physical leader port is configured.
+        let remote_endpoint = if leader_port.trim().is_empty() {
+            std::env::var("DOROBOT_SIM_ENDPOINT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         Self {
             python: std::env::var("DOROBOT_LEROBOT_PYTHON").unwrap_or_else(|_| "python3".into()),
-            leader_port: env("DOROBOT_SO101_LEADER"),
+            leader_port,
             calibration_dir: env("DOROBOT_SO101_CALIBRATION"),
             dataset: String::new(),
             checkpoint: String::new(),
@@ -706,11 +712,15 @@ fn supervise(
     }
 }
 fn parse_remote_endpoint(endpoint: &str) -> io::Result<(String, u16, u16)> {
-    let trimmed = endpoint
-        .trim()
+    let raw = endpoint.trim();
+    if raw.starts_with("https://") {
+        return Err(invalid(format!(
+            "HTTPS remote sim endpoints are not supported (plaintext HTTP only): {endpoint}"
+        )));
+    }
+    let trimmed = raw
         .strip_prefix("http://")
-        .or_else(|| endpoint.trim().strip_prefix("https://"))
-        .unwrap_or(endpoint.trim())
+        .unwrap_or(raw)
         .trim_end_matches('/');
     let (host_ctrl, data_port) = match trimmed.split_once(',') {
         Some((hc, dp)) => (
@@ -733,6 +743,11 @@ fn parse_remote_endpoint(endpoint: &str) -> io::Result<(String, u16, u16)> {
     Ok((host.to_string(), control_port, data_port))
 }
 
+/// Resolve the remote sim endpoint strictly from `settings.remote_endpoint`.
+///
+/// Explicitly clearing `settings.remote_endpoint` (`None` or `Some("")`) opts out of remote
+/// simulation even if `DOROBOT_SIM_ENDPOINT` is exported in the process environment, preventing
+/// physical capture sessions from being silently rerouted to a simulator.
 fn resolve_remote_endpoint(settings: &NexusSettings) -> Option<String> {
     settings
         .remote_endpoint
@@ -740,12 +755,15 @@ fn resolve_remote_endpoint(settings: &NexusSettings) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            std::env::var("DOROBOT_SIM_ENDPOINT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+}
+
+fn best_effort_halt_remote(client: &mut dorobot_sim_protocol::StudioSimClient) {
+    let action = if client.descriptor().capabilities.estop {
+        dorobot_sim_protocol::ControlAction::Estop
+    } else {
+        dorobot_sim_protocol::ControlAction::Stop
+    };
+    let _ = client.send_control(action);
 }
 
 fn map_remote_action(action: &str) -> Option<dorobot_sim_protocol::ControlAction> {
@@ -832,19 +850,14 @@ fn supervise_remote(
                 Ok((id, action_str)) => {
                     if let Some(action) = map_remote_action(action_str) {
                         let is_estop = matches!(action, dorobot_sim_protocol::ControlAction::Estop);
+                        let is_stop = matches!(action, dorobot_sim_protocol::ControlAction::Stop);
                         match client.send_control(action) {
                             Ok(resp) => {
-                                if is_estop && !resp.ok {
-                                    let reason = resp
-                                        .reason
-                                        .unwrap_or_else(|| resp.code.clone());
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::PermissionDenied,
-                                        format!("fail-closed: remote estop rejected ({reason})"),
-                                    ));
-                                }
                                 ui_ack = ui_ack.max(id);
                                 apply_control_snapshot(&mut status, &resp.snapshot, &backend_id, ui_ack);
+                                if is_stop && resp.ok {
+                                    should_stop = true;
+                                }
                                 if !resp.ok {
                                     if let Some(reason) = &resp.reason {
                                         status.message = format!("{}: {reason}", resp.code);
@@ -857,14 +870,15 @@ fn supervise_remote(
                                 | dorobot_sim_protocol::SimControlError::CommandRejected { .. }),
                             )) if !is_estop => {
                                 // Soft capability/policy rejection for non-safety actions: acknowledge UI
-                                // command and keep the live session running.
+                                // command and keep the live session running (including rejected Stop).
                                 ui_ack = ui_ack.max(id);
                                 status.ack = ui_ack;
                                 status.message = ce.to_string();
                                 logs.push(format!("[sim-protocol] {ce}"));
                             }
                             Err(err) => {
-                                // Fail closed on transport errors AND any estop rejection/unsupported error.
+                                // Fail closed: best-effort halt the remote backend before disconnecting.
+                                best_effort_halt_remote(&mut client);
                                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()));
                             }
                         }
@@ -874,9 +888,6 @@ fn supervise_remote(
                         status.ack = ui_ack;
                         status.message = format!("Action '{action_str}' is not supported by remote backend");
                         logs.push(format!("[sim-protocol] unmapped action '{action_str}'"));
-                    }
-                    if action_str == "stop" {
-                        should_stop = true;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -927,7 +938,8 @@ fn supervise_remote(
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    // Fail-closed disconnect latch: propagate immediately to mark snapshot failed
+                    // Fail-closed disconnect latch: best-effort halt backend, then mark snapshot failed.
+                    best_effort_halt_remote(&mut client);
                     return Err(io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
                 }
             }
@@ -938,6 +950,7 @@ fn supervise_remote(
             match client.get_status() {
                 Ok(ctrl) => apply_control_snapshot(&mut status, &ctrl, &backend_id, ui_ack),
                 Err(err) => {
+                    best_effort_halt_remote(&mut client);
                     return Err(io::Error::new(io::ErrorKind::ConnectionReset, err.to_string()));
                 }
             }
@@ -1006,7 +1019,114 @@ mod tests {
             parse_remote_endpoint("127.0.0.1:18401,18400").unwrap(),
             ("127.0.0.1".into(), 18401, 18400)
         );
+        assert!(parse_remote_endpoint("https://127.0.0.1:18401").is_err());
         assert!(parse_remote_endpoint("invalid_no_port").is_err());
+    }
+
+    #[test]
+    fn resolve_remote_endpoint_respects_explicit_opt_out() {
+        let mut settings = NexusSettings {
+            remote_endpoint: None,
+            ..Default::default()
+        };
+        assert_eq!(resolve_remote_endpoint(&settings), None);
+        settings.remote_endpoint = Some("   ".into());
+        assert_eq!(resolve_remote_endpoint(&settings), None);
+        settings.remote_endpoint = Some(" 127.0.0.1:18401 ".into());
+        assert_eq!(
+            resolve_remote_endpoint(&settings).as_deref(),
+            Some("127.0.0.1:18401")
+        );
+    }
+
+    #[test]
+    fn supervise_remote_does_not_exit_on_rejected_stop_and_halts_on_fault() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let estop_seen = Arc::new(AtomicBool::new(false));
+        let estop_flag = estop_seen.clone();
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let data_port = data_listener.local_addr().unwrap().port();
+
+        let (fault_tx, fault_rx) = mpsc::channel::<()>();
+        let data_thread = thread::spawn(move || {
+            let (conn, _) = data_listener.accept().unwrap();
+            let _ = fault_rx.recv_timeout(Duration::from_secs(3));
+            // Drop socket abruptly to trigger DSIM fault while supervisor is running.
+            drop(conn);
+        });
+
+        let http_thread = thread::spawn(move || {
+            let mut count = 0usize;
+            while let Ok((mut stream, _)) = http_listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /capabilities ") {
+                    format!(
+                        r#"{{"protocol_version":1,"backend_id":"mock-nexus","robot_id":"so101","joint_names":["j0"],"cameras":[],"transports":["tcp-framed"],"capabilities":{{"reset":true,"pause_step":true,"record_episode":true,"export_lerobot_v3":true,"remote_host":true,"estop":true}},"data_port":{data_port}}}"#
+                    )
+                } else if (req.starts_with("POST /control ") || req.starts_with("POST /command ")) && req.contains(r#""action":"stop""#) {
+                    // Reject Stop once -> supervisor must NOT exit!
+                    r#"{"ok":false,"code":"E_BUSY","reason":"recording active","snapshot":{"version":1,"phase":"recording","message":"busy","ack":1,"control_epoch":1,"reset_id":0,"sim_tick":5,"paused":false,"estop_latched":false,"recorded_frames":3,"saved_episodes":0,"task_success":null}}"#.to_string()
+                } else if (req.starts_with("POST /control ") || req.starts_with("POST /command ")) && req.contains(r#""action":"estop""#) {
+                    estop_flag.store(true, Ordering::SeqCst);
+                    r#"{"ok":true,"code":"OK","reason":null,"snapshot":{"version":1,"phase":"stopped","message":"estopped","ack":2,"control_epoch":1,"reset_id":0,"sim_tick":5,"paused":true,"estop_latched":true,"recorded_frames":3,"saved_episodes":0,"task_success":null}}"#.to_string()
+                } else {
+                    r#"{"version":1,"phase":"recording","message":"ok","ack":1,"control_epoch":1,"reset_id":0,"sim_tick":5,"paused":false,"estop_latched":false,"recorded_frames":3,"saved_episodes":0,"task_success":null}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                count += 1;
+                if estop_flag.load(Ordering::SeqCst) || count > 20 {
+                    break;
+                }
+            }
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let updates = Arc::new(Mutex::new(Updates::default()));
+        let updates_bg = updates.clone();
+        let ep = format!("127.0.0.1:{http_port},{data_port}");
+        let sup = thread::spawn(move || supervise_remote(&ep, rx, &updates_bg));
+
+        // Send Stop which backend rejects -> supervisor MUST stay alive and report rejection
+        tx.send((1, "stop")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_rejection = false;
+        while Instant::now() < deadline {
+            if let Some(snap) = updates.lock().unwrap().snapshot.as_ref() {
+                if snap.ack == 1 && snap.message.contains("recording active") {
+                    saw_rejection = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(saw_rejection, "expected rejected stop message in snapshot");
+        assert!(
+            !sup.is_finished(),
+            "supervisor must NOT exit when remote Stop is rejected"
+        );
+
+        // Now drop DSIM socket -> supervisor must send best-effort Estop and fail closed!
+        let _ = fault_tx.send(());
+        let res = sup.join().unwrap();
+        assert!(res.is_err(), "DSIM disconnect must fail closed");
+        assert!(
+            estop_seen.load(Ordering::SeqCst),
+            "supervisor must send best-effort Estop to backend on fatal DSIM fault"
+        );
+        let _ = data_thread.join();
+        let _ = http_thread.join();
     }
 
     #[test]

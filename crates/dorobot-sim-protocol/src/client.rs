@@ -68,6 +68,8 @@ pub struct StudioSimClient {
     state: ClientState,
     latest_joint_state: Option<WireJointState>,
     latest_time_ns: Option<i64>,
+    last_reset_id: u64,
+    pending_clock_resets: u64,
     latest_image: Option<(WireImageMeta, Vec<u8>)>,
     frames_received: u64,
 }
@@ -86,7 +88,7 @@ impl StudioSimClient {
         let host = host.into();
         let mut control = SimControlClient::new(host.clone(), control_port).with_timeout(timeout);
         let descriptor = control.get_capabilities()?;
-        let _initial_status = control.get_status()?;
+        let initial_status = control.get_status()?;
 
         let resolved_data_port = if data_port != 0 {
             data_port
@@ -122,6 +124,8 @@ impl StudioSimClient {
             state: ClientState::Connected,
             latest_joint_state: None,
             latest_time_ns: None,
+            last_reset_id: initial_status.reset_id,
+            pending_clock_resets: 0,
             latest_image: None,
             frames_received: 0,
         })
@@ -180,15 +184,32 @@ impl StudioSimClient {
         &mut self.control
     }
 
+    fn observe_reset_id(&mut self, reset_id: u64) {
+        if reset_id > self.last_reset_id {
+            self.pending_clock_resets = self
+                .pending_clock_resets
+                .saturating_add(reset_id - self.last_reset_id);
+            self.last_reset_id = reset_id;
+        }
+    }
+
     pub fn get_status(&mut self) -> Result<ControlSnapshot, ClientError> {
-        Ok(self.control.get_status()?)
+        let snap = self.control.get_status()?;
+        self.observe_reset_id(snap.reset_id);
+        Ok(snap)
     }
 
     pub fn send_control(&mut self, action: ControlAction) -> Result<ControlResponse, ClientError> {
         let resp = self.control.send_command(action)?;
-        if matches!(action, ControlAction::Reset) && resp.ok {
-            // Simulator clock legitimately resets to 0 on a new reset_id.
-            self.latest_time_ns = None;
+        let prev_reset_id = self.last_reset_id;
+        self.observe_reset_id(resp.snapshot.reset_id);
+        if matches!(action, ControlAction::Reset)
+            && resp.ok
+            && resp.snapshot.reset_id == prev_reset_id
+        {
+            // Backend did not bump reset_id on reset; still permit one post-reset clock drop
+            // even after any pre-reset TAG_TIME frames buffered in the socket drain first.
+            self.pending_clock_resets = self.pending_clock_resets.saturating_add(1);
         }
         Ok(resp)
     }
@@ -239,7 +260,7 @@ impl StudioSimClient {
             return Err(ClientError::FaultDisconnected(reason.clone()));
         }
 
-        let read_result = match self.data_stream.as_mut() {
+        let first_byte = match self.data_stream.as_mut() {
             Some(stream) => {
                 let prev = stream.read_timeout().ok().flatten();
                 let _ = stream.set_read_timeout(Some(poll_timeout));
@@ -255,26 +276,30 @@ impl StudioSimClient {
                 // Always restore full blocking read timeout before reading the remaining frame bytes.
                 let _ = stream.set_read_timeout(prev);
                 match first_res {
-                    Ok(first_byte) => read_frame_with_first_byte(stream, first_byte),
-                    Err(err) => Err(err),
+                    Ok(byte) => byte,
+                    Err(DsimError::Io(ref io_err))
+                        if matches!(
+                            io_err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        // No frame started within poll_timeout: return cleanly with stream intact.
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(self.latch_fault(err.to_string())),
                 }
             }
-            None => Err(DsimError::UnexpectedEof),
+            None => return Err(self.latch_fault(DsimError::UnexpectedEof.to_string())),
         };
 
-        let frame = match read_result {
-            Ok(f) => f,
-            Err(DsimError::Io(ref io_err))
-                if matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(err) => {
-                return Err(self.latch_fault(err.to_string()));
-            }
+        // Once the first byte has been consumed, ANY error (including WouldBlock/TimedOut)
+        // means the frame is truncated/stalled mid-wire and MUST latch FAULT_DISCONNECTED.
+        let frame = match self.data_stream.as_mut() {
+            Some(stream) => match read_frame_with_first_byte(stream, first_byte) {
+                Ok(f) => f,
+                Err(err) => return Err(self.latch_fault(err.to_string())),
+            },
+            None => return Err(self.latch_fault(DsimError::UnexpectedEof.to_string())),
         };
 
         self.ingest_frame(frame).map(Some)
@@ -317,15 +342,21 @@ impl StudioSimClient {
                 Ok(t) => {
                     if let Some(prev) = self.latest_time_ns {
                         if t.time_ns < prev {
-                            let reason = format!(
-                                "non-monotonic sim_time_ns ({} < {})",
-                                t.time_ns, prev
-                            );
-                            self.latch_fault(reason);
-                            return Err(ClientError::NonMonotonicSimTime {
-                                previous_ns: prev,
-                                got_ns: t.time_ns,
-                            });
+                            if self.pending_clock_resets > 0 {
+                                // Consume one expected reset clock re-baseline after draining any
+                                // pre-reset frames that were still buffered in the TCP socket.
+                                self.pending_clock_resets -= 1;
+                            } else {
+                                let reason = format!(
+                                    "non-monotonic sim_time_ns ({} < {})",
+                                    t.time_ns, prev
+                                );
+                                self.latch_fault(reason);
+                                return Err(ClientError::NonMonotonicSimTime {
+                                    previous_ns: prev,
+                                    got_ns: t.time_ns,
+                                });
+                            }
                         }
                     }
                     self.latest_time_ns = Some(t.time_ns);
@@ -493,6 +524,134 @@ mod tests {
             .expect("frame 2 must arrive");
         assert_eq!(got2, frame2);
         assert!(!client.is_faulted());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn try_read_next_frame_latches_fault_on_mid_frame_timeout() {
+        use crate::dsim::encode_frame;
+        let http_port = start_mock_http();
+        let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let data_port = data_listener.local_addr().unwrap().port();
+
+        let frame = DsimFrame::new(0x11223344, b"meta".to_vec(), vec![0xAA; 1024]);
+        let raw = encode_frame(&frame).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = data_listener.accept().unwrap();
+            // Send first 6 bytes of frame header, then stall longer than the client's 120ms stream timeout.
+            conn.write_all(&raw[..6]).unwrap();
+            conn.flush().unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let mut client = StudioSimClient::connect(
+            "127.0.0.1",
+            data_port,
+            http_port,
+            Duration::from_millis(120),
+        )
+        .expect("connect should succeed");
+        let err = client
+            .try_read_next_frame(Duration::from_millis(20))
+            .expect_err("mid-frame timeout MUST latch FAULT_DISCONNECTED instead of Ok(None)");
+        assert!(matches!(err, ClientError::FaultDisconnected(_)));
+        assert!(client.is_faulted());
+        let _ = done_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reset_handles_buffered_pre_reset_time_frames_and_external_reset_id() {
+        use crate::dsim::encode_frame;
+
+        fn make_time_fb(time_ns: i64) -> Vec<u8> {
+            let mut buf = Vec::with_capacity(24);
+            buf.extend_from_slice(&12u32.to_le_bytes()); // root table at offset 12
+            buf.extend_from_slice(&6u16.to_le_bytes()); // vtable size = 6
+            buf.extend_from_slice(&12u16.to_le_bytes()); // table size = 12
+            buf.extend_from_slice(&4u16.to_le_bytes()); // field 4 (time_ns) at table + 4
+            buf.extend_from_slice(&0u16.to_le_bytes()); // padding
+            buf.extend_from_slice(&8i32.to_le_bytes()); // soffset: 12 - 8 = 4
+            buf.extend_from_slice(&time_ns.to_le_bytes()); // time_ns at offset 16
+            buf
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let mut req_idx = 0usize;
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /capabilities ") {
+                    r#"{"protocol_version":1,"backend_id":"mock-nexus","robot_id":"so101","joint_names":["j0"],"cameras":[],"transports":["tcp-framed"],"capabilities":{"reset":true,"pause_step":true,"record_episode":true,"export_lerobot_v3":true,"remote_host":true,"estop":true},"data_port":0}"#
+                } else if req.starts_with("POST /control ") || req.starts_with("POST /command ") {
+                    r#"{"ok":true,"code":"OK","reason":null,"snapshot":{"version":1,"phase":"ready","message":"reset","ack":1,"control_epoch":1,"reset_id":1,"sim_tick":0,"paused":false,"estop_latched":false,"recorded_frames":0,"saved_episodes":0,"task_success":null}}"#
+                } else if req_idx <= 1 {
+                    r#"{"version":1,"phase":"ready","message":"ok","ack":0,"control_epoch":1,"reset_id":0,"sim_tick":10,"paused":false,"estop_latched":false,"recorded_frames":0,"saved_episodes":0,"task_success":null}"#
+                } else {
+                    // External/server-side auto-reset bumped reset_id to 2
+                    r#"{"version":1,"phase":"ready","message":"auto-reset","ack":1,"control_epoch":1,"reset_id":2,"sim_tick":0,"paused":false,"estop_latched":false,"recorded_frames":0,"saved_episodes":0,"task_success":null}"#
+                };
+                req_idx += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                if req_idx >= 4 {
+                    break;
+                }
+            }
+        });
+
+        let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let data_port = data_listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = data_listener.accept().unwrap();
+            // Frame 1: pre-reset t=1000
+            // Frame 2: buffered pre-reset t=1050 (arrives AFTER client calls reset!)
+            // Frame 3: post-reset #1 t=0
+            // Frame 4: post-reset #1 t=50
+            // Frame 5: post-external-reset #2 t=0
+            // Frame 6: illegal backward jump t=0 -> -10 with no reset -> MUST fault!
+            for ts in [1000i64, 1050, 0, 50, 0, -10] {
+                let f = DsimFrame::new(TAG_TIME, make_time_fb(ts), vec![]);
+                conn.write_all(&encode_frame(&f).unwrap()).unwrap();
+            }
+            conn.flush().unwrap();
+        });
+
+        let mut client =
+            StudioSimClient::connect("127.0.0.1", data_port, http_port, Duration::from_secs(2))
+                .expect("connect");
+        assert_eq!(client.read_next_frame().unwrap().tag, TAG_TIME);
+        assert_eq!(client.latest_time_ns(), Some(1000));
+
+        // Client triggers reset while t=1050 is still buffered in TCP socket
+        client.reset().unwrap();
+        client.read_next_frame().unwrap();
+        assert_eq!(client.latest_time_ns(), Some(1050));
+        // Now post-reset t=0 arrives — must re-baseline cleanly without faulting!
+        client.read_next_frame().unwrap();
+        assert_eq!(client.latest_time_ns(), Some(0));
+        client.read_next_frame().unwrap();
+        assert_eq!(client.latest_time_ns(), Some(50));
+
+        // External reset detected via get_status (reset_id=2)
+        client.get_status().unwrap();
+        client.read_next_frame().unwrap();
+        assert_eq!(client.latest_time_ns(), Some(0));
+        assert!(!client.is_faulted());
+
+        // Unexpected backward jump with no pending reset MUST still fail closed
+        let err = client.read_next_frame().unwrap_err();
+        assert!(matches!(err, ClientError::NonMonotonicSimTime { .. }));
+        assert!(client.is_faulted());
         server.join().unwrap();
     }
 }

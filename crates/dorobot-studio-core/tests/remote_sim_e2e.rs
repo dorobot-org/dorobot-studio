@@ -37,11 +37,10 @@ fn wait_for<F: Fn(&NexusState) -> bool>(backend: &mut FileBackend, timeout: Dura
 }
 
 #[test]
+#[ignore = "requires live SimControlV1+DSIM server: set DOROBOT_SIM_E2E_ENDPOINT"]
 fn live_studio_remote_sim_backend_e2e() {
-    let Ok(endpoint) = std::env::var("DOROBOT_SIM_E2E_ENDPOINT") else {
-        eprintln!("Skipping live_studio_remote_sim_backend_e2e (set DOROBOT_SIM_E2E_ENDPOINT to run)");
-        return;
-    };
+    let endpoint = std::env::var("DOROBOT_SIM_E2E_ENDPOINT")
+        .expect("set DOROBOT_SIM_E2E_ENDPOINT (e.g. 127.0.0.1:18401) to run");
     let expected_backend =
         std::env::var("DOROBOT_SIM_E2E_BACKEND_ID").unwrap_or_else(|_| "dora-nexus".into());
     let expect_pause_step =

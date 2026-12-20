@@ -378,6 +378,7 @@ fn valid_uuid(value: &str) -> bool {
 }
 
 fn push_escaped_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -385,6 +386,9 @@ fn push_escaped_json_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
