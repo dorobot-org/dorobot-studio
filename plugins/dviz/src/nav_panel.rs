@@ -56,7 +56,7 @@ script_mod! {
             error: instance(0.0)
             get_color: fn() {
                 let ink = mix(#xF5F5F7, #x1C1C1E, self.light)   // INK_D, INK_L
-                let red = mix(#xFF453A, #xD70015, self.light)    // the HotBtn's red
+                let red = mix(#xFF453A, #xD70015, self.light)    // error receipt red
                 return mix(ink, red, self.error)
             }
         }
@@ -1193,5 +1193,17 @@ mod tests {
         assert!(!status_is_stale(Some(Duration::from_secs(2))));
         let text = nav_status_text(Some(&example()), Some(Duration::from_secs(2)));
         assert!(!text.starts_with("Stale"), "{text}");
+    }
+
+    #[test]
+    fn emergency_button_uses_shared_estop_tokens() {
+        let layout_src = include_str!("nav_panel/console_layout.rs");
+        let idx = layout_src
+            .find("let Emergency =")
+            .expect("Emergency button definition in console_layout.rs");
+        let block: String = layout_src[idx..].chars().take(900).collect();
+        assert!(block.contains("mod.widgets.nx.ESTOP_BG_L"));
+        assert!(block.contains("mod.widgets.nx.ESTOP_BG_D"));
+        assert!(block.contains("mod.widgets.nx.ESTOP_FG"));
     }
 }

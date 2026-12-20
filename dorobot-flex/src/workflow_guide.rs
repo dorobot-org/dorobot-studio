@@ -109,7 +109,7 @@ pub const REAL_STEPS: [WorkflowStepSpec; STEP_COUNT] = [
 ];
 
 impl WorkflowTrack {
-    /// Shader uniform value (`0.0` = SIM blue accent, `1.0` = REAL emerald accent).
+    /// Shader uniform value (`0.0` = SIM blue accent, `1.0` = REAL amber accent).
     pub fn accent(self) -> f64 {
         match self {
             WorkflowTrack::Sim => 0.0,

@@ -165,6 +165,32 @@ script_mod! {
 
     mod.widgets.nx = {}
 
+    // Primary REAL (amber), SIM (blue) & E-STOP (red) fill/edge/text/focus DSL colour constants
+    // (secondary bar/done tints remain widget-local).
+    mod.widgets.nx.REAL_ACTIVE_BG_D = #xA36200
+    mod.widgets.nx.REAL_ACTIVE_BG_L = #x996300
+    mod.widgets.nx.REAL_BG_D = #x3A2A14
+    mod.widgets.nx.REAL_BG_L = #xFFF3DC
+    mod.widgets.nx.REAL_EDGE_D = #xA8741F
+    mod.widgets.nx.REAL_EDGE_L = #xE2B157
+    mod.widgets.nx.REAL_FG_D = #xFFC66D
+    mod.widgets.nx.REAL_FG_L = #x8A4E00
+    mod.widgets.nx.REAL_FOCUS_D = #xFF9F0A
+    mod.widgets.nx.REAL_FOCUS_L = #x8A4E00
+    mod.widgets.nx.SIM_ACTIVE_BG_D = #x0066D6
+    mod.widgets.nx.SIM_ACTIVE_BG_L = #x0066D6
+    mod.widgets.nx.SIM_BG_D = #x19314B
+    mod.widgets.nx.SIM_BG_L = #xDCEBFF
+    mod.widgets.nx.SIM_EDGE_D = #x34689E
+    mod.widgets.nx.SIM_EDGE_L = #x97C3F8
+    mod.widgets.nx.SIM_FOCUS_D = #x64B5FF
+    mod.widgets.nx.SIM_FOCUS_L = #x0066D6
+    mod.widgets.nx.FOCUS_ACTIVE_D = #xFFFFFF
+    mod.widgets.nx.FOCUS_ACTIVE_L = #x1C1C1E
+    mod.widgets.nx.ESTOP_BG_D = #xD92D3A
+    mod.widgets.nx.ESTOP_BG_L = #xC62828
+    mod.widgets.nx.ESTOP_FG = #xFFFFFF
+
     // Makepad uses cap-height metrics, not the rendered glyph bounds. PingFang
     // still sits low in compact faces; this optical correction is measured
     // against the rasterized labels, including symbols and descenders.
@@ -380,17 +406,16 @@ script_mod! {
         draw_text +: {
             text_style: mod.widgets.nx.FONT_B{font_size: 10.5}
             get_color: fn() {
-                let hot = mix(#xFF453A, #xD70015, self.light)
-                return hot
+                return mod.widgets.nx.ESTOP_FG
             }
         }
         draw_bg +: {
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                let fill = mix(#x2C2C2E, #xFFFFFF, self.light)
+                let fill = mix(mod.widgets.nx.ESTOP_BG_D, mod.widgets.nx.ESTOP_BG_L, self.light)
                 let hot = mix(#xFF453A, #xD70015, self.light)
                 sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, mod.widgets.nx.BUTTON_RADIUS)
-                sdf.fill_keep(fill)
+                sdf.fill_keep(mix(fill, #xA51D2A, self.down * 0.6))
                 sdf.stroke(hot, 1.0)
                 return sdf.result
             }
@@ -680,6 +705,7 @@ pub fn script_mod_tokens(vm: &mut ScriptVm) -> ScriptValue {
 #[cfg(test)]
 mod tests {
     use super::pal::*;
+    use makepad_widgets::Vec4f;
 
     /// The ceiling is a measured property of the palette, not a preference, so
     /// it gets a test: raising SERIES_MAX without re-running the validator
@@ -725,5 +751,350 @@ mod tests {
         // and interpolates between them rather than snapping
         let mid = Th { l: 0.5 }.void().x;
         assert!(mid > VOID_D.x && mid < VOID_L.x);
+    }
+
+    fn srgb_linear(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(c: Vec4f) -> f32 {
+        0.2126 * srgb_linear(c.x) + 0.7152 * srgb_linear(c.y) + 0.0722 * srgb_linear(c.z)
+    }
+
+    fn wcag_contrast(a: Vec4f, b: Vec4f) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn rgb_hue_deg(c: Vec4f) -> f32 {
+        let max_c = c.x.max(c.y).max(c.z);
+        let min_c = c.x.min(c.y).min(c.z);
+        let delta = max_c - min_c;
+        if delta <= 1e-6 {
+            return 0.0;
+        }
+        let raw = if (max_c - c.x).abs() <= 1e-6 {
+            60.0 * (((c.y - c.z) / delta) % 6.0)
+        } else if (max_c - c.y).abs() <= 1e-6 {
+            60.0 * (((c.z - c.x) / delta) + 2.0)
+        } else {
+            60.0 * (((c.x - c.y) / delta) + 4.0)
+        };
+        if raw < 0.0 {
+            raw + 360.0
+        } else {
+            raw
+        }
+    }
+
+    fn is_amber_hue(c: Vec4f) -> bool {
+        let h = rgb_hue_deg(c);
+        (25.0..=52.0).contains(&h) && c.x > c.y && c.y > c.z
+    }
+
+    fn is_blue_hue(c: Vec4f) -> bool {
+        let h = rgb_hue_deg(c);
+        (195.0..=230.0).contains(&h) && c.z > c.y && c.y > c.x
+    }
+
+    fn is_estop_red(c: Vec4f) -> bool {
+        let h = rgb_hue_deg(c);
+        (h <= 12.0 || h >= 348.0) && c.x > 0.6 && (c.y / c.x) < 0.30
+    }
+
+    fn dsl_rgb(prod_src: &str, name: &str) -> Vec4f {
+        let prefix = format!("mod.widgets.nx.{name} = #x");
+        let line = prod_src
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing production DSL token {prefix}"));
+        let hex = line[prefix.len()..].split_whitespace().next().unwrap_or("");
+        assert_eq!(hex.len(), 6, "expected 6-digit hex for {name}, got {hex:?}");
+        let v = u32::from_str_radix(hex, 16).expect("valid hex RGB");
+        rgb(
+            ((v >> 16) & 0xFF) as u8,
+            ((v >> 8) & 0xFF) as u8,
+            (v & 0xFF) as u8,
+        )
+    }
+
+    #[test]
+    fn real_environment_tokens_are_strictly_amber_never_green_or_red() {
+        let src = include_str!("tokens.rs");
+        let (prod_src, _) = src.split_once("#[cfg(test)]").expect("test module marker");
+        let white = rgb(0xFF, 0xFF, 0xFF);
+        for (tag, active, fg, bg, edge, ok_col) in [
+            (
+                "dark",
+                dsl_rgb(prod_src, "REAL_ACTIVE_BG_D"),
+                dsl_rgb(prod_src, "REAL_FG_D"),
+                dsl_rgb(prod_src, "REAL_BG_D"),
+                dsl_rgb(prod_src, "REAL_EDGE_D"),
+                OK_D,
+            ),
+            (
+                "light",
+                dsl_rgb(prod_src, "REAL_ACTIVE_BG_L"),
+                dsl_rgb(prod_src, "REAL_FG_L"),
+                dsl_rgb(prod_src, "REAL_BG_L"),
+                dsl_rgb(prod_src, "REAL_EDGE_L"),
+                OK_L,
+            ),
+        ] {
+            for c in [active, fg, bg, edge] {
+                assert!(
+                    is_amber_hue(c),
+                    "REAL DSL token must stay in amber hue [25..52] ({tag}): {c:?} hue={}",
+                    rgb_hue_deg(c)
+                );
+                assert!(
+                    !is_estop_red(c),
+                    "REAL amber DSL token must never match E-STOP red check ({tag}): {c:?}"
+                );
+            }
+            assert_ne!(fg, ok_col);
+            assert_ne!(active, ok_col);
+
+            let active_contrast = wcag_contrast(white, active);
+            assert!(
+                active_contrast >= 4.5,
+                "REAL active button contrast {active_contrast:.2}:1 < 4.5:1 ({tag})"
+            );
+            let badge_contrast = wcag_contrast(fg, bg);
+            assert!(
+                badge_contrast >= 4.5,
+                "REAL badge contrast {badge_contrast:.2}:1 < 4.5:1 ({tag})"
+            );
+        }
+    }
+
+    #[test]
+    fn sim_and_real_and_estop_tokens_stay_distinct_accessible_and_wired_in_dsl() {
+        let src = include_str!("tokens.rs");
+        let (prod_src, _) = src.split_once("#[cfg(test)]").expect("test module marker");
+        let white = rgb(0xFF, 0xFF, 0xFF);
+        let estop_fg = dsl_rgb(prod_src, "ESTOP_FG");
+
+        for (tag, sim_active, sim_bg, sim_edge, real_bg, real_edge, estop_bg) in [
+            (
+                "dark",
+                dsl_rgb(prod_src, "SIM_ACTIVE_BG_D"),
+                dsl_rgb(prod_src, "SIM_BG_D"),
+                dsl_rgb(prod_src, "SIM_EDGE_D"),
+                dsl_rgb(prod_src, "REAL_BG_D"),
+                dsl_rgb(prod_src, "REAL_EDGE_D"),
+                dsl_rgb(prod_src, "ESTOP_BG_D"),
+            ),
+            (
+                "light",
+                dsl_rgb(prod_src, "SIM_ACTIVE_BG_L"),
+                dsl_rgb(prod_src, "SIM_BG_L"),
+                dsl_rgb(prod_src, "SIM_EDGE_L"),
+                dsl_rgb(prod_src, "REAL_BG_L"),
+                dsl_rgb(prod_src, "REAL_EDGE_L"),
+                dsl_rgb(prod_src, "ESTOP_BG_L"),
+            ),
+        ] {
+            let sim_active_contrast = wcag_contrast(white, sim_active);
+            assert!(
+                sim_active_contrast >= 4.5,
+                "SIM active button contrast {sim_active_contrast:.2}:1 < 4.5:1 ({tag})"
+            );
+            assert_ne!(sim_bg, real_bg);
+            assert_ne!(sim_edge, real_edge);
+            assert!(
+                is_estop_red(estop_bg),
+                "E-STOP background must remain distinct red ({tag}): {estop_bg:?} hue={}",
+                rgb_hue_deg(estop_bg)
+            );
+            let estop_contrast = wcag_contrast(estop_fg, estop_bg);
+            assert!(
+                estop_contrast >= 4.5,
+                "E-STOP button contrast {estop_contrast:.2}:1 < 4.5:1 ({tag})"
+            );
+            let pressed_bg = mixv(estop_bg, rgb(0xA5, 0x1D, 0x2A), 0.6);
+            let pressed_contrast = wcag_contrast(estop_fg, pressed_bg);
+            assert!(
+                pressed_contrast >= 4.5,
+                "E-STOP pressed button contrast {pressed_contrast:.2}:1 < 4.5:1 ({tag})"
+            );
+        }
+
+        // Verify the shared E-STOP widget (`HotBtn`) consumes ESTOP_* tokens in production DSL.
+        let hot_idx = prod_src
+            .find("mod.widgets.nx.HotBtn =")
+            .expect("HotBtn definition");
+        let hot_block: String = prod_src[hot_idx..].chars().take(900).collect();
+        assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_D"));
+        assert!(hot_block.contains("mod.widgets.nx.ESTOP_BG_L"));
+        assert!(hot_block.contains("mod.widgets.nx.ESTOP_FG"));
+    }
+
+    #[test]
+    fn focus_ring_tokens_meet_wcag_1411_across_active_and_idle_states() {
+        let src = include_str!("tokens.rs");
+        let (prod_src, _) = src.split_once("#[cfg(test)]").expect("test module marker");
+
+        let white = rgb(0xFF, 0xFF, 0xFF);
+        let dark_idle = rgb(0x23, 0x27, 0x30);
+        let dark_bar = rgb(0x1C, 0x1C, 0x1E);
+        let light_bar = rgb(0xF5, 0xF5, 0xF7);
+        let dark_edge_idle = rgb(0x3D, 0x43, 0x50);
+        let light_edge_idle = rgb(0xCE, 0xD6, 0xE0);
+
+        let real_focus_d = dsl_rgb(prod_src, "REAL_FOCUS_D");
+        let real_focus_l = dsl_rgb(prod_src, "REAL_FOCUS_L");
+        let sim_focus_d = dsl_rgb(prod_src, "SIM_FOCUS_D");
+        let sim_focus_l = dsl_rgb(prod_src, "SIM_FOCUS_L");
+        let focus_active_d = dsl_rgb(prod_src, "FOCUS_ACTIVE_D");
+        let focus_active_l = dsl_rgb(prod_src, "FOCUS_ACTIVE_L");
+
+        let real_active_d = dsl_rgb(prod_src, "REAL_ACTIVE_BG_D");
+        let real_active_l = dsl_rgb(prod_src, "REAL_ACTIVE_BG_L");
+        let sim_active_d = dsl_rgb(prod_src, "SIM_ACTIVE_BG_D");
+        let sim_active_l = dsl_rgb(prod_src, "SIM_ACTIVE_BG_L");
+
+        let real_bg_d = dsl_rgb(prod_src, "REAL_BG_D");
+        let real_bg_l = dsl_rgb(prod_src, "REAL_BG_L");
+        let sim_bg_d = dsl_rgb(prod_src, "SIM_BG_D");
+        let sim_bg_l = dsl_rgb(prod_src, "SIM_BG_L");
+        let real_edge_d = dsl_rgb(prod_src, "REAL_EDGE_D");
+        let real_edge_l = dsl_rgb(prod_src, "REAL_EDGE_L");
+        let sim_edge_d = dsl_rgb(prod_src, "SIM_EDGE_D");
+        let sim_edge_l = dsl_rgb(prod_src, "SIM_EDGE_L");
+
+        for (name, c) in [
+            ("REAL_FOCUS_D", real_focus_d),
+            ("REAL_FOCUS_L", real_focus_l),
+        ] {
+            assert!(
+                is_amber_hue(c),
+                "{name} must stay in amber hue [25..52]: {c:?} hue={}",
+                rgb_hue_deg(c)
+            );
+            assert!(!is_estop_red(c), "{name} must never match E-STOP red");
+        }
+        for (name, c) in [("SIM_FOCUS_D", sim_focus_d), ("SIM_FOCUS_L", sim_focus_l)] {
+            assert!(
+                is_blue_hue(c),
+                "{name} must stay in blue hue [195..230]: {c:?} hue={}",
+                rgb_hue_deg(c)
+            );
+        }
+
+        // Idle focus ring must pass WCAG 1.4.11 (>= 3.0:1) against button fill, bar surface, and unfocused edge.
+        for (name, fg, fill, bar, edge) in [
+            (
+                "REAL_FOCUS_D idle",
+                real_focus_d,
+                dark_idle,
+                dark_bar,
+                dark_edge_idle,
+            ),
+            (
+                "REAL_FOCUS_L idle",
+                real_focus_l,
+                white,
+                light_bar,
+                light_edge_idle,
+            ),
+            (
+                "SIM_FOCUS_D idle",
+                sim_focus_d,
+                dark_idle,
+                dark_bar,
+                dark_edge_idle,
+            ),
+            (
+                "SIM_FOCUS_L idle",
+                sim_focus_l,
+                white,
+                light_bar,
+                light_edge_idle,
+            ),
+        ] {
+            let cf = wcag_contrast(fg, fill);
+            let cb = wcag_contrast(fg, bar);
+            let ce = wcag_contrast(fg, edge);
+            assert!(
+                cf >= 3.0 && cb >= 3.0 && ce >= 3.0,
+                "{name} WCAG 1.4.11 failed: fill={cf:.2}:1 bar={cb:.2}:1 edge={ce:.2}:1 (< 3.0:1)"
+            );
+        }
+
+        // Active (on=1) focus ring must pass WCAG 1.4.11 against active fill, bar surface, and active edge.
+        for (name, fg, fill, bar, edge) in [
+            (
+                "REAL active dark",
+                focus_active_d,
+                real_active_d,
+                dark_bar,
+                real_active_d,
+            ),
+            (
+                "REAL active light",
+                focus_active_l,
+                real_active_l,
+                light_bar,
+                real_active_l,
+            ),
+            (
+                "SIM active dark",
+                focus_active_d,
+                sim_active_d,
+                dark_bar,
+                sim_active_d,
+            ),
+            (
+                "SIM active light",
+                focus_active_l,
+                sim_active_l,
+                light_bar,
+                sim_active_l,
+            ),
+            (
+                "REAL step active dark",
+                focus_active_d,
+                real_bg_d,
+                dark_bar,
+                real_edge_d,
+            ),
+            (
+                "REAL step active light",
+                focus_active_l,
+                real_bg_l,
+                light_bar,
+                real_edge_l,
+            ),
+            (
+                "SIM step active dark",
+                focus_active_d,
+                sim_bg_d,
+                dark_bar,
+                sim_edge_d,
+            ),
+            (
+                "SIM step active light",
+                focus_active_l,
+                sim_bg_l,
+                light_bar,
+                sim_edge_l,
+            ),
+        ] {
+            let cf = wcag_contrast(fg, fill);
+            let cb = wcag_contrast(fg, bar);
+            let ce = wcag_contrast(fg, edge);
+            assert!(
+                cf >= 3.0 && cb >= 3.0 && ce >= 3.0,
+                "{name} WCAG 1.4.11 failed: fill={cf:.2}:1 bar={cb:.2}:1 edge={ce:.2}:1 (< 3.0:1)"
+            );
+        }
     }
 }
