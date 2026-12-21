@@ -62,12 +62,12 @@ struct TrainingPanel {
     source: Option<String>,
     steps: Option<String>,
     loss_history: Vec<(u64, f64)>,
-    light: Option<f64>,
+    light: Option<(f64, u64)>,
 }
 
 impl TrainingPanel {
-    fn create(vm: &mut ScriptVm) -> Self {
-        let value = script_eval!(vm, {
+    fn template(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
             View{width: Fill height: Fill flow: Down padding: 16.0 spacing: 12.0
@@ -98,7 +98,11 @@ impl TrainingPanel {
                     logs := Label{width: Fill max_lines: 13 text: ""}
                 }
             }
-        });
+        })
+    }
+
+    fn create(vm: &mut ScriptVm) -> Self {
+        let value = Self::template(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             source: None,
@@ -114,9 +118,14 @@ impl PluginPanel for TrainingPanel {
         self.root.clone()
     }
 
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::template(vm))
+    }
+
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
         let light = frame::light_mode();
-        let light_changed = self.light != Some(light);
+        let style = (light, cx.reload_generation);
+        let light_changed = self.light != Some(style);
         if light_changed {
             frame::apply_light(
                 cx,
@@ -132,7 +141,7 @@ impl PluginPanel for TrainingPanel {
                 ],
                 light,
             );
-            self.light = Some(light);
+            self.light = Some(style);
         }
         let Some(state) = context.backend.nexus() else {
             self.root
@@ -252,12 +261,12 @@ struct RolloutPanel {
     video: Option<PathBuf>,
     playback_start: Option<Instant>,
     playback_frame: u64,
-    light: Option<f64>,
+    light: Option<(f64, u64)>,
 }
 
 impl RolloutPanel {
-    fn create(vm: &mut ScriptVm) -> Self {
-        let value = script_eval!(vm, {
+    fn template(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
             View{width: Fill height: Fill flow: Down padding: 16.0 spacing: 10.0
@@ -280,7 +289,11 @@ impl RolloutPanel {
                     video_error := Label{width: Fill max_lines: 2 text: ""}
                 }
             }
-        });
+        })
+    }
+
+    fn create(vm: &mut ScriptVm) -> Self {
+        let value = Self::template(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             view: NexusView::default(),
@@ -318,9 +331,14 @@ impl PluginPanel for RolloutPanel {
         self.root.clone()
     }
 
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::template(vm))
+    }
+
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
         let light = frame::light_mode();
-        if self.light != Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.light != Some(style) {
             frame::apply_light(
                 cx,
                 &self.root,
@@ -332,7 +350,7 @@ impl PluginPanel for RolloutPanel {
                 ],
                 light,
             );
-            self.light = Some(light);
+            self.light = Some(style);
         }
         let Some(state) = context.backend.nexus() else {
             self.root

@@ -10,12 +10,12 @@ use dorobot_studio_plugin::*;
 pub struct NexusSetup {
     root: WidgetRef,
     populated: bool,
-    light: Option<f64>,
+    light: Option<(f64, u64)>,
 }
 
 impl NexusSetup {
-    pub fn create(vm: &mut ScriptVm) -> Self {
-        let value = script_eval!(vm, {
+    fn source(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
             let Setting = TextInput{width: Fill height: 36 min_height: 36}
@@ -40,7 +40,11 @@ impl NexusSetup {
                     open_saved := mod.widgets.ux.ToolButton{visible: false text: "Open saved episode"}
                 }
             }
-        });
+        })
+    }
+
+    pub fn create(vm: &mut ScriptVm) -> Self {
+        let value = Self::source(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             populated: false,
@@ -54,9 +58,14 @@ impl PluginPanel for NexusSetup {
         self.root.clone()
     }
 
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::source(vm))
+    }
+
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
         let light = frame::light_mode();
-        if self.light != Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.light != Some(style) {
             frame::apply_light(
                 cx,
                 &self.root,
@@ -68,7 +77,7 @@ impl PluginPanel for NexusSetup {
                 ],
                 light,
             );
-            self.light = Some(light);
+            self.light = Some(style);
         }
         let Some(state) = context.backend.nexus() else {
             self.root.button(cx, ids!(start)).set_enabled(cx, false);

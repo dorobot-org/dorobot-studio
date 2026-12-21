@@ -348,26 +348,8 @@ pub struct DvizNavPanel {
 }
 
 impl DvizNavPanel {
-    pub fn create(vm: &mut ScriptVm, session: &'static DvizSession) -> Self {
-        Self::create_inner(vm, session, None)
-    }
-
-    /// Hosts a native 3D widget beside the command-enabled 2D map.
-    pub fn create_with_viewport(
-        vm: &mut ScriptVm,
-        session: &'static DvizSession,
-        viewport: WidgetRef,
-    ) -> Self {
-        Self::create_inner(vm, session, Some(viewport))
-    }
-
-    fn create_inner(
-        vm: &mut ScriptVm,
-        session: &'static DvizSession,
-        viewport: Option<WidgetRef>,
-    ) -> Self {
-        let embedded = viewport.is_some();
-        let value = if embedded {
+    fn layout(vm: &mut ScriptVm, embedded: bool) -> ScriptValue {
+        if embedded {
             console_layout::create(vm)
         } else {
             script_eval!(vm, {
@@ -432,7 +414,29 @@ impl DvizNavPanel {
                 }
             }
             })
-        };
+        }
+    }
+
+    pub fn create(vm: &mut ScriptVm, session: &'static DvizSession) -> Self {
+        Self::create_inner(vm, session, None)
+    }
+
+    /// Hosts a native 3D widget beside the command-enabled 2D map.
+    pub fn create_with_viewport(
+        vm: &mut ScriptVm,
+        session: &'static DvizSession,
+        viewport: WidgetRef,
+    ) -> Self {
+        Self::create_inner(vm, session, Some(viewport))
+    }
+
+    fn create_inner(
+        vm: &mut ScriptVm,
+        session: &'static DvizSession,
+        viewport: Option<WidgetRef>,
+    ) -> Self {
+        let embedded = viewport.is_some();
+        let value = Self::layout(vm, embedded);
         let layers = NavLayers {
             costmap: !embedded,
             ..NavLayers::default()
@@ -751,6 +755,10 @@ impl DvizNavPanel {
 impl PluginPanel for DvizNavPanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::layout(vm, self.viewport.is_some()))
     }
 
     fn sync(&mut self, cx: &mut Cx, _: &PanelContext<'_>) {

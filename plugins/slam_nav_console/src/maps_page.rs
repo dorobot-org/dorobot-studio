@@ -178,7 +178,7 @@ pub(crate) struct MapsPage {
     cloud: CloudPanel,
     preview: Option<MapPreview>,
     mode: PreviewMode,
-    themed: Option<f64>,
+    themed: Option<(f64, u64)>,
     service: service::Service,
 }
 
@@ -329,13 +329,14 @@ impl MapsPage {
 
     fn theme(&mut self, cx: &mut Cx) {
         let light = frame::light_mode();
-        if self.themed == Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.themed == Some(style) {
             return;
         }
         if self.themed.is_none() {
             self.refresh_details(cx);
         }
-        self.themed = Some(light);
+        self.themed = Some(style);
         self.cloud.theme(cx, light);
         frame::apply_light(
             cx,

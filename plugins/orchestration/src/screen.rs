@@ -1074,9 +1074,11 @@ pub struct OrchestrationPanel {
 }
 
 impl OrchestrationPanel {
+    fn template(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* OrchestrationPage{} })
+    }
     pub fn new(vm: &mut ScriptVm) -> Self {
-        let value =
-            script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* OrchestrationPage{} });
+        let value = Self::template(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             model: ScreenModel::default(),
@@ -3396,6 +3398,9 @@ impl OrchestrationPanel {
 impl PluginPanel for OrchestrationPanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::template(vm))
     }
 
     fn wants_periodic_sync(&self) -> bool {

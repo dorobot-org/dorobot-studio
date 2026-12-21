@@ -213,8 +213,8 @@ struct Console {
 }
 
 impl Console {
-    fn new(vm: &mut ScriptVm) -> Self {
-        let layout = script_eval!(vm, {
+    fn layout(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
             let RailButton = mod.widgets.SlamSidebarButton{}
@@ -319,13 +319,21 @@ impl Console {
                   }
                 }
             }
-        });
-        let root = WidgetRef::script_from_value(vm, layout);
-        let viewport = script_eval!(vm, {
+        })
+    }
+
+    fn navigation_viewport_source(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
             mod.widgets.SlamNavigationCloudPanel{}
-        });
+        })
+    }
+
+    fn new(vm: &mut ScriptVm) -> Self {
+        let layout = Self::layout(vm);
+        let root = WidgetRef::script_from_value(vm, layout);
+        let viewport = Self::navigation_viewport_source(vm);
         let viewport = WidgetRef::script_from_value(vm, viewport);
         let session = DvizSession::global();
         let navigation = DvizNavPanel::create_with_viewport(vm, session, viewport.clone());
@@ -649,6 +657,17 @@ fn refresh_path(buffer: &mut Arc<[[f32; 3]]>, path: &[[f32; 2]]) {
 impl PluginPanel for Console {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::layout(vm))
+    }
+
+    fn reapply(&mut self, vm: &mut ScriptVm) {
+        reapply_panel_view(self, vm);
+        self.navigation.reapply(vm);
+        let viewport = Self::navigation_viewport_source(vm);
+        self.nav_cloud.reapply(vm, viewport);
     }
 
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {

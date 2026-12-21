@@ -156,8 +156,8 @@ struct EntityRow {
 }
 
 impl DvizViewPanel {
-    pub fn create(vm: &mut ScriptVm, session: &'static DvizSession) -> Self {
-        let value = script_eval!(vm, {
+    fn layout(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
             View{width: Fill height: Fill flow: Down padding: 16.0 spacing: 12.0
@@ -208,7 +208,11 @@ impl DvizViewPanel {
                     }
                 }
             }
-        });
+        })
+    }
+
+    pub fn create(vm: &mut ScriptVm, session: &'static DvizSession) -> Self {
+        let value = Self::layout(vm);
         let mut panel = Self {
             root: WidgetRef::script_from_value(vm, value),
             session,
@@ -377,6 +381,10 @@ impl DvizViewPanel {
 impl PluginPanel for DvizViewPanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::layout(vm))
     }
 
     fn sync(&mut self, cx: &mut Cx, _: &PanelContext<'_>) {

@@ -2535,3 +2535,702 @@ fn builtin_periodic_sync_is_panel_capability_and_not_a_new_host_id_whitelist() {
     let original=cx.with_vm(|vm|registry.create_instance("page_hardware",vm)).unwrap();assert!(!original.wants_periodic_sync());
     assert!(!registry.wants_periodic_sync(),"Creating detached instances must not activate timer sync");
 }
+
+/// A local Nexus state lets the policy panels reach their charts and simulation
+/// stage instead of returning through the remote-backend fallback.
+struct AppearanceBackend {
+    mock: MockBackend,
+    nexus: dorobot_flex::api::nexus::NexusState,
+}
+
+impl AppearanceBackend {
+    fn new() -> Self {
+        let mut nexus = dorobot_flex::api::nexus::NexusState::default();
+        nexus.kind = Some(dorobot_flex::api::nexus::NexusKind::Rollout);
+        nexus.loss_history = vec![(1, 0.25), (2, 0.125)];
+        Self { mock: MockBackend::new(), nexus }
+    }
+}
+
+impl Backend for AppearanceBackend {
+    fn screen(&self) -> dorobot_flex::api::Screen {
+        self.mock.screen()
+    }
+    fn library(&self) -> &dorobot_flex::api::LibraryState {
+        self.mock.library()
+    }
+    fn hardware(&self) -> &dorobot_flex::api::HardwareState {
+        self.mock.hardware()
+    }
+    fn record(&self) -> &dorobot_flex::api::RecordState {
+        self.mock.record()
+    }
+    fn playback(&self) -> &dorobot_flex::api::PlaybackState {
+        self.mock.playback()
+    }
+    fn eval(&self) -> &dorobot_flex::api::EvalState {
+        self.mock.eval()
+    }
+    fn dispatch(&mut self, intent: Intent) {
+        self.mock.dispatch(intent);
+    }
+    fn nexus(&self) -> Option<&dorobot_flex::api::nexus::NexusState> {
+        Some(&self.nexus)
+    }
+}
+
+fn appearance_context(backend: &dyn Backend) -> PanelContext<'_> {
+    PanelContext {
+        backend,
+        language: dorobot_studio_core::i18n::Language::English,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    }
+}
+
+fn appearance_pages(cx: &mut Cx, registry: &mut PluginRegistry) -> WidgetRef {
+    let pages = cx.with_vm(|vm| {
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.* use mod.widgets.* View{}
+        });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount(cx, &pages).unwrap();
+    pages
+}
+
+fn appearance_reload(cx: &mut Cx, registry: &mut PluginRegistry, pages: &WidgetRef) {
+    cx.reload_generation += 1;
+    registry.reapply(cx);
+    registry.mount(cx, pages).unwrap();
+}
+
+fn assert_appearance_card(cx: &mut Cx, root: &WidgetRef, path: &[LiveId], light: f64) {
+    let card = root.widget(cx, path);
+    let card = card.borrow::<View>().unwrap_or_else(|| panic!("missing card {path:?}"));
+    assert_eq!(light_of(cx, &card.draw_bg), light as f32, "card {path:?}");
+}
+
+fn assert_appearance_button(cx: &mut Cx, root: &WidgetRef, path: &[LiveId], light: f64) {
+    let button = root.widget(cx, path);
+    let button = button.borrow::<Button>().unwrap_or_else(|| panic!("missing button {path:?}"));
+    assert_eq!(light_of(cx, &button.draw_bg), light as f32, "button background {path:?}");
+    assert_eq!(light_of(cx, &button.draw_text), light as f32, "button text {path:?}");
+}
+
+fn assert_policy_appearance(cx: &mut Cx, root: &WidgetRef, panel: &str, light: f64) {
+    if panel == "nexus_train" {
+        for path in [ids!(options), ids!(progress_card), ids!(log_card)] {
+            assert_appearance_card(cx, root, path, light);
+        }
+        for path in [ids!(current), ids!(train), ids!(stop), ids!(run_checkpoint)] {
+            assert_appearance_button(cx, root, path, light);
+        }
+    } else {
+        for path in [
+            ids!(result_card) as &[LiveId],
+            ids!(stage.front),
+            ids!(stage.follower),
+            ids!(stage.front.head),
+            ids!(stage.follower.head),
+        ] {
+            assert_appearance_card(cx, root, path, light);
+        }
+        for path in [ids!(run), ids!(stop), ids!(replay)] {
+            assert_appearance_button(cx, root, path, light);
+        }
+        for path in [ids!(stage.front.head.title), ids!(stage.follower.head.title)] {
+            let title = root.widget(cx, path);
+            let title = title.borrow::<Label>().expect("Nexus stage title");
+            assert_eq!(light_of(cx, &title.draw_text), light as f32, "stage title {path:?}");
+        }
+    }
+}
+
+#[test]
+fn policy_appearance_reload_restores_both_panel_themes() {
+    let (mut cx, mut registry) = setup();
+    let pages = appearance_pages(&mut cx, &mut registry);
+    let backend = AppearanceBackend::new();
+    let context = appearance_context(&backend);
+    for panel in ["nexus_train", "nexus_rollout"] {
+        registry.select(panel).unwrap();
+        let root = pages.widget(&cx, &[LiveId::from_str(panel)]);
+        let uid = root.widget_uid();
+        for light in [1.0, 0.0, 1.0] {
+            dorobot_flex::ui::frame::set_light_mode(light);
+            registry.sync(&mut cx, &context);
+            assert_policy_appearance(&mut cx, &root, panel, light);
+            appearance_reload(&mut cx, &mut registry, &pages);
+            registry.sync(&mut cx, &context);
+            assert_eq!(pages.widget(&cx, &[LiveId::from_str(panel)]).widget_uid(), uid);
+            assert_policy_appearance(&mut cx, &root, panel, light);
+            // A further ordinary sync must keep the repaired appearance.
+            registry.sync(&mut cx, &context);
+            assert_policy_appearance(&mut cx, &root, panel, light);
+            cx.with_vm(|vm| {
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "{panel}, light {light}: {errors:?}");
+            });
+        }
+    }
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}
+
+#[test]
+fn policy_appearance_reload_restores_hidden_panels_at_same_light() {
+    let (mut cx, mut registry) = setup();
+    let pages = appearance_pages(&mut cx, &mut registry);
+    let backend = AppearanceBackend::new();
+    let context = appearance_context(&backend);
+    for panel in ["nexus_train", "nexus_rollout"] {
+        dorobot_flex::ui::frame::set_light_mode(1.0);
+        registry.select(panel).unwrap();
+        registry.sync(&mut cx, &context);
+        let root = pages.widget(&cx, &[LiveId::from_str(panel)]);
+        let uid = root.widget_uid();
+        assert_policy_appearance(&mut cx, &root, panel, 1.0);
+        registry.select("aisle_task").unwrap();
+        registry.sync(&mut cx, &context);
+        assert!(!root.visible());
+        // The hidden panel last saw light=1; leave and return to that same
+        // target while its source is replayed on both appearance changes.
+        for light in [0.0, 1.0] {
+            dorobot_flex::ui::frame::set_light_mode(light);
+            appearance_reload(&mut cx, &mut registry, &pages);
+            registry.sync(&mut cx, &context);
+            assert!(!root.visible());
+        }
+        registry.select(panel).unwrap();
+        registry.sync(&mut cx, &context);
+        assert!(root.visible());
+        assert_eq!(pages.widget(&cx, &[LiveId::from_str(panel)]).widget_uid(), uid);
+        assert_policy_appearance(&mut cx, &root, panel, 1.0);
+        cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{panel} after hidden reload: {errors:?}");
+        });
+    }
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}
+
+#[test]
+fn aisle_appearance_reload_themes_all_four_pages_without_local_backend() {
+    let (mut cx, mut registry) = setup();
+    let pages = appearance_pages(&mut cx, &mut registry);
+    let backend = MockBackend::new();
+    let context = appearance_context(&backend);
+    let cases: &[(&str, &[&[LiveId]], &[&[LiveId]])] = &[
+        ("aisle_task", &[ids!(editor), ids!(model_card)], &[ids!(nano), ids!(octos)]),
+        ("aisle_scene", &[ids!(model_card), ids!(photo_card), ids!(joint_card), ids!(inspector)],
+            &[ids!(robot_mode), ids!(inspect), ids!(import_survey)]),
+        ("aisle_run", &[ids!(viewport), ids!(fleet_controls), ids!(inspector)],
+            &[ids!(local_run), ids!(start_run), ids!(stop_run)]),
+        ("aisle_evidence", &[ids!(device), ids!(cohort), ids!(summary), ids!(plot), ids!(decision_card)],
+            &[ids!(trial_mode), ids!(verify_archive), ids!(export)]),
+    ];
+    for &(panel, cards, buttons) in cases {
+        registry.select(panel).unwrap();
+        let root = pages.widget(&cx, &[LiveId::from_str(panel)]);
+        for light in [1.0, 0.0, 1.0] {
+            dorobot_flex::ui::frame::set_light_mode(light);
+            registry.sync(&mut cx, &context);
+            for &path in cards {
+                assert_appearance_card(&mut cx, &root, path, light);
+            }
+            for &path in buttons {
+                assert_appearance_button(&mut cx, &root, path, light);
+            }
+            appearance_reload(&mut cx, &mut registry, &pages);
+            registry.sync(&mut cx, &context);
+            for &path in cards {
+                assert_appearance_card(&mut cx, &root, path, light);
+            }
+            for &path in buttons {
+                assert_appearance_button(&mut cx, &root, path, light);
+            }
+            cx.with_vm(|vm| {
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "{panel}, light {light}: {errors:?}");
+            });
+        }
+    }
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}
+
+/// Keep the real factories and registry lifecycle while pinning their external
+/// inputs to an empty directory and a CLI path that cannot start a real command.
+enum AppearanceReadonlyPlugin {
+    Diagnostics(std::path::PathBuf),
+    DoraCli(std::path::PathBuf),
+}
+
+impl StudioPlugin for AppearanceReadonlyPlugin {
+    fn descriptor(&self) -> PluginDescriptor {
+        match self {
+            Self::Diagnostics(_) => dorobot_plugin_diagnostics::DiagnosticsPlugin.descriptor(),
+            Self::DoraCli(_) => dorobot_plugin_dora_cli::DoraCliPlugin.descriptor(),
+        }
+    }
+    fn register(&self, vm: &mut ScriptVm) {
+        match self {
+            Self::Diagnostics(_) => dorobot_plugin_diagnostics::DiagnosticsPlugin.register(vm),
+            Self::DoraCli(_) => dorobot_plugin_dora_cli::DoraCliPlugin.register(vm),
+        }
+    }
+    fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
+        match self {
+            Self::Diagnostics(runs) => dorobot_plugin_diagnostics::DiagnosticsPlugin
+                .create_with_runs_dir(panel, vm, Some(runs.clone())),
+            Self::DoraCli(binary) => dorobot_plugin_dora_cli::DoraCliPlugin
+                .create_with_binary(panel, vm, binary.clone()),
+        }
+    }
+}
+
+#[test]
+fn remaining_plugins_appearance_reload_restores_capture_setup_and_readonly_tools() {
+    let (mut cx, _) = setup();
+    let temp = tempfile::tempdir().unwrap();
+    let mut registry = PluginRegistry::default();
+    registry.register(Box::new(dorobot_plugin_collection::CollectionPlugin)).unwrap();
+    registry.register(Box::new(dorobot_plugin_control::ControlPlugin)).unwrap();
+    registry.register(Box::new(dorobot_plugin_node_status::NodeStatusPlugin)).unwrap();
+    registry.register(Box::new(AppearanceReadonlyPlugin::Diagnostics(temp.path().to_path_buf()))).unwrap();
+    registry.register(Box::new(AppearanceReadonlyPlugin::DoraCli(temp.path().join("missing-dora-cli")))).unwrap();
+    let pages = appearance_pages(&mut cx, &mut registry);
+    let mut backend = AppearanceBackend::new();
+    // A snapshot only: no StartCapture intent or hardware action is dispatched.
+    backend.nexus.kind = Some(dorobot_flex::api::nexus::NexusKind::Capture);
+    backend.nexus.busy = true;
+    backend.nexus.snapshot.phase = "ready".into();
+    let cases: &[(&str, &[&[LiveId]], &[&[LiveId]])] = &[
+        ("page_record", &[
+            ids!(nexus_capture.stage.front), ids!(nexus_capture.stage.follower),
+            ids!(nexus_capture.stage.front.head), ids!(nexus_capture.stage.follower.head),
+        ], &[
+            ids!(nexus_capture.reset), ids!(nexus_capture.pause), ids!(nexus_capture.record),
+            ids!(nexus_capture.finish), ids!(nexus_capture.save), ids!(nexus_capture.discard),
+            ids!(nexus_capture.replay), ids!(nexus_capture.stop),
+        ]),
+        ("nexus_setup", &[ids!(settings)], &[ids!(start), ids!(stop), ids!(open_saved)]),
+        ("node_status", &[ids!(failure_card), ids!(nodes_card), ids!(logs_card)],
+            &[ids!(load_path), ids!(browse), ids!(reload), ids!(live_connect), ids!(live_stop)]),
+        ("page_diagnostics", &[ids!(runs_card), ids!(log_card)],
+            &[ids!(refresh), ids!(lv_all), ids!(lv_warn), ids!(export), ids!(replay), ids!(run_0)]),
+        ("page_dora_cli", &[ids!(topics_card), ids!(output_card), ids!(nodes_card), ids!(params_card)],
+            &[ids!(cli_refresh), ids!(coord_refresh), ids!(topic_refresh), ids!(echo), ids!(stream_stop),
+                ids!(topic_0), ids!(node_0), ids!(param_0)]),
+    ];
+    for &(panel, cards, buttons) in cases {
+        registry.select(panel).unwrap();
+        let root = pages.widget(&cx, &[LiveId::from_str(panel)]);
+        let uid = root.widget_uid();
+        for light in [1.0, 0.0, 1.0] {
+            dorobot_flex::ui::frame::set_light_mode(light);
+            registry.sync(&mut cx, &appearance_context(&backend));
+            for &path in cards {
+                assert_appearance_card(&mut cx, &root, path, light);
+            }
+            for &path in buttons {
+                assert_appearance_button(&mut cx, &root, path, light);
+            }
+            appearance_reload(&mut cx, &mut registry, &pages);
+            registry.sync(&mut cx, &appearance_context(&backend));
+            assert_eq!(pages.widget(&cx, &[LiveId::from_str(panel)]).widget_uid(), uid);
+            for &path in cards {
+                assert_appearance_card(&mut cx, &root, path, light);
+            }
+            for &path in buttons {
+                assert_appearance_button(&mut cx, &root, path, light);
+            }
+            cx.with_vm(|vm| {
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "{panel}, light {light}: {errors:?}");
+            });
+        }
+    }
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}
+
+#[test]
+fn remaining_plugins_appearance_reload_restores_slam_mapping_and_maps() {
+    let (mut cx, _) = setup();
+    let mut registry = PluginRegistry::default();
+    registry.register(Box::new(dorobot_plugin_slam_nav_console::SlamNavConsolePlugin)).unwrap();
+    let pages = appearance_pages(&mut cx, &mut registry);
+    registry.select("slam_nav_console").unwrap();
+    let root = pages.widget(&cx, ids!(slam_nav_console));
+    let uid = root.widget_uid();
+    let mut backend = MockBackend::new();
+    registry.sync(&mut cx, &appearance_context(&backend));
+    let cases: &[(&[LiveId], &[&[LiveId]], &[&[LiveId]])] = &[
+        (ids!(mapping_tab), &[
+            ids!(mapping_page.mapping_inspector), ids!(mapping_page.mapping_viewport),
+        ], &[
+            ids!(mapping_page.live_connect), ids!(mapping_page.start_replay),
+            ids!(mapping_page.mapping_viewport.camera_fit),
+            ids!(mapping_page.mapping_viewport.camera_orbit),
+        ]),
+        (ids!(maps_tab), &[
+            ids!(maps_page.map_catalog), ids!(maps_page.current_map),
+            ids!(maps_page.grid_preview), ids!(maps_page.cloud_preview), ids!(maps_page.map_details),
+        ], &[
+            ids!(maps_page.import_map), ids!(maps_page.open_navigation), ids!(maps_page.grid_fit),
+            ids!(maps_page.cloud_preview.camera_fit), ids!(maps_page.cloud_preview.camera_orbit),
+        ]),
+    ];
+    for &(tab, cards, buttons) in cases {
+        // Only switch the console's local subpage. No connect, replay, import,
+        // map-editing or robot-control action is sent.
+        let tab_uid = root.button(&mut cx, tab).widget_uid();
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(tab_uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(registry.handle_actions(&mut cx, &actions, &mut backend));
+        for light in [1.0, 0.0, 1.0] {
+            dorobot_flex::ui::frame::set_light_mode(light);
+            registry.sync(&mut cx, &appearance_context(&backend));
+            for &path in cards {
+                assert_appearance_card(&mut cx, &root, path, light);
+            }
+            for &path in buttons {
+                assert_appearance_button(&mut cx, &root, path, light);
+            }
+            appearance_reload(&mut cx, &mut registry, &pages);
+            registry.sync(&mut cx, &appearance_context(&backend));
+            assert_eq!(pages.widget(&cx, ids!(slam_nav_console)).widget_uid(), uid);
+            for &path in cards {
+                assert_appearance_card(&mut cx, &root, path, light);
+            }
+            for &path in buttons {
+                assert_appearance_button(&mut cx, &root, path, light);
+            }
+            cx.with_vm(|vm| {
+                let errors = vm.take_errors();
+                assert!(errors.is_empty(), "SLAM {tab:?}, light {light}: {errors:?}");
+            });
+        }
+    }
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}
+
+// Real stylesheet reloads complement the custom light-instance regressions.
+// The headless host follows app_main's module reload and widget lifecycle.
+
+fn full_framework_appearance_reload(host: &mut Drawn, light: bool) {
+    dorobot_flex::ui::frame::set_light_mode(if light { 1.0 } else { 0.0 });
+    dorobot_ux::sync_appearance(&mut host.cx, light);
+    assert!(
+        std::mem::take(&mut host.cx.pending_style_reload),
+        "the appearance change did not request a real stylesheet reload"
+    );
+    host.cx.pending_live_edit_request = false;
+    host.cx.reload_generation += 1;
+    let registry = &host.registry;
+    host.cx.with_vm(|vm| {
+        vm.capture_errors();
+        vm.with_reload(|vm| {
+            // The same registration order as AppMain::script_mod: framework
+            // templates and app prototypes must be evaluated in the NEW sheet.
+            dorobot_studio_core::register_ui(vm);
+            registry.register_widgets(vm);
+            // app_main!'s Event::LiveEdit handler also re-evaluates retained
+            // runtime modules; omitting this would exercise a different path.
+            makepad_widgets::makepad_platform::script::reload::ScriptVmReload::run_kept_for_reload(vm);
+        });
+        let errors = vm.take_errors();
+        assert!(errors.is_empty(), "framework stylesheet reload: {errors:?}");
+    });
+    host.registry.reapply(&mut host.cx);
+    host.registry.mount(&mut host.cx, &host.pages).unwrap();
+    host.frame();
+    dorobot_ux::sync_appearance(&mut host.cx, light);
+    assert!(!host.cx.pending_style_reload, "the applied sheet did not remain current");
+}
+
+fn full_framework_control_colors(cx: &mut Cx, root: &WidgetRef, input_path: &[LiveId]) -> [[f32; 4]; 3] {
+    let status = root.widget(cx, ids!(status));
+    let label = status.borrow::<Label>().expect("plain AISLE status Label");
+    let instruction = root.widget(cx, input_path);
+    let input = instruction.borrow::<TextInput>().expect("plain framework TextInput");
+    let label_ink = label.draw_text.color;
+    let input_ink = input.draw_text.color;
+    let input_well = input.draw_bg.color;
+    [
+        [label_ink.x as f32, label_ink.y as f32, label_ink.z as f32, label_ink.w as f32],
+        [input_ink.x as f32, input_ink.y as f32, input_ink.z as f32, input_ink.w as f32],
+        [input_well.x as f32, input_well.y as f32, input_well.z as f32, input_well.w as f32],
+    ]
+}
+
+fn full_framework_luminance(color: [f32; 4]) -> f64 {
+    let channel = |value: f32| {
+        let value = value as f64;
+        if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+}
+
+#[test]
+fn aisle_full_framework_appearance_reload_rethemes_plain_controls_and_preserves_input() {
+    dorobot_flex::ui::frame::set_light_mode(1.0);
+    let mut host = Drawn::new("aisle_task");
+    // Make the starting framework appearance explicit before typing. Depending
+    // on register_ui's startup choice this can request the initial real reload.
+    dorobot_ux::sync_appearance(&mut host.cx, true);
+    if host.cx.pending_style_reload {
+        // The helper owns the landing of a reload; sync_appearance sees that
+        // the light sheet is already installed and leaves this request intact.
+        full_framework_appearance_reload(&mut host, true);
+    }
+    let root = host.pages.widget(&host.cx, ids!(aisle_task));
+    let uid = root.widget_uid();
+    host.click(ids!(aisle_task), ids!(instruction));
+    host.frame();
+    host.type_text("keep this task through theme changes");
+    host.frame();
+    let entered = root.text_input(&mut host.cx, ids!(instruction)).text();
+    assert!(entered.contains("keep this task through theme changes"));
+    let mut previous = full_framework_control_colors(&mut host.cx, &root, ids!(instruction));
+
+    for light in [false, true, false] {
+        full_framework_appearance_reload(&mut host, light);
+        assert_eq!(host.pages.widget(&host.cx, ids!(aisle_task)).widget_uid(), uid);
+        assert_eq!(root.text_input(&mut host.cx, ids!(instruction)).text(), entered);
+        let colors = full_framework_control_colors(&mut host.cx, &root, ids!(instruction));
+        assert_ne!(colors[0], previous[0], "plain Label ink did not change at light={light}");
+        assert_ne!(colors[1], previous[1], "TextInput ink did not change at light={light}");
+        assert_ne!(colors[2], previous[2], "TextInput well did not change at light={light}");
+        let label_ink = full_framework_luminance(colors[0]);
+        let input_ink = full_framework_luminance(colors[1]);
+        let input_well = full_framework_luminance(colors[2]);
+        if light {
+            assert!(label_ink < 0.2, "plain Label needs dark ink in light appearance: {colors:?}");
+            assert!(input_ink < 0.2 && input_well > 0.6,
+                "TextInput needs dark ink and a light well: {colors:?}");
+        } else {
+            assert!(label_ink > 0.6, "plain Label needs light ink in dark appearance: {colors:?}");
+            assert!(input_ink > 0.6 && input_well < 0.2,
+                "TextInput needs light ink and a dark well: {colors:?}");
+        }
+        let contrast = (input_ink.max(input_well) + 0.05) / (input_ink.min(input_well) + 0.05);
+        assert!(contrast >= 4.5, "TextInput contrast {contrast:.2}: {colors:?}");
+        host.cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "light={light}: {errors:?}");
+        });
+        previous = colors;
+    }
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}
+
+#[test]
+fn policy_full_framework_appearance_reload_preserves_input_and_readable_text() {
+    for (panel, input_path) in [
+        ("nexus_train", ids!(dataset) as &[LiveId]),
+        ("nexus_rollout", ids!(checkpoint)),
+    ] {
+        dorobot_flex::ui::frame::set_light_mode(1.0);
+        let mut host = Drawn::new(panel);
+        dorobot_ux::sync_appearance(&mut host.cx, true);
+        if host.cx.pending_style_reload {
+            full_framework_appearance_reload(&mut host, true);
+        }
+        let root = host.pages.widget(&host.cx, &[LiveId::from_str(panel)]);
+        let uid = root.widget_uid();
+        let input_uid = root.widget(&host.cx, input_path).widget_uid();
+        host.click(&[LiveId::from_str(panel)], input_path);
+        host.type_text("keep-policy-path");
+        host.frame();
+        let entered = root.text_input(&mut host.cx, input_path).text();
+        assert!(entered.contains("keep-policy-path"), "{panel}");
+        for light in [false, true, false] {
+            full_framework_appearance_reload(&mut host, light);
+            assert_eq!(root.widget_uid(), uid);
+            assert_eq!(root.widget(&host.cx, input_path).widget_uid(), input_uid);
+            assert_eq!(root.text_input(&mut host.cx, input_path).text(), entered);
+            let colors = full_framework_control_colors(&mut host.cx, &root, input_path);
+            let label = full_framework_luminance(colors[0]);
+            let ink = full_framework_luminance(colors[1]);
+            let well = full_framework_luminance(colors[2]);
+            if light {
+                assert!(label < 0.2 && ink < 0.2 && well > 0.6, "{panel}: {colors:?}");
+            } else {
+                assert!(label > 0.6 && ink > 0.6 && well < 0.2, "{panel}: {colors:?}");
+            }
+        }
+    }
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}
+
+// Template refresh must retain the Rust panel and dynamically mounted children.
+// Exercise the real Drawn input and framework stylesheet reload paths.
+
+fn lifecycle_template(vm: &mut ScriptVm) -> ScriptValue {
+    script_eval!(vm, {
+        use mod.prelude.widgets.* use mod.widgets.*
+        View{width: Fill height: Fill flow: Down padding: 16.0 spacing: 12.0
+            caption := Label{text: "Template lifecycle"}
+            count := Label{text: "Count 0"}
+            field := TextInput{width: Fill height: 44.0 empty_text: "Type a task"}
+            advance := Button{text: "Advance"}
+            runtime_slot := View{width: Fill height: 32.0}
+        }
+    })
+}
+
+struct LifecycleFactory(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl StudioPlugin for LifecycleFactory {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: "lifecycle.fixture",
+            title: "Lifecycle fixture",
+            api_version: API_VERSION,
+            panels: &[PanelDescriptor {
+                id: "lifecycle_panel",
+                title: "Lifecycle",
+                legacy_screen: None,
+            }],
+        }
+    }
+    fn register(&self, _: &mut ScriptVm) {}
+    fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
+        assert_eq!(panel, "lifecycle_panel");
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let value = lifecycle_template(vm);
+        let root = WidgetRef::script_from_value(vm, value);
+        // This child is intentionally absent from lifecycle_template. A style
+        // reload must keep a view mounted by the existing panel's constructor.
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.* use mod.widgets.* Label{text: "Runtime child"}
+        });
+        let child = WidgetRef::script_from_value(vm, value);
+        let slot = root.widget(vm.cx(), ids!(runtime_slot));
+        slot.borrow_mut::<View>().unwrap().children.push((live_id!(dynamic_caption), child));
+        vm.cx_mut().widget_tree_mark_dirty(slot.widget_uid());
+        Ok(Box::new(LifecyclePanel { root, counter: 0 }))
+    }
+}
+
+struct LifecyclePanel {
+    root: WidgetRef,
+    counter: usize,
+}
+
+impl PluginPanel for LifecyclePanel {
+    fn root(&self) -> WidgetRef { self.root.clone() }
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(lifecycle_template(vm))
+    }
+    fn sync(&mut self, _: &mut Cx, _: &PanelContext<'_>) {}
+    fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions, _: &mut dyn Backend) -> bool {
+        if self.root.button(cx, ids!(advance)).clicked(actions) {
+            self.counter += 1;
+            self.root.label(cx, ids!(count)).set_text(cx, &format!("Count {}", self.counter));
+            return true;
+        }
+        false
+    }
+}
+
+fn lifecycle_click(host: &mut Drawn) {
+    let root = host.pages.widget(&host.cx, ids!(lifecycle_panel));
+    let uid = root.button(&mut host.cx, ids!(advance)).widget_uid();
+    let actions = host.cx.capture_actions(|cx| {
+        cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(host.registry.handle_actions(&mut host.cx, &actions, &mut MockBackend::new()));
+    host.frame();
+}
+
+fn lifecycle_label_color(cx: &Cx, root: &WidgetRef) -> [f32; 4] {
+    let caption = root.widget(cx, ids!(caption));
+    let color = caption.borrow::<Label>().unwrap().draw_text.color;
+    [color.x as f32, color.y as f32, color.z as f32, color.w as f32]
+}
+
+#[test]
+fn pure_template_appearance_reload_preserves_panel_lifecycle_state_and_children() {
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+    let creates = Arc::new(AtomicUsize::new(0));
+    let slot: std::rc::Rc<std::cell::RefCell<Option<WidgetRef>>> = Default::default();
+    let app = slot.clone();
+    let mut cx = Cx::new(Box::new(move |cx, event| {
+        if let Some(root) = app.borrow().clone() {
+            root.handle_event(cx, event, &mut Scope::empty());
+        }
+    }));
+    cx.init_cx_os();
+    let mut registry = PluginRegistry::default();
+    registry.register(Box::new(LifecycleFactory(creates.clone()))).unwrap();
+    cx.with_vm(|vm| {
+        dorobot_studio_core::register_ui(vm);
+        registry.register_widgets(vm);
+        assert!(vm.take_errors().is_empty());
+    });
+    let pages = appearance_pages(&mut cx, &mut registry);
+    registry.select("lifecycle_panel").unwrap();
+    *slot.borrow_mut() = Some(pages.clone());
+    let target = ui_checks::UiCheckTarget::new(&mut cx);
+    let mut host = Drawn { cx, registry, pages, target, time: 1.0 };
+    host.frame();
+    dorobot_ux::sync_appearance(&mut host.cx, true);
+    if host.cx.pending_style_reload {
+        full_framework_appearance_reload(&mut host, true);
+    }
+
+    let root = host.pages.widget(&host.cx, ids!(lifecycle_panel));
+    let root_uid = root.widget_uid();
+    let paths: &[&[LiveId]] = &[
+        ids!(caption), ids!(count), ids!(field), ids!(advance),
+        ids!(runtime_slot), ids!(runtime_slot.dynamic_caption),
+    ];
+    let child_uids: Vec<_> = paths.iter().map(|path| {
+        let child = root.widget(&host.cx, path);
+        assert!(!child.is_empty(), "missing initial child {path:?}");
+        child.widget_uid()
+    }).collect();
+    host.click(ids!(lifecycle_panel), ids!(field));
+    host.frame();
+    host.type_text("preserve my task");
+    host.frame();
+    let typed = root.text_input(&mut host.cx, ids!(field)).text();
+    assert!(typed.contains("preserve my task"));
+    lifecycle_click(&mut host);
+    let mut count = 1;
+    let mut previous_color = lifecycle_label_color(&host.cx, &root);
+
+    for light in [false, true, false] {
+        full_framework_appearance_reload(&mut host, light);
+        assert_eq!(creates.load(Ordering::Relaxed), 1, "stylesheet reload called the factory");
+        let current = host.pages.widget(&host.cx, ids!(lifecycle_panel));
+        assert_eq!(current.widget_uid(), root_uid);
+        for (&path, &uid) in paths.iter().zip(&child_uids) {
+            assert_eq!(current.widget(&host.cx, path).widget_uid(), uid, "replaced child {path:?}");
+        }
+        assert_eq!(current.text_input(&mut host.cx, ids!(field)).text(), typed);
+        assert_eq!(current.label(&mut host.cx, ids!(count)).text(), format!("Count {count}"));
+        assert_eq!(current.label(&mut host.cx, ids!(runtime_slot.dynamic_caption)).text(), "Runtime child");
+        let color = lifecycle_label_color(&host.cx, &current);
+        assert_ne!(color, previous_color, "plain Label retained the previous stylesheet");
+        let luminance = full_framework_luminance(color);
+        assert!(if light { luminance < 0.2 } else { luminance > 0.6 },
+            "wrong framework Label ink at light={light}: {color:?}");
+        previous_color = color;
+        // A further action proves the Rust counter itself survived; retaining
+        // only the previously drawn label would not make the next value right.
+        lifecycle_click(&mut host);
+        count += 1;
+        assert_eq!(current.label(&mut host.cx, ids!(count)).text(), format!("Count {count}"));
+        host.cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "lifecycle reload: {errors:?}");
+        });
+    }
+    assert_eq!(creates.load(Ordering::Relaxed), 1);
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}

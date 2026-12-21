@@ -102,7 +102,7 @@ pub(crate) struct CloudPanel {
     root: WidgetRef,
     layers: CloudLayers,
     camera: CameraMode,
-    themed: Option<f64>,
+    themed: Option<(f64, u64)>,
 }
 
 impl CloudPanel {
@@ -115,11 +115,17 @@ impl CloudPanel {
         }
     }
 
+    pub(crate) fn reapply(&self, vm: &mut ScriptVm, source: ScriptValue) {
+        let mut root = self.root.clone();
+        root.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), source);
+    }
+
     pub(crate) fn theme(&mut self, cx: &mut Cx, light: f64) {
-        if self.themed == Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.themed == Some(style) {
             return;
         }
-        self.themed = Some(light);
+        self.themed = Some(style);
         let mut card = self.root.clone();
         script_apply_eval!(cx, card, {draw_bg +: {light: #(light)}});
         frame::apply_light(
