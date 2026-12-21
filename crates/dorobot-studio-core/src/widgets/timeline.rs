@@ -117,7 +117,7 @@ pub enum TimelineAction {
     None,
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct Timeline {
     #[deref]
     view: View,
@@ -161,6 +161,20 @@ pub struct Timeline {
     // Cached ruler rect
     #[rust]
     ruler_rect: Rect,
+}
+
+impl ScriptHook for Timeline {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
+        }
+    }
 }
 
 impl Widget for Timeline {

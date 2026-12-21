@@ -295,6 +295,18 @@ impl ScriptHook for RobotViewer {
             self.refresh_timer = vm.with_cx_mut(|cx| cx.start_interval(0.033));
         }
     }
+
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
+        }
+    }
 }
 
 impl Widget for RobotViewer {

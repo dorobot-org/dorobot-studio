@@ -420,7 +420,7 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct HardwareScreen {
     #[deref]
     view: View,
@@ -443,6 +443,20 @@ pub struct HardwareScreen {
     last_view_distance: f32,
     #[rust]
     last_synced: Option<(HardwareState, u64)>,
+}
+
+impl ScriptHook for HardwareScreen {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.last_synced = None;
+        }
+    }
 }
 
 impl Widget for HardwareScreen {

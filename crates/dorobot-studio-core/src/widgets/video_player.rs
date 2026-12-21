@@ -157,7 +157,7 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct VideoPlayer {
     #[deref]
     view: View,
@@ -287,6 +287,20 @@ fn get_char_bitmap(c: char) -> Option<[u8; 7]> {
             0b00000, 0b00000, 0b01110, 0b10001, 0b11111, 0b10000, 0b01110,
         ]),
         _ => None,
+    }
+}
+
+impl ScriptHook for VideoPlayer {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
+        }
     }
 }
 

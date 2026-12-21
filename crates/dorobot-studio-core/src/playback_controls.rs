@@ -211,7 +211,7 @@ pub enum PlaybackAction {
     None,
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct PlaybackControls {
     #[deref]
     view: View,
@@ -220,6 +220,20 @@ pub struct PlaybackControls {
     is_playing: bool,
     #[rust]
     themed_dark_mode: Option<u64>,
+}
+
+impl ScriptHook for PlaybackControls {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
+        }
+    }
 }
 
 impl Widget for PlaybackControls {
@@ -335,5 +349,58 @@ impl PlaybackControlsRef {
             .view
             .button(cx, ids!(buttons_row.play_btn))
             .set_text(cx, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_cache_clears_on_reload_but_not_on_eval() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+
+        let (controls, source) = cx.with_vm(|vm| {
+            crate::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                PlaybackControls{}
+            });
+            let widget = WidgetRef::script_from_value(vm, value);
+            (widget, value)
+        });
+
+        {
+            let mut inner = controls.borrow_mut::<PlaybackControls>().unwrap();
+            inner.themed_dark_mode = Some(1.0_f64.to_bits());
+        }
+
+        // Apply::Eval (used by script_apply_eval!) must keep the cache warm.
+        cx.with_vm(|vm| {
+            let mut inner = controls.borrow_mut::<PlaybackControls>().unwrap();
+            inner.on_after_apply(vm, &Apply::Eval, &mut Scope::empty(), source);
+        });
+        assert_eq!(
+            controls
+                .borrow::<PlaybackControls>()
+                .unwrap()
+                .themed_dark_mode,
+            Some(1.0_f64.to_bits())
+        );
+
+        // Apply::ScriptReapply (theme reload) must invalidate the cache.
+        cx.with_vm(|vm| {
+            let mut inner = controls.borrow_mut::<PlaybackControls>().unwrap();
+            inner.on_after_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), source);
+        });
+        assert_eq!(
+            controls
+                .borrow::<PlaybackControls>()
+                .unwrap()
+                .themed_dark_mode,
+            None
+        );
     }
 }

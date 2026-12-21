@@ -204,7 +204,7 @@ pub struct TimeSeriesChannel {
     pub visible: bool,
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct TimeSeriesPlot {
     #[deref]
     view: View,
@@ -253,6 +253,20 @@ pub struct TimeSeriesPlot {
     // Cached plot area for drawing
     #[rust]
     plot_rect: Rect,
+}
+
+impl ScriptHook for TimeSeriesPlot {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
+        }
+    }
 }
 
 impl Widget for TimeSeriesPlot {

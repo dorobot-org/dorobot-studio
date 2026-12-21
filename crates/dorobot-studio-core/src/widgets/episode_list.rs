@@ -210,7 +210,7 @@ struct FileEdge {
     file_node_id: LiveId,
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct EpisodeList {
     #[deref]
     view: View,
@@ -241,6 +241,20 @@ pub struct EpisodeList {
     themed_dark_mode: Option<u64>,
     #[rust]
     data_sources: Vec<DataSourceInfo>,
+}
+
+impl ScriptHook for EpisodeList {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
+        }
+    }
 }
 
 impl Widget for EpisodeList {

@@ -592,7 +592,7 @@ enum FolderRequest {
     Download(String),
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct LiveControlsSnapshot {
     selected_plugin: Option<String>,
     screen: Screen,
@@ -606,8 +606,7 @@ struct LiveControlsSnapshot {
     nano_active: bool,
     has_live: bool,
     live_task: String,
-    live_conn_present: bool,
-    live_conn_active: bool,
+    live_conn_phase: Option<dorobot_studio_core::api::live::ConnectionPhase>,
     live_conn_has_dataset: bool,
     rig_editing: bool,
     external_stream: bool,
@@ -1072,8 +1071,7 @@ impl App {
                 .is_some_and(|n| n.active),
             has_live: playback.live.is_some(),
             live_task: playback.stats.task.clone(),
-            live_conn_present: connection.is_some(),
-            live_conn_active: connection.is_some_and(|c| c.phase.active()),
+            live_conn_phase: connection.map(|c| c.phase),
             live_conn_has_dataset: connection.is_some_and(|c| c.dataset.is_some()),
             rig_editing: self.rig_editing,
             external_stream: self.external_stream,
@@ -1904,6 +1902,45 @@ mod navigation_tests {
             }
         }
         assert_eq!(evaluated, 48);
+    }
+
+    #[test]
+    fn live_controls_snapshot_distinguishes_connection_phases() {
+        use dorobot_studio_core::api::live::ConnectionPhase;
+
+        let base = LiveControlsSnapshot {
+            selected_plugin: None,
+            screen: Screen::Live,
+            nexus_record: false,
+            workflow: dorobot_studio_core::api::workflow::WorkflowState::default(),
+            recording: false,
+            has_last_take: false,
+            profile_label: String::new(),
+            record_saved: 0,
+            has_nano: false,
+            nano_active: false,
+            has_live: false,
+            live_task: String::new(),
+            live_conn_phase: Some(ConnectionPhase::Connecting),
+            live_conn_has_dataset: false,
+            rig_editing: false,
+            external_stream: true,
+            workflow_help: false,
+            workflow_more: false,
+            language: Language::English,
+            light_bits: 0.0_f64.to_bits(),
+        };
+        let streaming = LiveControlsSnapshot {
+            live_conn_phase: Some(ConnectionPhase::Streaming),
+            ..base.clone()
+        };
+        let failed = LiveControlsSnapshot {
+            live_conn_phase: Some(ConnectionPhase::Error),
+            ..base.clone()
+        };
+        assert_ne!(base, streaming);
+        assert_ne!(base, failed);
+        assert_ne!(streaming, failed);
     }
 }
 

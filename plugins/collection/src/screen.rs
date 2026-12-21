@@ -402,7 +402,7 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct RecordScreen {
     #[rust]
     loaded_urdf: Option<(std::path::PathBuf, std::path::PathBuf)>,
@@ -416,6 +416,20 @@ pub struct RecordScreen {
     last_synced: Option<(RecordState, u64)>,
     #[deref]
     view: View,
+}
+
+impl ScriptHook for RecordScreen {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.last_synced = None;
+        }
+    }
 }
 
 impl Widget for RecordScreen {
