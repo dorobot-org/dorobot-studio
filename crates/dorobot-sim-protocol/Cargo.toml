@@ -1,0 +1,15 @@
+[package]
+name = "dorobot-sim-protocol"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cross-platform, zero-C++-dependency Rust DSIM + SimControlV1 wire protocol and Studio projectors for DoRobot Studio <-> dora-nexus / dora-isaac-sim-ucx"
+
+# Intentionally zero external crate dependencies (pure Rust std) so dorobot-studio
+# can depend on it cleanly on macOS/Linux/Windows with instant offline builds and
+# zero libucx/C++ linkage.
+[dependencies]
+
+[[example]]
+name = "rust_live_interop"
+path = "examples/rust_live_interop.rs"

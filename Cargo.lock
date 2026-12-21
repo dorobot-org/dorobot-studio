@@ -2216,6 +2216,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dorobot-sim-protocol"
+version = "0.1.0"
+
+[[package]]
 name = "dorobot-studio-core"
 version = "0.1.0-rc.2"
 dependencies = [
@@ -2223,6 +2227,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "chrono",
+ "dorobot-sim-protocol",
  "dorobot-types",
  "dorobot-ux",
  "env_logger",
