@@ -47,7 +47,7 @@ const ESTOP_INCOMPLETE: [&str; 2] = [
 ];
 /// `ArpError::StopUnconfirmed` in Chinese.
 const NOT_CONFIRMED_YET: &str =
-    "机器人当时还没有确认停止。等 E-Stop 旁边那一行显示机器人已确认停止，再点 Stand / Reset";
+    "机器人当时还没有确认停止。等急停旁边那一行显示机器人已确认停止，再点站立 / 复位";
 pub(crate) const ROBOT_STATE_FRESH: Duration = Duration::from_secs(2);
 // A gesture that waited longer (e.g. while another page was shown) is dropped, not applied late.
 const GESTURE_MAX_AGE: Duration = Duration::from_secs(1);
@@ -103,7 +103,8 @@ script_mod! {
                 let enabled_color = mix(enabled_idle, enabled_hover, self.hover)
                 let disabled_color = mix(#xB4B4C2, #x787882, self.light)
                 let non_active = mix(enabled_color, disabled_color, self.is_disabled)
-                return mix(non_active, #xFFFFFF, self.active)
+                let active_color = mix(#xFFFFFF, #xE4EDF8, self.is_disabled)
+                return mix(non_active, active_color, self.active)
             }
         }
         draw_bg +:{
@@ -124,13 +125,17 @@ script_mod! {
                 let dis_fill = mix(#x15151A, #xEFEFF4, self.light)
                 let dis_edge = mix(#x32323E, #xD8D8E0, self.light)
 
-                // Active / Engaged (blue for connected/held/enabled, green for recording)
+                // Active / Engaged (blue for connected/held/enabled, green for recording).
+                // When an engaged control is also disabled (not clickable again), mute its fill
+                // slightly and suppress hover highlight so it reads as latched state, not clickable.
                 let blue_fill = mix(#x0A84FF, #x0066CC, self.light)
                 let green_fill = mix(#x28A745, #x1B8A4B, self.light)
-                let act_base = mix(blue_fill, green_fill, self.accent_kind)
+                let act_raw = mix(blue_fill, green_fill, self.accent_kind)
+                let act_base = mix(act_raw, dis_fill, 0.22 * self.is_disabled)
                 let act_hover = mix(act_base, #xFFFFFF, 0.10)
-                let act_fill = mix(act_base, act_hover, self.hover)
-                let act_edge = mix(mix(#x409CFF, #x0052A3, self.light), mix(#x34C759, #x15703C, self.light), self.accent_kind)
+                let act_fill = mix(act_base, act_hover, self.hover * (1.0 - self.is_disabled))
+                let act_raw_edge = mix(mix(#x409CFF, #x0052A3, self.light), mix(#x34C759, #x15703C, self.light), self.accent_kind)
+                let act_edge = mix(act_raw_edge, dis_edge, 0.30 * self.is_disabled)
 
                 let base_fill = mix(en_fill, dis_fill, self.is_disabled)
                 let base_edge = mix(en_edge, dis_edge, self.is_disabled)
@@ -356,7 +361,7 @@ script_mod! {
         estop_bar := View{
             width:Fill height:Fit flow:Right spacing:8.0
             padding:Inset{left:18.0 right:18.0 top:11.0 bottom:11.0}
-            estop := ButtonDanger{width:72.0 text:"E-Stop"}
+            estop := ButtonDanger{width:72.0 height:32.0 text:"E-Stop"}
             View{
                 width:Fill height:Fit flow:Down spacing:4.0
                 recover_hint := mod.widgets.OrchestrationRecoverHint{
@@ -1338,6 +1343,8 @@ pub struct OrchestrationPanel {
     root: WidgetRef,
     model: ScreenModel,
     tasks: Vec<CollectionTask>,
+    /// True once a Cloud task list load succeeded (even if 0 tasks came back).
+    cloud_tasks_loaded: bool,
     selected: usize,
     camera: usize,
     scrub: f64,
@@ -1419,6 +1426,7 @@ impl OrchestrationPanel {
             root: WidgetRef::script_from_value(vm, value),
             model: ScreenModel::default(),
             tasks: Vec::new(),
+            cloud_tasks_loaded: false,
             selected: 0,
             camera: 0,
             scrub: 1.0,
@@ -2656,6 +2664,7 @@ impl OrchestrationPanel {
                 dropdown.set_labels(cx, labels);
                 dropdown.set_selected_item(cx, self.selected);
                 self.tasks = tasks;
+                self.cloud_tasks_loaded = true;
                 self.cloud_status = format!("{} Cloud tasks", self.tasks.len());
             }
             Ok(CloudResponse::Claimed(task, url, device)) => {
@@ -3270,7 +3279,12 @@ impl OrchestrationPanel {
         }
         if self.tasks.is_empty() {
             let picker = self.root.drop_down(cx, ids!(task_picker));
-            picker.set_labels(cx, vec![said(lang, "Load Cloud tasks", "请先加载云端任务").into()]);
+            let empty_label = if self.cloud_tasks_loaded {
+                said(lang, "No tasks", "暂无云端任务")
+            } else {
+                said(lang, "Load Cloud tasks", "请先加载云端任务")
+            };
+            picker.set_labels(cx, vec![empty_label.into()]);
             picker.set_selected_item(cx, 0);
         } else {
             let labels: Vec<String> = self.tasks.iter().map(task_picker_label).collect();
@@ -3715,7 +3729,10 @@ impl OrchestrationPanel {
                 self.model.arp,
                 ArpState::LeaseHeld | ArpState::TeleopEnabled
             );
-        let robot_connected = self.model.arp != ArpState::Disconnected;
+        let robot_connected = matches!(
+            self.model.arp,
+            ArpState::Connected | ArpState::LeaseHeld | ArpState::TeleopEnabled
+        );
         let lease_held = matches!(
             self.model.arp,
             ArpState::LeaseHeld | ArpState::TeleopEnabled
@@ -4248,7 +4265,7 @@ fn discard_unconfirmed_text(language: Language, error: &str) -> String {
         ),
         Language::Chinese => format!(
             "录制器没有确认丢弃：{error}。这条录制可能还在。\
-             可以再点 Discard & Retry，或点 Abandon Wait 结束这次审核"
+             可以再点丢弃并重试，或点放弃等待结束这次审核"
         ),
     }
 }
@@ -4258,8 +4275,8 @@ fn freed_buttons(language: Language, hands_back: bool) -> &'static str {
     match (language, hands_back) {
         (Language::English, true) => "Stand / Reset and Return arm work again",
         (Language::English, false) => "Stand / Reset and Release Control work again",
-        (Language::Chinese, true) => "Stand / Reset 和 Return arm 又能用了",
-        (Language::Chinese, false) => "Stand / Reset 和 Release Control 又能用了",
+        (Language::Chinese, true) => "站立 / 复位和交还机械臂又能用了",
+        (Language::Chinese, false) => "站立 / 复位和释放控制权又能用了",
     }
 }
 
@@ -4279,11 +4296,11 @@ fn stop_timeout_text(language: Language, silent: Option<Duration>, hands_back: b
         ),
         (Language::Chinese, Some(seconds)) => format!(
             "录制器还没有结束这条录制。上次收到录制器状态是 {seconds} 秒前。\
-             点 Abandon Wait 就不再等它：{freed}，但这条录制可能没有保存"
+             点放弃等待就不再等它：{freed}，但这条录制可能没有保存"
         ),
         (Language::Chinese, None) => format!(
             "录制器还没有结束这条录制。还没有收到录制器的状态。\
-             点 Abandon Wait 就不再等它：{freed}，但这条录制可能没有保存"
+             点放弃等待就不再等它：{freed}，但这条录制可能没有保存"
         ),
     }
 }
@@ -4312,8 +4329,8 @@ fn came_back_text(language: Language, abandoned: bool, hands_back: bool) -> Stri
     let after = match (language, hands_back) {
         (Language::English, true) => "the stop, Stand / Reset or Return arm",
         (Language::English, false) => "the stop, Stand / Reset or Release Control",
-        (Language::Chinese, true) => "停止、Stand / Reset 或 Return arm",
-        (Language::Chinese, false) => "停止、Stand / Reset 或 Release Control",
+        (Language::Chinese, true) => "停止、站立 / 复位或交还机械臂",
+        (Language::Chinese, false) => "停止、站立 / 复位或释放控制权",
     };
     match (language, abandoned) {
         (Language::English, true) => {
@@ -4323,7 +4340,7 @@ fn came_back_text(language: Language, abandoned: bool, hands_back: bool) -> Stri
             "This take came back after the recorder did not end it: its end may show {after}"
         ),
         (Language::Chinese, true) => {
-            format!("这条录制在点了 Abandon Wait 之后回来了：它的结尾可能录到了{after}")
+            format!("这条录制在点了放弃等待之后回来了：它的结尾可能录到了{after}")
         }
         (Language::Chinese, false) => {
             format!("这条录制在录制器没有结束它之后回来了：它的结尾可能录到了{after}")
@@ -7463,13 +7480,13 @@ mod tests {
             live.panel.render(&mut live.cx, Instant::now());
             let after = match restarted {
                 true => "录制器没有结束它",
-                false => "点了 Abandon Wait ",
+                false => "点了放弃等待",
             };
             assert_eq!(
                 text(&live.cx, &live.panel, ids!(recorder_status)),
                 format!(
                     "待审核 · 7 帧 · 最大同步偏差 5.0 ms · 丢帧 0 · 这条录制在{after}之后\
-                     回来了：它的结尾可能录到了停止、Stand / Reset 或 Return arm"
+                     回来了：它的结尾可能录到了停止、站立 / 复位或交还机械臂"
                 )
             );
         }
@@ -7545,14 +7562,14 @@ mod tests {
             (
                 Language::Chinese,
                 true,
-                "这条录制在点了 Abandon Wait 之后回来了：它的结尾可能录到了停止、Stand / Reset 或 \
-                 Release Control",
+                "这条录制在点了放弃等待之后回来了：它的结尾可能录到了停止、站立 / 复位或\
+                 释放控制权",
             ),
             (
                 Language::Chinese,
                 false,
-                "这条录制在录制器没有结束它之后回来了：它的结尾可能录到了停止、Stand / Reset 或 \
-                 Release Control",
+                "这条录制在录制器没有结束它之后回来了：它的结尾可能录到了停止、站立 / 复位或\
+                 释放控制权",
             ),
         ];
         let back = [
@@ -10114,8 +10131,8 @@ mod tests {
         let now = Instant::now();
         let english = "The robot had not confirmed the stop yet. Once the line beside E-Stop says \
                        that it has, click Stand / Reset";
-        let chinese = "机器人当时还没有确认停止。等 E-Stop 旁边那一行显示机器人已确认停止，\
-                       再点 Stand / Reset";
+        let chinese = "机器人当时还没有确认停止。等急停旁边那一行显示机器人已确认停止，\
+                       再点站立 / 复位";
         // It quotes the line.
         let confirmed = Safety::StopConfirmed {
             nothing_held: false,
@@ -10282,7 +10299,7 @@ mod tests {
             (
                 Language::Chinese,
                 "录制器没有确认丢弃：unknown episode 'e'。这条录制可能还在。\
-                 可以再点 Discard & Retry，或点 Abandon Wait 结束这次审核",
+                 可以再点丢弃并重试，或点放弃等待结束这次审核",
             ),
         ] {
             let now = Instant::now();
@@ -10668,7 +10685,7 @@ mod tests {
             (
                 lost_teleop(),
                 STOPPED_TELEOP,
-                "遥操作已停止——头显重连过就先重新标定，再点 Stand / Reset 和 Enable Teleop",
+                "遥操作已停止——头显重连过就先重新标定，再点站立 / 复位和启用遥操",
                 false,
             ),
         ] {
@@ -10688,7 +10705,7 @@ mod tests {
             "telemetry_lost",
             "Feedback recovered — click E-Stop (press and let go) to re-confirm, \
              then Stand / Reset",
-            "反馈已恢复——请点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
+            "反馈已恢复——请点击急停（按下再松开）重新确认，然后点站立 / 复位",
         )] {
             panel.apply_robot_state(&mut cx, in_fault(fault, Some("prompt-1")), now);
             for (language, says) in [(Language::English, english), (Language::Chinese, chinese)] {
@@ -14853,8 +14870,8 @@ mod tests {
         assert_eq!(panel.root.label(&cx, ids!(tracking_text)).text(), "Waiting for XR tracking");
         assert_eq!(panel.root.label(&cx, ids!(step)).text(), "Ready to record");
 
-        // Switch to Chinese: every UI caption, placeholder, dropdown, and dynamic status line
-        // must render cleanly in Chinese without leaving mixed English labels behind.
+        // Switch to Chinese: verify key captions, placeholders, dropdowns, and localized status
+        // lines update cleanly (raw runtime identifiers and unmapped error strings pass through).
         panel.language = Language::Chinese;
         panel.render(&mut cx, now);
 
@@ -15045,8 +15062,19 @@ mod tests {
             assert_eq!(btn_shader(&mut cx, &panel, ids!(start), live_id!(active)), 1.0);
             assert_eq!(btn_shader(&mut cx, &panel, ids!(start), live_id!(accent_kind)), 1.0);
 
-            // 4) Style reload (theme switch) increments reload_generation: Chinese captions and
+            // 4) E-stopped robot must not keep `arp_connect` highlighted as healthy-active blue.
+            panel.model.arp = ArpState::Estopped;
+            panel.render(&mut cx, now);
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(arp_connect)),
+                Some(&(is_light, false, false, 0, gen)),
+                "arp_connect must not show active highlight while E-stopped (light={is_light})"
+            );
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(arp_connect), live_id!(active)), 0.0);
+
+            // 5) Style reload (theme switch) increments reload_generation: Chinese captions and
             //    button visual states must re-apply rather than staying stale from cache.
+            panel.model.arp = ArpState::TeleopEnabled;
             panel.language = Language::Chinese;
             panel.render(&mut cx, now);
             assert_eq!(panel.root.button(&cx, ids!(load)).text(), "加载任务");
@@ -15068,10 +15096,22 @@ mod tests {
         let (mut cx, mut panel) = panel_fixture(now);
         panel.render(&mut cx, now);
 
-        // Select index 1 (G1 arm SDK) and toggle EN <-> ZH: selection stays.
+        // Select index 1 (G1 arm SDK) and toggle EN <-> ZH: selection stays, and teleop_mode()
+        // resolves by dropdown index rather than the translated label string.
         panel.root.drop_down(&cx, ids!(mode)).set_selected_item(&mut cx, 1);
         panel.language = Language::Chinese;
         panel.render(&mut cx, now);
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_item(), 1);
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_label(), "G1 手臂 SDK");
+        let selected = panel.root.drop_down(&cx, ids!(mode)).selected_item();
+        assert_eq!(panel.model.teleop_mode(selected), Ok(TeleopMode::ArmSdk));
+
+        // Patching closed dropdown popup_menu on resize / style reload must keep both
+        // selected_item and localized labels intact.
+        let mut window = Window::new(&mut cx);
+        window.draw(&mut cx, &mut panel);
+        cx.reload_generation += 1;
+        window.send(&mut cx, &mut panel, &Event::Signal);
         assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_item(), 1);
         assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_label(), "G1 手臂 SDK");
 
@@ -15091,6 +15131,44 @@ mod tests {
         panel.render(&mut cx, now);
         assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_item(), 0);
         assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_label(), "sim");
+    }
+
+    #[test]
+    fn empty_cloud_tasks_keep_no_tasks_label_across_language_and_theme_reloads() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.language = Language::Chinese;
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.drop_down(&cx, ids!(task_picker)).selected_label(),
+            "请先加载云端任务"
+        );
+
+        // Simulate a successful Cloud load that returned 0 tasks.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(CloudResponse::Tasks(Vec::new()))).unwrap();
+        panel.cloud = Some(rx);
+        panel.poll_io(&mut cx, now);
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.drop_down(&cx, ids!(task_picker)).selected_label(),
+            "暂无云端任务"
+        );
+
+        // Style reload and EN <-> ZH toggles must preserve the loaded-empty state instead of
+        // reverting to "Load Cloud tasks" / "请先加载云端任务".
+        cx.reload_generation += 1;
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.drop_down(&cx, ids!(task_picker)).selected_label(),
+            "暂无云端任务"
+        );
+        panel.language = Language::English;
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.drop_down(&cx, ids!(task_picker)).selected_label(),
+            "No tasks"
+        );
     }
 
     #[test]

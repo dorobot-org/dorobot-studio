@@ -122,7 +122,7 @@ impl Safety {
                                               to re-confirm, then Stand / Reset"
                 .into(),
             Self::Recoverable => {
-                "反馈已恢复——请点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset".into()
+                "反馈已恢复——请点击急停（按下再松开）重新确认，然后点站立 / 复位".into()
             }
             Self::TeleopStopped { reason } if english => format!(
                 "Teleop stopped{} — recalibrate if the headset reconnected, \
@@ -133,7 +133,7 @@ impl Safety {
                     .unwrap_or_default()
             ),
             Self::TeleopStopped { reason } => format!(
-                "遥操作已停止{}——头显重连过就先重新标定，再点 Stand / Reset 和 Enable Teleop",
+                "遥操作已停止{}——头显重连过就先重新标定，再点站立 / 复位和启用遥操",
                 reason
                     .as_ref()
                     .map(|reason| format!("（{reason}）"))
@@ -1929,14 +1929,14 @@ mod tests {
                 Arm::Held,
                 "Feedback recovered — click E-Stop (press and let go) to re-confirm, \
                  then Stand / Reset",
-                "反馈已恢复——请点击 E-Stop（按下再松开）重新确认，然后点 Stand / Reset",
+                "反馈已恢复——请点击急停（按下再松开）重新确认，然后点站立 / 复位",
             ),
             (
                 Safety::TeleopStopped { reason: None },
                 Arm::Held,
                 "Teleop stopped — recalibrate if the headset reconnected, \
                  then Stand / Reset and Enable Teleop again",
-                "遥操作已停止——头显重连过就先重新标定，再点 Stand / Reset 和 Enable Teleop",
+                "遥操作已停止——头显重连过就先重新标定，再点站立 / 复位和启用遥操",
             ),
             (
                 Safety::TeleopStopped {
@@ -1945,7 +1945,7 @@ mod tests {
                 Arm::Held,
                 "Teleop stopped (stream_lost) — recalibrate if the headset reconnected, \
                  then Stand / Reset and Enable Teleop again",
-                "遥操作已停止（stream_lost）——头显重连过就先重新标定，再点 Stand / Reset 和 Enable Teleop",
+                "遥操作已停止（stream_lost）——头显重连过就先重新标定，再点站立 / 复位和启用遥操",
             ),
             (
                 CONFIRMED,
