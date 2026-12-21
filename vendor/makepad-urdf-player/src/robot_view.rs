@@ -1867,6 +1867,9 @@ impl WidgetNode for RobotView {
     }
 
     fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        if self.visible == visible {
+            return;
+        }
         self.visible = visible;
         self.area.redraw(cx);
     }
@@ -1883,9 +1886,17 @@ impl Widget for RobotView {
         // pan: shift+drag, right-drag or middle-drag (XrCamera only orbits/zooms)
         // A late script re-apply (web: fires when resources finish loading)
         // resets #[rust] state — view_rect, camera viewport — after the last
-        // draw. Self-heal: any event in that state forces a redraw, which
-        // repopulates them; until then accept pointer input everywhere.
-        if self.view_rect.size.x <= 1.0 {
+        // draw. Only self-heal on re-apply or direct pointer interaction when
+        // visible; unrendered instances on hidden pages/windows also receive
+        // background Timer/Signal events and must not trigger 60 Hz full
+        // redraws while idle.
+        if self.visible
+            && self.view_rect.size.x <= 1.0
+            && matches!(
+                event,
+                Event::ScriptReapply | Event::LiveEdit | Event::MouseDown(_) | Event::Scroll(_)
+            )
+        {
             // state can be reset behind our back (web script re-apply);
             // self.area resets too, so redraw globally to repopulate
             cx.redraw_all();

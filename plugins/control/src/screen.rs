@@ -441,6 +441,8 @@ pub struct HardwareScreen {
     viewport_aspect: f64,
     #[rust]
     last_view_distance: f32,
+    #[rust]
+    last_synced: Option<(HardwareState, u64)>,
 }
 
 impl Widget for HardwareScreen {
@@ -590,6 +592,19 @@ impl HardwareScreenRef {
             inner.finish_model(cx);
         }
         inner.sync_model_status(cx);
+        let drifted = dorobot_studio_core::ui::frame::light_needs_apply(
+            dorobot_studio_core::ui::frame::read_light(cx, &inner.view.draw_bg),
+            light,
+        );
+        if !drifted
+            && inner
+                .last_synced
+                .as_ref()
+                .is_some_and(|(prev, prev_light)| prev == state && *prev_light == light.to_bits())
+        {
+            return;
+        }
+        inner.last_synced = Some((state.clone(), light.to_bits()));
         let root = &mut inner.view;
 
         let nano = state.nano.as_ref();

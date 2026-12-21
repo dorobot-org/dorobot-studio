@@ -238,6 +238,8 @@ pub struct EpisodeList {
     #[rust]
     live_id_counter: u64,
     #[rust]
+    themed_dark_mode: Option<u64>,
+    #[rust]
     data_sources: Vec<DataSourceInfo>,
 }
 
@@ -285,18 +287,21 @@ impl Widget for EpisodeList {
         // takes the whole app down with a divide-by-zero in draw_list_2d rather
         // than degrading.
         let dm = get_global_dark_mode();
-        script_apply_eval!(cx, self.view, {
-            draw_bg +: { dark_mode: #(dm) }
-        });
-        let mut header = self.view.view(cx, ids!(header));
-        script_apply_eval!(cx, header, {
-            draw_bg +: { dark_mode: #(dm) }
-        });
-        script_apply_eval!(cx, self.file_tree, {
-            filler +: { dark_mode: #(dm) }
-            file_node +: { draw_bg +: { dark_mode: #(dm) } draw_text +: { dark_mode: #(dm) } }
-            folder_node +: { draw_bg +: { dark_mode: #(dm) } draw_text +: { dark_mode: #(dm) } }
-        });
+        if self.themed_dark_mode != Some(dm.to_bits()) {
+            self.themed_dark_mode = Some(dm.to_bits());
+            script_apply_eval!(cx, self.view, {
+                draw_bg +: { dark_mode: #(dm) }
+            });
+            let mut header = self.view.view(cx, ids!(header));
+            script_apply_eval!(cx, header, {
+                draw_bg +: { dark_mode: #(dm) }
+            });
+            script_apply_eval!(cx, self.file_tree, {
+                filler +: { dark_mode: #(dm) }
+                file_node +: { draw_bg +: { dark_mode: #(dm) } draw_text +: { dark_mode: #(dm) } }
+                folder_node +: { draw_bg +: { dark_mode: #(dm) } draw_text +: { dark_mode: #(dm) } }
+            });
+        }
 
         // Draw header
         self.view.draw_walk(cx, scope, walk)?;

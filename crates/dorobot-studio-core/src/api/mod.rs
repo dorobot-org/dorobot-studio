@@ -50,7 +50,7 @@ impl SyncState {
 }
 
 /// One dataset as shown on a Library card. Metadata only — no frames loaded.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DatasetSummary {
     pub id: String,
     pub name: String,
@@ -85,7 +85,7 @@ pub enum DeviceKind {
 }
 
 /// A device in the active rig profile, with live connection state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceStatus {
     pub name: String,
     /// Port, resolution, or other identifying detail.
@@ -110,7 +110,7 @@ impl SessionOutcome {
 }
 
 /// A past or resumable capture session.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionSummary {
     pub dataset: String,
     /// Preformatted for display; the backend owns date formatting.
@@ -120,7 +120,7 @@ pub struct SessionSummary {
     pub thumbnail: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LibraryState {
     pub datasets: Vec<DatasetSummary>,
     pub devices: Vec<DeviceStatus>,
@@ -140,7 +140,7 @@ pub enum StepState {
     Pending,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WizardStep {
     pub title: String,
     pub state: StepState,
@@ -165,7 +165,7 @@ impl JointProgress {
 }
 
 /// One joint's calibration row: learned range, live position, completion.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JointCalibration {
     pub name: String,
     pub min_deg: f32,
@@ -176,7 +176,7 @@ pub struct JointCalibration {
     pub progress: JointProgress,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HardwareState {
     /// Present when the supported Nano base driver is selected.
     pub nano: Option<supported::NanoState>,
@@ -218,7 +218,7 @@ pub enum TakeVerdict {
 }
 
 /// The just-finished episode, staged and awaiting save/discard.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TakeReview {
     /// Evenly spaced filmstrip frames from the staged take.
     pub thumbnails: Vec<PathBuf>,
@@ -228,7 +228,7 @@ pub struct TakeReview {
 }
 
 /// One live joint trace in the recording console.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiveJoint {
     pub name: String,
     pub value: f32,
@@ -238,7 +238,7 @@ pub struct LiveJoint {
     pub history: Vec<f32>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecordState {
     pub ready_to_record: bool,
     pub robot_urdf: Option<(PathBuf, PathBuf)>,

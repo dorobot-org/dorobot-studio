@@ -390,6 +390,8 @@ script_mod! {
 pub struct LibraryScreen {
     #[deref]
     view: View,
+    #[rust]
+    last_synced: Option<(LibraryState, u64)>,
 }
 
 impl Widget for LibraryScreen {
@@ -463,6 +465,19 @@ impl LibraryScreenRef {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
+        let drifted = crate::ui::frame::light_needs_apply(
+            crate::ui::frame::read_light(cx, &inner.view.draw_bg),
+            light,
+        );
+        if !drifted
+            && inner
+                .last_synced
+                .as_ref()
+                .is_some_and(|(prev, prev_light)| prev == state && *prev_light == light.to_bits())
+        {
+            return;
+        }
+        inner.last_synced = Some((state.clone(), light.to_bits()));
         let root = &mut inner.view;
         root.widget(cx, ids!(left_col.no_datasets))
             .set_visible(cx, state.datasets.is_empty());

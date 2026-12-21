@@ -222,6 +222,8 @@ pub struct TimeSeriesPlot {
     #[rust]
     channels: Vec<TimeSeriesChannel>,
     #[rust]
+    themed_dark_mode: Option<u64>,
+    #[rust]
     title: String,
 
     // Full data range (entire episode)
@@ -317,18 +319,21 @@ impl Widget for TimeSeriesPlot {
                 (channel.color, channel.dash) = channel_style(i, light);
             }
         }
-        let mut header = self.view.view(cx, ids!(header));
-        script_apply_eval!(cx, header, { draw_bg +: { dark_mode: #(dm) } });
-        let mut title = self.view.label(cx, ids!(header.title));
-        script_apply_eval!(cx, title, { draw_text +: { dark_mode: #(dm) } });
-        let mut y_axis = self.view.view(cx, ids!(content.y_axis));
-        script_apply_eval!(cx, y_axis, { draw_bg +: { dark_mode: #(dm) } });
-        let mut max_label = self.view.label(cx, ids!(content.y_axis.max_label));
-        script_apply_eval!(cx, max_label, { draw_text +: { dark_mode: #(dm) } });
-        let mut min_label = self.view.label(cx, ids!(content.y_axis.min_label));
-        script_apply_eval!(cx, min_label, { draw_text +: { dark_mode: #(dm) } });
-        let mut plot_area = self.view.view(cx, ids!(content.plot_area));
-        script_apply_eval!(cx, plot_area, { draw_bg +: { dark_mode: #(dm) } });
+        if self.themed_dark_mode != Some(dm.to_bits()) {
+            self.themed_dark_mode = Some(dm.to_bits());
+            let mut header = self.view.view(cx, ids!(header));
+            script_apply_eval!(cx, header, { draw_bg +: { dark_mode: #(dm) } });
+            let mut title = self.view.label(cx, ids!(header.title));
+            script_apply_eval!(cx, title, { draw_text +: { dark_mode: #(dm) } });
+            let mut y_axis = self.view.view(cx, ids!(content.y_axis));
+            script_apply_eval!(cx, y_axis, { draw_bg +: { dark_mode: #(dm) } });
+            let mut max_label = self.view.label(cx, ids!(content.y_axis.max_label));
+            script_apply_eval!(cx, max_label, { draw_text +: { dark_mode: #(dm) } });
+            let mut min_label = self.view.label(cx, ids!(content.y_axis.min_label));
+            script_apply_eval!(cx, min_label, { draw_text +: { dark_mode: #(dm) } });
+            let mut plot_area = self.view.view(cx, ids!(content.plot_area));
+            script_apply_eval!(cx, plot_area, { draw_bg +: { dark_mode: #(dm) } });
+        }
 
         // First draw the view (background, header, etc.)
         let _ = self.view.draw_walk(cx, scope, walk);

@@ -218,6 +218,8 @@ pub struct PlaybackControls {
 
     #[rust]
     is_playing: bool,
+    #[rust]
+    themed_dark_mode: Option<u64>,
 }
 
 impl Widget for PlaybackControls {
@@ -273,7 +275,10 @@ impl Widget for PlaybackControls {
     /// labelled "Play" while the episode was playing.
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let dm = get_global_dark_mode();
-        self.apply_theme(cx, dm);
+        if self.themed_dark_mode != Some(dm.to_bits()) {
+            self.themed_dark_mode = Some(dm.to_bits());
+            self.apply_theme(cx, dm);
+        }
         self.view.draw_walk(cx, scope, walk)
     }
 }
