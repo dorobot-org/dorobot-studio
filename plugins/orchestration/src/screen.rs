@@ -73,15 +73,248 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    let Section = Label{draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
-    let Detail = Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_META{}}}
+    let Section = Label{
+        draw_text +:{
+            light:instance(0.0)
+            text_style:mod.widgets.ux.TEXT_TITLE{}
+            get_color:fn(){ return mix(#xFFFFFF, #x1C1C1E, self.light) }
+        }
+    }
+    let Detail = Label{
+        width:Fill max_lines:0
+        draw_text +:{
+            light:instance(0.0)
+            text_style:mod.widgets.ux.TEXT_META{}
+            get_color:fn(){ return mix(#xFFFFFF, #x3A3A44, self.light) }
+        }
+    }
     let Row = View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}}
     // A row of buttons that goes on in the next line where the page is too narrow.
     let Buttons = View{width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:8.0 align:Align{y:0.5}}
-    let Action = mod.widgets.ux.ToolButton{}
-    let Field = TextInput{width:Fill height:32.0}
+    let Action = mod.widgets.ux.ToolButton{
+        draw_text +:{
+            light:instance(0.0)
+            is_disabled:instance(0.0)
+            active:instance(0.0)
+            accent_kind:instance(0.0)
+            get_color:fn(){
+                let enabled_idle = mix(#xFFFFFF, #x1C1C1E, self.light)
+                let enabled_hover = mix(#xFFFFFF, #x0055B3, self.light)
+                let enabled_color = mix(enabled_idle, enabled_hover, self.hover)
+                let disabled_color = mix(#xB4B4C2, #x787882, self.light)
+                let non_active = mix(enabled_color, disabled_color, self.is_disabled)
+                return mix(non_active, #xFFFFFF, self.active)
+            }
+        }
+        draw_bg +:{
+            light:instance(0.0)
+            is_disabled:instance(0.0)
+            active:instance(0.0)
+            accent_kind:instance(0.0)
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                // Clickable (enabled, inactive)
+                let en_idle = mix(#x32323D, #xFFFFFF, self.light)
+                let en_hover = mix(#x40404E, #xEDF4FF, self.light)
+                let en_down = mix(#x243A52, #xD6E7FF, self.light)
+                let en_fill = mix(mix(en_idle, en_hover, self.hover), en_down, self.down)
+                let en_edge = mix(mix(#x747488, #xB0B0C0, self.light), mix(#x64B5FF, #x0066CC, self.light), max(self.hover, self.focus))
+
+                // Disabled (flat recessed box, crisp readable label)
+                let dis_fill = mix(#x15151A, #xEFEFF4, self.light)
+                let dis_edge = mix(#x32323E, #xD8D8E0, self.light)
+
+                // Active / Engaged (blue for connected/held/enabled, green for recording)
+                let blue_fill = mix(#x0A84FF, #x0066CC, self.light)
+                let green_fill = mix(#x28A745, #x1B8A4B, self.light)
+                let act_base = mix(blue_fill, green_fill, self.accent_kind)
+                let act_hover = mix(act_base, #xFFFFFF, 0.10)
+                let act_fill = mix(act_base, act_hover, self.hover)
+                let act_edge = mix(mix(#x409CFF, #x0052A3, self.light), mix(#x34C759, #x15703C, self.light), self.accent_kind)
+
+                let base_fill = mix(en_fill, dis_fill, self.is_disabled)
+                let base_edge = mix(en_edge, dis_edge, self.is_disabled)
+                let fill = mix(base_fill, act_fill, self.active)
+                let edge = mix(base_edge, act_edge, self.active)
+
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
+                sdf.fill_keep(fill)
+                sdf.stroke(mix(edge, mix(#x64B5FF, #x0060CC, self.light), self.focus * (1.0 - self.is_disabled)), 1.0)
+                return sdf.result
+            }
+        }
+    }
+    let Field = TextInput{
+        width:Fill height:32.0
+        padding:Inset{left:8.0 right:8.0 top:6.0 bottom:6.0}
+        draw_text +:{
+            light:instance(0.0)
+            text_style:mod.widgets.ux.TEXT_BODY{}
+            get_color:fn(){
+                let ink = mix(#xFFFFFF, #x1C1C1E, self.light)
+                let placeholder = mix(#xC8C8D4, #x6E6E78, self.light)
+                let placeholder_focus = mix(#xE2E2EC, #x555560, self.light)
+                let disabled = mix(#xA8A8B6, #x8E8E93, self.light)
+                let ph = mix(placeholder, placeholder_focus, max(self.hover, self.focus))
+                return mix(mix(ink, ph, self.empty), disabled, self.disabled)
+            }
+        }
+        draw_bg +:{
+            light:instance(0.0)
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
+                sdf.fill_keep(mix(#x18181D, #xFFFFFF, self.light))
+                sdf.stroke(mix(mix(#x525260, #xC6C6CE, self.light), mix(#x0A84FF, #x0066CC, self.light), self.focus), 1.0)
+                return sdf.result
+            }
+        }
+        draw_selection +:{
+            light:instance(0.0)
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 3.0)
+                sdf.fill(mix(#x285A9E, #xB3D7FF, self.light))
+                return sdf.result
+            }
+        }
+        draw_cursor +:{
+            light:instance(0.0)
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 0.5)
+                let caret = mix(#xFFFFFF, #x0066CC, self.light)
+                sdf.fill(mix(#x00000000, caret, (1.0 - self.blink) * self.focus))
+                return sdf.result
+            }
+        }
+    }
+    let PopupItemDark = mod.widgets.PopupMenuItem{
+        width:Fill height:30.0 min_height:30.0
+        align:Align{x:0.0 y:0.5}
+        padding:Inset{left:26.0 right:14.0 top:0.0 bottom:0.0}
+        draw_text +:{
+            text_style:mod.widgets.ux.TEXT_BODY{}
+            get_color:fn(){
+                let idle = #xF2F2F7
+                let hov = #xFFFFFF
+                let act = #xFFFFFF
+                return mix(mix(mix(idle, hov, self.hover), act, self.active), #x8E8E98, self.disabled)
+            }
+        }
+        draw_bg +:{
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 4.0)
+                let hov = mix(#x00000000, #x323240, self.hover)
+                let act = mix(#x0A84FF, #x2896FF, self.hover)
+                let fill = mix(hov, act, self.active)
+                sdf.fill(fill)
+                let c = vec2(12.0, 0.5 * self.rect_size.y)
+                sdf.move_to(c.x - 3.5, c.y + 0.0)
+                sdf.line_to(c.x - 1.0, c.y + 2.8)
+                sdf.line_to(c.x + 3.8, c.y - 2.8)
+                sdf.stroke(mix(#x00000000, #xFFFFFF, self.active), 1.4)
+                return sdf.result
+            }
+        }
+    }
+    let PopupItemLight = mod.widgets.PopupMenuItem{
+        width:Fill height:30.0 min_height:30.0
+        align:Align{x:0.0 y:0.5}
+        padding:Inset{left:26.0 right:14.0 top:0.0 bottom:0.0}
+        draw_text +:{
+            text_style:mod.widgets.ux.TEXT_BODY{}
+            get_color:fn(){
+                let idle = #x1C1C1E
+                let hov = #x0055B3
+                let act = #xFFFFFF
+                return mix(mix(mix(idle, hov, self.hover), act, self.active), #x8E8E93, self.disabled)
+            }
+        }
+        draw_bg +:{
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 4.0)
+                let hov = mix(#x00000000, #xEDF4FF, self.hover)
+                let act = mix(#x0066CC, #x0055B3, self.hover)
+                let fill = mix(hov, act, self.active)
+                sdf.fill(fill)
+                let c = vec2(12.0, 0.5 * self.rect_size.y)
+                sdf.move_to(c.x - 3.5, c.y + 0.0)
+                sdf.line_to(c.x - 1.0, c.y + 2.8)
+                sdf.line_to(c.x + 3.8, c.y - 2.8)
+                sdf.stroke(mix(#x00000000, #xFFFFFF, self.active), 1.4)
+                return sdf.result
+            }
+        }
+    }
+    mod.widgets.OrchestrationPopupDark = mod.widgets.PopupMenuFlat{
+        width:150.0 height:Fit
+        padding:Inset{left:4.0 right:4.0 top:4.0 bottom:4.0}
+        draw_bg +:{
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
+                sdf.fill_keep(#x202028)
+                sdf.stroke(#x0A84FF, 1.0)
+                return sdf.result
+            }
+        }
+        menu_item:PopupItemDark{}
+    }
+    mod.widgets.OrchestrationPopupLight = mod.widgets.PopupMenuFlat{
+        width:150.0 height:Fit
+        padding:Inset{left:4.0 right:4.0 top:4.0 bottom:4.0}
+        draw_bg +:{
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
+                sdf.fill_keep(#xFFFFFF)
+                sdf.stroke(#x0066CC, 1.0)
+                return sdf.result
+            }
+        }
+        menu_item:PopupItemLight{}
+    }
     // `OrchestrationPage` limits the height, so an open list stays clear of the E-Stop bar.
-    let Choice = DropDown{height:32.0 popup_menu_position:PopupMenuPosition.BelowInput}
+    let Choice = DropDown{
+        height:32.0
+        padding:Inset{left:10.0 right:26.0 top:6.0 bottom:6.0}
+        popup_menu_position:PopupMenuPosition.BelowInput
+        popup_menu:mod.widgets.OrchestrationPopupDark{}
+        draw_bg +:{
+            light:instance(0.0)
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                let base = mix(#x282832, #xFFFFFF, self.light)
+                let hover = mix(#x343442, #xF2F6FA, self.light)
+                let open_bg = mix(#x202028, #xFFFFFF, self.light)
+                let edge = mix(#x626274, #xB6B6C4, self.light)
+                let accent = mix(#x0A84FF, #x0066CC, self.light)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
+                let fill = mix(mix(base, hover, self.hover), open_bg, self.active)
+                sdf.fill_keep(fill)
+                sdf.stroke(mix(edge, accent, max(self.focus, self.active)), 1.0)
+                let x = self.rect_size.x - 13.0
+                let y = self.rect_size.y * 0.5
+                let dir = mix(1.0, -1.0, self.active)
+                sdf.move_to(x - 3.5, y - 1.8 * dir)
+                sdf.line_to(x, y + 1.8 * dir)
+                sdf.line_to(x + 3.5, y - 1.8 * dir)
+                sdf.stroke(mix(mix(#xD0D0DC, #x555562, self.light), accent, self.active), 1.2)
+                return sdf.result
+            }
+        }
+        draw_text +:{
+            light:instance(0.0)
+            text_style:mod.widgets.ux.TEXT_BODY{}
+            get_color:fn(){
+                let ink = mix(#xFFFFFF, #x1C1C1E, self.light)
+                return mix(ink, mix(#xA8A8B6, #x787882, self.light), self.disabled)
+            }
+        }
+    }
     // What the tester must know: a warning, with `alarm` like an active E-stop, with `plain` like
     // the other details.
     let Safety = Label{
@@ -94,7 +327,8 @@ script_mod! {
             get_color:fn(){
                 let dark = mix(#xFF9F0A, #xFF453A, self.alarm)
                 let light = mix(#x996300, #xD70015, self.alarm)
-                return mix(mix(dark, light, self.light), self.color, self.plain)
+                let plain_color = mix(#xFFFFFF, #x1C1C1E, self.light)
+                return mix(mix(dark, light, self.light), plain_color, self.plain)
             }
         }
     }
@@ -122,7 +356,7 @@ script_mod! {
         estop_bar := View{
             width:Fill height:Fit flow:Right spacing:8.0
             padding:Inset{left:18.0 right:18.0 top:11.0 bottom:11.0}
-            estop := ButtonDanger{text:"E-Stop"}
+            estop := ButtonDanger{width:72.0 text:"E-Stop"}
             View{
                 width:Fill height:Fit flow:Down spacing:4.0
                 recover_hint := mod.widgets.OrchestrationRecoverHint{
@@ -135,7 +369,7 @@ script_mod! {
         }
         ScrollYView{
             width:Fill height:Fill flow:Down padding:18.0 spacing:11.0
-            Section{text:"Cloud Tasks"}
+            cloud_section := Section{text:"Cloud Tasks"}
             Row{
                 cloud_url := Field{empty_text:"Cloud URL (http://localhost:8080)"}
                 cloud_token := Field{empty_text:"Cloud Bearer token" is_password:true}
@@ -172,7 +406,7 @@ script_mod! {
                 arp_connect := Action{text:"Connect Robot"}
                 lease := Action{text:"Claim Control"}
                 reset := Action{text:"Stand / Reset"}
-                mode := Choice{width:Fit labels:["Simulation", "G1 arm SDK"]}
+                mode := Choice{width:150.0 labels:["Simulation", "G1 arm SDK"]}
                 enable := Action{text:"Enable Teleop"}
                 release := Action{text:"Release Control"}
                 handback := Action{text:"Return arm" visible:false}
@@ -187,11 +421,24 @@ script_mod! {
                 calibrate := Action{text:"Calibrate XR"}
             }
 
-            Section{text:"Guided Episode"}
-            step := Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
+            guided_section := Section{text:"Guided Episode"}
+            step := Label{
+                width:Fill max_lines:0
+                draw_text +:{
+                    light:instance(0.0)
+                    text_style:mod.widgets.ux.TEXT_TITLE{}
+                    get_color:fn(){ return mix(#xFFFFFF, #x1C1C1E, self.light) }
+                }
+            }
             step_list := Detail{}
             Buttons{
-                abnormal := CheckBox{text:"Abnormal episode"}
+                abnormal := CheckBox{
+                    text:"Abnormal episode"
+                    draw_text +:{
+                        light:instance(0.0)
+                        get_color:fn(){ return mix(#xFFFFFF, #x1C1C1E, self.light) }
+                    }
+                }
                 start := Action{text:"Start Recording"}
                 mark := Action{text:"Mark Step"}
                 stop := Action{text:"Stop Recording"}
@@ -217,10 +464,43 @@ script_mod! {
                 live_view := Action{text:"Open Live View"}
                 live_view_status := Detail{}
             }
-            Section{text:"Episode Preview"}
+            preview_section := Section{text:"Episode Preview"}
             Row{
-                camera := Choice{width:Fit labels:["All cameras"]}
-                scrub := Slider{width:Fill min:0.0 max:1.0 default:1.0}
+                camera := Choice{width:150.0 labels:["All cameras"]}
+                scrub := Slider{
+                    width:Fill height:32.0
+                    min:0.0 max:1.0 default:0.0
+                    text_input:TextInput{visible:false width:0.0 height:0.0}
+                    draw_bg +:{
+                        light:instance(0.0)
+                        pixel:fn(){
+                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                            let cy = self.rect_size.y * 0.5
+                            let pad = 8.0
+                            let track_w = max(1.0, self.rect_size.x - pad * 2.0)
+                            let track_h = 4.0
+                            // Track
+                            sdf.box(pad, cy - track_h * 0.5, track_w, track_h, 2.0)
+                            let track_en = mix(#x343440, #xDCDCE4, self.light)
+                            let track_dis = mix(#x22222A, #xE8E8EE, self.light)
+                            sdf.fill(mix(track_en, track_dis, self.disabled))
+                            // Active progress fill (only when enabled & > 0)
+                            let fill_w = self.slide_pos * track_w * (1.0 - self.disabled)
+                            if fill_w > 0.5 {
+                                sdf.box(pad, cy - track_h * 0.5, max(track_h, fill_w), track_h, 2.0)
+                                sdf.fill(mix(#x0A84FF, #x0066CC, self.light))
+                            }
+                            // Handle knob
+                            let kx = pad + self.slide_pos * track_w
+                            let kr = mix(mix(5.5, 6.5, max(self.hover, self.drag)), 4.5, self.disabled)
+                            let accent = mix(#x0A84FF, #x0066CC, self.light)
+                            sdf.circle(kx, cy, kr)
+                            sdf.fill_keep(mix(mix(#xF5F5F7, #xFFFFFF, self.light), mix(#x3A3A46, #xD0D0DA, self.light), self.disabled))
+                            sdf.stroke(mix(accent, mix(#x4E4E5E, #xBDBDC8, self.light), self.disabled), 1.4)
+                            return sdf.result
+                        }
+                    }
+                }
                 frame_count := Detail{width:Fit}
             }
             preview := Image{width:320.0 height:240.0 visible:false}
@@ -331,9 +611,14 @@ pub struct OrchestrationPage {
     /// The height of the window the page was last drawn in.
     #[rust]
     window_height: f64,
-    /// The drop-down whose list was limited last, and to what height.
+    /// The drop-down whose list was height-limited last, with its max height.
     #[rust]
     limited: Option<(WidgetUid, f64)>,
+    /// Per-dropdown cache of (flush width, light theme, reload generation) last applied to
+    /// `popup_menu` while the list was closed. Updating `popup_menu` only while closed preserves
+    /// Makepad's open-popup scroll position (so a selected row stays in view).
+    #[rust]
+    popup_sized: HashMap<WidgetUid, (f64, bool, u64)>,
 }
 
 impl OrchestrationPage {
@@ -503,6 +788,49 @@ impl OrchestrationPage {
         }
     }
 
+    /// Size and theme each closed drop-down's `popup_menu` before any pointer event can open it,
+    /// so the popup opens flush with its trigger without replacing `popup_menu` mid-open (which
+    /// would reset Makepad's scroll-to-selected state).
+    fn sync_closed_list_popups(&mut self, cx: &mut Cx) {
+        let light = light_mode() >= 0.5;
+        let gen = cx.reload_generation;
+        for path in LISTS {
+            let mut list = self.view.widget(cx, path);
+            if list.is_empty() {
+                continue;
+            }
+            let is_open = {
+                let mut node = a11y_tree::Node::default();
+                if let Some(dd) = list.borrow::<DropDown>() {
+                    dd.semantics(cx, &mut node);
+                }
+                node.states.contains(a11y_tree::States::EXPANDED)
+            };
+            if is_open {
+                continue;
+            }
+            let face = list.area().rect(cx);
+            if face.size.x <= 0.0 {
+                continue;
+            }
+            let width = face.size.x.round().max(150.0);
+            let key = (width, light, gen);
+            if self.popup_sized.get(&list.widget_uid()) == Some(&key) {
+                continue;
+            }
+            self.popup_sized.insert(list.widget_uid(), key);
+            if light {
+                script_apply_eval!(cx, list, {
+                    popup_menu: mod.widgets.OrchestrationPopupLight{ width: #(width) }
+                });
+            } else {
+                script_apply_eval!(cx, list, {
+                    popup_menu: mod.widgets.OrchestrationPopupDark{ width: #(width) }
+                });
+            }
+        }
+    }
+
     /// Keep the open list clear of the E-Stop bar. It hangs under its drop-down, or over it where
     /// there is more room; Makepad counts the room above up to the window's edge, but the bar ends
     /// it earlier. Called between frames, when every rect is final.
@@ -560,6 +888,7 @@ impl Widget for OrchestrationPage {
             cx.widget_action(uid, EstopAction::Confirm(prompt));
         }
 
+        self.sync_closed_list_popups(cx);
         let actions = cx.capture_actions(|cx| self.view.handle_event(cx, event, scope));
         let by_pointer = matches!(
             event,
@@ -864,10 +1193,12 @@ impl ScreenModel {
         Some(refusal)
     }
 
-    fn phase_note(&self, now: Instant) -> &'static str {
-        match self.fresh_robot(now).map(|robot| robot.phase) {
-            Some(GatePhase::Approach) => " · Approaching (对位中)",
-            Some(GatePhase::Follow) => " · Following",
+    fn phase_note(&self, now: Instant, language: Language) -> &'static str {
+        match (self.fresh_robot(now).map(|robot| robot.phase), language) {
+            (Some(GatePhase::Approach), Language::English) => " · Approaching (对位中)",
+            (Some(GatePhase::Approach), Language::Chinese) => " · 渐入对位中",
+            (Some(GatePhase::Follow), Language::English) => " · Following",
+            (Some(GatePhase::Follow), Language::Chinese) => " · 跟随中",
             _ => "",
         }
     }
@@ -1017,6 +1348,7 @@ pub struct OrchestrationPanel {
     control_status: String,
     message: String,
     mode_labels: Vec<String>,
+    mode_values: Vec<TeleopMode>,
     cloud: Option<Receiver<Result<CloudResponse, String>>>,
     opening_link: Option<Receiver<Result<RecorderLink, String>>>,
     recorder: Option<RecorderLink>,
@@ -1053,6 +1385,12 @@ pub struct OrchestrationPanel {
     gesture_refusal: Option<(String, Instant)>,
     /// The language of the host, as of its last sync.
     language: Language,
+    /// Last (language, style reload generation) applied to static widget captions and placeholders.
+    applied_language: Option<(Language, u64)>,
+    /// Last (light, style reload generation) applied to themed fields and dropdowns.
+    applied_theme: Option<(bool, u64)>,
+    /// Cached (light, enabled, active, accent_kind, reload_generation) per action button.
+    button_visuals: HashMap<LiveId, (bool, bool, bool, u8, u64)>,
     /// The last discarded take, if the recorder kept it, until the next recording.
     kept_take: Option<KeptTake>,
     /// The recorder answered the Discard of this episode that it does not have it.
@@ -1091,6 +1429,7 @@ impl OrchestrationPanel {
             control_status: String::new(),
             message: String::new(),
             mode_labels: Vec::new(),
+            mode_values: Vec::new(),
             cloud: None,
             opening_link: None,
             recorder: None,
@@ -1116,6 +1455,9 @@ impl OrchestrationPanel {
             handback_progress: None,
             gesture_refusal: None,
             language: Language::default(),
+            applied_language: None,
+            applied_theme: None,
+            button_visuals: HashMap::new(),
             kept_take: None,
             discard_unconfirmed: None,
             lost: None,
@@ -1294,7 +1636,7 @@ impl OrchestrationPanel {
     }
 
     fn show_task_cameras(&mut self, cx: &mut Cx, task: &CollectionTask) {
-        let mut cameras = vec!["All cameras".into()];
+        let mut cameras = vec![said(self.language, "All cameras", "全部相机").to_string()];
         cameras.extend(task.camera_names.iter().cloned());
         let dropdown = self.root.drop_down(cx, ids!(camera));
         dropdown.set_labels(cx, cameras);
@@ -1888,7 +2230,7 @@ impl OrchestrationPanel {
             (GuidedState::ReviewReady | GuidedState::Error, false) => Ok(GestureCommand::Discard),
             (state, _) => Err(format!(
                 "nothing to do for it now ({})",
-                state_label(state, self.model.local_dataset())
+                state_label(state, self.model.local_dataset(), self.language)
             )),
         }
     }
@@ -2305,10 +2647,10 @@ impl OrchestrationPanel {
                     .unwrap_or(0);
                 let mut labels = tasks
                     .iter()
-                    .map(|task| format!("{} · {} · {}", task.scene, task.status, task.task_id))
+                    .map(task_picker_label)
                     .collect::<Vec<_>>();
                 if labels.is_empty() {
-                    labels.push("No tasks".into());
+                    labels.push(said(self.language, "No tasks", "暂无云端任务").into());
                 }
                 let dropdown = self.root.drop_down(cx, ids!(task_picker));
                 dropdown.set_labels(cx, labels);
@@ -2776,7 +3118,13 @@ impl OrchestrationPanel {
         self.preview_dirty = false;
         let image = self.root.image(cx, ids!(preview));
         let label = self.root.label(cx, ids!(frame_count));
+        let scrub = self.root.slider(cx, ids!(scrub));
         let Some(session) = &self.model.session else {
+            image.set_texture(cx, None);
+            image.set_visible(cx, false);
+            scrub.set_disabled(cx, true);
+            scrub.set_value(cx, 0.0);
+            label.set_text(cx, said(self.language, "No preview frames", "暂无预览帧"));
             return;
         };
         let ring = session.preview();
@@ -2799,10 +3147,15 @@ impl OrchestrationPanel {
         {
             image.set_texture(cx, None);
             image.set_visible(cx, false);
-            label.set_text(cx, "No preview frames");
+            scrub.set_disabled(cx, true);
+            scrub.set_value(cx, 0.0);
+            label.set_text(cx, said(self.language, "No preview frames", "暂无预览帧"));
             return;
         }
-        let index = (self.scrub.clamp(0.0, 1.0) * (frames.len() - 1) as f64).round() as usize;
+        scrub.set_disabled(cx, false);
+        let clamped_scrub = self.scrub.clamp(0.0, 1.0);
+        scrub.set_value(cx, clamped_scrub);
+        let index = (clamped_scrub * (frames.len() - 1) as f64).round() as usize;
         let frame = frames[index];
         let shown = image.load_jpg_from_data(cx, &frame.jpeg).is_ok();
         image.set_visible(cx, shown);
@@ -2813,33 +3166,292 @@ impl OrchestrationPanel {
             );
             image.redraw(cx);
         } else {
-            label.set_text(cx, "Could not decode preview frame");
+            label.set_text(
+                cx,
+                said(self.language, "Could not decode preview frame", "无法解码预览帧"),
+            );
         }
     }
 
+    fn sync_language(&mut self, cx: &mut Cx) {
+        let key = (self.language, cx.reload_generation);
+        if self.applied_language == Some(key) {
+            return;
+        }
+        let lang = self.language;
+        self.applied_language = Some(key);
+        for (path, en, zh) in [
+            (ids!(cloud_section) as &[LiveId], "Cloud Tasks", "云端任务"),
+            (ids!(guided_section), "Guided Episode", "引导采集"),
+            (ids!(preview_section), "Episode Preview", "片段预览"),
+            (
+                ids!(release_warning),
+                "Release Control puts the robot into damped mode.",
+                "释放控制权会使机器人进入阻尼模式。",
+            ),
+        ] {
+            self.root.label(cx, path).set_text(cx, said(lang, en, zh));
+        }
+        for (path, en, zh) in [
+            (ids!(estop) as &[LiveId], "E-Stop", "急停"),
+            (ids!(load), "Load Tasks", "加载任务"),
+            (ids!(device_change), "Change", "更改"),
+            (ids!(claim), "Claim / Resume Task", "认领 / 继续任务"),
+            (ids!(local_create), "Create Local Task", "创建本地任务"),
+            (ids!(link), "Connect Telemetry", "连接遥测"),
+            (ids!(unlink), "Disconnect", "断开连接"),
+            (ids!(lease), "Claim Control", "获取控制权"),
+            (ids!(reset), "Stand / Reset", "站立 / 复位"),
+            (ids!(enable), "Enable Teleop", "启用遥操"),
+            (ids!(release), "Release Control", "释放控制权"),
+            (ids!(calibrate), "Calibrate XR", "标定 XR"),
+            (ids!(start), "Start Recording", "开始录制"),
+            (ids!(mark), "Mark Step", "标记步骤"),
+            (ids!(stop), "Stop Recording", "停止录制"),
+            (ids!(retry), "Retry Recorder Command", "重试录制命令"),
+            (ids!(abandon), "Abandon Wait", "放弃等待"),
+            (ids!(live_view), "Open Live View", "打开实时视图"),
+            (ids!(discard), "Discard & Retry", "丢弃并重试"),
+            (ids!(review), "Open in Cloud Reviewer", "在云端审阅中打开"),
+        ] {
+            self.root.button(cx, path).set_text(cx, said(lang, en, zh));
+        }
+        let abnormal = self.root.check_box(cx, ids!(abnormal));
+        abnormal.set_text(said(lang, "Abnormal episode", "异常片段"));
+        abnormal.redraw(cx);
+        for (path, en, zh) in [
+            (
+                ids!(cloud_url) as &[LiveId],
+                "Cloud URL (http://localhost:8080)",
+                "云端地址（http://localhost:8080）",
+            ),
+            (
+                ids!(cloud_token),
+                "Cloud Bearer token",
+                "云端认证令牌（Bearer Token）",
+            ),
+            (ids!(project), "Project (optional)", "项目名（可选）"),
+            (ids!(device_id), "Device ID", "设备 ID"),
+            (
+                ids!(local_task),
+                "Local task ID (no Cloud)",
+                "本地任务 ID（无需云端）",
+            ),
+            (
+                ids!(local_steps),
+                "Steps, comma separated (reach, grasp)",
+                "步骤列表，逗号分隔（如：接近, 抓取）",
+            ),
+            (
+                ids!(zenoh_endpoint),
+                "Zenoh endpoint (tcp/localhost:7447)",
+                "Zenoh 端点（tcp/localhost:7447）",
+            ),
+            (
+                ids!(gateway_url),
+                "ARP gateway (ws://localhost:9000)",
+                "ARP 网关（ws://localhost:9000）",
+            ),
+            (
+                ids!(gateway_token),
+                "ARP Bearer token",
+                "ARP 认证令牌（Bearer Token）",
+            ),
+            (
+                ids!(robot_id),
+                "ARP robot ID (defaults to device ID)",
+                "ARP 机器人 ID（默认同设备 ID）",
+            ),
+            (ids!(source), "XR source ID (optional)", "XR 数据源 ID（可选）"),
+        ] {
+            if let Some(mut input) = self.root.text_input(cx, path).borrow_mut() {
+                input.set_empty_text(cx, said(lang, en, zh).to_string());
+            }
+        }
+        if self.tasks.is_empty() {
+            let picker = self.root.drop_down(cx, ids!(task_picker));
+            picker.set_labels(cx, vec![said(lang, "Load Cloud tasks", "请先加载云端任务").into()]);
+            picker.set_selected_item(cx, 0);
+        } else {
+            let labels: Vec<String> = self.tasks.iter().map(task_picker_label).collect();
+            let picker = self.root.drop_down(cx, ids!(task_picker));
+            let selected = self.selected.min(labels.len().saturating_sub(1));
+            picker.set_labels(cx, labels);
+            picker.set_selected_item(cx, selected);
+        }
+        let mut cameras = vec![said(lang, "All cameras", "全部相机").to_string()];
+        if let Some(task) = &self.model.task {
+            cameras.extend(task.camera_names.iter().cloned());
+        }
+        let camera_dropdown = self.root.drop_down(cx, ids!(camera));
+        let selected_cam = self.camera.min(cameras.len().saturating_sub(1));
+        camera_dropdown.set_labels(cx, cameras);
+        camera_dropdown.set_selected_item(cx, selected_cam);
+        self.mode_labels.clear();
+        self.preview_dirty = true;
+    }
+
+    fn sync_theme(&mut self, cx: &mut Cx) {
+        let light = light_mode() >= 0.5;
+        let key = (light, cx.reload_generation);
+        if self.applied_theme == Some(key) {
+            return;
+        }
+        self.applied_theme = Some(key);
+        let light_f = if light { 1.0 } else { 0.0 };
+        for path in [
+            ids!(cloud_section) as &[LiveId],
+            ids!(task_summary),
+            ids!(cloud_status),
+            ids!(control_title),
+            ids!(release_warning),
+            ids!(control_status),
+            ids!(arm_status),
+            ids!(tracking_text),
+            ids!(guided_section),
+            ids!(step),
+            ids!(step_list),
+            ids!(abnormal),
+            ids!(recorder_timeout),
+            ids!(recorder_status),
+            ids!(gesture_refusal),
+            ids!(thumb_label0),
+            ids!(thumb_label1),
+            ids!(thumb_label2),
+            ids!(thumb_label3),
+            ids!(live_view_status),
+            ids!(preview_section),
+            ids!(frame_count),
+            ids!(kept_take_text),
+            ids!(message),
+        ] {
+            let mut label = self.root.widget(cx, path);
+            if !label.is_empty() {
+                script_apply_eval!(cx, label, { draw_text +:{ light: #(light_f) } });
+            }
+        }
+        for path in [
+            ids!(cloud_url) as &[LiveId],
+            ids!(cloud_token),
+            ids!(project),
+            ids!(device_id),
+            ids!(local_task),
+            ids!(local_steps),
+            ids!(zenoh_endpoint),
+            ids!(gateway_url),
+            ids!(gateway_token),
+            ids!(robot_id),
+            ids!(source),
+        ] {
+            let mut field = self.root.widget(cx, path);
+            if !field.is_empty() {
+                script_apply_eval!(cx, field, {
+                    draw_bg +:{ light: #(light_f) }
+                    draw_text +:{ light: #(light_f) }
+                    draw_selection +:{ light: #(light_f) }
+                    draw_cursor +:{ light: #(light_f) }
+                });
+            }
+        }
+        for path in [ids!(task_picker) as &[LiveId], ids!(mode), ids!(camera)] {
+            let mut choice = self.root.widget(cx, path);
+            if !choice.is_empty() {
+                script_apply_eval!(cx, choice, {
+                    draw_bg +:{ light: #(light_f) }
+                    draw_text +:{ light: #(light_f) }
+                });
+            }
+        }
+        let mut scrub = self.root.widget(cx, ids!(scrub));
+        if !scrub.is_empty() {
+            script_apply_eval!(cx, scrub, { draw_bg +:{ light: #(light_f) } });
+        }
+    }
+
+    fn apply_action_visual(
+        &mut self,
+        cx: &mut Cx,
+        path: &[LiveId],
+        enabled: bool,
+        active: bool,
+        accent_kind: u8,
+    ) {
+        let light = light_mode() >= 0.5;
+        let key = path[0];
+        let state = (light, enabled, active, accent_kind, cx.reload_generation);
+        if self.button_visuals.get(&key) == Some(&state) {
+            return;
+        }
+        self.button_visuals.insert(key, state);
+        let light_f = if light { 1.0 } else { 0.0 };
+        let disabled_f = if enabled { 0.0 } else { 1.0 };
+        let active_f = if active { 1.0 } else { 0.0 };
+        let accent_f = f64::from(accent_kind);
+        let mut btn = self.root.widget(cx, path);
+        script_apply_eval!(cx, btn, {
+            draw_bg +:{
+                light: #(light_f)
+                is_disabled: #(disabled_f)
+                active: #(active_f)
+                accent_kind: #(accent_f)
+            }
+            draw_text +:{
+                light: #(light_f)
+                is_disabled: #(disabled_f)
+                active: #(active_f)
+                accent_kind: #(accent_f)
+            }
+        });
+    }
+
     fn render(&mut self, cx: &mut Cx, now: Instant) {
+        self.sync_language(cx);
+        self.sync_theme(cx);
+        let lang = self.language;
+        let cloud_status_text = localize_status_message(lang, &self.cloud_status);
         self.root
             .label(cx, ids!(cloud_status))
-            .set_text(cx, &self.cloud_status);
+            .set_text(cx, &cloud_status_text);
         let (progress, task_summary) = self.model.task.as_ref().map_or(
-            (0.0, "Select and claim a task to begin".to_string()),
+            (
+                0.0,
+                said(
+                    lang,
+                    "Select and claim a task to begin",
+                    "请选择并认领一个任务以开始",
+                )
+                .to_string(),
+            ),
             |task| {
                 if let Some(dataset) = self.model.local_dataset() {
                     // Saves are not counted locally, so a local task shows no episode count.
-                    return (0.0, format!("Local dataset {dataset}"));
+                    return (
+                        0.0,
+                        match lang {
+                            Language::English => format!("Local dataset {dataset}"),
+                            Language::Chinese => format!("本地数据集 {dataset}"),
+                        },
+                    );
                 }
                 let fraction =
                     f64::from(task.completed_episodes) / f64::from(task.target_episodes.max(1));
-                (
-                    fraction,
-                    format!(
+                let summary = match lang {
+                    Language::English => format!(
                         "{}/{} episodes · {}\n{}",
                         task.completed_episodes,
                         task.target_episodes,
                         task.scene,
                         task.initial_state_desc
                     ),
-                )
+                    Language::Chinese => format!(
+                        "已完成 {}/{} 条 · {}\n{}",
+                        task.completed_episodes,
+                        task.target_episodes,
+                        task.scene,
+                        task.initial_state_desc
+                    ),
+                };
+                (fraction, summary)
             },
         );
         self.root
@@ -2849,38 +3461,57 @@ impl OrchestrationPanel {
             .label(cx, ids!(task_summary))
             .set_text(cx, &task_summary);
         // Generic until a connection says which robot this is.
-        let robot = if self.model.arp == ArpState::Disconnected {
-            "Robot"
+        let (control_title_text, connect_robot_text) = if self.model.arp == ArpState::Disconnected {
+            (
+                said(lang, "Robot Control & XR", "机器人控制与 XR").to_string(),
+                said(lang, "Connect Robot", "连接机器人").to_string(),
+            )
         } else {
-            self.model.robot_label()
+            let robot = self.model.robot_label();
+            match lang {
+                Language::English => (format!("{robot} Control & XR"), format!("Connect {robot}")),
+                Language::Chinese => (format!("{robot} 控制与 XR"), format!("连接 {robot}")),
+            }
         };
         self.root
             .label(cx, ids!(control_title))
-            .set_text(cx, &format!("{robot} Control & XR"));
+            .set_text(cx, &control_title_text);
         self.root
             .button(cx, ids!(arp_connect))
-            .set_text(cx, &format!("Connect {robot}"));
+            .set_text(cx, &connect_robot_text);
         let silent = driver_silent(&self.facts(now));
         let lease = self.lease_line(now);
         self.root
             .label(cx, ids!(control_status))
-            .set_text(cx, &format!("{lease}{}", self.model.phase_note(now)));
+            .set_text(cx, &format!("{lease}{}", self.model.phase_note(now, lang)));
         self.render_robot_notes(cx, now);
-        let modes = self
-            .model
-            .mode_choices()
-            .into_iter()
-            .map(|(label, _)| label)
+        let mode_choices = self.model.mode_choices();
+        let modes = mode_choices
+            .iter()
+            .map(|(label, _)| localize_mode_label(lang, label))
             .collect::<Vec<_>>();
-        if modes != self.mode_labels {
+        let mode_values = mode_choices
+            .into_iter()
+            .map(|(_, mode)| mode)
+            .collect::<Vec<_>>();
+        if modes != self.mode_labels || mode_values != self.mode_values {
             let dropdown = self.root.drop_down(cx, ids!(mode));
+            // Keep the current selection only across a pure language switch (same mode list);
+            // whenever robot capabilities change the available modes, reset safely to index 0.
+            let next_index = if mode_values == self.mode_values {
+                dropdown.selected_item().min(modes.len().saturating_sub(1))
+            } else {
+                0
+            };
             dropdown.set_labels(cx, modes.clone());
-            dropdown.set_selected_item(cx, 0);
+            dropdown.set_selected_item(cx, next_index);
             self.mode_labels = modes;
+            self.mode_values = mode_values;
         }
+        let message_text = localize_status_message(lang, &self.message);
         self.root
             .label(cx, ids!(message))
-            .set_text(cx, &self.message);
+            .set_text(cx, &message_text);
         self.render_kept_take(cx);
         let tracking = self.model.fresh_tracking(now);
         let (color, tracking_text) = tracking.map_or_else(
@@ -2888,9 +3519,9 @@ impl OrchestrationPanel {
                 (
                     vec4(0.51, 0.51, 0.55, 1.0),
                     if self.model.tracking.is_some() {
-                        "XR telemetry stale".into()
+                        said(lang, "XR telemetry stale", "XR 遥测数据过期").into()
                     } else {
-                        "Waiting for XR tracking".into()
+                        said(lang, "Waiting for XR tracking", "等待 XR 追踪接入").into()
                     },
                 )
             },
@@ -2912,17 +3543,26 @@ impl OrchestrationPanel {
                     _ => vec4(0.87, 0.60, 0.15, 1.0),
                 };
                 let calibrated = if tracking.calibrated {
-                    format!("Calibrated ({})", tracking.calibration_id)
+                    match lang {
+                        Language::English => format!("Calibrated ({})", tracking.calibration_id),
+                        Language::Chinese => format!("已标定（{}）", tracking.calibration_id),
+                    }
                 } else {
-                    "Calibration required".into()
+                    said(lang, "Calibration required", "需要标定").into()
                 };
-                (
-                    color,
-                    format!(
+                let line = match lang {
+                    Language::English => format!(
                         "{} · {:?} · {:?} · {calibrated}",
                         tracking.source_id, tracking.tracking_state, tracking.safety_state
                     ),
-                )
+                    Language::Chinese => format!(
+                        "{} · {} · {} · {calibrated}",
+                        tracking.source_id,
+                        tracking_state_zh(tracking.tracking_state),
+                        safety_state_zh(tracking.safety_state)
+                    ),
+                };
+                (color, line)
             },
         );
         self.root
@@ -2932,30 +3572,38 @@ impl OrchestrationPanel {
         script_apply_eval!(cx, lamp, { draw_bg +:{ color: #(color) } });
 
         let state = self.model.state();
-        let state_text = state_label(state, self.model.local_dataset());
+        let state_text = state_label(state, self.model.local_dataset(), lang);
         let step_text =
             if let Some(deadline) = self.model.reset_until.filter(|deadline| *deadline > now) {
-                format!(
-                    "Reset countdown · {:.0} s",
-                    deadline.duration_since(now).as_secs_f64().ceil()
-                )
+                let secs = deadline.duration_since(now).as_secs_f64().ceil();
+                match lang {
+                    Language::English => format!("Reset countdown · {secs:.0} s"),
+                    Language::Chinese => format!("复位倒计时 · {secs:.0} 秒"),
+                }
             } else if state == GuidedState::Recording {
                 self.model
                     .session
                     .as_ref()
                     .and_then(GuidedCollectionSession::active_step)
                     .map_or_else(
-                        || "Recording · stop when finished".into(),
+                        || {
+                            said(
+                                lang,
+                                "Recording · stop when finished",
+                                "录制中 · 完成后点击停止",
+                            )
+                            .into()
+                        },
                         |step| {
                             let elapsed = self
                                 .model
                                 .step_started
                                 .map_or(0.0, |start| now.duration_since(start).as_secs_f64());
-                            format!(
-                                "{} · {:.0} s remaining",
-                                step.display,
-                                (step.expected_sec - elapsed).max(0.0).ceil()
-                            )
+                            let rem = (step.expected_sec - elapsed).max(0.0).ceil();
+                            match lang {
+                                Language::English => format!("{} · {rem:.0} s remaining", step.display),
+                                Language::Chinese => format!("{} · 剩余 {rem:.0} 秒", step.display),
+                            }
                         },
                     )
             } else {
@@ -2988,24 +3636,27 @@ impl OrchestrationPanel {
         let status = self.model.recorder.as_ref().map_or_else(
             || {
                 if state == GuidedState::Recording {
-                    "Waiting for recorder status".into()
+                    said(lang, "Waiting for recorder status", "等待录制器状态").into()
                 } else {
                     state_text.clone()
                 }
             },
             |status| {
-                format!(
-                    "{} · {} frames · {:.1} ms max skew · {} dropped{}",
-                    state_text,
-                    status.frame_count,
-                    status.max_skew_ms,
-                    status.dropped_frames,
-                    status
-                        .error
-                        .as_ref()
-                        .map(|error| format!(" · {error}"))
-                        .unwrap_or_default()
-                )
+                let err = status
+                    .error
+                    .as_ref()
+                    .map(|error| format!(" · {error}"))
+                    .unwrap_or_default();
+                match lang {
+                    Language::English => format!(
+                        "{} · {} frames · {:.1} ms max skew · {} dropped{err}",
+                        state_text, status.frame_count, status.max_skew_ms, status.dropped_frames
+                    ),
+                    Language::Chinese => format!(
+                        "{} · {} 帧 · 最大同步偏差 {:.1} ms · 丢帧 {}{err}",
+                        state_text, status.frame_count, status.max_skew_ms, status.dropped_frames
+                    ),
+                }
             },
         );
         let hands_back = self.model.supports_handback();
@@ -3031,7 +3682,7 @@ impl OrchestrationPanel {
         let live_view = self
             .live_view
             .as_ref()
-            .map(|view| view.status().to_string())
+            .map(|view| view.status().localized(lang))
             .unwrap_or_default();
         self.root
             .label(cx, ids!(live_view_status))
@@ -3064,20 +3715,34 @@ impl OrchestrationPanel {
                 self.model.arp,
                 ArpState::LeaseHeld | ArpState::TeleopEnabled
             );
-        for (path, enabled) in [
-            (ids!(load) as &[LiveId], self.cloud.is_none()),
+        let robot_connected = self.model.arp != ArpState::Disconnected;
+        let lease_held = matches!(
+            self.model.arp,
+            ArpState::LeaseHeld | ArpState::TeleopEnabled
+        );
+        let teleop_active =
+            self.model.arp == ArpState::TeleopEnabled && !teleop_stopped(&self.facts(now));
+        let recording_active = state == GuidedState::Recording;
+        let live_view_active = self.live_view.is_some();
+
+        for (path, enabled, active, accent_kind) in [
+            (ids!(load) as &[LiveId], self.cloud.is_none(), false, 0u8),
             (
                 ids!(claim),
                 self.cloud.is_none()
                     && !self.tasks.is_empty()
                     && !self.model.has_unfinished_episode()
                     && self.pending_episode.is_none(),
+                self.model.task.is_some() && !self.model.local,
+                0,
             ),
-            (ids!(link), !link && self.opening_link.is_none()),
-            (ids!(unlink), link && self.can_disconnect()),
+            (ids!(link), !link && self.opening_link.is_none(), link, 0),
+            (ids!(unlink), link && self.can_disconnect(), false, 0),
             (
                 ids!(arp_connect),
                 link && local_control && self.model.arp == ArpState::Disconnected,
+                robot_connected,
+                0,
             ),
             (
                 ids!(lease),
@@ -3085,11 +3750,15 @@ impl OrchestrationPanel {
                     && (self.model.arp == ArpState::Connected
                         // The gateway closed the link; Claim reconnects.
                         || (self.model.arp == ArpState::Disconnected && self.control.is_some())),
+                lease_held,
+                0,
             ),
             (
                 ids!(reset),
                 (can_reset || (local_control && self.model.arp == ArpState::Estopped))
                     && !matches!(state, GuidedState::Recording | GuidedState::Stopping),
+                self.model.reset_until.is_some_and(|deadline| deadline > now),
+                0,
             ),
             (
                 ids!(enable),
@@ -3102,21 +3771,26 @@ impl OrchestrationPanel {
                         .model
                         .reset_until
                         .is_some_and(|deadline| now >= deadline),
+                teleop_active,
+                0,
             ),
-            (ids!(release), can_release),
-            (ids!(handback), self.can_handback(now)),
-            (ids!(estop), self.control.is_some() || link),
+            (ids!(release), can_release, false, 0),
+            (ids!(handback), self.can_handback(now), self.handback_confirming(now), 0),
             (
                 ids!(calibrate),
                 link && self.sending.is_none()
                     && self.pending_episode.is_none()
                     && !matches!(state, GuidedState::Recording | GuidedState::Stopping),
+                self.model.fresh_tracking(now).is_some_and(|t| t.calibrated),
+                0,
             ),
             (
                 ids!(start),
                 ready
                     && self.can_start(now)
                     && matches!(state, GuidedState::Idle | GuidedState::Uploaded),
+                recording_active,
+                1,
             ),
             (
                 ids!(mark),
@@ -3128,40 +3802,62 @@ impl OrchestrationPanel {
                         .session
                         .as_ref()
                         .is_some_and(|session| session.next_step().is_some()),
+                false,
+                0,
             ),
-            (ids!(stop), linked_task && self.can_stop_recording()),
-            (ids!(retry), linked_task && self.can_retry(now)),
-            (ids!(abandon), self.can_abandon(now)),
+            (ids!(stop), linked_task && self.can_stop_recording(), false, 0),
+            (ids!(retry), linked_task && self.can_retry(now), false, 0),
+            (ids!(abandon), self.can_abandon(now), false, 0),
             (
                 ids!(upload),
                 ready && !estopped && state == GuidedState::ReviewReady,
+                false,
+                0,
             ),
             (
                 ids!(discard),
                 ready && matches!(state, GuidedState::ReviewReady | GuidedState::Error),
+                false,
+                0,
             ),
             (
                 ids!(review),
                 self.model.task.is_some() && !self.model.local && self.browser.is_none(),
+                false,
+                0,
             ),
-            (ids!(live_view), self.can_open_live_view()),
+            (ids!(live_view), self.can_open_live_view(), live_view_active, 0),
         ] {
             self.root.button(cx, path).set_enabled(cx, enabled);
+            self.apply_action_visual(cx, path, enabled, active, accent_kind);
         }
+        for (path, active) in [
+            (ids!(device_change) as &[LiveId], false),
+            (ids!(local_create), self.model.local),
+        ] {
+            let enabled = self
+                .root
+                .button(cx, path)
+                .borrow()
+                .map_or(true, |button| button.enabled());
+            self.apply_action_visual(cx, path, enabled, active, 0);
+        }
+        self.root
+            .button(cx, ids!(estop))
+            .set_enabled(cx, self.control.is_some() || link);
         self.root.button(cx, ids!(upload)).set_text(
             cx,
             if self.model.local {
-                "Save"
+                said(lang, "Save", "保存")
             } else {
-                "Keep & Upload"
+                said(lang, "Keep & Upload", "保留并上传")
             },
         );
         self.render_preview(cx);
         self.render_thumbnails(cx, now);
     }
 
-    /// The control status, which never calls teleop enabled when the gate stopped forwarding. It is
-    /// in English, but for a stop that the robot had not confirmed.
+    /// The control status, which never calls teleop enabled when the gate stopped forwarding.
     fn lease_line(&self, now: Instant) -> String {
         let unconfirmed = ArpError::StopUnconfirmed.to_string();
         for [english, chinese] in [STILL_ESTOPPED, ESTOP_INCOMPLETE] {
@@ -3171,13 +3867,14 @@ impl OrchestrationPanel {
                 return format!("{chinese}{NOT_CONFIRMED_YET}");
             }
         }
-        match self
+        let line = match self
             .control_status
             .strip_suffix(arp_label(ArpState::TeleopEnabled))
         {
             Some(robot) if teleop_stopped(&self.facts(now)) => format!("{robot}Teleop stopped"),
             _ => self.control_status.clone(),
-        }
+        };
+        localize_control_status(self.language, &line)
     }
 
     /// Return arm, its progress, the recovery hint and the safety line. Studio never stops the
@@ -3189,9 +3886,9 @@ impl OrchestrationPanel {
         handback.set_text(
             cx,
             if confirming {
-                "Confirm return arm"
+                said(self.language, "Confirm return arm", "确认交还机械臂")
             } else {
-                "Return arm"
+                said(self.language, "Return arm", "交还机械臂")
             },
         );
         let progress = self.handback_progress.as_ref().map(|report| {
@@ -3200,7 +3897,10 @@ impl OrchestrationPanel {
                 .as_ref()
                 .map(|reason| format!(" ({reason})"))
                 .unwrap_or_default();
-            format!("Return arm: {}{reason}", report.status)
+            match self.language {
+                Language::English => format!("Return arm: {}{reason}", report.status),
+                Language::Chinese => format!("交还机械臂：{}{reason}", report.status),
+            }
         });
         let arm_status = self.root.label(cx, ids!(arm_status));
         arm_status.set_visible(cx, progress.is_some());
@@ -3672,18 +4372,198 @@ fn arp_label(state: ArpState) -> &'static str {
     }
 }
 
+fn tracking_state_zh(state: TrackingState) -> &'static str {
+    match state {
+        TrackingState::Ok => "正常",
+        TrackingState::Degraded => "降级",
+        TrackingState::Lost => "丢失",
+    }
+}
+
+fn safety_state_zh(state: SafetyState) -> &'static str {
+    match state {
+        SafetyState::Active => "活跃",
+        SafetyState::Clamped => "已限幅",
+        SafetyState::FrozenLost => "追踪丢失冻结",
+        SafetyState::FrozenTimeout => "超时冻结",
+        SafetyState::Estopped => "已急停",
+    }
+}
+
+fn task_picker_label(task: &CollectionTask) -> String {
+    format!("{} · {} · {}", task.scene, task.status, task.task_id)
+}
+
+fn localize_mode_label(language: Language, label: &str) -> String {
+    if language == Language::English {
+        return label.to_string();
+    }
+    match label {
+        "Simulation" => "仿真模式".into(),
+        "G1 arm SDK" => "G1 手臂 SDK".into(),
+        other => other.to_string(),
+    }
+}
+
+fn localize_control_status(language: Language, text: &str) -> String {
+    if language == Language::English || text.is_empty() {
+        return text.to_string();
+    }
+    match text {
+        "Waiting for the robot…" => return "等待机器人响应…".into(),
+        "E-stop requested. Waiting for the robot to confirm…" => {
+            return "已请求急停，等待机器人确认…".into()
+        }
+        "Sending E-stop over Zenoh…" => return "正在通过 Zenoh 发送急停…".into(),
+        "E-stop sent over Zenoh. Confirm the robot is stopped." => {
+            return "已通过 Zenoh 发送急停，请确认机器人已停止。".into()
+        }
+        "Robot control worker disconnected. Reconnect to continue" => {
+            return "机器人控制线程已断开，请重新连接以继续。".into()
+        }
+        _ => {}
+    }
+    for (en, zh) in [
+        ("Disconnected", "未连接"),
+        ("Connected · no lease", "已连接 · 未获取控制权"),
+        ("Exclusive lease held", "已获取独占控制权"),
+        ("Teleop enabled", "遥操已启用"),
+        ("Teleop stopped", "遥操已停止"),
+        ("Release unconfirmed", "释放未确认"),
+        ("Emergency stop active", "急停已触发"),
+    ] {
+        if let Some(prefix) = text.strip_suffix(en) {
+            return format!("{prefix}{zh}");
+        }
+    }
+    text.to_string()
+}
+
+fn localize_status_message(language: Language, text: &str) -> String {
+    if language == Language::English || text.is_empty() {
+        return text.to_string();
+    }
+    match text {
+        "Loading Cloud tasks…" => return "正在加载云端任务…".into(),
+        "Opening Cloud task…" => return "正在认领云端任务…".into(),
+        "Cloud progress refreshed" => return "云端进度已刷新".into(),
+        "Connecting to recorder telemetry…" => return "正在连接录制器遥测…".into(),
+        "Sending recorder command…" => return "正在发送录制器命令…".into(),
+        "Retrying the recorder command…" => return "正在重试录制器命令…".into(),
+        "Waiting for recorder confirmation…" => return "正在等待录制器确认…".into(),
+        "Calibration requested. Watch the XR status for confirmation" => {
+            return "已请求标定，请观察 XR 状态确认结果。".into()
+        }
+        "Stopping recorder…" => return "正在停止录制器…".into(),
+        "Stopped waiting. A command already sent may still take effect." => {
+            return "已停止等待。此前发出的命令仍可能生效。".into()
+        }
+        "Connect telemetry first" => return "请先连接遥测".into(),
+        "Connect the robot first" => return "请先连接机器人".into(),
+        "Connect the robot first so its cameras are known" => {
+            return "请先连接机器人以获取相机列表".into()
+        }
+        "Connect to the robot gateway first" => return "请先连接机器人 ARP 网关".into(),
+        "Connect telemetry for the claimed device first" => {
+            return "请先连接已认领设备的遥测".into()
+        }
+        "Select a teleop mode" => return "请选择遥操模式".into(),
+        "Select a Cloud task" => return "请先选择一个云端任务".into(),
+        "Claim a Cloud task first" => return "请先认领一个云端任务".into(),
+        "Enter the device ID for this task" => return "请输入该任务对应的设备 ID".into(),
+        "Enter a device ID using letters, numbers, dots, hyphens or underscores" => {
+            return "请输入设备 ID（仅支持字母、数字、点、短横线或下划线）".into()
+        }
+        "Check the Zenoh endpoint (for example tcp/localhost:7447)" => {
+            return "请检查 Zenoh 端点格式（例如 tcp/localhost:7447）".into()
+        }
+        "Could not connect to recorder telemetry. Check the Zenoh endpoint and network" => {
+            return "无法连接录制器遥测，请检查 Zenoh 端点和网络连接".into()
+        }
+        "Could not subscribe to recorder telemetry" => return "无法订阅录制器遥测话题".into(),
+        "The background request ended unexpectedly" => return "后台请求意外中断".into(),
+        "Finish the current task or episode request before switching tasks" => {
+            return "请先完成当前任务或片段请求后再切换任务".into()
+        }
+        "Disconnect telemetry before switching devices" => {
+            return "切换设备前请先断开遥测连接".into()
+        }
+        "This task is assigned to another device" => return "该任务已分配给其他设备".into(),
+        "No recorder command to retry" => return "当前没有可重试的录制器命令".into(),
+        "A recorder command is already pending" => return "已有录制器命令正在等待响应".into(),
+        "A recorder request is already pending" => return "已有录制器请求正在处理中".into(),
+        "Wait for the recorder acknowledgement" => return "请等待录制器确认".into(),
+        "Enter the XR source ID or wait for tracking telemetry" => {
+            return "请输入 XR 数据源 ID 或等待追踪遥测接入".into()
+        }
+        "Check the Cloud URL before opening the reviewer" => {
+            return "打开审阅页前请先检查云端地址".into()
+        }
+        "Could not open the Cloud reviewer in the system browser" => {
+            return "无法在系统浏览器中打开云端审阅页".into()
+        }
+        "The live view is already starting" => return "实时视图正在启动中".into(),
+        "The robot stop is unconfirmed. Connect telemetry or use the robot's E-stop" => {
+            return "机器人急停尚未确认。请连接遥测或使用机器人实体急停".into()
+        }
+        "E-stop is active. Confirm the robot is safe and use Stand / Reset to resume" => {
+            return "急停生效中。确认安全后请点击「站立 / 复位」恢复".into()
+        }
+        "Finish the reset countdown, enable teleop and check XR calibration and tracking" => {
+            return "请等待复位倒计时结束、启用遥操，并确认 XR 已标定且追踪正常".into()
+        }
+        GATE_LATCH_MESSAGE => {
+            return "机器人安全闸门已触发急停（租约、看门狗或 VR 急停）。确认安全后请点「站立 / 复位」。".into()
+        }
+        _ => {}
+    }
+    if let Some(rest) = text.strip_prefix("Task ") {
+        if let Some((task_id, device)) = rest.split_once(" is assigned to ") {
+            return format!("任务 {task_id} 已分配给 {device}");
+        }
+    }
+    if let Some(n) = text.strip_suffix(" Cloud tasks") {
+        return format!("共 {n} 个云端任务");
+    }
+    if let Some(rest) = text.strip_prefix("Local task ") {
+        if let Some((task_id, device)) = rest.split_once(" on ") {
+            return format!("本地任务 {task_id}（设备 {device}）");
+        }
+    }
+    if let Some(device) = text.strip_prefix("Telemetry connected for ") {
+        return format!("已连接设备 {device} 的遥测");
+    }
+    text.to_string()
+}
+
 /// `local_dataset` names the dataset a local task saves to; a local Save never reaches Cloud.
-fn state_label(state: GuidedState, local_dataset: Option<&str>) -> String {
-    match (state, local_dataset) {
-        (GuidedState::Uploading, Some(dataset)) => format!("Saving to local dataset {dataset}"),
-        (GuidedState::Uploaded, Some(dataset)) => format!("Saved to local dataset {dataset}"),
-        (GuidedState::Idle, _) => "Ready to record".into(),
-        (GuidedState::Recording, _) => "Recording".into(),
-        (GuidedState::Stopping, _) => "Waiting for recorder to finish".into(),
-        (GuidedState::ReviewReady, _) => "Ready for review".into(),
-        (GuidedState::Uploading, None) => "Uploading from the robot".into(),
-        (GuidedState::Uploaded, None) => "Uploaded to Cloud".into(),
-        (GuidedState::Error, _) => "Recorder error".into(),
+fn state_label(state: GuidedState, local_dataset: Option<&str>, language: Language) -> String {
+    match (state, local_dataset, language) {
+        (GuidedState::Uploading, Some(dataset), Language::English) => {
+            format!("Saving to local dataset {dataset}")
+        }
+        (GuidedState::Uploading, Some(dataset), Language::Chinese) => {
+            format!("正在保存到本地数据集 {dataset}")
+        }
+        (GuidedState::Uploaded, Some(dataset), Language::English) => {
+            format!("Saved to local dataset {dataset}")
+        }
+        (GuidedState::Uploaded, Some(dataset), Language::Chinese) => {
+            format!("已保存到本地数据集 {dataset}")
+        }
+        (GuidedState::Idle, _, _) => said(language, "Ready to record", "准备就绪").into(),
+        (GuidedState::Recording, _, _) => said(language, "Recording", "录制中").into(),
+        (GuidedState::Stopping, _, _) => {
+            said(language, "Waiting for recorder to finish", "等待录制器结束").into()
+        }
+        (GuidedState::ReviewReady, _, _) => said(language, "Ready for review", "待审核").into(),
+        (GuidedState::Uploading, None, _) => {
+            said(language, "Uploading from the robot", "正在从机器人上传").into()
+        }
+        (GuidedState::Uploaded, None, _) => {
+            said(language, "Uploaded to Cloud", "已上传到云端").into()
+        }
+        (GuidedState::Error, _, _) => said(language, "Recorder error", "录制器异常").into(),
     }
 }
 
@@ -4083,7 +4963,7 @@ mod tests {
             );
         }
         assert_eq!(
-            state_label(GuidedState::Uploading, Some("ctask_demo")),
+            state_label(GuidedState::Uploading, Some("ctask_demo"), Language::English),
             "Saving to local dataset ctask_demo"
         );
 
@@ -6588,7 +7468,7 @@ mod tests {
             assert_eq!(
                 text(&live.cx, &live.panel, ids!(recorder_status)),
                 format!(
-                    "Ready for review · 7 frames · 5.0 ms max skew · 0 dropped · 这条录制在{after}之后\
+                    "待审核 · 7 帧 · 最大同步偏差 5.0 ms · 丢帧 0 · 这条录制在{after}之后\
                      回来了：它的结尾可能录到了停止、Stand / Reset 或 Return arm"
                 )
             );
@@ -9279,11 +10159,20 @@ mod tests {
                     assert_eq!(line, Some((says, Tone::Detail)));
                 }
             }
-            // The rest of the control block is English only.
+            // Control lease status localizes in Chinese and stays English in English mode.
             panel.control_status = "fake_arm · Exclusive lease held".into();
+            panel.language = Language::Chinese;
             panel.render(&mut cx, now);
-            let status = text(&cx, &panel, ids!(control_status));
-            assert_eq!(status, "fake_arm · Exclusive lease held");
+            assert_eq!(
+                text(&cx, &panel, ids!(control_status)),
+                "fake_arm · 已获取独占控制权"
+            );
+            panel.language = Language::English;
+            panel.render(&mut cx, now);
+            assert_eq!(
+                text(&cx, &panel, ids!(control_status)),
+                "fake_arm · Exclusive lease held"
+            );
         }
     }
 
@@ -9410,7 +10299,10 @@ mod tests {
             // Still under review: nothing says that the take is gone.
             assert!(panel.pending_episode.is_none());
             assert_eq!(panel.model.state(), GuidedState::ReviewReady);
-            assert_eq!(text(&cx, &panel, ids!(step)), "Ready for review");
+            assert_eq!(
+                text(&cx, &panel, ids!(step)),
+                said(language, "Ready for review", "待审核")
+            );
         }
     }
 
@@ -9815,6 +10707,10 @@ mod tests {
     #[test]
     fn the_texts_have_the_colours_of_the_hosts_theme() {
         use dorobot_studio_core::ui::frame::set_light_mode;
+        let _lock = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = LightModeGuard::new();
         let now = Instant::now();
         let (mut cx, mut panel) = following(now);
         panel.model.arp = ArpState::Estopped;
@@ -13915,5 +14811,335 @@ mod tests {
             assert!(row.pos.y + row.size.y <= command.pos.y + command.size.y);
         }
         assert!(!command.intersects(live.rect(ids!(message))));
+    }
+
+    #[test]
+    fn orchestration_switches_cleanly_between_english_and_chinese() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.model.arp = ArpState::Disconnected;
+        panel.model.task = None;
+        panel.model.session = None;
+        panel.model.tracking = None;
+        panel.control_status = "Connected · no lease".into();
+        panel.cloud_status = "2 Cloud tasks".into();
+        panel.message =
+            "Enter a device ID using letters, numbers, dots, hyphens or underscores".into();
+        panel.language = Language::English;
+        panel.render(&mut cx, now);
+
+        assert_eq!(panel.root.label(&cx, ids!(cloud_section)).text(), "Cloud Tasks");
+        assert_eq!(panel.root.label(&cx, ids!(control_title)).text(), "Robot Control & XR");
+        assert_eq!(panel.root.label(&cx, ids!(guided_section)).text(), "Guided Episode");
+        assert_eq!(panel.root.label(&cx, ids!(preview_section)).text(), "Episode Preview");
+        assert_eq!(panel.root.button(&cx, ids!(load)).text(), "Load Tasks");
+        assert_eq!(panel.root.button(&cx, ids!(claim)).text(), "Claim / Resume Task");
+        assert_eq!(panel.root.button(&cx, ids!(link)).text(), "Connect Telemetry");
+        assert_eq!(panel.root.button(&cx, ids!(arp_connect)).text(), "Connect Robot");
+        assert_eq!(panel.root.button(&cx, ids!(lease)).text(), "Claim Control");
+        assert_eq!(panel.root.button(&cx, ids!(enable)).text(), "Enable Teleop");
+        assert_eq!(panel.root.button(&cx, ids!(start)).text(), "Start Recording");
+        assert_eq!(panel.root.button(&cx, ids!(upload)).text(), "Keep & Upload");
+        assert_eq!(panel.root.check_box(&cx, ids!(abnormal)).text(), "Abnormal episode");
+        assert_eq!(panel.root.drop_down(&cx, ids!(task_picker)).selected_label(), "Load Cloud tasks");
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_label(), "Simulation");
+        assert_eq!(panel.root.drop_down(&cx, ids!(camera)).selected_label(), "All cameras");
+        assert_eq!(panel.root.label(&cx, ids!(cloud_status)).text(), "2 Cloud tasks");
+        assert_eq!(
+            panel.root.label(&cx, ids!(task_summary)).text(),
+            "Select and claim a task to begin"
+        );
+        assert_eq!(panel.root.label(&cx, ids!(control_status)).text(), "Connected · no lease");
+        assert_eq!(panel.root.label(&cx, ids!(tracking_text)).text(), "Waiting for XR tracking");
+        assert_eq!(panel.root.label(&cx, ids!(step)).text(), "Ready to record");
+
+        // Switch to Chinese: every UI caption, placeholder, dropdown, and dynamic status line
+        // must render cleanly in Chinese without leaving mixed English labels behind.
+        panel.language = Language::Chinese;
+        panel.render(&mut cx, now);
+
+        assert_eq!(panel.root.label(&cx, ids!(cloud_section)).text(), "云端任务");
+        assert_eq!(panel.root.label(&cx, ids!(control_title)).text(), "机器人控制与 XR");
+        assert_eq!(panel.root.label(&cx, ids!(guided_section)).text(), "引导采集");
+        assert_eq!(panel.root.label(&cx, ids!(preview_section)).text(), "片段预览");
+        assert_eq!(panel.root.button(&cx, ids!(load)).text(), "加载任务");
+        assert_eq!(panel.root.button(&cx, ids!(claim)).text(), "认领 / 继续任务");
+        assert_eq!(panel.root.button(&cx, ids!(link)).text(), "连接遥测");
+        assert_eq!(panel.root.button(&cx, ids!(arp_connect)).text(), "连接机器人");
+        assert_eq!(panel.root.button(&cx, ids!(lease)).text(), "获取控制权");
+        assert_eq!(panel.root.button(&cx, ids!(enable)).text(), "启用遥操");
+        assert_eq!(panel.root.button(&cx, ids!(start)).text(), "开始录制");
+        assert_eq!(panel.root.button(&cx, ids!(upload)).text(), "保留并上传");
+        assert_eq!(panel.root.check_box(&cx, ids!(abnormal)).text(), "异常片段");
+        assert_eq!(panel.root.drop_down(&cx, ids!(task_picker)).selected_label(), "请先加载云端任务");
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_label(), "仿真模式");
+        assert_eq!(panel.root.drop_down(&cx, ids!(camera)).selected_label(), "全部相机");
+        assert_eq!(panel.root.label(&cx, ids!(cloud_status)).text(), "共 2 个云端任务");
+        assert_eq!(
+            panel.root.label(&cx, ids!(task_summary)).text(),
+            "请选择并认领一个任务以开始"
+        );
+        assert_eq!(
+            panel.root.label(&cx, ids!(control_status)).text(),
+            "已连接 · 未获取控制权"
+        );
+        assert_eq!(panel.root.label(&cx, ids!(tracking_text)).text(), "等待 XR 追踪接入");
+        assert_eq!(panel.root.label(&cx, ids!(step)).text(), "准备就绪");
+        assert_eq!(
+            panel.root.label(&cx, ids!(message)).text(),
+            "请输入设备 ID（仅支持字母、数字、点、短横线或下划线）"
+        );
+        assert_eq!(
+            panel
+                .root
+                .text_input(&cx, ids!(cloud_url))
+                .borrow()
+                .unwrap()
+                .empty_text(),
+            "云端地址（http://localhost:8080）"
+        );
+
+        // Connected + Approaching phase in Chinese must not show bilingual "(对位中)" twice.
+        panel.model.arp = ArpState::TeleopEnabled;
+        panel.model.capabilities = Some(generic_caps());
+        panel.model.robot = Some((state(GateState::Teleop, GatePhase::Approach), now));
+        panel.control_status = "unitree_g1_23dof_dex1 · Teleop enabled".into();
+        panel.render(&mut cx, now);
+        assert_eq!(
+            panel.root.label(&cx, ids!(control_title)).text(),
+            "unitree_g1_23dof_dex1 控制与 XR"
+        );
+        assert_eq!(
+            panel.root.label(&cx, ids!(control_status)).text(),
+            "unitree_g1_23dof_dex1 · 遥操已启用 · 渐入对位中"
+        );
+
+        // Round-trip back to English cleanly restores every label and placeholder.
+        panel.language = Language::English;
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.label(&cx, ids!(cloud_section)).text(), "Cloud Tasks");
+        assert_eq!(panel.root.button(&cx, ids!(start)).text(), "Start Recording");
+        assert_eq!(panel.root.check_box(&cx, ids!(abnormal)).text(), "Abnormal episode");
+        assert_eq!(
+            panel
+                .root
+                .text_input(&cx, ids!(cloud_url))
+                .borrow()
+                .unwrap()
+                .empty_text(),
+            "Cloud URL (http://localhost:8080)"
+        );
+        assert_eq!(
+            panel.root.label(&cx, ids!(control_status)).text(),
+            "unitree_g1_23dof_dex1 · Teleop enabled · Approaching (对位中)"
+        );
+    }
+
+    static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LightModeGuard(f64);
+
+    impl LightModeGuard {
+        fn new() -> Self {
+            Self(light_mode())
+        }
+    }
+
+    impl Drop for LightModeGuard {
+        fn drop(&mut self) {
+            dorobot_studio_core::ui::frame::set_light_mode(self.0);
+        }
+    }
+
+    #[test]
+    fn action_buttons_distinguish_disabled_enabled_and_active_in_both_themes() {
+        let _lock = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = LightModeGuard::new();
+
+        let btn_shader = |cx: &mut Cx, panel: &OrchestrationPanel, path: &[LiveId], field: LiveId| {
+            let widget = panel.root.widget(cx, path);
+            let button = widget.borrow::<Button>().unwrap();
+            let mut value = [f32::NAN];
+            button.draw_bg.draw_vars.get_instance(cx, field, &mut value);
+            value[0]
+        };
+
+        for is_light in [false, true] {
+            let now = Instant::now();
+            let (mut cx, mut panel) = panel_fixture(now);
+            dorobot_studio_core::ui::frame::set_light_mode(if is_light { 1.0 } else { 0.0 });
+            let light_f = if is_light { 1.0 } else { 0.0 };
+
+            // 1) Disconnected state: `load` is enabled & inactive, `lease` is disabled &
+            //    inactive, `enable` is disabled & inactive.
+            panel.model.arp = ArpState::Disconnected;
+            panel.render(&mut cx, now);
+            let gen = cx.reload_generation;
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(load)),
+                Some(&(is_light, true, false, 0, gen)),
+                "load should be enabled & inactive (light={is_light})"
+            );
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(load), live_id!(light)), light_f);
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(load), live_id!(is_disabled)), 0.0);
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(load), live_id!(active)), 0.0);
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(lease), live_id!(is_disabled)), 1.0);
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(lease), live_id!(active)), 0.0);
+            assert_eq!(lit(&mut cx, &panel, ids!(tracking_text), live_id!(light)), is_light);
+            assert_eq!(lit(&mut cx, &panel, ids!(recorder_status), live_id!(light)), is_light);
+            assert_eq!(lit(&mut cx, &panel, ids!(thumb_label0), live_id!(light)), is_light);
+            assert!(!enabled(&cx, &panel, ids!(estop)));
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(lease)),
+                Some(&(is_light, false, false, 0, gen)),
+                "lease should be disabled & inactive (light={is_light})"
+            );
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(enable)),
+                Some(&(is_light, false, false, 0, gen)),
+                "enable should be disabled & inactive (light={is_light})"
+            );
+
+            // 2) Connected to robot: `arp_connect` becomes active (blue), `lease` becomes enabled.
+            panel.model.arp = ArpState::Connected;
+            panel.render(&mut cx, now);
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(arp_connect)),
+                Some(&(is_light, false, true, 0, gen)),
+                "arp_connect should be active once connected (light={is_light})"
+            );
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(arp_connect), live_id!(active)), 1.0);
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(arp_connect), live_id!(accent_kind)), 0.0);
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(lease)),
+                Some(&(is_light, true, false, 0, gen)),
+                "lease should be enabled once connected (light={is_light})"
+            );
+
+            // 3) Teleop enabled + recording: `lease` & `enable` active (blue, accent=0),
+            //    `start` active (green, accent=1).
+            panel.model.arp = ArpState::TeleopEnabled;
+            let start_cmd = panel
+                .model
+                .prepare(EpisodeAction::Start(false), now)
+                .expect("fixture should allow starting an episode");
+            panel.model.commit(start_cmd, now);
+            panel.render(&mut cx, now);
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(lease)),
+                Some(&(is_light, false, true, 0, gen)),
+                "lease should be active while teleop enabled (light={is_light})"
+            );
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(enable)),
+                Some(&(is_light, false, true, 0, gen)),
+                "enable should be active while teleop enabled (light={is_light})"
+            );
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(start)),
+                Some(&(is_light, false, true, 1, gen)),
+                "start should be active with green recording accent while recording (light={is_light})"
+            );
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(start), live_id!(active)), 1.0);
+            assert_eq!(btn_shader(&mut cx, &panel, ids!(start), live_id!(accent_kind)), 1.0);
+
+            // 4) Style reload (theme switch) increments reload_generation: Chinese captions and
+            //    button visual states must re-apply rather than staying stale from cache.
+            panel.language = Language::Chinese;
+            panel.render(&mut cx, now);
+            assert_eq!(panel.root.button(&cx, ids!(load)).text(), "加载任务");
+            cx.reload_generation += 1;
+            panel.root.button(&cx, ids!(load)).set_text(&mut cx, "Load Tasks");
+            panel.render(&mut cx, now);
+            assert_eq!(panel.root.button(&cx, ids!(load)).text(), "加载任务");
+            assert_eq!(
+                panel.button_visuals.get(&live_id!(start)),
+                Some(&(is_light, false, true, 1, cx.reload_generation)),
+                "button visuals must re-apply after style reload (light={is_light})"
+            );
+        }
+    }
+
+    #[test]
+    fn mode_selection_persists_across_language_and_resets_on_capability_change() {
+        let now = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.render(&mut cx, now);
+
+        // Select index 1 (G1 arm SDK) and toggle EN <-> ZH: selection stays.
+        panel.root.drop_down(&cx, ids!(mode)).set_selected_item(&mut cx, 1);
+        panel.language = Language::Chinese;
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_item(), 1);
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_label(), "G1 手臂 SDK");
+
+        // When capabilities replace the mode list, selection must reset safely to index 0.
+        let mut caps = generic_caps();
+        caps.teleop_modes = vec!["sim".into(), "real_hardware_mode".into()];
+        panel.model.capabilities = Some(caps.clone());
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_item(), 0);
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_label(), "sim");
+
+        // Even if the previously chosen hardware mode still exists in a new capability list
+        // (e.g., connecting to another robot), capability changes always reset safely to index 0.
+        panel.root.drop_down(&cx, ids!(mode)).set_selected_item(&mut cx, 1);
+        caps.teleop_modes = vec!["sim".into(), "real_hardware_mode".into(), "extra_mode".into()];
+        panel.model.capabilities = Some(caps);
+        panel.render(&mut cx, now);
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_item(), 0);
+        assert_eq!(panel.root.drop_down(&cx, ids!(mode)).selected_label(), "sim");
+    }
+
+    #[test]
+    fn preview_scrub_parks_disabled_when_empty_and_restores_latest_frame_on_review() {
+        let now = Instant::now();
+        let (mut cx, mut panel, _uuid) = panel_in(GuidedState::Idle, now);
+        panel.render(&mut cx, now);
+        assert_eq!(panel.scrub, 1.0);
+        assert_eq!(panel.root.slider(&cx, ids!(scrub)).value(), Some(0.0));
+        assert!(panel.root.slider(&cx, ids!(scrub)).disabled(&cx));
+
+        // Record 2 preview frames from "cam0" while Recording, then transition to ReviewReady.
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Recording, now);
+        if let Some(task) = panel.model.task.as_mut() {
+            task.camera_names = vec!["cam0".into(), "cam_empty".into()];
+        }
+        let task = panel.model.task.clone().unwrap();
+        panel.show_task_cameras(&mut cx, &task);
+        let session = panel.model.session.as_mut().unwrap();
+        session.push_preview(dorobot_studio_core::guided_session::PreviewFrame {
+            camera: "cam0".into(),
+            jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        });
+        session.push_preview(dorobot_studio_core::guided_session::PreviewFrame {
+            camera: "cam0".into(),
+            jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        });
+        let stop = panel.model.prepare(EpisodeAction::Stop, now).unwrap();
+        panel.model.commit(stop, now);
+        review(&mut panel.model, &uuid);
+        panel.preview_dirty = true;
+        panel.render(&mut cx, now);
+
+        // With frames present, scrub is enabled and synced to self.scrub (1.0 = latest frame).
+        assert!(!panel.root.slider(&cx, ids!(scrub)).disabled(&cx));
+        assert_eq!(panel.root.slider(&cx, ids!(scrub)).value(), Some(1.0));
+
+        // Filtering to an empty camera disables and parks the slider at 0.0.
+        panel.camera = 2; // "cam_empty"
+        panel.preview_dirty = true;
+        panel.render(&mut cx, now);
+        assert!(panel.root.slider(&cx, ids!(scrub)).disabled(&cx));
+        assert_eq!(panel.root.slider(&cx, ids!(scrub)).value(), Some(0.0));
+
+        // Switching back to "All cameras" re-enables and restores the slider thumb to self.scrub.
+        panel.camera = 0;
+        panel.preview_dirty = true;
+        panel.render(&mut cx, now);
+        assert!(!panel.root.slider(&cx, ids!(scrub)).disabled(&cx));
+        assert_eq!(panel.root.slider(&cx, ids!(scrub)).value(), Some(1.0));
     }
 }

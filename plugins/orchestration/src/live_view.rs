@@ -136,6 +136,27 @@ pub enum LiveViewStatus {
 }
 
 /// The capture page's status line, worded as Dviz's 3D window line.
+impl LiveViewStatus {
+    pub fn localized(&self, language: dorobot_studio_core::i18n::Language) -> String {
+        use dorobot_studio_core::i18n::Language;
+        if language == Language::English {
+            return self.to_string();
+        }
+        match self {
+            LiveViewStatus::Starting => "实时视图 · 正在启动 Rerun…".into(),
+            LiveViewStatus::Running {
+                viewer,
+                latency_p95_ms: Some(ms),
+            } => format!("实时视图 · {viewer} · P95 延迟 {ms:.0} ms"),
+            LiveViewStatus::Running {
+                viewer,
+                latency_p95_ms: None,
+            } => format!("实时视图 · {viewer} · 等待遥测数据"),
+            LiveViewStatus::Failed(error) => format!("实时视图：{error}"),
+        }
+    }
+}
+
 impl fmt::Display for LiveViewStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
