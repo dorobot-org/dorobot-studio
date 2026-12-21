@@ -3234,3 +3234,450 @@ fn pure_template_appearance_reload_preserves_panel_lifecycle_state_and_children(
     assert_eq!(creates.load(Ordering::Relaxed), 1);
     dorobot_flex::ui::frame::set_light_mode(0.0);
 }
+
+
+fn claims_hidden_dviz_round_trip(panel: &str) {
+    let previous_light = dorobot_flex::ui::frame::light_mode();
+    dorobot_flex::ui::frame::set_light_mode(1.0);
+    let mut host = Drawn::new(panel);
+    dorobot_ux::sync_appearance(&mut host.cx, true);
+    if host.cx.pending_style_reload {
+        full_framework_appearance_reload(&mut host, true);
+    }
+    let path = [LiveId::from_str(panel)];
+    let root = host.pages.widget(&host.cx, &path);
+    let uid = root.widget_uid();
+    let assert_theme = |cx: &mut Cx, root: &WidgetRef| {
+        if panel == "dviz_view" {
+            assert_dviz_theme(cx, root, None, 1.0);
+        } else {
+            for (part, value) in nav_theme(cx, root) {
+                assert_eq!(value, 1.0, "{panel}: {part} after returning to light");
+            }
+        }
+    };
+    assert_theme(&mut host.cx, &root);
+
+    // The Dviz panel last synchronized in light appearance. Both real sheet
+    // changes happen while another panel is selected, so Dviz cannot repair
+    // its theme until it becomes visible again at that same light value.
+    host.registry.select("aisle_task").unwrap();
+    host.frame();
+    assert!(!root.visible(), "{panel} was not hidden");
+    for light in [false, true] {
+        full_framework_appearance_reload(&mut host, light);
+        assert!(!root.visible(), "{panel} became visible during the reload");
+    }
+
+    host.registry.select(panel).unwrap();
+    host.frame();
+    assert!(root.visible(), "{panel} did not become visible again");
+    assert_eq!(host.pages.widget(&host.cx, &path).widget_uid(), uid);
+    assert_theme(&mut host.cx, &root);
+    host.cx.with_vm(|vm| {
+        let errors = vm.take_errors();
+        assert!(
+            errors.is_empty(),
+            "{panel} after hidden round trip: {errors:?}"
+        );
+    });
+    dorobot_flex::ui::frame::set_light_mode(previous_light);
+}
+
+#[test]
+fn review_appearance_dviz_view_hidden_round_trip() {
+    claims_hidden_dviz_round_trip("dviz_view");
+}
+
+#[test]
+fn review_appearance_dviz_nav_hidden_round_trip() {
+    claims_hidden_dviz_round_trip("dviz_nav");
+}
+
+#[test]
+fn review_appearance_survey_controls_no_background() {
+    let previous_light = dorobot_flex::ui::frame::light_mode();
+    dorobot_flex::ui::frame::set_light_mode(1.0);
+    let mut host = Drawn::new("aisle_scene");
+    dorobot_ux::sync_appearance(&mut host.cx, true);
+    if host.cx.pending_style_reload {
+        full_framework_appearance_reload(&mut host, true);
+    }
+    let root = host.pages.widget(&host.cx, ids!(aisle_scene));
+    let survey = root.widget(&host.cx, ids!(survey_card));
+    let uid = survey.widget_uid();
+
+    for (step, light) in [true, false, true].into_iter().enumerate() {
+        if step > 0 {
+            full_framework_appearance_reload(&mut host, light);
+        }
+        assert_eq!(root.widget(&host.cx, ids!(survey_card)).widget_uid(), uid);
+        {
+            let view = survey.borrow::<View>().expect("survey ScrollYView");
+            assert!(!view.show_bg, "the survey scroll view draws a background");
+            assert_eq!(
+                dorobot_flex::ui::frame::read_light(&mut host.cx, &view.draw_bg),
+                None,
+                "the survey scroll view unexpectedly declares a light shader"
+            );
+        }
+        let input = survey.widget(&host.cx, ids!(survey_path));
+        let rect = input.area().rect(&host.cx);
+        assert!(
+            rect.size.x > 0.0 && rect.size.y > 0.0,
+            "survey input is not drawn: {rect:?}"
+        );
+        let colors = full_framework_control_colors(&mut host.cx, &root, ids!(survey_path));
+        let ink = full_framework_luminance(colors[1]);
+        let well = full_framework_luminance(colors[2]);
+        if light {
+            assert!(ink < 0.2 && well > 0.6, "light survey input: {colors:?}");
+        } else {
+            assert!(ink > 0.6 && well < 0.2, "dark survey input: {colors:?}");
+        }
+        let contrast = (ink.max(well) + 0.05) / (ink.min(well) + 0.05);
+        assert!(
+            contrast >= 4.5,
+            "survey input contrast {contrast:.2}: {colors:?}"
+        );
+        let value = if light { 1.0 } else { 0.0 };
+        for path in [ids!(import_survey), ids!(photo_octos), ids!(photo_codex)] {
+            assert_appearance_button(&mut host.cx, &survey, path, value);
+        }
+        host.cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(
+                errors.is_empty(),
+                "survey controls at light={light}: {errors:?}"
+            );
+        });
+    }
+    dorobot_flex::ui::frame::set_light_mode(previous_light);
+}
+
+#[test]
+fn review_appearance_light_is_thread_local() {
+    use dorobot_flex::ui::frame;
+    use std::sync::{Arc, Barrier};
+
+    let caller_before = frame::light_mode();
+    let ready = Arc::new(Barrier::new(3));
+    let workers: Vec<_> = [0.0, 1.0]
+        .into_iter()
+        .map(|expected| {
+            let ready = Arc::clone(&ready);
+            std::thread::spawn(move || {
+                frame::set_light_mode(expected);
+                let before = frame::light_mode();
+                ready.wait();
+                let after = frame::light_mode();
+                (expected, before, after)
+            })
+        })
+        .collect();
+
+    // Neither worker writes after this barrier. If the setting ever becomes
+    // process-wide, both distinct expectations cannot hold after both writes.
+    // Collect every reading before asserting, so a failed assertion cannot
+    // strand another participant at the barrier.
+    ready.wait();
+    let caller_during = frame::light_mode();
+    let readings: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().expect("theme worker panicked"))
+        .collect();
+    let caller_after = frame::light_mode();
+
+    assert_eq!(caller_during, caller_before);
+    assert_eq!(caller_after, caller_before);
+    for (expected, before, after) in readings {
+        assert_eq!(before, expected);
+        assert_eq!(after, expected);
+    }
+}
+
+mod stateful_review_tests {
+    use super::*;
+    use dorobot_studio_core::widgets::video_player::VideoPlayerWidgetRefExt;
+    use makepad_urdf_player::robot_view::RobotView;
+    use std::hash::{Hash, Hasher};
+
+    #[derive(Debug, PartialEq)]
+    struct NativeRobotSnapshot {
+        name: String,
+        // Link name, vertex/index counts, the actual native buffer allocations,
+        // and their contents. A surviving WidgetUid alone cannot establish this.
+        meshes: Vec<(String, usize, usize, usize, usize, u64)>,
+        joint_names: Vec<String>,
+        angles: Vec<f32>,
+        base_pose: [f32; 16],
+        link_transforms: Vec<[f32; 16]>,
+        camera_angles: [f32; 2],
+        camera_distance: f32,
+        camera_target: [f32; 3],
+    }
+
+    fn native_robot_snapshot(widget: &WidgetRef) -> NativeRobotSnapshot {
+        let view = widget.borrow::<RobotView>().expect("real plugin RobotView");
+        let robot = view.robot().expect("loaded native robot survived the reload");
+        let meshes = robot.links.iter().map(|link| {
+            let mesh = link.mesh_data.as_ref().expect("fixture link has a box mesh");
+            assert!(!mesh.vertices.is_empty() && !mesh.indices.is_empty());
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            for value in &mesh.vertices {
+                value.to_bits().hash(&mut hash);
+            }
+            mesh.indices.hash(&mut hash);
+            (
+                link.name.clone(),
+                mesh.vertices.len(),
+                mesh.indices.len(),
+                mesh.vertices.as_ptr() as usize,
+                mesh.indices.as_ptr() as usize,
+                hash.finish(),
+            )
+        }).collect();
+        NativeRobotSnapshot {
+            name: robot.name.clone(),
+            meshes,
+            joint_names: robot.joints.iter().map(|joint| joint.name.clone()).collect(),
+            angles: view.joint_angles(),
+            base_pose: robot.base_pose.to_cols_array(),
+            link_transforms: robot.link_transforms.iter().map(|m| m.to_cols_array()).collect(),
+            camera_angles: view.view_angles(),
+            camera_distance: view.view_distance(),
+            camera_target: view.camera_target(),
+        }
+    }
+
+    #[test]
+    fn review_appearance_native_robots_preserve_loaded_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let cases: &[(&str, &[LiveId])] = &[
+            ("hardware_live_mirror", ids!(viewer)),
+            ("aisle_task", ids!(model_card.robot)),
+            ("aisle_scene", ids!(model_card.robot)),
+            ("nexus_rollout", ids!(stage.robot)),
+            ("page_hardware", ids!(content.robot_panel.content.mirror.viewport)),
+            ("hardware_teleop", ids!(upper.grid.robot_panel.stage_3d)),
+            ("hardware_teleop", ids!(upper.grid.error_panel.control_body.control_3d)),
+            ("robot_manager", ids!(rm_viewport)),
+        ];
+        for &(panel, path) in cases {
+            // MockBackend supplies no AISLE/Nexus/telemetry session. Those
+            // panels can be drawn without another model or pose being supplied.
+            // The setup panel is kept mounted and hidden: its ordinary sync
+            // deliberately owns the model choice, independent of appearance.
+            let visible = if matches!(panel, "page_hardware" | "hardware_teleop" | "robot_manager") { "aisle_task" } else { panel };
+            dorobot_flex::ui::frame::set_light_mode(1.0);
+            let mut host = Drawn::new(visible);
+            dorobot_ux::sync_appearance(&mut host.cx, true);
+            if host.cx.pending_style_reload {
+                full_framework_appearance_reload(&mut host, true);
+            }
+            let root = host.pages.widget(&host.cx, &[LiveId::from_str(panel)]);
+            let widget = root.widget(&host.cx, path);
+            assert!(!widget.is_empty(), "{panel}: missing {path:?}");
+            let uid = widget.widget_uid();
+            let model_name = format!("appearance_{panel}");
+            let urdf = temp.path().join(format!("{panel}.urdf"));
+            std::fs::write(&urdf, format!(r#"
+                <robot name="{model_name}">
+                    <link name="base"><visual><geometry><box size="0.2 0.3 0.1"/></geometry></visual></link>
+                    <link name="arm"><visual><origin xyz="0 0 0.15"/><geometry><box size="0.1 0.1 0.3"/></geometry></visual></link>
+                    <joint name="review_joint" type="revolute">
+                        <parent link="base"/><child link="arm"/>
+                        <origin xyz="0.1 0 0.1"/><axis xyz="0 0 1"/>
+                        <limit lower="-1.5" upper="1.5" effort="1" velocity="1"/>
+                    </joint>
+                </robot>
+            "#)).unwrap();
+            {
+                let mut view = widget.borrow_mut::<RobotView>().unwrap();
+                view.load_robot(urdf.to_str().unwrap(), temp.path().to_str().unwrap()).unwrap();
+                view.set_joint_angles(&mut host.cx, &[0.63]);
+                view.set_base_pose(&mut host.cx, [1.25, -0.5, 0.2], [0.0, 0.0, 0.0, 1.0]);
+                view.set_view_angles(&mut host.cx, 0.37, 0.41);
+                view.set_view_distance(&mut host.cx, 2.75);
+                view.set_camera_target(&mut host.cx, [0.6, -0.2, 0.4]);
+            }
+            host.frame();
+            let before = native_robot_snapshot(&widget);
+            assert_eq!(before.name, model_name);
+            assert_eq!(before.meshes.len(), 2);
+            assert_eq!(before.joint_names, ["review_joint"]);
+            assert_eq!(before.angles, [0.63]);
+            assert_eq!(&before.base_pose[12..15], &[1.25, -0.5, 0.2]);
+            assert_eq!(before.camera_angles, [0.37, 0.41]);
+            assert_eq!(before.camera_distance, 2.75);
+            assert_eq!(before.camera_target, [0.6, -0.2, 0.4]);
+            // A reload must retain the loaded model without reopening the file.
+            std::fs::remove_file(&urdf).unwrap();
+            for light in [false, true, false] {
+                full_framework_appearance_reload(&mut host, light);
+                let current = host.pages.widget(&host.cx, &[LiveId::from_str(panel)])
+                    .widget(&host.cx, path);
+                assert_eq!(current.widget_uid(), uid, "{panel}, light={light}");
+                assert_eq!(native_robot_snapshot(&current), before, "{panel}, light={light}");
+            }
+        }
+        dorobot_flex::ui::frame::set_light_mode(0.0);
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct LiveFrameSnapshot {
+        image_uid: WidgetUid,
+        texture_id: TextureId,
+        size: (usize, usize),
+        pixels: Vec<u32>,
+        frame_visible: bool,
+        placeholder_visible: bool,
+    }
+
+    fn live_frame_snapshot(cx: &mut Cx, player: &WidgetRef) -> LiveFrameSnapshot {
+        let image_widget = player.widget(cx, ids!(video_area.frame_image));
+        let image = image_widget.borrow::<Image>().expect("VideoPlayer's real Image");
+        let texture = makepad_widgets::ImageCacheImpl::get_texture(&*image, 0)
+            .clone().expect("the uploaded live texture survived the reload");
+        let (size, pixels) = match texture.get_format(cx) {
+            TextureFormat::VecBGRAu8_32 { width, height, data, .. } => {
+                ((*width, *height), data.as_ref().expect("retained CPU pixels").to_vec())
+            }
+            _ => panic!("live frame changed texture format"),
+        };
+        LiveFrameSnapshot {
+            image_uid: image_widget.widget_uid(),
+            texture_id: texture.texture_id(),
+            size,
+            pixels,
+            frame_visible: image_widget.visible(),
+            placeholder_visible: player.widget(cx, ids!(video_area.placeholder)).visible(),
+        }
+    }
+
+    #[test]
+    fn review_appearance_video_preserves_texture_pixels() {
+        const PIXELS: [u32; 6] = [
+            0xff112233, 0xff223344, 0xff334455,
+            0xff445566, 0xff556677, 0xff667788,
+        ];
+        for (panel, path) in [
+            ("aisle_run", ids!(viewport.camera) as &[LiveId]),
+            ("nexus_rollout", ids!(stage.camera)),
+        ] {
+            dorobot_flex::ui::frame::set_light_mode(1.0);
+            let mut host = Drawn::new(panel);
+            dorobot_ux::sync_appearance(&mut host.cx, true);
+            if host.cx.pending_style_reload {
+                full_framework_appearance_reload(&mut host, true);
+            }
+            let root = host.pages.widget(&host.cx, &[LiveId::from_str(panel)]);
+            let widget = root.widget(&host.cx, path);
+            let player = widget.as_video_player();
+            assert!(!player.is_empty(), "{panel}: missing VideoPlayer");
+            let uid = widget.widget_uid();
+            player.set_live_frame(&mut host.cx, 3, 2, &PIXELS);
+            host.frame();
+            let before = live_frame_snapshot(&mut host.cx, &widget);
+            assert_eq!(before.size, (3, 2));
+            assert_eq!(before.pixels, PIXELS);
+            assert!(before.frame_visible && !before.placeholder_visible);
+            for light in [false, true, false] {
+                full_framework_appearance_reload(&mut host, light);
+                let current = host.pages.widget(&host.cx, &[LiveId::from_str(panel)])
+                    .widget(&host.cx, path);
+                assert_eq!(current.widget_uid(), uid, "{panel}, light={light}");
+                assert_eq!(live_frame_snapshot(&mut host.cx, &current), before,
+                    "{panel}, light={light}");
+            }
+        }
+        dorobot_flex::ui::frame::set_light_mode(0.0);
+    }
+    #[test]
+    fn review_appearance_camera_defaults_and_explicit_reload_remain_effective() {
+        let (mut cx, _) = setup();
+        let mut widget = cx.with_vm(|vm| {
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                RobotView{camera +: {distance: 1.9}}
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        assert_eq!(widget.borrow::<RobotView>().unwrap().view_distance(), 1.9);
+        widget.borrow_mut::<RobotView>().unwrap().set_view_distance(&mut cx, 2.75);
+        cx.with_vm(|vm| {
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                RobotView{camera +: {distance: 4.25}}
+            });
+            widget.script_apply(vm, &Apply::Reload, &mut Scope::empty(), value);
+        });
+        assert_eq!(widget.borrow::<RobotView>().unwrap().view_distance(), 4.25);
+        cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+        });
+    }
+
+}
+
+#[test]
+fn review_appearance_navigation_keeps_sidebar_and_tab_templates() {
+    use dorobot_flex::api::Screen;
+
+    dorobot_flex::ui::frame::set_light_mode(1.0);
+    let mut host = Drawn::new("nexus_rollout");
+    let chrome = host.cx.with_vm(|vm| {
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.* use mod.widgets.*
+            View{toolbox := View{} tabs := View{}}
+        });
+        WidgetRef::script_from_value(vm, value)
+    });
+    let toolbox = chrome.widget(&host.cx, ids!(toolbox));
+    let tabs = chrome.widget(&host.cx, ids!(tabs));
+    host.registry.mount_toolbox(&mut host.cx, &toolbox).unwrap();
+    host.registry.mount_tabs(&mut host.cx, &tabs).unwrap();
+    host.registry.sync_navigation(&mut host.cx, Screen::Play);
+    let sidebar_path = [LiveId::from_str("toolbox_dorobot.policy")];
+    let sidebar = chrome.widget(&host.cx, &sidebar_path);
+    let tab = chrome.widget(&host.cx, ids!(plugin_tab_nexus_rollout));
+    let sidebar_uid = sidebar.widget_uid();
+    let tab_uid = tab.widget_uid();
+    let sidebar_text = sidebar.as_button().text();
+    let tab_text = tab.as_button().text();
+
+    // Returning through a plugin entry restores its last panel via the registry,
+    // while that entry must retain the sidebar treatment rather than tab styling.
+    host.registry.select("aisle_task").unwrap();
+    host.frame();
+    for light in [false, true, false] {
+        full_framework_appearance_reload(&mut host, light);
+        host.registry.mount_toolbox(&mut host.cx, &toolbox).unwrap();
+        host.registry.mount_tabs(&mut host.cx, &tabs).unwrap();
+        host.registry.sync_navigation(&mut host.cx, Screen::Play);
+        let sidebar = chrome.widget(&host.cx, &sidebar_path);
+        let tab = chrome.widget(&host.cx, ids!(plugin_tab_nexus_rollout));
+        assert_eq!(sidebar.widget_uid(), sidebar_uid);
+        assert_eq!(tab.widget_uid(), tab_uid);
+        assert_eq!(sidebar.as_button().text(), sidebar_text);
+        assert_eq!(tab.as_button().text(), tab_text);
+        let sidebar_walk = sidebar.borrow_mut::<Button>().unwrap().walk(&mut host.cx);
+        let tab_walk = tab.borrow_mut::<Button>().unwrap().walk(&mut host.cx);
+        assert!(matches!(sidebar_walk.width, Size::Fill { .. }));
+        assert_eq!(sidebar_walk.height, Size::Fixed(36.0));
+        assert!(matches!(tab_walk.width, Size::Fit { .. }));
+        assert_eq!(tab_walk.height, Size::Fixed(38.0));
+        assert_appearance_button(&mut host.cx, &chrome, &sidebar_path, if light { 1.0 } else { 0.0 });
+        assert_appearance_button(&mut host.cx, &chrome, ids!(plugin_tab_nexus_rollout), if light { 1.0 } else { 0.0 });
+        let actions = host.cx.capture_actions(|cx| {
+            cx.widget_action(sidebar_uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert_eq!(host.registry.toolbox_selection(&mut host.cx, &actions).unwrap().id, "nexus_rollout");
+        host.cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "navigation reload: {errors:?}");
+        });
+    }
+    dorobot_flex::ui::frame::set_light_mode(0.0);
+}

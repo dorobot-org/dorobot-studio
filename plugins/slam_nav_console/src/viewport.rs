@@ -1000,3 +1000,243 @@ mod tests {
         });
     }
 }
+
+// Real nested navigation state must survive stylesheet template refresh.
+#[cfg(test)]
+mod appearance_console_review_tests {
+    use super::*;
+    use crate::{Console, Page, SlamNavConsolePlugin};
+    use dorobot_plugin_dviz::DvizPlugin;
+
+    fn navigation_widgets(cx: &Cx, console: &Console) -> (WidgetRef, WidgetRef, WidgetRef) {
+        let navigation = console
+            .root
+            .widget(cx, ids!(navigation_page.nav_panel.dviz));
+        assert!(!navigation.is_empty(), "Navigation's mounted Dviz panel");
+        assert_eq!(
+            navigation.widget_uid(),
+            console.navigation.root().widget_uid(),
+            "the console tree must contain the existing navigation panel"
+        );
+        let viewport = navigation.widget(cx, ids!(viewport_mount.viewport));
+        assert!(!viewport.is_empty(), "Dviz's mounted navigation viewport");
+        let cloud = viewport.widget(cx, ids!(cloud));
+        assert!(
+            cloud.borrow::<SlamCloudView>().is_some(),
+            "native cloud view"
+        );
+        (navigation, viewport, cloud)
+    }
+
+    fn camera_matrices(cloud: &SlamCloudView) -> [[f32; 16]; 2] {
+        let (view, projection) = cloud.camera.matrices(
+            1.6,
+            cloud.geometry.bounds(cloud.layers),
+            cloud.scene.pose.map(xyz),
+        );
+        [view.v, projection.v]
+    }
+
+    fn endpoint_colors(cx: &Cx, console: &Console) -> [[f32; 4]; 2] {
+        let widget = console.root.widget(cx, ids!(nav_endpoint));
+        let input = widget.borrow::<TextInput>().expect("ordinary TextInput");
+        let ink = input.draw_text.color;
+        let well = input.draw_bg.color;
+        [
+            [ink.x as f32, ink.y as f32, ink.z as f32, ink.w as f32],
+            [well.x as f32, well.y as f32, well.z as f32, well.w as f32],
+        ]
+    }
+
+    fn luminance(color: [f32; 4]) -> f64 {
+        let channel = |value: f32| {
+            let value = f64::from(value);
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+    }
+
+    fn reload_console_appearance(cx: &mut Cx, console: &mut Console, light: bool) {
+        dorobot_studio_core::ui::frame::set_light_mode(if light { 1.0 } else { 0.0 });
+        cx.with_vm(|vm| {
+            let name = if light { "ios" } else { "ios-dark" };
+            desktop_style::install(vm, desktop_style::StyleSheet::named(name).unwrap());
+        });
+        cx.request_style_reload();
+        assert!(std::mem::take(&mut cx.pending_style_reload));
+        cx.pending_live_edit_request = false;
+        cx.reload_generation += 1;
+        cx.with_vm(|vm| {
+            vm.capture_errors();
+            vm.with_reload(|vm| {
+                dorobot_studio_core::register_ui(vm);
+                DvizPlugin.register(vm);
+                SlamNavConsolePlugin.register(vm);
+                makepad_platform::script::reload::ScriptVmReload::run_kept_for_reload(vm);
+            });
+            console.reapply(vm);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "appearance light={light}: {errors:?}");
+        });
+        assert!(!cx.pending_style_reload);
+    }
+
+    #[test]
+    fn review_appearance_console_navigation_preserves_loaded_cloud() {
+        // The test runner clears DOROBOT_NAV_URL and DOROBOT_AUTONAV_URL.
+        // Selecting this local page does not connect or start a navigation job.
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        dorobot_studio_core::ui::frame::set_light_mode(1.0);
+        let mut console = cx.with_vm(|vm| {
+            vm.capture_errors();
+            desktop_style::install(vm, desktop_style::StyleSheet::named("ios").unwrap());
+            dorobot_studio_core::register_ui(vm);
+            DvizPlugin.register(vm);
+            SlamNavConsolePlugin.register(vm);
+            let console = Console::new(vm);
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "console setup: {errors:?}");
+            console
+        });
+        console.show_page(&mut cx, Page::Navigation);
+        assert!(console.root.widget(&cx, ids!(navigation_page)).visible());
+        assert!(!console.root.widget(&cx, ids!(mapping_page)).visible());
+        let (navigation, viewport, cloud_widget) = navigation_widgets(&cx, &console);
+        let uids = [
+            console.root.widget_uid(),
+            console.root.widget(&cx, ids!(navigation_page)).widget_uid(),
+            navigation.widget_uid(),
+            viewport.widget_uid(),
+            cloud_widget.widget_uid(),
+        ];
+        let scene = CloudScene {
+            map: Arc::from([[1.0, 2.0, -0.5], [4.0, 5.0, 2.0], [-3.0, 1.0, 0.75]]),
+            scan: Arc::from([[1.5, 2.25, 0.2], [2.0, 3.0, 0.4]]),
+            trajectory: Arc::from([[0.0, 0.0, 0.1], [1.0, 0.5, 0.2], [2.0, 1.0, 0.3]]),
+            plan: Arc::from([[2.0, 1.0, 0.3], [3.0, 1.5, 0.3], [4.0, 2.0, 0.3]]),
+            pose: Some([2.0, 1.0, 0.3]),
+            goal: Some([4.0, 2.0, 0.3]),
+            ..CloudScene::default()
+        };
+        let layers = CloudLayers {
+            map: true,
+            scan: false,
+            trajectory: true,
+            plan: false,
+            grid: false,
+        };
+        let (map_id, map_data, matrices) = {
+            let mut cloud = cloud_widget.borrow_mut::<SlamCloudView>().unwrap();
+            cloud.set_scene(&mut cx, scene.clone());
+            cloud.geometry.update(&scene);
+            cloud.set_layers(&mut cx, layers);
+            cloud.set_point_size(&mut cx, 5.5);
+            let bounds = cloud.geometry.bounds(layers).unwrap();
+            cloud.camera.fit(bounds);
+            cloud.camera.set_mode(CameraMode::Follow);
+            cloud.camera.rotate(31.0, -12.0);
+            cloud.camera.zoom(1.7);
+            cloud.camera.pan(23.0, -17.0, 600.0, 1.6);
+            let map = cloud.geometry.map.instances.as_ref().unwrap();
+            assert_eq!(map.count(), scene.map.len());
+            (
+                map.id(),
+                map.segments()[0].data().to_vec(),
+                camera_matrices(&cloud),
+            )
+        };
+        let entered = "tcp/127.0.0.1:7447/review-endpoint";
+        let endpoint = console.root.widget(&cx, ids!(nav_endpoint));
+        assert!(endpoint.borrow::<TextInput>().is_some());
+        let endpoint_uid = endpoint.widget_uid();
+        endpoint.set_text(&mut cx, entered);
+        assert_eq!(endpoint.text(), entered);
+        let mut previous_colors = endpoint_colors(&cx, &console);
+
+        for light in [false, true, false] {
+            // Reapply the existing Console and its mounted panels. Calling sync
+            // with an empty backend here would replace the fixture's scene.
+            reload_console_appearance(&mut cx, &mut console, light);
+            let (navigation, viewport, cloud_widget) = navigation_widgets(&cx, &console);
+            assert_eq!(
+                [
+                    console.root.widget_uid(),
+                    console.root.widget(&cx, ids!(navigation_page)).widget_uid(),
+                    navigation.widget_uid(),
+                    viewport.widget_uid(),
+                    cloud_widget.widget_uid(),
+                ],
+                uids,
+                "mounted view identities, light={light}"
+            );
+            {
+                let cloud = cloud_widget.borrow::<SlamCloudView>().unwrap();
+                for (actual, expected) in [
+                    (&cloud.scene.map, &scene.map),
+                    (&cloud.scene.scan, &scene.scan),
+                    (&cloud.scene.trajectory, &scene.trajectory),
+                    (&cloud.scene.plan, &scene.plan),
+                ] {
+                    assert!(
+                        Arc::ptr_eq(actual, expected),
+                        "scene allocation, light={light}"
+                    );
+                    assert_eq!(
+                        actual.as_ref(),
+                        expected.as_ref(),
+                        "scene contents, light={light}"
+                    );
+                }
+                assert_eq!(cloud.scene.pose, scene.pose);
+                assert_eq!(cloud.scene.goal, scene.goal);
+                let map = cloud
+                    .geometry
+                    .map
+                    .instances
+                    .as_ref()
+                    .expect("loaded map cache");
+                assert_eq!(map.id(), map_id, "retained map publication, light={light}");
+                assert_eq!(map.segments()[0].data(), map_data.as_slice());
+                assert_eq!(cloud.layers, layers);
+                assert_eq!(cloud.point_size, 5.5);
+                assert_eq!(cloud.camera.mode, CameraMode::Follow);
+                assert_eq!(camera_matrices(&cloud), matrices, "camera, light={light}");
+            }
+            assert!(console.page == Page::Navigation);
+            assert!(console.root.widget(&cx, ids!(navigation_page)).visible());
+            assert!(console.root.widget(&cx, ids!(live_navigation)).visible());
+            assert!(!console.root.widget(&cx, ids!(service_navigation)).visible());
+            assert!(!console.root.widget(&cx, ids!(mapping_page)).visible());
+            let endpoint = console.root.widget(&cx, ids!(nav_endpoint));
+            assert_eq!(endpoint.widget_uid(), endpoint_uid);
+            assert_eq!(endpoint.text(), entered, "typed endpoint, light={light}");
+            let colors = endpoint_colors(&cx, &console);
+            assert_ne!(
+                colors[0], previous_colors[0],
+                "TextInput ink, light={light}"
+            );
+            assert_ne!(
+                colors[1], previous_colors[1],
+                "TextInput well, light={light}"
+            );
+            let (ink, well) = (luminance(colors[0]), luminance(colors[1]));
+            if light {
+                assert!(ink < 0.2 && well > 0.6, "light TextInput: {colors:?}");
+            } else {
+                assert!(ink > 0.6 && well < 0.2, "dark TextInput: {colors:?}");
+            }
+            let contrast = (ink.max(well) + 0.05) / (ink.min(well) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "TextInput contrast {contrast:.2}: {colors:?}"
+            );
+            previous_colors = colors;
+        }
+        dorobot_studio_core::ui::frame::set_light_mode(0.0);
+    }
+}
