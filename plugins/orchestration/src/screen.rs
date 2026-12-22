@@ -1931,7 +1931,12 @@ impl OrchestrationPanel {
             self.memory().stop_ended(false, now);
             sent
         } else {
-            Err("The robot stop is unconfirmed. Connect telemetry or use the robot's E-stop".into())
+            Err(said(
+                self.language,
+                "The robot stop is unconfirmed. Connect telemetry or use the robot's E-stop",
+                "机器人急停尚未确认。请连接遥测或使用机器人实体急停",
+            )
+            .into())
         };
         let recorder = self.stop_episode_if_active();
         result.and(recorder)
@@ -2035,11 +2040,13 @@ impl OrchestrationPanel {
     fn return_arm(&mut self, now: Instant) -> Result<(), String> {
         let confirming = self.handback_confirm_until.take();
         if !self.can_handback(now) {
-            return Err(
+            return Err(said(
+                self.language,
                 "Return arm needs the lease with teleop stopped (Stand / Reset), \
-                 no E-stop and the arm in arm_sdk"
-                    .into(),
-            );
+                 no E-stop and the arm in arm_sdk",
+                "交还机械臂需要已获取控制权、遥操已停止（站立 / 复位）、未处于急停，且手臂处于 arm_sdk 模式",
+            )
+            .into());
         }
         match confirming {
             Some(deadline) if now < deadline => {
@@ -2113,9 +2120,17 @@ impl OrchestrationPanel {
 
     /// The gate already stopped the robot; latch Studio and stop the episode too.
     fn follow_gate_latch(&mut self, cx: &mut Cx) {
+        let prefix = said(
+            self.language,
+            GATE_LATCH_MESSAGE,
+            "机器人安全闸门已触发急停（租约、看门狗或 VR 急停）。确认安全后请点「站立 / 复位」。",
+        );
         self.message = match self.emergency_stop(cx) {
-            Ok(()) => GATE_LATCH_MESSAGE.into(),
-            Err(error) => format!("{GATE_LATCH_MESSAGE}. {error}"),
+            Ok(()) => prefix.into(),
+            Err(error) => match self.language {
+                Language::English => format!("{prefix}. {error}"),
+                Language::Chinese => format!("{prefix} {error}"),
+            },
         };
     }
 
@@ -2221,7 +2236,10 @@ impl OrchestrationPanel {
                         RecorderState::Idle | RecorderState::Uploaded | RecorderState::Error
                     )
                 }) {
-                    return Err(format!("the recorder is busy ({})", recorder_wire(busy)));
+                    return Err(match self.language {
+                        Language::English => format!("the recorder is busy ({})", recorder_wire(busy)),
+                        Language::Chinese => format!("录制器正忙（{}）", recorder_wire(busy)),
+                    });
                 }
                 if self.can_start(now) {
                     return Ok(GestureCommand::Start);
@@ -2229,17 +2247,30 @@ impl OrchestrationPanel {
                 Err(self
                     .model
                     .robot_state_refusal(now)
-                    .unwrap_or("enable teleop and check XR tracking before recording")
-                    .into())
+                    .map(|msg| localize_status_message(self.language, msg))
+                    .unwrap_or_else(|| {
+                        said(
+                            self.language,
+                            "enable teleop and check XR tracking before recording",
+                            "录制前请先启用遥操并检查 XR 追踪",
+                        )
+                        .into()
+                    }))
             }
             (GuidedState::Recording, true) => Ok(GestureCommand::Stop),
             (GuidedState::Recording, false) => Ok(GestureCommand::StopThenDiscard),
             (GuidedState::ReviewReady, true) => Ok(GestureCommand::Upload),
             (GuidedState::ReviewReady | GuidedState::Error, false) => Ok(GestureCommand::Discard),
-            (state, _) => Err(format!(
-                "nothing to do for it now ({})",
-                state_label(state, self.model.local_dataset(), self.language)
-            )),
+            (state, _) => Err(match self.language {
+                Language::English => format!(
+                    "nothing to do for it now ({})",
+                    state_label(state, self.model.local_dataset(), self.language)
+                ),
+                Language::Chinese => format!(
+                    "当前状态无可执行的动作（{}）",
+                    state_label(state, self.model.local_dataset(), self.language)
+                ),
+            }),
         }
     }
 
@@ -2759,31 +2790,57 @@ impl OrchestrationPanel {
                 .fresh_robot(now)
                 .is_some_and(|robot| robot.robot_state.as_deref() == Some("FAULT"));
         let note = match (&update.result, &update.action) {
-            (Ok(()), _) if self.model.pending_enable.is_some() => Some("Arm mode pending…".into()),
-            (Ok(()), Some(ControlAction::RefuseEnable { reason, .. })) => {
-                Some(format!("Arm mode refused ({reason})"))
+            (Ok(()), _) if self.model.pending_enable.is_some() => {
+                Some(said(self.language, "Arm mode pending…", "手臂模式等待生效…").into())
             }
-            (Ok(()), Some(ControlAction::CancelEnable(_))) => Some("Arm mode timed out".into()),
+            (Ok(()), Some(ControlAction::RefuseEnable { reason, .. })) => Some(match self.language {
+                Language::English => format!("Arm mode refused ({reason})"),
+                Language::Chinese => format!("手臂模式被拒绝（{reason}）"),
+            }),
+            (Ok(()), Some(ControlAction::CancelEnable(_))) => {
+                Some(said(self.language, "Arm mode timed out", "手臂模式切换超时").into())
+            }
             (Err(error), Some(ControlAction::CancelEnable(_)))
                 if self.enable_withdraw.0 >= ENABLE_WITHDRAW_TRIES =>
             {
-                Some(format!(
-                    "Arm mode timed out and could not be withdrawn. {error}. \
-                     Use Stand / Reset or Release Control"
-                ))
+                Some(match self.language {
+                    Language::English => format!(
+                        "Arm mode timed out and could not be withdrawn. {error}. \
+                         Use Stand / Reset or Release Control"
+                    ),
+                    Language::Chinese => format!(
+                        "手臂模式切换超时且无法撤回：{error}。请点击「站立 / 复位」或「释放控制权」"
+                    ),
+                })
             }
-            (Err(error), Some(ControlAction::CancelEnable(_))) => {
-                Some(format!("Arm mode timed out. {error}"))
-            }
+            (Err(error), Some(ControlAction::CancelEnable(_))) => Some(match self.language {
+                Language::English => format!("Arm mode timed out. {error}"),
+                Language::Chinese => format!("手臂模式切换超时：{error}"),
+            }),
             (Ok(()), Some(ControlAction::Handback)) => Some(if self.handback_id.is_some() {
-                "Returning the arm to the robot's controller…".into()
+                said(
+                    self.language,
+                    "Returning the arm to the robot's controller…",
+                    "正在将机械臂交还给机器人控制器…",
+                )
+                .into()
             } else {
-                "The arm is already with the robot's controller".into()
+                said(
+                    self.language,
+                    "The arm is already with the robot's controller",
+                    "机械臂已由机器人控制器接管",
+                )
+                .into()
             }),
             // A reconfirm Stop in FAULT: latched, but ESTOPPED follows only once the robot
             // re-confirms. Expected, not a lost link; the hint stays while the gate shows it.
             (Err(_), _) if update.stop_unconfirmed && in_fault && !update.stopping => Some(
-                "Stop sent. The robot is in a fault and has not confirmed the E-stop yet".into(),
+                said(
+                    self.language,
+                    "Stop sent. The robot is in a fault and has not confirmed the E-stop yet",
+                    "已发送急停。机器人处于故障状态，尚未确认急停",
+                )
+                .into(),
             ),
             _ => None,
         };
@@ -2874,8 +2931,18 @@ impl OrchestrationPanel {
         let newly_estopped = self.poll_arp(now);
         if let Some(result) = poll(&mut self.telemetry_stop) {
             self.control_status = result.map_or_else(
-                |error| format!("Could not send the robot E-stop. {error}"),
-                |()| "E-stop sent over Zenoh. Confirm the robot is stopped.".into(),
+                |error| match self.language {
+                    Language::English => format!("Could not send the robot E-stop. {error}"),
+                    Language::Chinese => format!("无法发送机器人急停：{error}"),
+                },
+                |()| {
+                    said(
+                        self.language,
+                        "E-stop sent over Zenoh. Confirm the robot is stopped.",
+                        "已通过 Zenoh 发送急停，请确认机器人已停止。",
+                    )
+                    .into()
+                },
             );
         }
         if let Some(result) = poll(&mut self.opening_link) {
@@ -3878,10 +3945,13 @@ impl OrchestrationPanel {
     fn lease_line(&self, now: Instant) -> String {
         let unconfirmed = ArpError::StopUnconfirmed.to_string();
         for [english, chinese] in [STILL_ESTOPPED, ESTOP_INCOMPLETE] {
-            if self.language == Language::Chinese
-                && self.control_status == format!("{english} {unconfirmed}")
-            {
-                return format!("{chinese}{NOT_CONFIRMED_YET}");
+            if self.language == Language::Chinese {
+                if self.control_status == format!("{english} {unconfirmed}") {
+                    return format!("{chinese}{NOT_CONFIRMED_YET}");
+                }
+                if let Some(rest) = self.control_status.strip_prefix(&format!("{english} ")) {
+                    return format!("{chinese}{rest}");
+                }
             }
         }
         let line = match self
@@ -4422,6 +4492,9 @@ fn localize_mode_label(language: Language, label: &str) -> String {
     }
 }
 
+/// Translate control-status lines to Chinese. Exact-match entries come first; the trailing
+/// `strip_suffix` pass translates `"<robot> · <arp_label>"` lines by suffix, so any unrelated
+/// error that happens to end in one of those labels would have only that suffix translated.
 fn localize_control_status(language: Language, text: &str) -> String {
     if language == Language::English || text.is_empty() {
         return text.to_string();
@@ -4528,6 +4601,21 @@ fn localize_status_message(language: Language, text: &str) -> String {
         }
         "Finish the reset countdown, enable teleop and check XR calibration and tracking" => {
             return "请等待复位倒计时结束、启用遥操，并确认 XR 已标定且追踪正常".into()
+        }
+        "The robot gate reports an E-stop. Confirm the robot is safe, then use Stand / Reset" => {
+            return "机器人安全闸门处于急停状态。确认安全后请点「站立 / 复位」".into()
+        }
+        "The robot is still approaching the operator's pose (对位中). Wait for FOLLOW before recording" => {
+            return "机器人仍在渐入对位中，请等待进入跟随状态（FOLLOW）后再录制".into()
+        }
+        "The robot gate does not report FOLLOW yet. Wait for it before recording" => {
+            return "机器人安全闸门尚未进入跟随状态（FOLLOW），请稍候再录制".into()
+        }
+        "The robot.state from the robot gate is stale (none in 2 s). Check the gate" => {
+            return "机器人安全闸门的 robot.state 已超时（超过 2 秒无更新），请检查网关".into()
+        }
+        "No robot.state from the robot gate yet. Check that the gate is running" => {
+            return "尚未收到机器人安全闸门的 robot.state，请检查网关是否正在运行".into()
         }
         GATE_LATCH_MESSAGE => {
             return "机器人安全闸门已触发急停（租约、看门狗或 VR 急停）。确认安全后请点「站立 / 复位」。".into()
@@ -15219,5 +15307,288 @@ mod tests {
         panel.render(&mut cx, now);
         assert!(!panel.root.slider(&cx, ids!(scrub)).disabled(&cx));
         assert_eq!(panel.root.slider(&cx, ids!(scrub)).value(), Some(1.0));
+    }
+
+    #[test]
+    fn chinese_stop_recovery_and_arm_status_messages_never_leak_english_button_names() {
+        let now = Instant::now();
+        let forbidden = [
+            "E-Stop",
+            "E-stop",
+            "Stand / Reset",
+            "Release Control",
+            "Enable Teleop",
+            "Return arm",
+        ];
+        let assert_no_english_buttons = |label: &str, rendered: &str| {
+            assert!(
+                !rendered.is_empty(),
+                "{label} rendered empty in Chinese mode"
+            );
+            for button in forbidden {
+                assert!(
+                    !rendered.contains(button),
+                    "{label} leaked English button name {button:?}: {rendered:?}"
+                );
+            }
+        };
+
+        // 1. Stop send failure over Zenoh (`poll_io` telemetry_stop Err).
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.language = Language::Chinese;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err("zenoh session closed".into())).unwrap();
+        panel.telemetry_stop = Some(rx);
+        panel.poll_io(&mut cx, now);
+        panel.render(&mut cx, now);
+        let status = text(&cx, &panel, ids!(control_status));
+        assert!(status.contains("无法发送机器人急停"), "{status:?}");
+        assert_no_english_buttons("telemetry_stop failure", &status);
+
+        // 2. Stop sent while robot is in FAULT and has not confirmed yet.
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.language = Language::Chinese;
+        let mut fault_msg = latched(None);
+        fault_msg.robot_state = Some("FAULT".into());
+        panel.apply_robot_state(&mut cx, fault_msg, now);
+        panel.apply_control_update(
+            ControlUpdate {
+                action: Some(ControlAction::Estop),
+                generation: 0,
+                state: ArpState::Estopped,
+                stopping: false,
+                result: Err(ArpError::StopUnconfirmed.to_string()),
+                connected: false,
+                capabilities: None,
+                pending_enable: None,
+                handback: None,
+                stop_unconfirmed: true,
+                refused: false,
+                stop_id: None,
+            },
+            now,
+        );
+        panel.render(&mut cx, now);
+        let status = text(&cx, &panel, ids!(control_status));
+        assert!(status.contains("机器人处于故障状态"), "{status:?}");
+        assert_no_english_buttons("fault unconfirmed stop", &status);
+
+        // 3. Arm mode pending, refused, timed out, and timed out + withdrawal failure.
+        let (mut cx, mut panel) = panel_fixture(now);
+        panel.language = Language::Chinese;
+        panel.apply_control_update(
+            ControlUpdate {
+                action: Some(ControlAction::Enable(TeleopMode::LowcmdSim)),
+                generation: 0,
+                state: ArpState::LeaseHeld,
+                stopping: false,
+                result: Ok(()),
+                connected: false,
+                capabilities: None,
+                pending_enable: Some("m-1".into()),
+                handback: None,
+                stop_unconfirmed: false,
+                refused: false,
+                stop_id: None,
+            },
+            now,
+        );
+        panel.render(&mut cx, now);
+        assert_eq!(text(&cx, &panel, ids!(control_status)), "手臂模式等待生效…");
+
+        panel.apply_control_update(
+            ControlUpdate {
+                action: Some(ControlAction::RefuseEnable {
+                    mode_id: "m-1".into(),
+                    reason: "robot_not_ready".into(),
+                }),
+                generation: 0,
+                state: ArpState::LeaseHeld,
+                stopping: false,
+                result: Ok(()),
+                connected: false,
+                capabilities: None,
+                pending_enable: None,
+                handback: None,
+                stop_unconfirmed: false,
+                refused: true,
+                stop_id: None,
+            },
+            now,
+        );
+        panel.render(&mut cx, now);
+        let status = text(&cx, &panel, ids!(control_status));
+        assert!(status.contains("手臂模式被拒绝"), "{status:?}");
+        assert_no_english_buttons("arm mode refused", &status);
+
+        panel.apply_control_update(
+            ControlUpdate {
+                action: Some(ControlAction::CancelEnable("m-1".into())),
+                generation: 0,
+                state: ArpState::LeaseHeld,
+                stopping: false,
+                result: Ok(()),
+                connected: false,
+                capabilities: None,
+                pending_enable: None,
+                handback: None,
+                stop_unconfirmed: false,
+                refused: false,
+                stop_id: None,
+            },
+            now,
+        );
+        panel.render(&mut cx, now);
+        assert_eq!(text(&cx, &panel, ids!(control_status)), "手臂模式切换超时");
+
+        panel.enable_withdraw = (0, None);
+        panel.apply_control_update(
+            ControlUpdate {
+                action: Some(ControlAction::CancelEnable("m-1".into())),
+                generation: 0,
+                state: ArpState::LeaseHeld,
+                stopping: false,
+                result: Err("gateway timeout".into()),
+                connected: false,
+                capabilities: None,
+                pending_enable: Some("m-1".into()),
+                handback: None,
+                stop_unconfirmed: false,
+                refused: false,
+                stop_id: None,
+            },
+            now,
+        );
+        panel.render(&mut cx, now);
+        let status = text(&cx, &panel, ids!(control_status));
+        assert!(status.contains("手臂模式切换超时"), "{status:?}");
+        assert_no_english_buttons("arm mode timeout error", &status);
+
+        panel.enable_withdraw = (ENABLE_WITHDRAW_TRIES, None);
+        panel.apply_control_update(
+            ControlUpdate {
+                action: Some(ControlAction::CancelEnable("m-1".into())),
+                generation: 0,
+                state: ArpState::LeaseHeld,
+                stopping: false,
+                result: Err("gateway timeout".into()),
+                connected: false,
+                capabilities: None,
+                pending_enable: Some("m-1".into()),
+                handback: None,
+                stop_unconfirmed: false,
+                refused: false,
+                stop_id: None,
+            },
+            now,
+        );
+        panel.render(&mut cx, now);
+        let status = text(&cx, &panel, ids!(control_status));
+        assert!(
+            status.contains("站立 / 复位") && status.contains("释放控制权"),
+            "{status:?}"
+        );
+        assert_no_english_buttons("arm mode timeout withdraw failure", &status);
+
+        // 4. Handback control status (in-progress + already returned) & refusal.
+        panel.apply_control_update(
+            ControlUpdate {
+                action: Some(ControlAction::Handback),
+                generation: 0,
+                state: ArpState::LeaseHeld,
+                stopping: false,
+                result: Ok(()),
+                connected: false,
+                capabilities: None,
+                pending_enable: None,
+                handback: Some(dorobot_studio_core::arp_backend::HandbackStarted {
+                    handback_id: Some("hb-1".into()),
+                }),
+                stop_unconfirmed: false,
+                refused: false,
+                stop_id: None,
+            },
+            now,
+        );
+        panel.render(&mut cx, now);
+        let status = text(&cx, &panel, ids!(control_status));
+        assert!(status.contains("正在将机械臂交还给机器人控制器"), "{status:?}");
+        assert_no_english_buttons("handback starting", &status);
+
+        panel.handback_id = None;
+        panel.apply_control_update(
+            ControlUpdate {
+                action: Some(ControlAction::Handback),
+                generation: 0,
+                state: ArpState::LeaseHeld,
+                stopping: false,
+                result: Ok(()),
+                connected: false,
+                capabilities: None,
+                pending_enable: None,
+                handback: Some(dorobot_studio_core::arp_backend::HandbackStarted {
+                    handback_id: None,
+                }),
+                stop_unconfirmed: false,
+                refused: false,
+                stop_id: None,
+            },
+            now,
+        );
+        panel.render(&mut cx, now);
+        assert_eq!(
+            text(&cx, &panel, ids!(control_status)),
+            "机械臂已由机器人控制器接管"
+        );
+
+        let err = panel.return_arm(now).unwrap_err();
+        panel.message = err;
+        panel.render(&mut cx, now);
+        let msg = text(&cx, &panel, ids!(message));
+        assert!(msg.contains("交还机械臂") && msg.contains("站立 / 复位"), "{msg:?}");
+        assert_no_english_buttons("return_arm refusal", &msg);
+
+        // 5. Gate latch with error + E-stop robot_state_refusal + gesture refusal.
+        panel.follow_gate_latch(&mut cx);
+        panel.render(&mut cx, now);
+        let msg = text(&cx, &panel, ids!(message));
+        assert!(msg.contains("站立 / 复位"), "{msg:?}");
+        assert_no_english_buttons("follow_gate_latch", &msg);
+
+        panel.apply_robot_state(&mut cx, latched(Some("confirmed")), now);
+        if let Some(refusal) = panel.model.robot_state_refusal(now) {
+            panel.message = refusal.into();
+            panel.render(&mut cx, now);
+            let msg = text(&cx, &panel, ids!(message));
+            assert!(msg.contains("站立 / 复位"), "{msg:?}");
+            assert_no_english_buttons("robot_state_refusal estopped", &msg);
+        }
+
+        let (mut cx, mut panel, uuid) = panel_in(GuidedState::Uploading, now);
+        panel.language = Language::Chinese;
+        panel.apply_recorder_status(episode_status(RecorderState::Uploading, &uuid), now);
+        let event: XrGestureEvent = serde_json::from_value(serde_json::json!({
+            "gesture": "RECORD_TOGGLE",
+            "confidence": 1.0,
+            "target_type": "recorder",
+            "origin": "button",
+            "context": {
+                "recorder_state": "UPLOADING",
+                "episode_uuid": uuid
+            },
+            "pressed_ns": 1,
+            "fired_ns": 2
+        }))
+        .unwrap();
+        let refusal = panel
+            .gesture_command(&event, Some(2), now)
+            .unwrap_err()
+            .expect("expected localized refusal");
+        assert!(refusal.contains("当前状态无可执行的动作"), "{refusal:?}");
+        assert!(!refusal.contains("nothing to do"), "{refusal:?}");
+        panel.message = refusal;
+        panel.render(&mut cx, now);
+        let msg = text(&cx, &panel, ids!(message));
+        assert_no_english_buttons("gesture refusal", &msg);
     }
 }
