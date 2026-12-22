@@ -106,30 +106,42 @@ Router 对接的四层实时运行指标与按设备/时间窗历史查询客户
   通过 Zenoh 1.x 标准 `;` 参数语法 `session.get("robot/<target_robot>/diagnostics/history?device_id=...;start_ts=...;end_ts=...")`
   请求板端环形历史缓冲区，返回 [`DiagnosticsHistoryReply`]（严格保证 `count == items.len()`，并以 `total_matched`、`truncated`
   标明是否触发条数或环形缓冲截断），异设备或时间窗外样本严格过滤为 `0` 条。
-- **板端全栈诊断发布器（默认纯只读）**：[`tools/f072-live-status/arp_diagnostics_publisher.py`](../../tools/f072-live-status/arp_diagnostics_publisher.py)
+- **板端全栈诊断发布器（控制总线 100% 纯只读）**：[`tools/f072-live-status/arp_diagnostics_publisher.py`](../../tools/f072-live-status/arp_diagnostics_publisher.py)
   通过 `--connect` 接入板端共享 ARP Zenoh Router（或 `--listen` 独立监听），在同一会话上同时提供
-  `dviz/<robot_id>/f072/*`（仅转发 `--stdin-logs` 或 `--poll-dora-logs` 抓取的真实节点日志，不伪造心跳日志）、
+  `dviz/<robot_id>/f072/*`（仅转发 `--stdin-logs` 或 `--poll-dora-logs` 增量游标抓取的真实节点日志，不伪造心跳日志，支持 Dora 数据流重启自动切换新 UUID）、
   `robot/<robot_id>/diagnostics/metrics` 与 `robot/<robot_id>/diagnostics/history`。
-  **默认纯只读**（不订阅 `robot/<robot_id>/cmd/request`，不接受任何远程指令）；仅在集成联调显式传入
-  `--enable-drill-rpc`（可配 `--drill-token`）时才响应可控断连/重连演练动词
-  `diagnostics.disconnect_live` / `diagnostics.reconnect_live`，且严格校验 `target == robot_id`，其余控制 verb 100% 静默忽略。
+  **对机器人控制总线 100% 纯只读**（永不订阅或写入 `robot/<robot_id>/cmd/request` 与 `cmd/response`，与 `robot_gate` 零回包竞争）；
+  默认不声明任何演练端点，仅当自动化联调显式传入 `--enable-drill-rpc`（可配 `--drill-token`）时才在诊断命名空间声明独立
+  queryable `dviz/<robot_id>/f072/drill`（支持 `?action=disconnect` / `?action=reconnect`，返回 JSON `{"ok": true, "live_active": ...}`）。
 
 ```sh
-# 1. 板端发布器离线单测（无需真板）
-python3 -m unittest discover -s tools/f072-live-status/tests -p "test_*.py"
+# 1. 板端发布器单测与本机真实 zenoh-python 回环测试（无需真板）
+pytest tools/f072-live-status/tests/test_arp_diagnostics_publisher.py
+# （无 pytest 环境亦可用：python3 -m unittest discover -s tools/f072-live-status/tests -p "test_*.py"）
 
 # 2. PC 侧本地真实 Zenoh 回环集成测试（四层指标 + 设备/时间窗历史过滤 + #67 断连重连）
 cargo test --locked -p dorobot-studio-core --no-default-features --test f072_diagnostics_history_zenoh
 
-# 3. 跨机真板（Ascend 310B1）联调测试入口（板端已启动 ARP 栈与 arp_diagnostics_publisher.py）
+# 3a. 跨机真板（Ascend 310B1）真实进程启停断连验证（板端默认纯只读启动 arp_diagnostics_publisher.py，无需 --enable-drill-rpc）
+#     在等待窗口内在板端对 arp_diagnostics_publisher.py 发送 SIGTERM/SIGINT 停止并重新拉起，验证真实进程退出与重连恢复：
 BOARD_E2E_ZENOH_ENDPOINT="tcp/192.168.1.100:17447" \
-BOARD_E2E_HOST="192.168.1.100" \
-BOARD_E2E_ZENOH_PORT="17447" \
+BOARD_E2E_ROBOT_ID="tdpi-g1-310b1" \
+BOARD_E2E_TASKS="f07_2" \
+BOARD_E2E_REAL_DISCONNECT_WAIT_S="30" \
+BOARD_E2E_REPORT_PATH="/tmp/f072_board_e2e_real_disconnect.json" \
+cargo test --locked -p dorobot-studio-core --no-default-features \
+  --test f072_diagnostics_history_zenoh -- --ignored --nocapture --test-threads=1
+
+# 3b. 跨机真板自动化断连演练（板端显式以 `python3 arp_diagnostics_publisher.py --connect tcp/127.0.0.1:17447 --enable-drill-rpc` 启动；
+#     若只需纯被动只读观测而不触发断连，改传 `BOARD_E2E_SKIP_DRILL=1` 即可，板端保持默认无 --enable-drill-rpc）：
+BOARD_E2E_ZENOH_ENDPOINT="tcp/192.168.1.100:17447" \
 BOARD_E2E_ROBOT_ID="tdpi-g1-310b1" \
 BOARD_E2E_TASKS="f07_2" \
 BOARD_E2E_REPORT_PATH="/tmp/f072_board_e2e_report.json" \
 cargo test --locked -p dorobot-studio-core --no-default-features \
   --test f072_diagnostics_history_zenoh -- --ignored --nocapture --test-threads=1
+# 注：凡在 BOARD_E2E_TASKS 中选择控制类子项（f03_1 或 f05_1），必须同时显式传入
+#     BOARD_E2E_ALLOW_CONTROL=1、BOARD_E2E_WS_URL 与 BOARD_E2E_TOKEN，并在有效 ArpLeaseGuard 租约下执行。
 
 # 4. 板端 dorobot status --export 7 文件导出目录完整性校验入口
 F071_BOARD_RECORD_DIR="/tmp/f071_dorobot_run_record" \

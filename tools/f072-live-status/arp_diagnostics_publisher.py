@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""板端全栈诊断与 `#67` 实时状态发布器（Zenoh 统一会话，默认纯只读）。
+"""板端全栈诊断与 `#67` 实时状态发布器（Zenoh 统一会话，机器人控制总线 100% 纯只读）。
 
 在单个 Zenoh 会话上接入板端共享 ARP Zenoh Router（`--connect`）或独立监听（`--listen`），
 同时为 PC Studio 提供：
@@ -7,7 +7,10 @@
 1. `#67` 统一实时状态通道 `dviz/<robot_id>/f072/{alive,logs,state,snapshot}`
    （schema `dorobot-live-status/2`）：
    - 仅转发**真实** Dora 日志（来自 `--stdin-logs` 上游 JSON 行流或 `--poll-dora-logs`
-     增量抓取真实 `dora`/`dorobot logs`），**绝不伪造节点日志或虚增节点 `events` 计数**；
+     基于尾部重叠游标增量抓取真实 `dora`/`dorobot logs`），首次轮询仅建立历史尾部基线而绝不重放旧日志，
+     后续轮询精确识别增量后缀（保留真实重复日志行），**绝不伪造节点日志或虚增节点 `events` 计数**；
+   - 支持 Dora 数据流重启自动切换活动 UUID（旧运行标记为 `ended`/`active=False`，新日志与 `dorobot logs`
+     轮询自动切向新 UUID）；
    - 无新日志时仅维持 `alive` liveliness 与 `state="streaming"`。
 2. 四层实时诊断指标发布 `robot/<robot_id>/diagnostics/metrics`：
    - 硬件层：`/proc/meminfo`、`loadavg`、`/usr/local/bin/npu-smi info`（仅真实解析到芯片健康列
@@ -19,13 +22,14 @@
    样本保存在内存环形历史缓冲区。
 3. 按设备与时间窗历史查询 `robot/<robot_id>/diagnostics/history` queryable：
    - 同时支持 Zenoh 1.x 标准 `;` 参数分隔与 `&` 兼容分隔（`device_id`、`start_ts`、`end_ts`、`limit`）；
-   - 严格保证 `count == len(items)`，并提供 `total_matched` 与 `truncated` 标记。
-4. 默认**纯只读**（不订阅 `robot/<robot_id>/cmd/request`，不接受任何远程命令）：
-   - 仅当显式传入 `--enable-drill-rpc` 时才开启可控断连/重连演练动词
-     `diagnostics.disconnect_live` / `diagnostics.reconnect_live`（及兼容别名
-     `f072.simulate_disconnect` / `f072.simulate_reconnect`）；
-   - 演练模式下严格校验非空 `req["target"] == robot_id` 与可选 `--drill-token`
-     （核对 `auth.token` 或 `args.drill_token`），对其他所有 verb 100% 静默忽略不回包。
+   - 严格保证 `count == len(items)`，并在命中条数超过 `limit` 或 `start_ts <= _last_evicted_ts`（包含查询窗口
+     整体早于环形缓冲区淘汰边界的情形）时如实置 `truncated=True`。
+4. 机器人控制总线 **100% 纯只读**（永不订阅或写入 `robot/<robot_id>/cmd/request` 与 `cmd/response`，
+   与 `robot_gate` 零回包竞争）：
+   - 默认不声明任何演练端点；
+   - 仅当显式传入 `--enable-drill-rpc` 时，才在诊断命名空间声明独立 Zenoh queryable
+     `dviz/<robot_id>/f072/drill`（接受 `?action=disconnect` 或 `?action=reconnect`，支持可选 `--drill-token`
+     校验，返回 JSON `{"ok": true, "live_active": ...}`）。
 """
 
 from __future__ import annotations
@@ -53,10 +57,9 @@ DEFAULT_ROBOT_ID = "tdpi-g1-310b1"
 DEFAULT_BOARD_LABEL = "TDPI-V2-Ascend310B1"
 DEFAULT_HISTORY_LIMIT = 500
 DEFAULT_QUERY_MAX_ITEMS = 200
+MAX_FLOW_CURSORS = 32
 ALIVE_NODE_STATUSES = frozenset({"running", "active"})
-
-DISCONNECT_VERBS = frozenset({"diagnostics.disconnect_live", "f072.simulate_disconnect"})
-RECONNECT_VERBS = frozenset({"diagnostics.reconnect_live", "f072.simulate_reconnect"})
+TERMINAL_FLOW_STATUSES = frozenset({"stopped", "failed", "succeeded", "finished", "exited", "aborted"})
 
 
 def _utc_iso() -> str:
@@ -250,13 +253,19 @@ def is_node_alive_status(status: str) -> bool:
     return status.strip().lower() in ALIVE_NODE_STATUSES
 
 
+def is_flow_terminal_status(status: str) -> bool:
+    return status.strip().lower() in TERMINAL_FLOW_STATUSES
+
+
 def parse_dora_flows_detail(
     raw: str,
     target_flow_name: str = "",
 ) -> tuple[str | None, str | None, str, list[dict[str, str]]]:
     """解析 `dora list --format json`（NDJSON 或数组），返回 `(flow_name, flow_uuid, flow_status, node_rows)`。
 
-    注意：`flow_uuid` 仅取真实的 `uuid`/`id` 字段，绝不拿 `flow_name` 冒充 UUID。
+    注意：
+    - 当同名数据流重启产生多条记录时，优先选取最新处于 `Running`/`Active` 的实例（若均已结束则取最后一条）；
+    - `flow_uuid` 仅取真实的 `uuid`/`id` 字段，绝不拿 `flow_name` 冒充 UUID。
     """
     entries: list[dict[str, Any]] = []
     stripped = raw.strip()
@@ -286,14 +295,17 @@ def parse_dora_flows_detail(
 
     chosen: dict[str, Any] | None = None
     if target_flow_name:
-        for item in entries:
-            if str(item.get("name") or "") == target_flow_name:
+        matching = [item for item in entries if str(item.get("name") or "") == target_flow_name]
+        if not matching:
+            return (target_flow_name, None, "Unknown", [])
+        for item in reversed(matching):
+            if is_node_alive_status(_normalize_node_status(item.get("status"))):
                 chosen = item
                 break
         if chosen is None:
-            return (target_flow_name, None, "Unknown", [])
+            chosen = matching[-1]
     else:
-        for item in entries:
+        for item in reversed(entries):
             if is_node_alive_status(_normalize_node_status(item.get("status"))):
                 chosen = item
                 break
@@ -409,7 +421,9 @@ def probe_dora_middleware(target_flow_name: str = "", cached_version: str | None
     except Exception:  # noqa: BLE001
         pass
 
-    query_target = flow_uuid or flow_name
+    query_target = (flow_uuid if not is_flow_terminal_status(flow_status) else None) or (
+        flow_name if not is_flow_terminal_status(flow_status) else None
+    )
     needs_node_status = not node_rows or all(r["status"] == "Unknown" for r in node_rows)
     if query_target and needs_node_status:
         try:
@@ -427,7 +441,11 @@ def probe_dora_middleware(target_flow_name: str = "", cached_version: str | None
         except Exception:  # noqa: BLE001
             pass
 
-    alive_nodes = [r["node_id"] for r in node_rows if is_node_alive_status(r["status"])]
+    alive_nodes = (
+        []
+        if is_flow_terminal_status(flow_status)
+        else [r["node_id"] for r in node_rows if is_node_alive_status(r["status"])]
+    )
     return {
         "dora_version": dora_version,
         "flow_name": flow_name,
@@ -477,15 +495,43 @@ def poll_dora_flow_logs(flow_target: str, tail: int = 50) -> list[str]:
     return []
 
 
-def parse_history_query_params(selector: str) -> tuple[str, float, float, int]:
-    """从 Zenoh selector 提取过滤条件，同时支持 Zenoh 1.x 标准 `;` 分隔与 `&` 分隔。"""
+def parse_selector_params_map(selector: str) -> dict[str, str]:
+    """解析 Zenoh selector 查询参数字典，同时支持 Zenoh 1.x 标准 `;` 分隔与 `&` 分隔。"""
     params: dict[str, str] = {}
-    qs = selector.split("?", 1)[1] if "?" in selector else selector
+    if "?" in selector:
+        qs = selector.split("?", 1)[1]
+    elif "=" in selector and "/" not in selector:
+        qs = selector
+    else:
+        qs = ""
     for part in qs.replace("&", ";").split(";"):
         part = part.strip()
         if "=" in part:
             k, v = part.split("=", 1)
             params[k.strip()] = v.strip()
+    return params
+
+
+def _extract_query_selector(base_key: str, query: Any) -> str:
+    selector = str(getattr(query, "selector", ""))
+    if "?" not in selector:
+        raw_params = getattr(query, "parameters", None)
+        if raw_params is not None:
+            if hasattr(raw_params, "items"):
+                try:
+                    joined = ";".join(f"{k}={v}" for k, v in raw_params.items())
+                except Exception:  # noqa: BLE001
+                    joined = str(raw_params)
+            else:
+                joined = str(raw_params)
+            if joined:
+                selector = f"{base_key}?{joined}"
+    return selector
+
+
+def parse_history_query_params(selector: str) -> tuple[str, float, float, int]:
+    """从 Zenoh selector 提取过滤条件，同时支持 Zenoh 1.x 标准 `;` 分隔与 `&` 分隔。"""
+    params = parse_selector_params_map(selector)
 
     device_id = params.get("device_id", "")
     try:
@@ -510,8 +556,23 @@ def parse_history_query_params(selector: str) -> tuple[str, float, float, int]:
     return (device_id, start_ts, end_ts, limit)
 
 
+def compute_tail_suffix_after_cursor(prev_lines: list[str], current_lines: list[str]) -> list[str]:
+    """在固定长度 `--tail` 滑动窗口上通过最大后缀-前缀重叠计算本次新增日志后缀。
+
+    与按原始文本集合去重不同：只要新行出现在上一轮尾部窗口之后，即使相邻日志文本 100% 相同
+    （如周期状态输出），也会被如实识别并转发。
+    """
+    overlap = 0
+    max_k = min(len(prev_lines), len(current_lines))
+    for k in range(max_k, 0, -1):
+        if prev_lines[-k:] == current_lines[:k]:
+            overlap = k
+            break
+    return current_lines[overlap:]
+
+
 class ArpDiagnosticsEngine:
-    """四层诊断采样、内存环形历史过滤、`#67` 实时通道状态与（显式授权下的）断连演练状态机。"""
+    """四层诊断采样、内存环形历史过滤、`#67` 实时通道状态与（显式开启下的）独立 queryable 断连演练状态机。"""
 
     def __init__(
         self,
@@ -555,22 +616,27 @@ class ArpDiagnosticsEngine:
         self._robot_state = "IDLE"
         self._executed_counts: dict[str, int] = {}
 
-        # 按权威 dataflow_id 隔离维护运行事实，杜绝 flow_name 与 UUID 分裂成两条假 run
-        self._canonical_flow_uuid: str | None = None
+        # 按当前活跃 dataflow_id 跟踪运行，并在 Dora 重启流（产生新 UUID）时自动切换、将旧运行标记为 ended
+        self._active_flow_uuid: str | None = None
         self._runs: dict[str, dict[str, Any]] = {}
         self._run_order: list[str] = []
         self._notices: list[str] = []
-        self._seen_polled_logs: deque[tuple[str, str]] = deque(maxlen=2048)
+        # 按 flow_id 维护上次轮询到的尾部行序列基线游标（首次轮询仅建基线，不重放历史旧日志）
+        self._log_poll_cursors: dict[str, list[str]] = {}
 
         self._live_alive_token: Any = None
         self._live_snapshot_qble: Any = None
         self._history_qble: Any = None
-        self._cmd_sub: Any = None
+        self._drill_qble: Any = None
         self._state_sub: Any = None
 
     @property
     def dviz_prefix(self) -> str:
         return f"dviz/{self.robot_id}/f072"
+
+    @property
+    def drill_key(self) -> str:
+        return f"{self.dviz_prefix}/drill"
 
     @property
     def metrics_key(self) -> str:
@@ -581,22 +647,20 @@ class ArpDiagnosticsEngine:
         return f"robot/{self.robot_id}/diagnostics/history"
 
     @property
-    def cmd_request_key(self) -> str:
-        return f"robot/{self.robot_id}/cmd/request"
-
-    @property
-    def cmd_response_key(self) -> str:
-        return f"robot/{self.robot_id}/cmd/response"
-
-    @property
     def live_state(self) -> str:
         with self._lock:
             return self._live_state
 
+    @property
+    def active_flow_uuid(self) -> str | None:
+        with self._lock:
+            return self._active_flow_uuid
+
     def start(self) -> None:
         """在同一 Zenoh 会话上声明 `#67` 通道、历史查询 queryable 与只读状态订阅。
 
-        默认不订阅 `cmd/request`（纯只读）；仅当 `enable_drill_rpc=True` 时才订阅演练动词。
+        永不订阅 `robot/<robot_id>/cmd/request`；仅当 `enable_drill_rpc=True` 时声明独立
+        `dviz/<robot_id>/f072/drill` queryable。
         """
         self._history_qble = self.session.declare_queryable(self.history_key, self._on_history_query)
         self._state_sub = self.session.declare_subscriber(
@@ -604,51 +668,59 @@ class ArpDiagnosticsEngine:
             self._on_robot_state,
         )
         if self.enable_drill_rpc:
-            self._cmd_sub = self.session.declare_subscriber(self.cmd_request_key, self._on_cmd_request)
+            self._drill_qble = self.session.declare_queryable(self.drill_key, self._on_drill_query)
         self.declare_live_channel()
 
     def close(self) -> None:
-        self.undeclare_live_channel(reason="publisher shutdown", final_state="closed")
-        for handle in (self._cmd_sub, self._state_sub, self._history_qble):
-            if handle is not None:
+        """优雅关闭：即使 `session.put` 抛异常，也保证在锁外释放全部句柄并执行 `session.close()`。"""
+        try:
+            self.undeclare_live_channel(reason="publisher shutdown", final_state="closed")
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with self._lock:
+                handles = (
+                    self._live_alive_token,
+                    self._live_snapshot_qble,
+                    self._drill_qble,
+                    self._state_sub,
+                    self._history_qble,
+                )
+                self._live_alive_token = None
+                self._live_snapshot_qble = None
+                self._drill_qble = None
+                self._state_sub = None
+                self._history_qble = None
+            for handle in handles:
+                if handle is not None:
+                    try:
+                        handle.undeclare()
+                    except Exception:  # noqa: BLE001
+                        pass
+            close_fn = getattr(self.session, "close", None)
+            if callable(close_fn):
                 try:
-                    handle.undeclare()
+                    close_fn()
                 except Exception:  # noqa: BLE001
                     pass
-        self._cmd_sub = None
-        self._state_sub = None
-        self._history_qble = None
 
-    def _resolve_or_lock_flow_id_locked(self, candidate_id: str | None) -> str | None:
-        """锁定目标流的权威 UUID；若此前曾以 `flow_name` 暂存，单向合并至权威 UUID，永不分裂。"""
-        cleaned = (candidate_id or "").strip()
-        if not cleaned:
-            return self._canonical_flow_uuid
+    def _mark_run_inactive_locked(self, dataflow_id: str) -> None:
+        run = self._runs.get(dataflow_id)
+        if run is None:
+            return
+        run["active"] = False
+        run["state"] = "ended"
+        for node in run["nodes"].values():
+            if is_node_alive_status(str(node.get("status") or "")) and node.get("exit_code") is None:
+                node["status"] = "Stopped"
 
-        if self._canonical_flow_uuid is None:
-            if not self.flow_name or cleaned != self.flow_name:
-                self._canonical_flow_uuid = cleaned
-                # 若此前有以 flow_name 暂存的条目，合并进权威 UUID
-                if self.flow_name and self.flow_name in self._runs and self.flow_name != cleaned:
-                    old = self._runs.pop(self.flow_name)
-                    if self.flow_name in self._run_order:
-                        idx = self._run_order.index(self.flow_name)
-                        self._run_order[idx] = cleaned
-                    old["dataflow_id"] = cleaned
-                    self._runs[cleaned] = old
-                return cleaned
-            return cleaned
-
-        # 已锁定权威 UUID 时，若传入的是同一条流的别名 flow_name，统一映射到权威 UUID
-        if self.flow_name and cleaned == self.flow_name:
-            return self._canonical_flow_uuid
-        return cleaned
-
-    def _ensure_run_locked(self, dataflow_id: str) -> dict[str, Any]:
+    def _ensure_run_locked(self, dataflow_id: str, *, active: bool = True) -> dict[str, Any]:
         run = self._runs.get(dataflow_id)
         if run is None:
             run = {
                 "dataflow_id": dataflow_id,
+                "active": active,
+                "state": "active" if active else "ended",
                 "first_at": None,
                 "last_at": None,
                 "events": 0,
@@ -656,42 +728,105 @@ class ArpDiagnosticsEngine:
             }
             self._runs[dataflow_id] = run
             self._run_order.append(dataflow_id)
+        elif active:
+            run["active"] = True
+            run["state"] = "active"
         return run
 
+    def _resolve_or_update_flow_id_locked(self, candidate_id: str | None) -> str | None:
+        """解析或切换当前活跃流 UUID：
+
+        - 启动早期若仅知 `flow_name`，暂以 `flow_name` 归集，首个真实 UUID 到达时单向合并至该 UUID（不分裂）；
+        - 已存在活跃 UUID 后，若再次以别名 `flow_name` 写入，自动映射到当前活跃 UUID；
+        - 当 `dora list` 或 stdin JSON 日志报告**新的**真实 UUID 时，将旧 UUID 运行标记为 `ended`/`active=False`，
+          并将 `_active_flow_uuid` 切换为新 UUID。
+        """
+        cleaned = (candidate_id or "").strip()
+        if not cleaned:
+            return self._active_flow_uuid
+
+        if self.flow_name and cleaned == self.flow_name:
+            return self._active_flow_uuid or self.flow_name
+
+        if self._active_flow_uuid is None:
+            self._active_flow_uuid = cleaned
+            if self.flow_name and self.flow_name in self._runs and self.flow_name != cleaned:
+                old = self._runs.pop(self.flow_name)
+                if self.flow_name in self._run_order:
+                    idx = self._run_order.index(self.flow_name)
+                    self._run_order[idx] = cleaned
+                old["dataflow_id"] = cleaned
+                old["active"] = True
+                old["state"] = "active"
+                self._runs[cleaned] = old
+            if (
+                self.flow_name
+                and self.flow_name in self._log_poll_cursors
+                and cleaned not in self._log_poll_cursors
+            ):
+                self._log_poll_cursors[cleaned] = self._log_poll_cursors.pop(self.flow_name)
+            self._ensure_run_locked(cleaned, active=True)
+            return cleaned
+
+        if cleaned != self._active_flow_uuid:
+            self._mark_run_inactive_locked(self._active_flow_uuid)
+            self._active_flow_uuid = cleaned
+            self._ensure_run_locked(cleaned, active=True)
+        return self._active_flow_uuid
+
     def declare_live_channel(self, notice: str | None = None) -> None:
-        """启用（或重连恢复）`#67` `dviz/<robot_id>/f072/{alive,state,snapshot}` 实时通道。"""
+        """启用（或重连恢复）`#67` `dviz/<robot_id>/f072/{alive,state,snapshot}` 实时通道。
+
+        所有 `.undeclare()` 与 Zenoh 声明调用均在 `self._lock` 锁外执行，杜绝与飞行中的 Zenoh 回调死锁。
+        """
         prefix = self.dviz_prefix
         with self._lock:
-            if self._live_alive_token is not None:
-                try:
-                    self._live_alive_token.undeclare()
-                except Exception:  # noqa: BLE001
-                    pass
-            if self._live_snapshot_qble is not None:
-                try:
-                    self._live_snapshot_qble.undeclare()
-                except Exception:  # noqa: BLE001
-                    pass
+            old_token = self._live_alive_token
+            old_qble = self._live_snapshot_qble
+            self._live_alive_token = None
+            self._live_snapshot_qble = None
             self._live_state = "streaming"
             self._ended_by = None
             self._notices = [notice] if notice else []
-            self._live_alive_token = self.session.liveliness().declare_token(f"{prefix}/alive")
 
-            def _reply_snapshot(query: Any) -> None:
-                body = json.dumps(self.build_snapshot(), ensure_ascii=False).encode("utf-8")
-                query.reply(f"{prefix}/snapshot", body)
+        for old_handle in (old_token, old_qble):
+            if old_handle is not None:
+                try:
+                    old_handle.undeclare()
+                except Exception:  # noqa: BLE001
+                    pass
 
-            self._live_snapshot_qble = self.session.declare_queryable(f"{prefix}/snapshot", _reply_snapshot)
+        def _reply_snapshot(query: Any) -> None:
+            body = json.dumps(self.build_snapshot(), ensure_ascii=False).encode("utf-8")
+            query.reply(f"{prefix}/snapshot", body)
 
-        self._publish_state("streaming", None)
+        new_token = self.session.liveliness().declare_token(f"{prefix}/alive")
+        new_qble = self.session.declare_queryable(f"{prefix}/snapshot", _reply_snapshot)
+
+        stale_handles: tuple[Any, ...] = ()
+        with self._lock:
+            if self._live_state == "streaming" and self._live_alive_token is None and self._live_snapshot_qble is None:
+                self._live_alive_token = new_token
+                self._live_snapshot_qble = new_qble
+            else:
+                stale_handles = (new_token, new_qble)
+
+        for handle in stale_handles:
+            if handle is not None:
+                try:
+                    handle.undeclare()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if not stale_handles:
+            self._publish_state("streaming", None)
 
     def undeclare_live_channel(
         self,
         reason: str = "controlled diagnostics disconnect",
         final_state: str = "ended",
     ) -> None:
-        """可控关闭 `#67` 实时通道：发 `ended`/`closed` 状态并撤销存活令牌与快照 queryable。"""
-        self._publish_state(final_state, reason)
+        """可控关闭 `#67` 实时通道：锁内拷贝并清空句柄引用，锁外发状态并执行 `.undeclare()`。"""
         with self._lock:
             self._live_state = final_state
             self._ended_by = reason
@@ -702,12 +837,17 @@ class ArpDiagnosticsEngine:
             self._live_alive_token = None
             self._live_snapshot_qble = None
 
-        for handle in (token, qble):
-            if handle is not None:
-                try:
-                    handle.undeclare()
-                except Exception:  # noqa: BLE001
-                    pass
+        try:
+            self._publish_state(final_state, reason)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            for handle in (token, qble):
+                if handle is not None:
+                    try:
+                        handle.undeclare()
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def _publish_state(self, state: str, ended_by: str | None) -> None:
         payload: dict[str, Any] = {
@@ -746,6 +886,8 @@ class ArpDiagnosticsEngine:
                 runs_out.append(
                     {
                         "dataflow_id": entry["dataflow_id"],
+                        "active": bool(entry.get("active", fid == self._active_flow_uuid)),
+                        "state": str(entry.get("state", "active")),
                         "first_at": entry["first_at"],
                         "last_at": entry["last_at"],
                         "events": int(entry["events"]),
@@ -756,6 +898,7 @@ class ArpDiagnosticsEngine:
                 "schema": LIVE_SCHEMA,
                 "host": self.host_label,
                 "robot_id": self.robot_id,
+                "active_flow_uuid": self._active_flow_uuid,
                 "state": self._live_state,
                 "notices": list(self._notices),
                 "runs": runs_out,
@@ -776,10 +919,10 @@ class ArpDiagnosticsEngine:
             return False
         stamp = timestamp or _utc_iso()
         with self._lock:
-            flow_id = self._resolve_or_lock_flow_id_locked(dataflow_id)
+            flow_id = self._resolve_or_update_flow_id_locked(dataflow_id)
             if not flow_id:
                 return False
-            run = self._ensure_run_locked(flow_id)
+            run = self._ensure_run_locked(flow_id, active=(flow_id == self._active_flow_uuid))
             run["events"] = int(run["events"]) + 1
             if run["first_at"] is None:
                 run["first_at"] = stamp
@@ -867,32 +1010,47 @@ class ArpDiagnosticsEngine:
         self,
         log_poller: Callable[[str], list[str]] = poll_dora_flow_logs,
     ) -> int:
-        """增量抓取真实 `dorobot logs` 新行并转发到 `#67` 日志流（仅在启用 `--poll-dora-logs` 时执行）。"""
+        """基于尾部重叠游标增量抓取真实 `dorobot logs` 新行并转发到 `#67` 日志流。
+
+        - 对每个流 UUID 的**首次**轮询：仅将当前尾部快照记录为基线游标，绝不把历史尾部行冒充实时事件重放；
+        - 后续轮询：通过滑动窗口最大后缀-前缀重叠提取新增后缀，真实连续相同日志行同样如实转发；
+        - 数据流重启切换到新 UUID 后，自动查询新 UUID 并将新日志归属到新 `dataflow_id`。
+        """
         with self._lock:
-            flow_id = self._canonical_flow_uuid
+            flow_id = self._active_flow_uuid
             query_target = flow_id or self.flow_name
         if not query_target:
             return 0
 
-        lines = log_poller(query_target)
-        forwarded = 0
-        for raw_line in lines:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            with self._lock:
-                dedup_key = (flow_id or query_target, stripped)
-                if dedup_key in self._seen_polled_logs:
-                    continue
-                self._seen_polled_logs.append(dedup_key)
+        raw_lines = log_poller(query_target)
+        current_lines = [raw.strip() for raw in raw_lines if raw and raw.strip()]
 
-            # 优先支持 JSON 行，否则解析 `HH:MM:SS stream node: msg`
+        with self._lock:
+            eff_flow = self._active_flow_uuid or query_target
+            if eff_flow not in self._log_poll_cursors:
+                self._log_poll_cursors[eff_flow] = current_lines
+                while len(self._log_poll_cursors) > MAX_FLOW_CURSORS:
+                    oldest_key = next(iter(self._log_poll_cursors))
+                    if oldest_key == eff_flow:
+                        break
+                    self._log_poll_cursors.pop(oldest_key, None)
+                return 0
+
+            prev_lines = self._log_poll_cursors[eff_flow]
+            if not current_lines and prev_lines:
+                # 瞬态空输出（如 CLI 超时）保留上一游标，防止恢复后重放旧日志
+                return 0
+
+            new_lines = compute_tail_suffix_after_cursor(prev_lines, current_lines)
+            self._log_poll_cursors[eff_flow] = current_lines
+
+        forwarded = 0
+        for stripped in new_lines:
             if stripped.startswith("{") and self.accept_dora_json_line(stripped):
                 forwarded += 1
                 continue
             parsed = parse_dora_cli_log_line(stripped)
             if parsed is not None:
-                eff_flow = flow_id or query_target
                 node_id, level, msg = parsed
                 if self.emit_live_log(node_id=node_id, level=level, message=msg, dataflow_id=eff_flow):
                     forwarded += 1
@@ -918,10 +1076,16 @@ class ArpDiagnosticsEngine:
         mw_flow_name = mw.get("flow_name") or (self.flow_name or None)
         raw_mw_uuid = mw.get("flow_uuid")
         mw_flow_uuid = str(raw_mw_uuid).strip() if isinstance(raw_mw_uuid, str) and raw_mw_uuid.strip() else None
+        mw_flow_status = _normalize_node_status(mw.get("flow_status"))
+        flow_is_terminal = is_flow_terminal_status(mw_flow_status)
 
         # 精确计算最新存活节点：优先使用 node_rows 按状态过滤，兼容仅返回已过滤 alive `nodes` 的探测函数
         raw_node_rows = mw.get("node_rows")
-        if isinstance(raw_node_rows, list):
+        if flow_is_terminal:
+            normalized_rows = []
+            alive_nodes: list[str] = []
+            nodes_alive = 0
+        elif isinstance(raw_node_rows, list):
             normalized_rows = [
                 {
                     "node_id": str(r.get("node_id") or r.get("node") or "").strip(),
@@ -945,36 +1109,44 @@ class ArpDiagnosticsEngine:
             if dora_ver != "unknown":
                 self._cached_dora_version = dora_ver
 
-            resolved_flow_uuid = self._resolve_or_lock_flow_id_locked(mw_flow_uuid)
-            if resolved_flow_uuid:
-                run = self._ensure_run_locked(resolved_flow_uuid)
-                current_ids = {r["node_id"] for r in normalized_rows}
-                # 刷新当前快照节点表：已从最新查询消失且无任何历史日志/退出记录的陈旧节点予以移除；
-                # 新发现节点 events 诚实初始化为 0（绝不填 1）。
-                for stale_id in list(run["nodes"].keys()):
-                    existing = run["nodes"][stale_id]
-                    if (
-                        normalized_rows
-                        and stale_id not in current_ids
-                        and int(existing.get("events", 0)) == 0
-                        and existing.get("exit_code") is None
-                    ):
-                        del run["nodes"][stale_id]
-                for row in normalized_rows:
-                    nid = row["node_id"]
-                    st = row["status"]
-                    node_entry = run["nodes"].get(nid)
-                    if node_entry is None:
-                        run["nodes"][nid] = {
-                            "node_id": nid,
-                            "events": 0,
-                            "status": st,
-                            "exit_code": None,
-                            "failed_at": None,
-                            "message": None,
-                        }
-                    else:
-                        node_entry["status"] = st
+            if flow_is_terminal:
+                if mw_flow_uuid:
+                    self._mark_run_inactive_locked(mw_flow_uuid)
+                if self._active_flow_uuid and (mw_flow_uuid is None or mw_flow_uuid == self._active_flow_uuid):
+                    self._mark_run_inactive_locked(self._active_flow_uuid)
+                    self._active_flow_uuid = None
+                resolved_flow_uuid = self._active_flow_uuid
+            else:
+                resolved_flow_uuid = self._resolve_or_update_flow_id_locked(mw_flow_uuid)
+                if resolved_flow_uuid:
+                    run = self._ensure_run_locked(resolved_flow_uuid, active=True)
+                    current_ids = {r["node_id"] for r in normalized_rows}
+                    # 刷新当前快照节点表：已从最新查询消失且无任何历史日志/退出记录的陈旧节点予以移除；
+                    # 新发现节点 events 诚实初始化为 0（绝不填 1）。
+                    for stale_id in list(run["nodes"].keys()):
+                        existing = run["nodes"][stale_id]
+                        if (
+                            normalized_rows
+                            and stale_id not in current_ids
+                            and int(existing.get("events", 0)) == 0
+                            and existing.get("exit_code") is None
+                        ):
+                            del run["nodes"][stale_id]
+                    for row in normalized_rows:
+                        nid = row["node_id"]
+                        st = row["status"]
+                        node_entry = run["nodes"].get(nid)
+                        if node_entry is None:
+                            run["nodes"][nid] = {
+                                "node_id": nid,
+                                "events": 0,
+                                "status": st,
+                                "exit_code": None,
+                                "failed_at": None,
+                                "message": None,
+                            }
+                        else:
+                            node_entry["status"] = st
 
             robot_state = self._robot_state
             executed_counts = dict(self._executed_counts)
@@ -1037,8 +1209,9 @@ class ArpDiagnosticsEngine:
     ) -> dict[str, Any]:
         """按 `device_id` 与 `[start_ts, end_ts]` 时间窗精确过滤历史四层指标。
 
-        不变量：`count == len(items)`；当命中总数超过 `limit` 或请求起点早于环形缓冲区
-        已淘汰样本时，`total_matched` 与 `truncated=True` 明确告知调用方。
+        不变量：`count == len(items)`；当命中总数超过 `limit` 或请求起点 `start_ts` 早于/等于
+        环形缓冲区已淘汰样本时间戳 `_last_evicted_ts`（含整个查询窗口都比淘汰边界更旧的情形）时，
+        `total_matched` 与 `truncated=True` 明确告知调用方数据已被淘汰截断。
         """
         dev_filter = device_id.strip()
         eff_limit = max(1, min(self._history_maxlen, int(limit)))
@@ -1051,14 +1224,18 @@ class ArpDiagnosticsEngine:
             ]
             evicted_ts = (
                 self._last_evicted_ts
-                if (not dev_filter or dev_filter == "*")
+                if (not dev_filter or dev_filter == "*" or dev_filter == self.robot_id)
                 else self._last_evicted_ts_by_device.get(dev_filter)
             )
-            ring_evicted_in_window = evicted_ts is not None and start_ts <= evicted_ts <= end_ts
+            truncated_by_eviction = (
+                (evicted_ts is not None)
+                and (start_ts <= end_ts)
+                and (start_ts <= evicted_ts)
+            )
 
         total_matched = len(matched)
         items = matched[-eff_limit:]
-        truncated = (total_matched > len(items)) or ring_evicted_in_window
+        truncated = (total_matched > len(items)) or truncated_by_eviction
         return {
             "device_id": dev_filter or "*",
             "start_ts": start_ts,
@@ -1070,19 +1247,7 @@ class ArpDiagnosticsEngine:
         }
 
     def _on_history_query(self, query: Any) -> None:
-        selector = str(getattr(query, "selector", ""))
-        if "?" not in selector:
-            raw_params = getattr(query, "parameters", None)
-            if raw_params is not None:
-                if hasattr(raw_params, "items"):
-                    try:
-                        joined = ";".join(f"{k}={v}" for k, v in raw_params.items())
-                    except Exception:  # noqa: BLE001
-                        joined = str(raw_params)
-                else:
-                    joined = str(raw_params)
-                if joined:
-                    selector = f"{self.history_key}?{joined}"
+        selector = _extract_query_selector(self.history_key, query)
         dev, start_ts, end_ts, limit = parse_history_query_params(selector)
         reply = self.query_history(dev, start_ts, end_ts, limit)
         query.reply(self.history_key, json.dumps(reply, ensure_ascii=False).encode("utf-8"))
@@ -1110,86 +1275,88 @@ class ArpDiagnosticsEngine:
                     if isinstance(v, (int, float)) and not isinstance(v, bool)
                 }
 
-    def _verify_drill_token(self, req: dict[str, Any]) -> bool:
+    def _verify_drill_token(self, params: dict[str, str], payload_obj: dict[str, Any] | None = None) -> bool:
         if self.drill_token is None:
             return True
-        candidate: str | None = None
-        auth = req.get("auth")
-        if isinstance(auth, dict) and isinstance(auth.get("token"), str):
-            candidate = auth["token"]
-        if candidate is None:
-            args = req.get("args")
-            if isinstance(args, dict) and isinstance(args.get("drill_token"), str):
-                candidate = args["drill_token"]
-        if not isinstance(candidate, str):
+        candidate: str | None = params.get("token") or params.get("drill_token")
+        if candidate is None and isinstance(payload_obj, dict):
+            auth = payload_obj.get("auth")
+            if isinstance(auth, dict) and isinstance(auth.get("token"), str):
+                candidate = auth["token"]
+            elif isinstance(payload_obj.get("drill_token"), str):
+                candidate = payload_obj["drill_token"]
+            elif isinstance(payload_obj.get("token"), str):
+                candidate = payload_obj["token"]
+        if not isinstance(candidate, str) or not candidate:
             return False
         return hmac.compare_digest(candidate, self.drill_token)
 
-    def _on_cmd_request(self, sample: Any) -> None:
-        """仅在 `enable_drill_rpc=True` 时激活：严格校验非空 `target` 与可选 `drill_token`，其余 verb 静默忽略。"""
+    def _on_drill_query(self, query: Any) -> None:
+        """仅在 `--enable-drill-rpc` 显式开启时激活：响应 `dviz/<robot_id>/f072/drill?action=disconnect|reconnect`。"""
         if not self.enable_drill_rpc:
             return
-        try:
-            raw = sample.payload.to_bytes().decode("utf-8", errors="replace")
-            req = json.loads(raw)
-        except Exception:  # noqa: BLE001
-            return
-        if not isinstance(req, dict):
-            return
+        selector = _extract_query_selector(self.drill_key, query)
+        params = parse_selector_params_map(selector)
 
-        # 严格校验非空 target == self.robot_id（拒绝空 target 或其它设备 target）
-        raw_target = req.get("target")
-        if not isinstance(raw_target, str) or raw_target.strip() != self.robot_id:
-            return
+        payload_obj: dict[str, Any] | None = None
+        raw_payload = getattr(query, "payload", None)
+        if raw_payload is not None and hasattr(raw_payload, "to_bytes"):
+            try:
+                decoded = raw_payload.to_bytes().decode("utf-8", errors="replace").strip()
+                if decoded:
+                    parsed = json.loads(decoded)
+                    if isinstance(parsed, dict):
+                        payload_obj = parsed
+            except Exception:  # noqa: BLE001
+                payload_obj = None
 
-        verb = str(req.get("verb") or "").strip()
-        if verb not in DISCONNECT_VERBS and verb not in RECONNECT_VERBS:
-            # 严禁对任何非演练 verb 回包，以免干扰同会话的 robot_gate
-            return
-
-        request_id = str(req.get("request_id") or req.get("id") or "")
-        if not self._verify_drill_token(req):
-            deny_resp = {
-                "envelope_version": str(req.get("envelope_version") or "1.0"),
-                "spec_version": str(req.get("spec_version") or "1.0.0"),
-                "request_id": request_id,
-                "target": self.robot_id,
-                "verb": verb,
+        if not self._verify_drill_token(params, payload_obj):
+            cur_state = self.live_state
+            deny = {
                 "ok": False,
                 "code": "E_UNAUTHORIZED",
                 "msg": "invalid or missing drill_token",
-                "ts_utc": _utc_iso(),
+                "robot_id": self.robot_id,
+                "live_active": cur_state == "streaming",
+                "state": cur_state,
             }
-            self.session.put(
-                self.cmd_response_key,
-                json.dumps(deny_resp, ensure_ascii=False).encode("utf-8"),
-            )
+            query.reply(self.drill_key, json.dumps(deny, ensure_ascii=False).encode("utf-8"))
             return
 
-        if verb in DISCONNECT_VERBS:
-            self.undeclare_live_channel(reason="controlled F-07.2 disconnect drill", final_state="ended")
-            data: dict[str, Any] = {"disconnected": True, "state": self.live_state, "verb": verb}
-        else:
-            # 重连恢复 #67 通道与 notices，绝不伪造节点日志
-            self.declare_live_channel(notice="live channel reconnected after controlled disconnect")
-            data = {"reconnected": True, "state": self.live_state, "verb": verb}
+        action = params.get("action", "").strip().lower()
+        if not action and isinstance(payload_obj, dict):
+            action = str(payload_obj.get("action") or "").strip().lower()
 
-        response = {
-            "envelope_version": str(req.get("envelope_version") or "1.0"),
-            "spec_version": str(req.get("spec_version") or "1.0.0"),
-            "request_id": request_id,
-            "target": self.robot_id,
-            "verb": verb,
-            "ok": True,
-            "code": "OK",
-            "msg": "ok",
-            "data": data,
-            "ts_utc": _utc_iso(),
-        }
-        self.session.put(
-            self.cmd_response_key,
-            json.dumps(response, ensure_ascii=False).encode("utf-8"),
-        )
+        if action == "disconnect":
+            self.undeclare_live_channel(reason="controlled F-07.2 disconnect drill", final_state="ended")
+            body: dict[str, Any] = {
+                "ok": True,
+                "action": "disconnect",
+                "robot_id": self.robot_id,
+                "live_active": False,
+                "state": self.live_state,
+            }
+        elif action == "reconnect":
+            self.declare_live_channel(notice="live channel reconnected after controlled disconnect")
+            body = {
+                "ok": True,
+                "action": "reconnect",
+                "robot_id": self.robot_id,
+                "live_active": True,
+                "state": self.live_state,
+            }
+        else:
+            cur_state = self.live_state
+            body = {
+                "ok": False,
+                "code": "E_INVALID_ACTION",
+                "msg": f"expected action=disconnect|reconnect, got {action!r}",
+                "robot_id": self.robot_id,
+                "live_active": cur_state == "streaming",
+                "state": cur_state,
+            }
+
+        query.reply(self.drill_key, json.dumps(body, ensure_ascii=False).encode("utf-8"))
 
 
 def _load_zenoh(zenoh_path: str | None) -> Any:
@@ -1263,12 +1430,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--enable-drill-rpc",
         action="store_true",
-        help="opt-in to subscribe to cmd/request solely for controlled disconnect/reconnect drills (off/read-only by default)",
+        help="opt-in to declare dviz/<robot_id>/f072/drill queryable for disconnect/reconnect drills (off by default; never touches cmd/request)",
     )
     parser.add_argument(
         "--drill-token",
         default=os.environ.get("ARP_DIAGNOSTICS_DRILL_TOKEN"),
-        help="optional shared token required in auth.token or args.drill_token when --enable-drill-rpc is enabled",
+        help="optional shared token required in ?token=... when --enable-drill-rpc is enabled",
     )
     return parser.parse_args(argv)
 
@@ -1357,11 +1524,13 @@ def serve(args: argparse.Namespace, zenoh_mod: Any, stream: Any = None) -> int:
                 signal.signal(signum, handler)
             except (ValueError, OSError):
                 pass
-        engine.close()
         try:
-            session.close()
-        except Exception:  # noqa: BLE001
-            pass
+            engine.close()
+        finally:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
     return 0
 
 

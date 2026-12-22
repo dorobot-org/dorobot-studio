@@ -530,5 +530,19 @@ mod tests {
         assert_eq!(normalized.count, 0);
         assert_eq!(normalized.total_matched, 10);
         assert!(normalized.truncated);
+
+        let evicted_window_reply = DiagnosticsHistoryReply {
+            device_id: "tdpi-g1-310b1".to_string(),
+            start_ts: 0.0,
+            end_ts: 500.0,
+            count: 0,
+            total_matched: 0,
+            truncated: true,
+            items: Vec::new(),
+        };
+        let normalized_evicted = normalize_history_reply(evicted_window_reply).unwrap();
+        assert_eq!(normalized_evicted.count, 0);
+        assert_eq!(normalized_evicted.total_matched, 0);
+        assert!(normalized_evicted.truncated);
     }
 }
