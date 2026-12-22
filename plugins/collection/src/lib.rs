@@ -7,6 +7,10 @@ use dorobot_studio_core::{
 use dorobot_studio_plugin::*;
 use screen::RecordScreenWidgetRefExt;
 
+fn panel_source(vm: &mut ScriptVm) -> ScriptValue {
+    script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* RecordScreen{} })
+}
+
 pub struct CollectionPlugin;
 impl StudioPlugin for CollectionPlugin {
     fn descriptor(&self) -> PluginDescriptor {
@@ -28,8 +32,7 @@ impl StudioPlugin for CollectionPlugin {
         if panel != "page_record" {
             return Err(format!("未知采集面板：{panel}"));
         }
-        let value =
-            script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* RecordScreen{} });
+        let value = panel_source(vm);
         Ok(Box::new(CollectionPanel {
             root: WidgetRef::script_from_value(vm, value),
             nexus_view: NexusView::default(),
@@ -53,11 +56,14 @@ impl StudioPlugin for CollectionPlugin {
 struct CollectionPanel {
     root: WidgetRef,
     nexus_view: NexusView,
-    light: Option<f64>,
+    light: Option<(f64, u64)>,
 }
 impl PluginPanel for CollectionPanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(panel_source(vm))
     }
     fn visible_in(&self, context: &PanelContext<'_>) -> Option<bool> {
         let backend = context.backend;
@@ -77,13 +83,14 @@ impl PluginPanel for CollectionPanel {
         }
         if capture {
             let light = frame::light_mode();
-            if self.light != Some(light) {
+            let style = (light, cx.reload_generation);
+            if self.light != Some(style) {
                 let mut root = self.root.clone();
                 script_apply_eval!(cx, root, { draw_bg +: { light: #(light) } });
                 let buttons: Vec<_> = nexus_actions(false)
                     .iter().map(|(path, _)| (*path, Themed::Both)).collect();
                 frame::apply_light(cx, &panel, &buttons, light);
-                self.light = Some(light);
+                self.light = Some(style);
             }
             let state = backend.nexus().unwrap();
             self.nexus_view.sync(cx, &panel.widget(cx, ids!(stage)), state, false);

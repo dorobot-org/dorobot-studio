@@ -65,7 +65,7 @@ impl StudioPlugin for NodeStatusPlugin {
     fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
         match panel {
             "node_status" => {
-                let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* NodeStatusPage{} });
+                let value = NodeStatusPanel::template(vm);
                 Ok(Box::new(NodeStatusPanel {
                     root: WidgetRef::script_from_value(vm, value),
                     record: None,
@@ -200,8 +200,8 @@ struct NodeStatusPanel {
     last_dir: Option<PathBuf>,
     /// 我们自己打开的文件夹对话框尚未返回；避免把宿主的对话框结果当成本面板的。
     awaiting_pick: bool,
-    /// 上一次下发给界面的明暗值；变化时才重新推送。
-    theme: Option<f64>,
+    /// 上一次下发的明暗值及样式代次；切换外观或重载样式后重新推送。
+    theme: Option<(f64, u64)>,
 
     // ---- 实时订阅 ----
     //
@@ -235,6 +235,10 @@ struct NodeStatusPanel {
 }
 
 impl NodeStatusPanel {
+    fn template(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* NodeStatusPage{} })
+    }
+
     fn load(&mut self, dir: &Path) {
         // 换源/损坏目录时先清空，避免旧节点的状态被误读成新目录的内容。
         self.record = None;
@@ -283,13 +287,14 @@ impl NodeStatusPanel {
     /// 把宿主当前的明暗值下发到本面板的每一处配色。
     ///
     /// 面板自绘底色，因此必须自己接收主题：`draw_bg` 与 `draw_text` 读同一个
-    /// `light` 实例，才不会出现「深字叠黑底」。只在值变化时推送。
+    /// `light` 实例，才不会出现「深字叠黑底」。样式重载也要重新推送。
     fn sync_theme(&mut self, cx: &mut Cx) {
         let light = frame::light_mode();
-        if self.theme == Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.theme == Some(style) {
             return;
         }
-        self.theme = Some(light);
+        self.theme = Some(style);
         let mut root = self.root.clone();
         script_apply_eval!(cx, root, { draw_bg +: { light: #(light) } });
         let items: &[(&[LiveId], Themed)] = &[
@@ -824,6 +829,10 @@ fn filter_after_reload(
 impl PluginPanel for NodeStatusPanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::template(vm))
     }
 
     fn sync(&mut self, cx: &mut Cx, _context: &PanelContext<'_>) {

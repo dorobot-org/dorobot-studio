@@ -57,7 +57,7 @@ script_mod! {
 
 #[derive(Default)]
 pub struct NexusView {
-    light: Option<f64>,
+    light: Option<(f64, u64)>,
     model: RobotModelLoader,
     model_loaded: bool,
     applied: Option<[f32; 6]>,
@@ -69,7 +69,8 @@ pub struct NexusView {
 impl NexusView {
     pub fn sync(&mut self, cx: &mut Cx, stage: &WidgetRef, state: &NexusState, replaying: bool) {
         let light = frame::light_mode();
-        if self.light != Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.light != Some(style) {
             frame::apply_light(
                 cx,
                 stage,
@@ -79,7 +80,7 @@ impl NexusView {
             for path in [ids!(front.head), ids!(follower.head)] {
                 frame::theme_panel_head(cx, &stage.widget(cx, path), light);
             }
-            self.light = Some(light);
+            self.light = Some(style);
         }
         let camera = stage.video_player(cx, ids!(camera));
         if self.replaying != replaying {

@@ -15,7 +15,7 @@ pub struct OrchestrationPlugin;
 
 const PANEL: PanelDescriptor = PanelDescriptor {
     id: "orchestration",
-    title: "任务编排 / Orchestration",
+    title: "Orchestration",
     legacy_screen: None,
 };
 
@@ -58,7 +58,7 @@ mod tests {
         assert!(OrchestrationPlugin.show_in_toolbox());
         assert_eq!(
             OrchestrationPlugin.descriptor().title,
-            "任务编排 / Orchestration"
+            "Orchestration"
         );
 
         let mut cx = Cx::new(Box::new(|_, _| {}));

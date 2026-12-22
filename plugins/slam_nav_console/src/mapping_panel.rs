@@ -104,7 +104,7 @@ pub(crate) struct MappingPanel {
     cloud: CloudPanel,
     source: Source,
     displayed: Option<Arc<MappingSnapshot>>,
-    themed: Option<f64>,
+    themed: Option<(f64, u64)>,
     online: Option<OnlineMapping>,
 }
 
@@ -163,9 +163,10 @@ impl MappingPanel {
 
     fn theme(&mut self, cx: &mut Cx) {
         let light = frame::light_mode();
+        let style = (light, cx.reload_generation);
         self.cloud.theme(cx, light);
-        if self.themed != Some(light) {
-            self.themed = Some(light);
+        if self.themed != Some(style) {
+            self.themed = Some(style);
             frame::apply_light(
                 cx,
                 &self.root,

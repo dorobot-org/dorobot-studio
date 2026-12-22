@@ -195,7 +195,7 @@ const CSM_N: usize = 2;
 const DEFAULT_LINK_COLOR: [f32; 4] = [0.62, 0.65, 0.70, 1.0];
 const SELECTED_TINT: [f32; 3] = [1.0, 0.75, 0.25];
 
-#[derive(Script, ScriptHook, WidgetRef, WidgetRegister)]
+#[derive(Script, WidgetRef, WidgetRegister)]
 pub struct RobotView {
     #[uid]
     uid: WidgetUid,
@@ -249,6 +249,9 @@ pub struct RobotView {
     clear_color: Vec4f,
     #[live]
     camera: XrCamera,
+    /// A style reapply must not replace user-selected framing with DSL defaults.
+    #[rust]
+    camera_before_reapply: Option<XrCamera>,
     #[new]
     pass: DrawPass,
     #[new]
@@ -365,6 +368,31 @@ pub struct RobotView {
     /// outcome of the last load, emitted as a widget action on the next event
     #[rust]
     last_action: RobotViewAction,
+}
+
+impl ScriptHook for RobotView {
+    fn on_before_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        self.camera_before_reapply = apply.preserves_runtime_state()
+            .then(|| self.camera.clone());
+    }
+
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        _apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if let Some(camera) = self.camera_before_reapply.take() {
+            self.camera = camera;
+        }
+    }
 }
 
 impl RobotView {
