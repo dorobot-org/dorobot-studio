@@ -35,6 +35,7 @@ impl Slot {
 pub struct LiveThumbnails {
     slots: Vec<Slot>,
     cameras: Vec<String>,
+    generation: u64,
 }
 
 impl LiveThumbnails {
@@ -44,6 +45,7 @@ impl LiveThumbnails {
         if self.cameras == cameras {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
         self.cameras = cameras.to_vec();
         self.slots = cameras
             .iter()
@@ -56,6 +58,11 @@ impl LiveThumbnails {
 
     pub fn cameras(&self) -> &[String] {
         &self.cameras
+    }
+
+    /// Monotonic counter incremented whenever `set_cameras` rebuilds the slot list.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Returns false for a camera that has no slot.
@@ -90,7 +97,8 @@ impl LiveThumbnails {
     }
 
     /// Rate for UI display, throttled to `RATE_DISPLAY_INTERVAL` so sliding-window boundary
-    /// ticks do not flicker on every frame, while still reacting immediately to start/stall.
+    /// ticks do not flicker on every frame, while still reacting immediately to start/stall
+    /// on the next host periodic `sync()` tick (driven by `PLAYBACK_TIMER_FPS`).
     pub fn displayed_rate_hz(&mut self, camera: &str, now: Instant) -> f64 {
         let raw = self.rate_hz(camera, now);
         let Some(slot) = self.slots.iter_mut().find(|slot| slot.camera == camera) else {
@@ -176,12 +184,17 @@ mod tests {
     fn same_camera_list_keeps_frames_and_a_new_list_clears_them() {
         let t0 = Instant::now();
         let mut thumbs = LiveThumbnails::default();
+        assert_eq!(thumbs.generation(), 0);
         thumbs.set_cameras(&names(&["a"]));
+        let gen1 = thumbs.generation();
+        assert_eq!(gen1, 1);
         thumbs.push("a", JPEG, t0);
         thumbs.set_cameras(&names(&["a"]));
+        assert_eq!(thumbs.generation(), gen1);
         assert!(thumbs.take_dirty(0).is_some());
         thumbs.push("a", JPEG, t0);
         thumbs.set_cameras(&names(&["b"]));
+        assert_eq!(thumbs.generation(), gen1 + 1);
         assert_eq!(thumbs.take_dirty(0), None);
         assert_eq!(thumbs.rate_hz("a", t0), 0.0);
     }

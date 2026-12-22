@@ -87,7 +87,7 @@ script_mod! {
         align:Align{x:0.0 y:0.5}
     }
     let ThumbRate = Detail{
-        width:64.0 height:20.0 max_lines:1 text_overflow:Ellipsis
+        width:80.0 height:20.0 max_lines:1 text_overflow:Ellipsis
         padding:Inset{left:0.0 right:0.0 top:0.0 bottom:0.0}
         align:Align{x:1.0 y:0.5}
     }
@@ -1064,6 +1064,7 @@ pub struct OrchestrationPanel {
     scrub: f64,
     preview_dirty: bool,
     live: LiveThumbnails,
+    live_generation: u64,
     live_view: Option<LiveView>,
     cloud_status: String,
     control_status: String,
@@ -1138,6 +1139,7 @@ impl OrchestrationPanel {
             scrub: 1.0,
             preview_dirty: true,
             live: LiveThumbnails::default(),
+            live_generation: 0,
             live_view: None,
             cloud_status: String::new(),
             control_status: String::new(),
@@ -3334,6 +3336,8 @@ impl OrchestrationPanel {
             ids!(thumb_rate2),
             ids!(thumb_rate3),
         ];
+        let cameras_changed = self.live_generation != self.live.generation();
+        self.live_generation = self.live.generation();
         let thumbs = self.root.widget(cx, ids!(thumbs));
         let has_cameras = !self.live.cameras().is_empty();
         if thumbs.visible() != has_cameras {
@@ -3345,7 +3349,7 @@ impl OrchestrationPanel {
             let label = self.root.label(cx, LABELS[slot]);
             let rate = self.root.label(cx, RATES[slot]);
             let Some(camera) = self.live.cameras().get(slot).cloned() else {
-                if card.visible() || image.visible() {
+                if cameras_changed || card.visible() || image.visible() {
                     card.set_visible(cx, false);
                     image.set_texture(cx, None);
                     image.set_visible(cx, false);
@@ -3361,10 +3365,12 @@ impl OrchestrationPanel {
             if !card.visible() {
                 card.set_visible(cx, true);
             }
-            if label.text() != camera {
-                // Camera changed for this slot: always drop any stale texture.
+            if cameras_changed {
+                // Slot list was rebuilt: drop any stale texture even if this slot keeps the same name.
                 image.set_texture(cx, None);
                 image.set_visible(cx, false);
+            }
+            if label.text() != camera {
                 label.set_text(cx, &camera);
             }
             if let Some((_, jpeg)) = self.live.take_dirty(slot) {
@@ -14014,7 +14020,7 @@ mod tests {
         let t0 = Instant::now();
         let (mut cx, mut panel) = panel_fixture(t0);
         let mut window = Window::new(&mut cx);
-        window.size = dvec2(1280.0, 960.0);
+        window.size = dvec2(1280.0, 1500.0);
 
         // No cameras: container stays hidden so there is no dead gap.
         panel.render(&mut cx, t0);
@@ -14217,16 +14223,16 @@ mod tests {
             }
         }
 
-        // Switching camera list hides removed slots and clears the previously visible stale texture.
+        // Switching camera list clears stale textures even when slot 0 keeps the same camera name.
         assert!(panel
             .root
             .widget(&cx, ids!(thumb0))
             .borrow::<Image>()
             .unwrap()
             .has_content());
-        let t_switch = t_10_0 + Duration::from_millis(100);
-        panel.live.set_cameras(&["new_cam".to_string()]);
-        panel.render(&mut cx, t_switch);
+        let t_same_slot0 = t_10_0 + Duration::from_millis(50);
+        panel.live.set_cameras(&["head_rgb".to_string()]);
+        panel.render(&mut cx, t_same_slot0);
         assert!(visible(&cx, &panel, ids!(thumb_card0)));
         assert!(!visible(&cx, &panel, ids!(thumb_card1)));
         assert!(!visible(&cx, &panel, ids!(thumb_card2)));
@@ -14237,13 +14243,43 @@ mod tests {
             .borrow::<Image>()
             .unwrap()
             .has_content());
-        assert_eq!(panel.root.label(&cx, ids!(thumb_label0)).text(), "new_cam");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label0)).text(), "head_rgb");
         assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "0.0 Hz");
         assert_eq!(panel.root.label(&cx, ids!(thumb_label1)).text(), "");
         assert_eq!(panel.root.label(&cx, ids!(thumb_rate1)).text(), "");
 
+        // Switching to a different camera name also updates the label and clears stale frames.
+        let t_switch = t_same_slot0 + Duration::from_millis(50);
+        panel.live.set_cameras(&["new_cam".to_string()]);
+        panel.render(&mut cx, t_switch);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label0)).text(), "new_cam");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "0.0 Hz");
+
+        // High-FPS readout (1000.0 Hz) fits strictly inside ThumbRate without ellipsis truncation.
+        let t_high = t_switch + Duration::from_millis(50);
+        for _ in 0..2000 {
+            panel.live.push("new_cam", VALID_JPEG, t_high);
+        }
+        panel.render(&mut cx, t_high);
+        window.draw(&mut cx, &panel);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "1000.0 Hz");
+        let rate0_rect = rect(&cx, &panel, ids!(thumb_rate0));
+        let rate0_widget = panel.root.widget(&cx, ids!(thumb_rate0));
+        let mut rate0_node = a11y_tree::Node::default();
+        rate0_widget
+            .borrow::<Label>()
+            .unwrap()
+            .semantics(&cx, &mut rate0_node);
+        let rate0_lines = rate0_node.text.expect("high-fps rate layout").lines;
+        assert_eq!(rate0_lines.len(), 1);
+        let rline = &rate0_lines[0].rect;
+        assert!(
+            f64::from(rline.w) < rate0_rect.size.x - 1.0 && f64::from(rline.x) > rate0_rect.pos.x,
+            "1000.0 Hz did not fit cleanly inside {rate0_rect:?}: {rline:?}"
+        );
+
         // A valid frame followed by a corrupt frame drops the stale texture and hides the image.
-        let t_valid = t_switch + Duration::from_millis(50);
+        let t_valid = t_high + Duration::from_millis(50);
         panel.live.push("new_cam", VALID_JPEG, t_valid);
         panel.render(&mut cx, t_valid);
         assert!(visible(&cx, &panel, ids!(thumb0)));
@@ -14273,9 +14309,10 @@ mod tests {
             "cam2".to_string(),
             "cam3".to_string(),
         ];
+        let t_four = t_corrupt + Duration::from_millis(50);
         panel.live.set_cameras(&four);
         window.size = SMALL;
-        panel.render(&mut cx, t_switch);
+        panel.render(&mut cx, t_four);
         window.draw(&mut cx, &panel);
         let c0 = rect(&cx, &panel, ids!(thumb_card0));
         let c1 = rect(&cx, &panel, ids!(thumb_card1));
