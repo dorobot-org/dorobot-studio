@@ -660,9 +660,9 @@ pub struct App {
     /// 当前激活的工作流轨道（仿真闭环 vs 实机 / 20T 端侧闭环）。
     #[rust(WorkflowTrack::Sim)]
     flow_track: WorkflowTrack,
-    /// 上一次渲染双流程引导条的文字快照；仅在轨道/步骤/语言变化时重设按钮文案。
+    /// 上一次渲染双流程引导条的文字快照；仅在轨道/步骤/语言或样式重载变化时重设按钮文案。
     #[rust]
-    flow_drawn: Option<(WorkflowTrack, Option<usize>, Language)>,
+    flow_drawn: Option<(WorkflowTrack, Option<usize>, Language, u64)>,
 }
 
 impl App {
@@ -771,7 +771,7 @@ impl App {
             });
         }
 
-        let key = (track, active_step, self.language);
+        let key = (track, active_step, self.language, cx.reload_generation);
         if self.flow_drawn == Some(key) {
             return;
         }
@@ -912,6 +912,8 @@ impl App {
         }
         // This SDK panel consumes PanelContext.language itself, including dynamic user names.
         protect("robot_manager");
+        // Orchestration manages its own bilingual labels, placeholders, and dynamic statuses.
+        protect("pages.orchestration");
         // Dual-workflow bar manages its own bilingual labels and active-step provenance badge.
         protect("flow_bar");
         self.localizer.apply(cx, &self.ui, self.language, &protected);
@@ -921,7 +923,10 @@ impl App {
         if self.plugins.selected().is_some_and(|p| p.starts_with("aisle_")) {
             return self.backend.status().filter(|s| !s.is_empty() && !s.starts_with("Choose Simulation or Real robot")).unwrap_or("AISLE · Nexus simulation");
         }
-        if matches!(self.plugins.selected(), Some("hardware_live_mirror" | "nexus_setup" | "nexus_train" | "nexus_rollout"))
+        if matches!(
+            self.plugins.selected(),
+            Some("hardware_live_mirror" | "nexus_setup" | "nexus_train" | "nexus_rollout" | "orchestration")
+        )
             || (self.backend.screen() == Screen::Record && self.nexus_record())
         {
             return "";
@@ -1471,7 +1476,7 @@ impl App {
             self.ui.widget(cx, ids!(hardware_teleop)).set_visible(cx,false);
         }
         if self.plugins.selected().is_some() {
-            for path in [ids!(page_library) as &[LiveId], ids!(page_play), ids!(page_eval), ids!(setup_page), ids!(workflow), ids!(live_bar), ids!(gamepad_help)] {
+            for path in [ids!(page_library) as &[LiveId], ids!(page_play), ids!(page_eval), ids!(setup_page), ids!(workflow), ids!(help_toggle), ids!(live_bar), ids!(gamepad_help)] {
                 self.ui.widget(cx, path).set_visible(cx, false);
             }
         }
@@ -2255,12 +2260,10 @@ impl MatchEvent for App {
                     ],
                 );
             }
+            let header_status = i18n::text(self.language, self.display_status());
             self.ui
                 .label(cx, ids!(main_window.body.workspace.page_header.status))
-                .set_text(
-                    cx,
-                    self.display_status(),
-                );
+                .set_text(cx, &header_status);
             match self.backend.screen() {
                 Screen::Library => self
                     .ui

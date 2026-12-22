@@ -226,7 +226,7 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     assert_eq!(labels, [
         "Robot control",
         "Data collection",
-        "任务编排 / Orchestration",
+        "Orchestration",
         "Training & inference",
         "AISLE Studio",
         "Dviz",
