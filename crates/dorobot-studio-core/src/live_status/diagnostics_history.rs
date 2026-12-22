@@ -5,8 +5,9 @@
 //! - 实时四层指标：`robot/<robot_id>/diagnostics/metrics`（硬件 CPU/内存/NPU、
 //!   中间件 Dora 版本与存活节点、驱动 `arp_sdk` 版本与控制状态、任务层 `#67`
 //!   实时通道状态）；
-//! - 历史窗口查询：`robot/<target_robot>/diagnostics/history?device_id=...&start_ts=...&end_ts=...`
-//!   （按设备 ID 与起止时间戳精确过滤板端环形缓冲区中的历史样本）。
+//! - 历史窗口查询：`robot/<target_robot>/diagnostics/history?device_id=...;start_ts=...;end_ts=...`
+//!   （遵循 Zenoh 1.x 标准 `;` 参数分隔语法，按设备 ID 与起止时间戳精确过滤板端
+//!   环形缓冲区中的历史样本）。
 //!
 //! 保持只读契约：客户端只做订阅（`declare_subscriber`）与查询（`session.get`），
 //! 不向板端写入任何控制指令。
@@ -119,8 +120,8 @@ pub struct DiagnosticsHistoryQuery {
 }
 
 impl DiagnosticsHistoryQuery {
-    /// 生成 Zenoh 查询 selector：
-    /// `robot/<target_robot>/diagnostics/history?device_id=...&start_ts=...&end_ts=...`。
+    /// 生成 Zenoh 1.x 标准查询 selector（参数以 `;` 分隔）：
+    /// `robot/<target_robot>/diagnostics/history?device_id=...;start_ts=...;end_ts=...`。
     pub fn selector(&self) -> Result<String, String> {
         let base = history_key(&self.target_robot)?;
         if !self.start_ts.is_finite() || !self.end_ts.is_finite() {
@@ -141,17 +142,24 @@ impl DiagnosticsHistoryQuery {
         }
         params.push(format!("start_ts={}", self.start_ts));
         params.push(format!("end_ts={}", self.end_ts));
-        Ok(format!("{base}?{}", params.join("&")))
+        Ok(format!("{base}?{}", params.join(";")))
     }
 }
 
 /// 板端 `robot/<target_robot>/diagnostics/history` 返回的历史查询响应。
+///
+/// 不变量：`count == items.len()`（即本次实际返回的样本条数）；若命中总数超过单次
+/// 返回上限或请求起点早于环形缓冲区淘汰边界，`total_matched` 与 `truncated` 显式标明。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticsHistoryReply {
     pub device_id: String,
     pub start_ts: f64,
     pub end_ts: f64,
     pub count: usize,
+    #[serde(default)]
+    pub total_matched: usize,
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default)]
     pub items: Vec<FourLayerMetrics>,
 }
@@ -162,9 +170,12 @@ fn validate_token(label: &str, value: &str) -> Result<(), String> {
         return Err(format!("{label} 不能为空"));
     }
     if trimmed != value
-        || trimmed
-            .chars()
-            .any(|ch| matches!(ch, '/' | '?' | '&' | '#' | '*' | '$' | '=' | ' '))
+        || trimmed.chars().any(|ch| {
+            matches!(
+                ch,
+                '/' | '?' | '&' | ';' | '#' | '*' | '$' | '=' | ' '
+            )
+        })
     {
         return Err(format!("{label} 含非法字符: {value}"));
     }
@@ -305,10 +316,28 @@ pub fn subscribe_four_layer_metrics(
     })
 }
 
+fn normalize_history_reply(mut reply: DiagnosticsHistoryReply) -> Result<DiagnosticsHistoryReply, String> {
+    if reply.count != reply.items.len() {
+        return Err(format!(
+            "历史诊断回复条数不一致: count={} 但 items.len()={}",
+            reply.count,
+            reply.items.len()
+        ));
+    }
+    if reply.total_matched < reply.count {
+        reply.total_matched = reply.count;
+    }
+    if reply.total_matched > reply.count {
+        reply.truncated = true;
+    }
+    Ok(reply)
+}
+
 /// 按设备 ID 与时间窗查询板端历史诊断指标。
 ///
-/// 通过 Zenoh `session.get("robot/<target_robot>/diagnostics/history?device_id=...&start_ts=...&end_ts=...")`
-/// 请求板端历史缓冲区，仅接受具体 key `robot/<target_robot>/diagnostics/history` 的回复。
+/// 通过 Zenoh `session.get("robot/<target_robot>/diagnostics/history?device_id=...;start_ts=...;end_ts=...")`
+/// 请求板端历史缓冲区，仅接受具体 key `robot/<target_robot>/diagnostics/history` 的回复，
+/// 并严格校验返回值的 `count == items.len()` 一致性。
 pub fn query_diagnostics_history(
     session: &zenoh::Session,
     target_robot: &str,
@@ -353,7 +382,10 @@ pub fn query_diagnostics_history(
                     continue;
                 }
                 match serde_json::from_slice::<DiagnosticsHistoryReply>(&bytes) {
-                    Ok(parsed) => return Ok(parsed),
+                    Ok(parsed) => match normalize_history_reply(parsed) {
+                        Ok(valid) => return Ok(valid),
+                        Err(err) => last_error = Some(err),
+                    },
                     Err(err) => {
                         last_error = Some(format!("解析历史诊断回复失败 · {err}"));
                     }
@@ -429,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn history_selector_formats_and_rejects_wildcards_or_bad_ranges() {
+    fn history_selector_uses_zenoh_semicolon_params_and_rejects_bad_inputs() {
         let q = DiagnosticsHistoryQuery {
             target_robot: "tdpi-g1-310b1".to_string(),
             device_id: Some("tdpi-g1-310b1".to_string()),
@@ -438,7 +470,7 @@ mod tests {
         };
         assert_eq!(
             q.selector().unwrap(),
-            "robot/tdpi-g1-310b1/diagnostics/history?device_id=tdpi-g1-310b1&start_ts=100&end_ts=200.5"
+            "robot/tdpi-g1-310b1/diagnostics/history?device_id=tdpi-g1-310b1;start_ts=100;end_ts=200.5"
         );
 
         let no_dev = DiagnosticsHistoryQuery {
@@ -449,11 +481,20 @@ mod tests {
         };
         assert_eq!(
             no_dev.selector().unwrap(),
-            "robot/tdpi-g1-310b1/diagnostics/history?start_ts=0&end_ts=10"
+            "robot/tdpi-g1-310b1/diagnostics/history?start_ts=0;end_ts=10"
         );
 
         assert!(metrics_key("bad/*").is_err());
         assert!(history_key("bad?x=1").is_err());
+        assert!(history_key("bad;x=1").is_err());
+        let inject_dev = DiagnosticsHistoryQuery {
+            target_robot: "tdpi-g1-310b1".to_string(),
+            device_id: Some("bot;start_ts=0".to_string()),
+            start_ts: 10.0,
+            end_ts: 20.0,
+        };
+        assert!(inject_dev.selector().is_err());
+
         let reversed = DiagnosticsHistoryQuery {
             target_robot: "tdpi-g1-310b1".to_string(),
             device_id: None,
@@ -461,5 +502,33 @@ mod tests {
             end_ts: 10.0,
         };
         assert!(reversed.selector().is_err());
+    }
+
+    #[test]
+    fn normalize_history_reply_enforces_count_matches_items_len() {
+        let mismatched = DiagnosticsHistoryReply {
+            device_id: "tdpi-g1-310b1".to_string(),
+            start_ts: 0.0,
+            end_ts: 100.0,
+            count: 5,
+            total_matched: 5,
+            truncated: false,
+            items: Vec::new(),
+        };
+        assert!(normalize_history_reply(mismatched).is_err());
+
+        let truncated_reply = DiagnosticsHistoryReply {
+            device_id: "tdpi-g1-310b1".to_string(),
+            start_ts: 0.0,
+            end_ts: 100.0,
+            count: 0,
+            total_matched: 10,
+            truncated: false,
+            items: Vec::new(),
+        };
+        let normalized = normalize_history_reply(truncated_reply).unwrap();
+        assert_eq!(normalized.count, 0);
+        assert_eq!(normalized.total_matched, 10);
+        assert!(normalized.truncated);
     }
 }

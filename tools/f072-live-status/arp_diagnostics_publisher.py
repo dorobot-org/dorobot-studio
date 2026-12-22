@@ -1,21 +1,31 @@
 #!/usr/bin/env python3
-"""板端全栈诊断与 `#67` 实时状态发布器（Zenoh 统一会话）。
+"""板端全栈诊断与 `#67` 实时状态发布器（Zenoh 统一会话，默认纯只读）。
 
 在单个 Zenoh 会话上接入板端共享 ARP Zenoh Router（`--connect`）或独立监听（`--listen`），
 同时为 PC Studio 提供：
 
 1. `#67` 统一实时状态通道 `dviz/<robot_id>/f072/{alive,logs,state,snapshot}`
-   （schema `dorobot-live-status/2`，采集运行中 Dora 流节点快照或上游 JSON 日志流）；
-2. 四层实时诊断指标发布 `robot/<robot_id>/diagnostics/metrics`（硬件 `/proc/meminfo` +
-   `loadavg` + `/usr/local/bin/npu-smi info`、中间件 `dora --version` + `dora list`、
-   驱动 `arp_sdk.__version__` + `robot/<robot_id>/state` 观测、任务层 `#67` 实时通道状态），
-   并写入内存环形历史缓冲区；
-3. 按设备与时间窗历史查询 `robot/<robot_id>/diagnostics/history` queryable
-   （支持 `device_id`、`start_ts`、`end_ts` 精确过滤）；
-4. 可控断连/恢复演练监听 `robot/<robot_id>/cmd/request`：**仅响应**
-   `diagnostics.disconnect_live` / `diagnostics.reconnect_live`（及兼容别名
-   `f072.simulate_disconnect` / `f072.simulate_reconnect`），**对其他所有控制 verb
-   静默忽略、绝不回包**，避免与同会话上的 `robot_gate` 冲突。
+   （schema `dorobot-live-status/2`）：
+   - 仅转发**真实** Dora 日志（来自 `--stdin-logs` 上游 JSON 行流或 `--poll-dora-logs`
+     增量抓取真实 `dora`/`dorobot logs`），**绝不伪造节点日志或虚增节点 `events` 计数**；
+   - 无新日志时仅维持 `alive` liveliness 与 `state="streaming"`。
+2. 四层实时诊断指标发布 `robot/<robot_id>/diagnostics/metrics`：
+   - 硬件层：`/proc/meminfo`、`loadavg`、`/usr/local/bin/npu-smi info`（仅真实解析到芯片健康列
+     为 `OK` 时才置 `available=True`，绝不硬编码假芯片名或 `0.0`）；
+   - 中间件层：`dora --version`、`dora list --format json` 与 `dorobot status --json`
+     （缺失状态统一标 `Unknown`，仅 `Running`/`Active` 节点计入 `nodes_alive`，已退出节点不继续算存活）；
+   - 驱动层：`arp_sdk.__version__` 与同会话 `robot/<robot_id>/state` 只读观测；
+   - 任务层：`#67` 实时通道状态；
+   样本保存在内存环形历史缓冲区。
+3. 按设备与时间窗历史查询 `robot/<robot_id>/diagnostics/history` queryable：
+   - 同时支持 Zenoh 1.x 标准 `;` 参数分隔与 `&` 兼容分隔（`device_id`、`start_ts`、`end_ts`、`limit`）；
+   - 严格保证 `count == len(items)`，并提供 `total_matched` 与 `truncated` 标记。
+4. 默认**纯只读**（不订阅 `robot/<robot_id>/cmd/request`，不接受任何远程命令）：
+   - 仅当显式传入 `--enable-drill-rpc` 时才开启可控断连/重连演练动词
+     `diagnostics.disconnect_live` / `diagnostics.reconnect_live`（及兼容别名
+     `f072.simulate_disconnect` / `f072.simulate_reconnect`）；
+   - 演练模式下严格校验非空 `req["target"] == robot_id` 与可选 `--drill-token`
+     （核对 `auth.token` 或 `args.drill_token`），对其他所有 verb 100% 静默忽略不回包。
 """
 
 from __future__ import annotations
@@ -23,6 +33,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from datetime import datetime, timezone
+import hmac
 import importlib
 import json
 import math
@@ -42,6 +53,7 @@ DEFAULT_ROBOT_ID = "tdpi-g1-310b1"
 DEFAULT_BOARD_LABEL = "TDPI-V2-Ascend310B1"
 DEFAULT_HISTORY_LIMIT = 500
 DEFAULT_QUERY_MAX_ITEMS = 200
+ALIVE_NODE_STATUSES = frozenset({"running", "active"})
 
 DISCONNECT_VERBS = frozenset({"diagnostics.disconnect_live", "f072.simulate_disconnect"})
 RECONNECT_VERBS = frozenset({"diagnostics.reconnect_live", "f072.simulate_reconnect"})
@@ -62,63 +74,98 @@ def _default_host_label() -> str:
 
 
 def parse_npu_smi_output(text: str, returncode: int = 0) -> dict[str, Any]:
-    """解析 `/usr/local/bin/npu-smi info` 输出，提取昇腾 NPU 温度、AICore 与显存占用。"""
+    """解析 `/usr/local/bin/npu-smi info` 输出。
+
+    严格诚实原则：只有进程退出码为 0，且在表格行中真实解析到芯片名与健康列 `OK` 时，
+    才返回 `available=True` 与实测读数；空输出、非 `OK` 健康态（如 `Warning`/`Alarm`）
+    或未能识别芯片行时一律返回 `available=False`，绝不编造假芯片名或 `0.0`。
+    """
     if returncode != 0:
         return {"available": False, "error": f"npu-smi exited with code {returncode}"}
+    if not text or not text.strip():
+        return {"available": False, "error": "empty npu-smi output"}
 
-    chip = "Ascend310B1"
-    saw_chip = False
-    temp_c = 0.0
-    aicore_pct = 0.0
-    mem_used_mb = 0.0
+    chip: str | None = None
+    saw_healthy_chip = False
+    observed_bad_health: str | None = None
+    temp_c: float | None = None
+    aicore_pct: float | None = None
+    mem_used_mb: float | None = None
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or "|" not in line:
             continue
+        # 跳过表头行
+        if "Health" in line or "Bus-Id" in line or "npu-smi" in line:
+            continue
         parts = [seg.strip() for seg in line.split("|")]
-        # 芯片与健康行，例如：| 0     310B1               | OK   | 8.2   45                ... |
-        if any(tag in line for tag in ("310B", "Ascend", "910")) and "OK" in line:
-            saw_chip = True
-            if len(parts) >= 2:
-                tokens_name = parts[1].split()
-                if len(tokens_name) >= 2:
-                    raw_name = tokens_name[-1]
-                    chip = raw_name if raw_name.startswith("Ascend") else f"Ascend{raw_name}"
-            if len(parts) >= 4:
-                tokens_power_temp = parts[3].split()
-                if len(tokens_power_temp) >= 2:
+        if len(parts) < 4:
+            continue
+
+        col_chip = parts[1]
+        col_health_or_bus = parts[2]
+        col_metrics = parts[3]
+
+        chip_tokens = col_chip.split()
+        # 芯片与健康行：第 1 列形如 "0  310B1"，第 2 列为健康状态（OK / Warning / Alarm 等）
+        if (
+            len(chip_tokens) >= 2
+            and chip_tokens[0].isdigit()
+            and ":" not in chip_tokens[1]
+            and col_health_or_bus
+            and col_health_or_bus != "-"
+        ):
+            health_token = col_health_or_bus.split()[0].upper()
+            raw_name = chip_tokens[-1]
+            if health_token == "OK" and raw_name:
+                saw_healthy_chip = True
+                chip = raw_name if raw_name.startswith("Ascend") else f"Ascend{raw_name}"
+                power_temp = col_metrics.split()
+                if len(power_temp) >= 2:
                     try:
-                        temp_c = float(tokens_power_temp[1])
+                        temp_c = float(power_temp[1])
                     except ValueError:
                         pass
-        # 总线与显存行，例如：| 0       0000:00:00.0  | 0           605 / 7557         |
-        elif "0000:" in line or "/" in (parts[3] if len(parts) >= 4 else ""):
-            if len(parts) >= 4:
-                tokens = parts[3].replace("/", " / ").split()
-                if tokens:
+            else:
+                observed_bad_health = f"{raw_name}:{col_health_or_bus}"
+            continue
+
+        # 设备总线与显存行：第 1 列含 PCIe Bus-Id（如 "0000:00:00.0"）或第 3 列含 "used / total"
+        if "0000:" in col_chip or "/" in col_metrics:
+            tokens = col_metrics.replace("/", " / ").split()
+            if tokens:
+                try:
+                    aicore_pct = float(tokens[0])
+                except ValueError:
+                    pass
+            if "/" in tokens:
+                slash_idx = tokens.index("/")
+                if slash_idx >= 1:
                     try:
-                        aicore_pct = float(tokens[0])
+                        mem_used_mb = float(tokens[slash_idx - 1])
                     except ValueError:
                         pass
-                if "/" in tokens:
-                    slash_idx = tokens.index("/")
-                    if slash_idx >= 1:
-                        try:
-                            mem_used_mb = float(tokens[slash_idx - 1])
-                        except ValueError:
-                            pass
 
-    if not saw_chip and not text.strip():
-        return {"available": False, "error": "empty npu-smi output"}
+    if not saw_healthy_chip or not chip:
+        reason = (
+            f"npu health not OK ({observed_bad_health})"
+            if observed_bad_health
+            else "no healthy NPU chip row found in npu-smi output"
+        )
+        return {"available": False, "error": reason}
 
-    return {
+    result: dict[str, Any] = {
         "available": True,
         "chip": chip,
-        "temp_c": temp_c,
-        "aicore_pct": aicore_pct,
-        "mem_used_mb": mem_used_mb,
     }
+    if temp_c is not None:
+        result["temp_c"] = temp_c
+    if aicore_pct is not None:
+        result["aicore_pct"] = aicore_pct
+    if mem_used_mb is not None:
+        result["mem_used_mb"] = mem_used_mb
+    return result
 
 
 def probe_npu_smi(binary: str = "/usr/local/bin/npu-smi") -> dict[str, Any]:
@@ -190,12 +237,31 @@ def parse_dora_version_output(raw: str) -> str:
     return tokens[-1] if len(tokens) >= 2 and tokens[0].startswith("dora") else text
 
 
-def parse_dora_flows_json(raw: str, target_flow_name: str = "") -> tuple[str | None, str | None, list[str]]:
-    """解析 `dora list --format json`（支持 NDJSON 或 JSON 数组），返回 `(flow_name, flow_uuid, nodes)`。"""
+def _normalize_node_status(raw_status: Any) -> str:
+    """未知或缺失节点状态统一标为 `Unknown`，绝不默认成 `Running`。"""
+    if isinstance(raw_status, str):
+        cleaned = raw_status.strip()
+        if cleaned:
+            return cleaned
+    return "Unknown"
+
+
+def is_node_alive_status(status: str) -> bool:
+    return status.strip().lower() in ALIVE_NODE_STATUSES
+
+
+def parse_dora_flows_detail(
+    raw: str,
+    target_flow_name: str = "",
+) -> tuple[str | None, str | None, str, list[dict[str, str]]]:
+    """解析 `dora list --format json`（NDJSON 或数组），返回 `(flow_name, flow_uuid, flow_status, node_rows)`。
+
+    注意：`flow_uuid` 仅取真实的 `uuid`/`id` 字段，绝不拿 `flow_name` 冒充 UUID。
+    """
     entries: list[dict[str, Any]] = []
     stripped = raw.strip()
     if not stripped:
-        return (target_flow_name or None, None, [])
+        return (target_flow_name or None, None, "Unknown", [])
 
     try:
         parsed = json.loads(stripped)
@@ -216,7 +282,7 @@ def parse_dora_flows_json(raw: str, target_flow_name: str = "") -> tuple[str | N
                 continue
 
     if not entries:
-        return (target_flow_name or None, None, [])
+        return (target_flow_name or None, None, "Unknown", [])
 
     chosen: dict[str, Any] | None = None
     if target_flow_name:
@@ -224,33 +290,89 @@ def parse_dora_flows_json(raw: str, target_flow_name: str = "") -> tuple[str | N
             if str(item.get("name") or "") == target_flow_name:
                 chosen = item
                 break
-    if chosen is None:
-        # 优先选择 Running 状态的数据流
+        if chosen is None:
+            return (target_flow_name, None, "Unknown", [])
+    else:
         for item in entries:
-            status = str(item.get("status") or "").lower()
-            if "run" in status or not status:
+            if is_node_alive_status(_normalize_node_status(item.get("status"))):
                 chosen = item
                 break
-    if chosen is None:
-        chosen = entries[-1]
+        if chosen is None:
+            chosen = entries[-1]
 
-    flow_name = str(chosen.get("name") or target_flow_name or "") or None
-    flow_uuid = str(chosen.get("uuid") or chosen.get("id") or flow_name or "") or None
+    flow_name = str(chosen.get("name") or target_flow_name or "").strip() or None
+    raw_uuid = chosen.get("uuid") or chosen.get("id")
+    flow_uuid = str(raw_uuid).strip() if isinstance(raw_uuid, str) and raw_uuid.strip() else None
+    flow_status = _normalize_node_status(chosen.get("status"))
+
+    node_rows: list[dict[str, str]] = []
     raw_nodes = chosen.get("nodes")
-    nodes: list[str] = []
     if isinstance(raw_nodes, list):
         for n in raw_nodes:
-            if isinstance(n, str) and n:
-                nodes.append(n)
+            if isinstance(n, str) and n.strip():
+                node_rows.append({"node_id": n.strip(), "status": "Unknown"})
             elif isinstance(n, dict):
-                nid = str(n.get("node") or n.get("id") or n.get("node_id") or "")
+                nid = str(n.get("node") or n.get("id") or n.get("node_id") or "").strip()
                 if nid:
-                    nodes.append(nid)
-    return (flow_name, flow_uuid, nodes)
+                    node_rows.append({"node_id": nid, "status": _normalize_node_status(n.get("status"))})
+
+    return (flow_name, flow_uuid, flow_status, node_rows)
+
+
+def parse_dora_flows_json(raw: str, target_flow_name: str = "") -> tuple[str | None, str | None, list[str]]:
+    """兼容提取 `(flow_name, flow_uuid, node_ids)`。"""
+    flow_name, flow_uuid, _status, rows = parse_dora_flows_detail(raw, target_flow_name)
+    return (flow_name, flow_uuid, [r["node_id"] for r in rows])
+
+
+def parse_dorobot_status_nodes(raw: str) -> list[dict[str, str]]:
+    """解析 `dorobot status --flow <target> --json` 输出的节点状态表。缺失状态统一为 `Unknown`。"""
+    text = raw.strip()
+    if not text:
+        return []
+    rows: list[dict[str, str]] = []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        # 兼容 NDJSON 行流
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                nid = str(obj.get("node") or obj.get("id") or obj.get("node_id") or "").strip()
+                if nid:
+                    rows.append({"node_id": nid, "status": _normalize_node_status(obj.get("status"))})
+        return rows
+
+    candidates: list[Any] = []
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("nodes"), list):
+            candidates = parsed["nodes"]
+    elif isinstance(parsed, list):
+        candidates = parsed
+
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        nid = str(item.get("node") or item.get("id") or item.get("node_id") or "").strip()
+        if nid:
+            rows.append({"node_id": nid, "status": _normalize_node_status(item.get("status"))})
+    return rows
 
 
 def probe_dora_middleware(target_flow_name: str = "", cached_version: str | None = None) -> dict[str, Any]:
-    """探测本机 `dora --version`、`dora list --format json` 与可选 `dorobot status` 存活节点。"""
+    """探测本机 `dora --version`、`dora list --format json` 与 `dorobot status --json` 存活节点。
+
+    严格诚实原则：
+    - 缺失状态统一为 `Unknown`（绝不默认 `Running`）；
+    - 只有状态明确为 `Running` / `Active` 的节点才计入 `nodes_alive`；
+    - 仅有 `flow_uuid` 而无节点状态列表时，`nodes_alive = 0`（绝不硬编码 `1`）。
+    """
     dora_version = cached_version or "unknown"
     if dora_version == "unknown":
         try:
@@ -268,8 +390,8 @@ def probe_dora_middleware(target_flow_name: str = "", cached_version: str | None
 
     flow_name: str | None = target_flow_name or None
     flow_uuid: str | None = None
-    nodes: list[str] = []
-    nodes_alive = 0
+    flow_status = "Unknown"
+    node_rows: list[dict[str, str]] = []
 
     try:
         ls_proc = subprocess.run(
@@ -280,13 +402,16 @@ def probe_dora_middleware(target_flow_name: str = "", cached_version: str | None
             check=False,
         )
         if ls_proc.returncode == 0 and ls_proc.stdout.strip():
-            flow_name, flow_uuid, nodes = parse_dora_flows_json(ls_proc.stdout, target_flow_name)
+            flow_name, flow_uuid, flow_status, node_rows = parse_dora_flows_detail(
+                ls_proc.stdout,
+                target_flow_name,
+            )
     except Exception:  # noqa: BLE001
         pass
 
-    # 若 `dorobot status --json` 可用，进一步提取该 flow 精确的 Running 节点列表
-    query_target = flow_name or flow_uuid
-    if query_target and not nodes:
+    query_target = flow_uuid or flow_name
+    needs_node_status = not node_rows or all(r["status"] == "Unknown" for r in node_rows)
+    if query_target and needs_node_status:
         try:
             st_proc = subprocess.run(
                 ["dorobot", "status", "--flow", query_target, "--json"],
@@ -296,44 +421,71 @@ def probe_dora_middleware(target_flow_name: str = "", cached_version: str | None
                 check=False,
             )
             if st_proc.returncode == 0 and st_proc.stdout.strip():
-                st_obj = json.loads(st_proc.stdout)
-                raw_rows = st_obj.get("nodes") if isinstance(st_obj, dict) else None
-                if isinstance(raw_rows, list):
-                    for row in raw_rows:
-                        if not isinstance(row, dict):
-                            continue
-                        nid = str(row.get("node") or row.get("id") or "")
-                        status = str(row.get("status") or "Running").lower()
-                        if nid:
-                            nodes.append(nid)
-                            if status == "running":
-                                nodes_alive += 1
+                detailed_rows = parse_dorobot_status_nodes(st_proc.stdout)
+                if detailed_rows:
+                    node_rows = detailed_rows
         except Exception:  # noqa: BLE001
             pass
 
-    if nodes and nodes_alive == 0:
-        nodes_alive = len(nodes)
-    elif flow_uuid and nodes_alive == 0:
-        nodes_alive = 1
-
+    alive_nodes = [r["node_id"] for r in node_rows if is_node_alive_status(r["status"])]
     return {
         "dora_version": dora_version,
         "flow_name": flow_name,
         "flow_uuid": flow_uuid,
-        "nodes_alive": nodes_alive,
-        "nodes": nodes,
+        "flow_status": flow_status,
+        "nodes_alive": len(alive_nodes),
+        "nodes": alive_nodes,
+        "node_rows": node_rows,
     }
 
 
+def parse_dora_cli_log_line(raw_line: str) -> tuple[str, str, str] | None:
+    """解析 `dorobot logs --all-nodes` 标准输出行 `HH:MM:SS <stream> <node_id>: <message>`。"""
+    line = raw_line.rstrip("\r\n")
+    if not line.strip():
+        return None
+    parts = line.split(None, 2)
+    if len(parts) < 3 or ":" not in parts[0]:
+        return None
+    _clock, stream_tok, rest = parts
+    if stream_tok not in ("stdout", "stderr", "INFO", "WARN", "ERROR", "DEBUG"):
+        return None
+    node_part, sep, msg_part = rest.partition(":")
+    node_id = node_part.strip()
+    if not sep or not node_id:
+        return None
+    level = "ERROR" if stream_tok == "stderr" else ("INFO" if stream_tok == "stdout" else stream_tok.upper())
+    return (node_id, level, msg_part.lstrip())
+
+
+def poll_dora_flow_logs(flow_target: str, tail: int = 50) -> list[str]:
+    """从真实 `dorobot logs` 抓取最近日志行（仅在 `--poll-dora-logs` 启用时调用）。"""
+    if not flow_target:
+        return []
+    try:
+        proc = subprocess.run(
+            ["dorobot", "logs", "--flow", flow_target, "--all-nodes", "--tail", str(tail)],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout.splitlines()
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
 def parse_history_query_params(selector: str) -> tuple[str, float, float, int]:
-    """从 Zenoh selector（`robot/<id>/diagnostics/history?device_id=...&start_ts=...&end_ts=...`）提取过滤条件。"""
+    """从 Zenoh selector 提取过滤条件，同时支持 Zenoh 1.x 标准 `;` 分隔与 `&` 分隔。"""
     params: dict[str, str] = {}
-    if "?" in selector:
-        qs = selector.split("?", 1)[1]
-        for part in qs.split("&"):
-            if "=" in part:
-                k, v = part.split("=", 1)
-                params[k.strip()] = v.strip()
+    qs = selector.split("?", 1)[1] if "?" in selector else selector
+    for part in qs.replace("&", ";").split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            params[k.strip()] = v.strip()
 
     device_id = params.get("device_id", "")
     try:
@@ -359,7 +511,7 @@ def parse_history_query_params(selector: str) -> tuple[str, float, float, int]:
 
 
 class ArpDiagnosticsEngine:
-    """四层诊断采样、内存环形历史过滤、`#67` 实时通道状态与可控断连/重连核心状态机。"""
+    """四层诊断采样、内存环形历史过滤、`#67` 实时通道状态与（显式授权下的）断连演练状态机。"""
 
     def __init__(
         self,
@@ -369,6 +521,8 @@ class ArpDiagnosticsEngine:
         flow_name: str = "",
         board_label: str = DEFAULT_BOARD_LABEL,
         history_maxlen: int = DEFAULT_HISTORY_LIMIT,
+        enable_drill_rpc: bool = False,
+        drill_token: str | None = None,
         npu_probe: Callable[[], dict[str, Any]] = probe_npu_smi,
         cpu_mem_probe: Callable[[], dict[str, float]] = probe_cpu_mem,
         middleware_probe: Callable[[str, str | None], dict[str, Any]] = probe_dora_middleware,
@@ -378,8 +532,10 @@ class ArpDiagnosticsEngine:
         self.session = session
         self.robot_id = robot_id
         self.host_label = host_label or _default_host_label()
-        self.flow_name = flow_name
+        self.flow_name = flow_name.strip()
         self.board_label = board_label
+        self.enable_drill_rpc = bool(enable_drill_rpc)
+        self.drill_token = drill_token.strip() if isinstance(drill_token, str) and drill_token.strip() else None
         self._npu_probe = npu_probe
         self._cpu_mem_probe = cpu_mem_probe
         self._middleware_probe = middleware_probe
@@ -387,17 +543,24 @@ class ArpDiagnosticsEngine:
         self._clock = clock
 
         self._lock = threading.Lock()
-        self._history: deque[dict[str, Any]] = deque(maxlen=history_maxlen)
+        self._history_maxlen = max(1, int(history_maxlen))
+        self._history: deque[dict[str, Any]] = deque(maxlen=self._history_maxlen)
+        self._last_evicted_ts: float | None = None
+        self._last_evicted_ts_by_device: dict[str, float] = {}
+
         self._live_state = "streaming"
         self._ended_by: str | None = None
         self._cached_dora_version: str | None = None
         self._cached_arp_version: str | None = None
         self._robot_state = "IDLE"
         self._executed_counts: dict[str, int] = {}
-        self._flow_uuid = flow_name or f"{robot_id}-live"
-        self._known_nodes: dict[str, dict[str, Any]] = {}
-        self._live_events_count = 0
+
+        # 按权威 dataflow_id 隔离维护运行事实，杜绝 flow_name 与 UUID 分裂成两条假 run
+        self._canonical_flow_uuid: str | None = None
+        self._runs: dict[str, dict[str, Any]] = {}
+        self._run_order: list[str] = []
         self._notices: list[str] = []
+        self._seen_polled_logs: deque[tuple[str, str]] = deque(maxlen=2048)
 
         self._live_alive_token: Any = None
         self._live_snapshot_qble: Any = None
@@ -431,13 +594,17 @@ class ArpDiagnosticsEngine:
             return self._live_state
 
     def start(self) -> None:
-        """在同一 Zenoh 会话上声明 `#67` 通道、历史查询 queryable、状态观察订阅与断连演练命令订阅。"""
+        """在同一 Zenoh 会话上声明 `#67` 通道、历史查询 queryable 与只读状态订阅。
+
+        默认不订阅 `cmd/request`（纯只读）；仅当 `enable_drill_rpc=True` 时才订阅演练动词。
+        """
         self._history_qble = self.session.declare_queryable(self.history_key, self._on_history_query)
-        self._cmd_sub = self.session.declare_subscriber(self.cmd_request_key, self._on_cmd_request)
         self._state_sub = self.session.declare_subscriber(
             f"robot/{self.robot_id}/state",
             self._on_robot_state,
         )
+        if self.enable_drill_rpc:
+            self._cmd_sub = self.session.declare_subscriber(self.cmd_request_key, self._on_cmd_request)
         self.declare_live_channel()
 
     def close(self) -> None:
@@ -452,7 +619,46 @@ class ArpDiagnosticsEngine:
         self._state_sub = None
         self._history_qble = None
 
-    def declare_live_channel(self) -> None:
+    def _resolve_or_lock_flow_id_locked(self, candidate_id: str | None) -> str | None:
+        """锁定目标流的权威 UUID；若此前曾以 `flow_name` 暂存，单向合并至权威 UUID，永不分裂。"""
+        cleaned = (candidate_id or "").strip()
+        if not cleaned:
+            return self._canonical_flow_uuid
+
+        if self._canonical_flow_uuid is None:
+            if not self.flow_name or cleaned != self.flow_name:
+                self._canonical_flow_uuid = cleaned
+                # 若此前有以 flow_name 暂存的条目，合并进权威 UUID
+                if self.flow_name and self.flow_name in self._runs and self.flow_name != cleaned:
+                    old = self._runs.pop(self.flow_name)
+                    if self.flow_name in self._run_order:
+                        idx = self._run_order.index(self.flow_name)
+                        self._run_order[idx] = cleaned
+                    old["dataflow_id"] = cleaned
+                    self._runs[cleaned] = old
+                return cleaned
+            return cleaned
+
+        # 已锁定权威 UUID 时，若传入的是同一条流的别名 flow_name，统一映射到权威 UUID
+        if self.flow_name and cleaned == self.flow_name:
+            return self._canonical_flow_uuid
+        return cleaned
+
+    def _ensure_run_locked(self, dataflow_id: str) -> dict[str, Any]:
+        run = self._runs.get(dataflow_id)
+        if run is None:
+            run = {
+                "dataflow_id": dataflow_id,
+                "first_at": None,
+                "last_at": None,
+                "events": 0,
+                "nodes": {},
+            }
+            self._runs[dataflow_id] = run
+            self._run_order.append(dataflow_id)
+        return run
+
+    def declare_live_channel(self, notice: str | None = None) -> None:
         """启用（或重连恢复）`#67` `dviz/<robot_id>/f072/{alive,state,snapshot}` 实时通道。"""
         prefix = self.dviz_prefix
         with self._lock:
@@ -468,7 +674,7 @@ class ArpDiagnosticsEngine:
                     pass
             self._live_state = "streaming"
             self._ended_by = None
-            self._notices = []
+            self._notices = [notice] if notice else []
             self._live_alive_token = self.session.liveliness().declare_token(f"{prefix}/alive")
 
             def _reply_snapshot(query: Any) -> None:
@@ -517,23 +723,42 @@ class ArpDiagnosticsEngine:
         )
 
     def build_snapshot(self) -> dict[str, Any]:
+        """构建 `#67` 快照：仅反映真实观测到的运行与真实日志事件数（绝不伪造节点或虚增 `events`）。"""
         with self._lock:
-            nodes_list = list(self._known_nodes.values())
-            if not nodes_list:
-                nodes_list = [{"node_id": "diagnostics_publisher", "events": max(self._live_events_count, 1)}]
+            runs_out: list[dict[str, Any]] = []
+            for fid in self._run_order:
+                entry = self._runs.get(fid)
+                if entry is None:
+                    continue
+                nodes_out: list[dict[str, Any]] = []
+                for node in entry["nodes"].values():
+                    node_doc: dict[str, Any] = {
+                        "node_id": node["node_id"],
+                        "events": int(node["events"]),
+                    }
+                    if node.get("exit_code") is not None:
+                        node_doc["exit_code"] = node["exit_code"]
+                    if node.get("failed_at"):
+                        node_doc["failed_at"] = node["failed_at"]
+                    if node.get("message"):
+                        node_doc["message"] = node["message"]
+                    nodes_out.append(node_doc)
+                runs_out.append(
+                    {
+                        "dataflow_id": entry["dataflow_id"],
+                        "first_at": entry["first_at"],
+                        "last_at": entry["last_at"],
+                        "events": int(entry["events"]),
+                        "nodes": nodes_out,
+                    }
+                )
             return {
                 "schema": LIVE_SCHEMA,
                 "host": self.host_label,
                 "robot_id": self.robot_id,
                 "state": self._live_state,
                 "notices": list(self._notices),
-                "runs": [
-                    {
-                        "dataflow_id": self._flow_uuid,
-                        "events": max(self._live_events_count, len(nodes_list)),
-                        "nodes": nodes_list,
-                    }
-                ],
+                "runs": runs_out,
             }
 
     def emit_live_log(
@@ -541,21 +766,38 @@ class ArpDiagnosticsEngine:
         node_id: str,
         level: str,
         message: str,
+        dataflow_id: str,
         target: str = "node",
         timestamp: str | None = None,
-        dataflow_id: str | None = None,
     ) -> bool:
-        """在 `#67` 通道处于 `streaming` 时发布一条 dviz `log` 信封，并同步更新快照计数。"""
+        """转发一条**真实** Dora 节点日志到 `#67` `dviz/<robot_id>/f072/logs` 并更新对应运行快照。"""
+        clean_node = node_id.strip()
+        if not clean_node or not dataflow_id.strip():
+            return False
         stamp = timestamp or _utc_iso()
         with self._lock:
-            flow_id = dataflow_id or self._flow_uuid
-            self._flow_uuid = flow_id
-            self._live_events_count += 1
-            node_entry = self._known_nodes.get(node_id)
+            flow_id = self._resolve_or_lock_flow_id_locked(dataflow_id)
+            if not flow_id:
+                return False
+            run = self._ensure_run_locked(flow_id)
+            run["events"] = int(run["events"]) + 1
+            if run["first_at"] is None:
+                run["first_at"] = stamp
+            run["last_at"] = stamp
+
+            node_entry = run["nodes"].get(clean_node)
             if node_entry is None:
-                node_entry = {"node_id": node_id, "events": 0}
-                self._known_nodes[node_id] = node_entry
-            node_entry["events"] = int(node_entry.get("events", 0)) + 1
+                node_entry = {
+                    "node_id": clean_node,
+                    "events": 0,
+                    "status": "Unknown",
+                    "exit_code": None,
+                    "failed_at": None,
+                    "message": None,
+                }
+                run["nodes"][clean_node] = node_entry
+            node_entry["events"] = int(node_entry["events"]) + 1
+
             if target == "daemon" and level.upper() == "ERROR" and message.lstrip().startswith("exited with code"):
                 rest = message.lstrip()[len("exited with code") :].lstrip()
                 digits = ""
@@ -570,6 +812,8 @@ class ArpDiagnosticsEngine:
                     node_entry["exit_code"] = 1
                 node_entry["failed_at"] = stamp
                 node_entry["message"] = message[:2048]
+                node_entry["status"] = "Failed"
+
             if self._live_state != "streaming":
                 return False
 
@@ -579,7 +823,7 @@ class ArpDiagnosticsEngine:
             "data": {
                 "level": level.upper(),
                 "message": message[:2048],
-                "node_id": node_id,
+                "node_id": clean_node,
                 "metadata": {
                     "dataflow_id": flow_id,
                     "target": target,
@@ -595,7 +839,7 @@ class ArpDiagnosticsEngine:
         return True
 
     def accept_dora_json_line(self, line: str) -> bool:
-        """处理上游 `dora run --log-format json` 的单行输出并转发到 `#67` 日志流。"""
+        """处理上游 `dora run --log-format json` 的单行真实记录并转发到 `#67` 日志流。"""
         text = line.strip()
         if not text:
             return False
@@ -606,21 +850,59 @@ class ArpDiagnosticsEngine:
         if not isinstance(rec, dict):
             return False
         level = str(rec.get("level") or "INFO")
-        node_id = str(rec.get("node_id") or "")
-        flow_id = str(rec.get("dataflow_id") or "")
+        node_id = str(rec.get("node_id") or "").strip()
+        flow_id = str(rec.get("dataflow_id") or "").strip()
         if not node_id or not flow_id:
             return False
         return self.emit_live_log(
             node_id=node_id,
             level=level,
             message=str(rec.get("message") or ""),
+            dataflow_id=flow_id,
             target=str(rec.get("target") or "node"),
             timestamp=str(rec.get("timestamp") or "") or None,
-            dataflow_id=flow_id,
         )
 
-    def collect_and_publish_metrics(self, emit_heartbeat_log: bool = True) -> dict[str, Any]:
-        """采集一次四层实时诊断指标，写入历史环形缓冲区并发布到 `robot/<id>/diagnostics/metrics`。"""
+    def poll_and_forward_dora_logs(
+        self,
+        log_poller: Callable[[str], list[str]] = poll_dora_flow_logs,
+    ) -> int:
+        """增量抓取真实 `dorobot logs` 新行并转发到 `#67` 日志流（仅在启用 `--poll-dora-logs` 时执行）。"""
+        with self._lock:
+            flow_id = self._canonical_flow_uuid
+            query_target = flow_id or self.flow_name
+        if not query_target:
+            return 0
+
+        lines = log_poller(query_target)
+        forwarded = 0
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            with self._lock:
+                dedup_key = (flow_id or query_target, stripped)
+                if dedup_key in self._seen_polled_logs:
+                    continue
+                self._seen_polled_logs.append(dedup_key)
+
+            # 优先支持 JSON 行，否则解析 `HH:MM:SS stream node: msg`
+            if stripped.startswith("{") and self.accept_dora_json_line(stripped):
+                forwarded += 1
+                continue
+            parsed = parse_dora_cli_log_line(stripped)
+            if parsed is not None:
+                eff_flow = flow_id or query_target
+                node_id, level, msg = parsed
+                if self.emit_live_log(node_id=node_id, level=level, message=msg, dataflow_id=eff_flow):
+                    forwarded += 1
+        return forwarded
+
+    def collect_and_publish_metrics(self) -> dict[str, Any]:
+        """采集一次四层实时诊断指标，写入历史环形缓冲区并发布到 `robot/<id>/diagnostics/metrics`。
+
+        绝不伪造任何节点日志，绝不虚增 `events` 或 `nodes_alive`。
+        """
         now_s = round(float(self._clock()), 3)
         npu = self._npu_probe()
         cpu_mem = self._cpu_mem_probe()
@@ -634,21 +916,66 @@ class ArpDiagnosticsEngine:
         mw = self._middleware_probe(self.flow_name, cached_dora)
         dora_ver = str(mw.get("dora_version") or "unknown")
         mw_flow_name = mw.get("flow_name") or (self.flow_name or None)
-        mw_flow_uuid = mw.get("flow_uuid")
-        mw_nodes: list[str] = list(mw.get("nodes") or [])
-        nodes_alive = int(mw.get("nodes_alive") or 0)
+        raw_mw_uuid = mw.get("flow_uuid")
+        mw_flow_uuid = str(raw_mw_uuid).strip() if isinstance(raw_mw_uuid, str) and raw_mw_uuid.strip() else None
+
+        # 精确计算最新存活节点：优先使用 node_rows 按状态过滤，兼容仅返回已过滤 alive `nodes` 的探测函数
+        raw_node_rows = mw.get("node_rows")
+        if isinstance(raw_node_rows, list):
+            normalized_rows = [
+                {
+                    "node_id": str(r.get("node_id") or r.get("node") or "").strip(),
+                    "status": _normalize_node_status(r.get("status")),
+                }
+                for r in raw_node_rows
+                if isinstance(r, dict) and str(r.get("node_id") or r.get("node") or "").strip()
+            ]
+            alive_nodes = [r["node_id"] for r in normalized_rows if is_node_alive_status(r["status"])]
+            nodes_alive = len(alive_nodes)
+        else:
+            alive_nodes = [str(n).strip() for n in (mw.get("nodes") or []) if str(n).strip()]
+            raw_alive_cnt = mw.get("nodes_alive")
+            nodes_alive = int(raw_alive_cnt) if isinstance(raw_alive_cnt, int) and raw_alive_cnt >= 0 else 0
+            normalized_rows = [
+                {"node_id": nid, "status": "Running" if nodes_alive == len(alive_nodes) and nodes_alive > 0 else "Unknown"}
+                for nid in alive_nodes
+            ]
 
         with self._lock:
             if dora_ver != "unknown":
                 self._cached_dora_version = dora_ver
-            if mw_flow_uuid:
-                self._flow_uuid = str(mw_flow_uuid)
-            for nid in mw_nodes:
-                if nid not in self._known_nodes:
-                    self._known_nodes[nid] = {"node_id": nid, "events": 1}
-            if nodes_alive == 0 and self._known_nodes:
-                nodes_alive = len(self._known_nodes)
-            flow_uuid_final = self._flow_uuid
+
+            resolved_flow_uuid = self._resolve_or_lock_flow_id_locked(mw_flow_uuid)
+            if resolved_flow_uuid:
+                run = self._ensure_run_locked(resolved_flow_uuid)
+                current_ids = {r["node_id"] for r in normalized_rows}
+                # 刷新当前快照节点表：已从最新查询消失且无任何历史日志/退出记录的陈旧节点予以移除；
+                # 新发现节点 events 诚实初始化为 0（绝不填 1）。
+                for stale_id in list(run["nodes"].keys()):
+                    existing = run["nodes"][stale_id]
+                    if (
+                        normalized_rows
+                        and stale_id not in current_ids
+                        and int(existing.get("events", 0)) == 0
+                        and existing.get("exit_code") is None
+                    ):
+                        del run["nodes"][stale_id]
+                for row in normalized_rows:
+                    nid = row["node_id"]
+                    st = row["status"]
+                    node_entry = run["nodes"].get(nid)
+                    if node_entry is None:
+                        run["nodes"][nid] = {
+                            "node_id": nid,
+                            "events": 0,
+                            "status": st,
+                            "exit_code": None,
+                            "failed_at": None,
+                            "message": None,
+                        }
+                    else:
+                        node_entry["status"] = st
+
             robot_state = self._robot_state
             executed_counts = dict(self._executed_counts)
             live_state = self._live_state
@@ -656,11 +983,11 @@ class ArpDiagnosticsEngine:
         middleware_layer: dict[str, Any] = {
             "dora_version": dora_ver,
             "flow_name": mw_flow_name,
-            "flow_uuid": flow_uuid_final,
+            "flow_uuid": resolved_flow_uuid,
             "nodes_alive": nodes_alive,
         }
-        if mw_nodes:
-            middleware_layer["nodes"] = mw_nodes
+        if alive_nodes:
+            middleware_layer["nodes"] = alive_nodes
 
         sample: dict[str, Any] = {
             "ts_s": now_s,
@@ -686,21 +1013,19 @@ class ArpDiagnosticsEngine:
         }
 
         with self._lock:
+            if len(self._history) >= self._history_maxlen:
+                evicted = self._history[0]
+                ev_ts = float(evicted.get("ts_s", 0.0))
+                ev_dev = str(evicted.get("device_id") or "")
+                self._last_evicted_ts = ev_ts
+                if ev_dev:
+                    self._last_evicted_ts_by_device[ev_dev] = ev_ts
             self._history.append(sample)
 
         self.session.put(
             self.metrics_key,
             json.dumps(sample, ensure_ascii=False).encode("utf-8"),
         )
-
-        if emit_heartbeat_log and live_state == "streaming":
-            hb_node = mw_nodes[-1] if mw_nodes else "diagnostics_publisher"
-            self.emit_live_log(
-                node_id=hb_node,
-                level="INFO",
-                message=f"diagnostics heartbeat host={self.host_label} flow={flow_uuid_final} nodes_alive={nodes_alive}",
-            )
-
         return sample
 
     def query_history(
@@ -710,8 +1035,13 @@ class ArpDiagnosticsEngine:
         end_ts: float = 99999999999.0,
         limit: int = DEFAULT_QUERY_MAX_ITEMS,
     ) -> dict[str, Any]:
-        """按 `device_id` 与 `[start_ts, end_ts]` 时间窗精确过滤历史四层指标。"""
+        """按 `device_id` 与 `[start_ts, end_ts]` 时间窗精确过滤历史四层指标。
+
+        不变量：`count == len(items)`；当命中总数超过 `limit` 或请求起点早于环形缓冲区
+        已淘汰样本时，`total_matched` 与 `truncated=True` 明确告知调用方。
+        """
         dev_filter = device_id.strip()
+        eff_limit = max(1, min(self._history_maxlen, int(limit)))
         with self._lock:
             matched = [
                 item
@@ -719,20 +1049,40 @@ class ArpDiagnosticsEngine:
                 if (not dev_filter or dev_filter == "*" or item.get("device_id") == dev_filter)
                 and (start_ts <= float(item.get("ts_s", 0.0)) <= end_ts)
             ]
+            evicted_ts = (
+                self._last_evicted_ts
+                if (not dev_filter or dev_filter == "*")
+                else self._last_evicted_ts_by_device.get(dev_filter)
+            )
+            ring_evicted_in_window = evicted_ts is not None and start_ts <= evicted_ts <= end_ts
+
+        total_matched = len(matched)
+        items = matched[-eff_limit:]
+        truncated = (total_matched > len(items)) or ring_evicted_in_window
         return {
             "device_id": dev_filter or "*",
             "start_ts": start_ts,
             "end_ts": end_ts,
-            "count": len(matched),
-            "items": matched[-limit:],
+            "count": len(items),
+            "total_matched": total_matched,
+            "truncated": truncated,
+            "items": items,
         }
 
     def _on_history_query(self, query: Any) -> None:
         selector = str(getattr(query, "selector", ""))
         if "?" not in selector:
-            raw_params = str(getattr(query, "parameters", "") or "")
-            if raw_params:
-                selector = f"{self.history_key}?{raw_params}"
+            raw_params = getattr(query, "parameters", None)
+            if raw_params is not None:
+                if hasattr(raw_params, "items"):
+                    try:
+                        joined = ";".join(f"{k}={v}" for k, v in raw_params.items())
+                    except Exception:  # noqa: BLE001
+                        joined = str(raw_params)
+                else:
+                    joined = str(raw_params)
+                if joined:
+                    selector = f"{self.history_key}?{joined}"
         dev, start_ts, end_ts, limit = parse_history_query_params(selector)
         reply = self.query_history(dev, start_ts, end_ts, limit)
         query.reply(self.history_key, json.dumps(reply, ensure_ascii=False).encode("utf-8"))
@@ -746,7 +1096,6 @@ class ArpDiagnosticsEngine:
             return
         if not isinstance(obj, dict):
             return
-        # 支持 stream_envelope (`payload` / `data`) 或平铺状态对象
         inner = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj.get("data")
         source = inner if isinstance(inner, dict) else obj
         state = source.get("state") or source.get("mode")
@@ -761,8 +1110,25 @@ class ArpDiagnosticsEngine:
                     if isinstance(v, (int, float)) and not isinstance(v, bool)
                 }
 
+    def _verify_drill_token(self, req: dict[str, Any]) -> bool:
+        if self.drill_token is None:
+            return True
+        candidate: str | None = None
+        auth = req.get("auth")
+        if isinstance(auth, dict) and isinstance(auth.get("token"), str):
+            candidate = auth["token"]
+        if candidate is None:
+            args = req.get("args")
+            if isinstance(args, dict) and isinstance(args.get("drill_token"), str):
+                candidate = args["drill_token"]
+        if not isinstance(candidate, str):
+            return False
+        return hmac.compare_digest(candidate, self.drill_token)
+
     def _on_cmd_request(self, sample: Any) -> None:
-        """仅处理 `diagnostics.{disconnect,reconnect}_live`（及兼容别名）；其余所有 verb 静默忽略！"""
+        """仅在 `enable_drill_rpc=True` 时激活：严格校验非空 `target` 与可选 `drill_token`，其余 verb 静默忽略。"""
+        if not self.enable_drill_rpc:
+            return
         try:
             raw = sample.payload.to_bytes().decode("utf-8", errors="replace")
             req = json.loads(raw)
@@ -771,26 +1137,41 @@ class ArpDiagnosticsEngine:
         if not isinstance(req, dict):
             return
 
-        target = str(req.get("target") or "").strip()
-        if target and target != self.robot_id:
+        # 严格校验非空 target == self.robot_id（拒绝空 target 或其它设备 target）
+        raw_target = req.get("target")
+        if not isinstance(raw_target, str) or raw_target.strip() != self.robot_id:
             return
 
         verb = str(req.get("verb") or "").strip()
         if verb not in DISCONNECT_VERBS and verb not in RECONNECT_VERBS:
-            # 严禁对任何非自身 verb 回包，以免干扰同会话的 robot_gate
+            # 严禁对任何非演练 verb 回包，以免干扰同会话的 robot_gate
             return
 
         request_id = str(req.get("request_id") or req.get("id") or "")
+        if not self._verify_drill_token(req):
+            deny_resp = {
+                "envelope_version": str(req.get("envelope_version") or "1.0"),
+                "spec_version": str(req.get("spec_version") or "1.0.0"),
+                "request_id": request_id,
+                "target": self.robot_id,
+                "verb": verb,
+                "ok": False,
+                "code": "E_UNAUTHORIZED",
+                "msg": "invalid or missing drill_token",
+                "ts_utc": _utc_iso(),
+            }
+            self.session.put(
+                self.cmd_response_key,
+                json.dumps(deny_resp, ensure_ascii=False).encode("utf-8"),
+            )
+            return
+
         if verb in DISCONNECT_VERBS:
             self.undeclare_live_channel(reason="controlled F-07.2 disconnect drill", final_state="ended")
             data: dict[str, Any] = {"disconnected": True, "state": self.live_state, "verb": verb}
         else:
-            self.declare_live_channel()
-            self.emit_live_log(
-                node_id="diagnostics_publisher",
-                level="INFO",
-                message="[F-07.2] live channel reconnected after controlled disconnect",
-            )
+            # 重连恢复 #67 通道与 notices，绝不伪造节点日志
+            self.declare_live_channel(notice="live channel reconnected after controlled disconnect")
             data = {"reconnected": True, "state": self.live_state, "verb": verb}
 
         response = {
@@ -872,7 +1253,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--stdin-logs",
         action="store_true",
-        help="also forward `dora run --log-format json` lines piped into stdin",
+        help="forward real `dora run --log-format json` lines piped into stdin",
+    )
+    parser.add_argument(
+        "--poll-dora-logs",
+        action="store_true",
+        help="incrementally poll real `dorobot logs` for the active dataflow (never synthesizes fake logs)",
+    )
+    parser.add_argument(
+        "--enable-drill-rpc",
+        action="store_true",
+        help="opt-in to subscribe to cmd/request solely for controlled disconnect/reconnect drills (off/read-only by default)",
+    )
+    parser.add_argument(
+        "--drill-token",
+        default=os.environ.get("ARP_DIAGNOSTICS_DRILL_TOKEN"),
+        help="optional shared token required in auth.token or args.drill_token when --enable-drill-rpc is enabled",
     )
     return parser.parse_args(argv)
 
@@ -885,6 +1281,8 @@ def serve(args: argparse.Namespace, zenoh_mod: Any, stream: Any = None) -> int:
         host_label=args.host_label,
         flow_name=args.flow_name,
         board_label=args.board_label,
+        enable_drill_rpc=bool(args.enable_drill_rpc),
+        drill_token=args.drill_token,
     )
     engine.start()
 
@@ -922,8 +1320,9 @@ def serve(args: argparse.Namespace, zenoh_mod: Any, stream: Any = None) -> int:
     )
 
     try:
-        # 启动后立即采样一次，确保 Studio 连上即可查到最新四层指标与历史样本
-        engine.collect_and_publish_metrics(emit_heartbeat_log=True)
+        engine.collect_and_publish_metrics()
+        if args.poll_dora_logs:
+            engine.poll_and_forward_dora_logs()
         next_sample_at = time.monotonic() + interval
 
         while not stop_event.is_set():
@@ -945,7 +1344,9 @@ def serve(args: argparse.Namespace, zenoh_mod: Any, stream: Any = None) -> int:
 
             now_mono = time.monotonic()
             if now_mono >= next_sample_at:
-                engine.collect_and_publish_metrics(emit_heartbeat_log=True)
+                engine.collect_and_publish_metrics()
+                if args.poll_dora_logs:
+                    engine.poll_and_forward_dora_logs()
                 next_sample_at = now_mono + interval
 
             sleep_for = min(0.05, max(0.01, next_sample_at - time.monotonic()))

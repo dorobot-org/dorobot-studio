@@ -103,12 +103,16 @@ Router 对接的四层实时运行指标与按设备/时间窗历史查询客户
   3. `layers.driver`：`arp_sdk` 版本、机器人控制状态（`HOLDING` / `ESTOPPED` 等）与执行计数；
   4. `layers.task`：`#67` 实时通道前缀与 `streaming` / `ended` 状态。
 - **按设备与时间窗历史查询**：`query_diagnostics_history(session, target_robot, filter_device_id, start_ts, end_ts, timeout)`
-  通过 Zenoh `session.get("robot/<target_robot>/diagnostics/history?device_id=...&start_ts=...&end_ts=...")`
-  请求板端环形历史缓冲区，返回 [`DiagnosticsHistoryReply`]（`count` 与 `items`），异设备或时间窗外样本严格过滤为 `0` 条。
-- **板端全栈诊断发布器**：[`tools/f072-live-status/arp_diagnostics_publisher.py`](../../tools/f072-live-status/arp_diagnostics_publisher.py)
+  通过 Zenoh 1.x 标准 `;` 参数语法 `session.get("robot/<target_robot>/diagnostics/history?device_id=...;start_ts=...;end_ts=...")`
+  请求板端环形历史缓冲区，返回 [`DiagnosticsHistoryReply`]（严格保证 `count == items.len()`，并以 `total_matched`、`truncated`
+  标明是否触发条数或环形缓冲截断），异设备或时间窗外样本严格过滤为 `0` 条。
+- **板端全栈诊断发布器（默认纯只读）**：[`tools/f072-live-status/arp_diagnostics_publisher.py`](../../tools/f072-live-status/arp_diagnostics_publisher.py)
   通过 `--connect` 接入板端共享 ARP Zenoh Router（或 `--listen` 独立监听），在同一会话上同时提供
-  `dviz/<robot_id>/f072/*`、`robot/<robot_id>/diagnostics/metrics`、`robot/<robot_id>/diagnostics/history`
-  以及可控断连/重连演练动作 `diagnostics.disconnect_live` / `diagnostics.reconnect_live`（其余控制 verb 静默忽略）。
+  `dviz/<robot_id>/f072/*`（仅转发 `--stdin-logs` 或 `--poll-dora-logs` 抓取的真实节点日志，不伪造心跳日志）、
+  `robot/<robot_id>/diagnostics/metrics` 与 `robot/<robot_id>/diagnostics/history`。
+  **默认纯只读**（不订阅 `robot/<robot_id>/cmd/request`，不接受任何远程指令）；仅在集成联调显式传入
+  `--enable-drill-rpc`（可配 `--drill-token`）时才响应可控断连/重连演练动词
+  `diagnostics.disconnect_live` / `diagnostics.reconnect_live`，且严格校验 `target == robot_id`，其余控制 verb 100% 静默忽略。
 
 ```sh
 # 1. 板端发布器离线单测（无需真板）
