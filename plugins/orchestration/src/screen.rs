@@ -89,6 +89,39 @@ script_mod! {
         }
     }
     let Row = View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}}
+    let ThumbFrame = View{
+        width:280.0 height:210.0 show_bg:true
+        align:Align{x:0.5 y:0.5}
+        draw_bg +:{color:#x18181D}
+    }
+    let ThumbName = Detail{
+        width:Fill height:20.0 max_lines:1 text_overflow:Ellipsis
+        padding:Inset{left:0.0 right:0.0 top:0.0 bottom:0.0}
+        align:Align{x:0.0 y:0.5}
+    }
+    let ThumbRate = Detail{
+        width:80.0 height:20.0 max_lines:1 text_overflow:Ellipsis
+        padding:Inset{left:0.0 right:0.0 top:0.0 bottom:0.0}
+        align:Align{x:1.0 y:0.5}
+    }
+    let ThumbFooter = View{
+        width:280.0 height:20.0 flow:Right spacing:6.0
+        padding:Inset{left:4.0 right:4.0 top:0.0 bottom:0.0}
+        align:Align{y:0.5}
+    }
+    let ThumbCard = View{
+        width:288.0 height:244.0 flow:Down spacing:6.0 padding:4.0 visible:false
+        show_bg:true
+        draw_bg +:{
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0)
+                sdf.fill_keep(vec4(0.5, 0.5, 0.55, 0.06))
+                sdf.stroke(vec4(0.5, 0.5, 0.55, 0.28), 1.0)
+                return sdf.result
+            }
+        }
+    }
     // A row of buttons that goes on in the next line where the page is too narrow.
     let Buttons = View{width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:8.0 align:Align{y:0.5}}
     let Action = mod.widgets.ux.ToolButton{
@@ -453,17 +486,36 @@ script_mod! {
             recorder_timeout := Detail{visible:false}
             recorder_status := Detail{}
             gesture_refusal := Detail{visible:false}
-            Row{
-                thumb0 := Image{width:160.0 height:120.0 visible:false}
-                thumb1 := Image{width:160.0 height:120.0 visible:false}
-                thumb2 := Image{width:160.0 height:120.0 visible:false}
-                thumb3 := Image{width:160.0 height:120.0 visible:false}
-            }
-            Row{
-                thumb_label0 := Detail{width:160.0}
-                thumb_label1 := Detail{width:160.0}
-                thumb_label2 := Detail{width:160.0}
-                thumb_label3 := Detail{width:160.0}
+            thumbs := View{
+                width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:12.0 visible:false
+                thumb_card0 := ThumbCard{
+                    ThumbFrame{thumb0 := Image{width:280.0 height:210.0 fit:ImageFit.Smallest visible:false}}
+                    ThumbFooter{
+                        thumb_label0 := ThumbName{}
+                        thumb_rate0 := ThumbRate{}
+                    }
+                }
+                thumb_card1 := ThumbCard{
+                    ThumbFrame{thumb1 := Image{width:280.0 height:210.0 fit:ImageFit.Smallest visible:false}}
+                    ThumbFooter{
+                        thumb_label1 := ThumbName{}
+                        thumb_rate1 := ThumbRate{}
+                    }
+                }
+                thumb_card2 := ThumbCard{
+                    ThumbFrame{thumb2 := Image{width:280.0 height:210.0 fit:ImageFit.Smallest visible:false}}
+                    ThumbFooter{
+                        thumb_label2 := ThumbName{}
+                        thumb_rate2 := ThumbRate{}
+                    }
+                }
+                thumb_card3 := ThumbCard{
+                    ThumbFrame{thumb3 := Image{width:280.0 height:210.0 fit:ImageFit.Smallest visible:false}}
+                    ThumbFooter{
+                        thumb_label3 := ThumbName{}
+                        thumb_rate3 := ThumbRate{}
+                    }
+                }
             }
             Row{
                 live_view := Action{text:"Open Live View"}
@@ -1350,6 +1402,7 @@ pub struct OrchestrationPanel {
     scrub: f64,
     preview_dirty: bool,
     live: LiveThumbnails,
+    live_generation: u64,
     live_view: Option<LiveView>,
     cloud_status: String,
     control_status: String,
@@ -1434,6 +1487,7 @@ impl OrchestrationPanel {
             scrub: 1.0,
             preview_dirty: true,
             live: LiveThumbnails::default(),
+            live_generation: 0,
             live_view: None,
             cloud_status: String::new(),
             control_status: String::new(),
@@ -4051,6 +4105,12 @@ impl OrchestrationPanel {
     }
 
     fn render_thumbnails(&mut self, cx: &mut Cx, now: Instant) {
+        const CARDS: [&[LiveId]; THUMB_SLOTS] = [
+            ids!(thumb_card0),
+            ids!(thumb_card1),
+            ids!(thumb_card2),
+            ids!(thumb_card3),
+        ];
         const IMAGES: [&[LiveId]; THUMB_SLOTS] =
             [ids!(thumb0), ids!(thumb1), ids!(thumb2), ids!(thumb3)];
         const LABELS: [&[LiveId]; THUMB_SLOTS] = [
@@ -4059,23 +4119,61 @@ impl OrchestrationPanel {
             ids!(thumb_label2),
             ids!(thumb_label3),
         ];
+        const RATES: [&[LiveId]; THUMB_SLOTS] = [
+            ids!(thumb_rate0),
+            ids!(thumb_rate1),
+            ids!(thumb_rate2),
+            ids!(thumb_rate3),
+        ];
+        let cameras_changed = self.live_generation != self.live.generation();
+        self.live_generation = self.live.generation();
+        let thumbs = self.root.widget(cx, ids!(thumbs));
+        let has_cameras = !self.live.cameras().is_empty();
+        if thumbs.visible() != has_cameras {
+            thumbs.set_visible(cx, has_cameras);
+        }
         for slot in 0..THUMB_SLOTS {
+            let card = self.root.widget(cx, CARDS[slot]);
             let image = self.root.image(cx, IMAGES[slot]);
             let label = self.root.label(cx, LABELS[slot]);
+            let rate = self.root.label(cx, RATES[slot]);
             let Some(camera) = self.live.cameras().get(slot).cloned() else {
-                image.set_visible(cx, false);
-                label.set_text(cx, "");
+                if cameras_changed || card.visible() || image.visible() {
+                    card.set_visible(cx, false);
+                    image.set_texture(cx, None);
+                    image.set_visible(cx, false);
+                }
+                if !label.text().is_empty() {
+                    label.set_text(cx, "");
+                }
+                if !rate.text().is_empty() {
+                    rate.set_text(cx, "");
+                }
                 continue;
             };
+            if !card.visible() {
+                card.set_visible(cx, true);
+            }
+            if cameras_changed {
+                // Slot list was rebuilt: drop any stale texture even if this slot keeps the same name.
+                image.set_texture(cx, None);
+                image.set_visible(cx, false);
+            }
+            if label.text() != camera {
+                label.set_text(cx, &camera);
+            }
             if let Some((_, jpeg)) = self.live.take_dirty(slot) {
                 let shown = image.load_jpg_from_data(cx, &jpeg).is_ok();
+                if !shown {
+                    image.set_texture(cx, None);
+                }
                 image.set_visible(cx, shown);
                 image.redraw(cx);
             }
-            label.set_text(
-                cx,
-                &format!("{camera} · {:.1} Hz", self.live.rate_hz(&camera, now)),
-            );
+            let rate_text = format!("{:.1} Hz", self.live.displayed_rate_hz(&camera, now));
+            if rate.text() != rate_text {
+                rate.set_text(cx, &rate_text);
+            }
         }
     }
 
@@ -14921,6 +15019,340 @@ mod tests {
             assert!(row.pos.y + row.size.y <= command.pos.y + command.size.y);
         }
         assert!(!command.intersects(live.rect(ids!(message))));
+    }
+
+    #[test]
+    fn thumbnail_cards_keep_fixed_height_and_do_not_jitter_layout_on_rate_changes() {
+        let t0 = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(t0);
+        let mut window = Window::new(&mut cx);
+        window.size = dvec2(1280.0, 1500.0);
+
+        // No cameras: container stays hidden so there is no dead gap.
+        panel.render(&mut cx, t0);
+        window.draw(&mut cx, &panel);
+        assert!(!visible(&cx, &panel, ids!(thumbs)));
+
+        // Three cameras (including a long name that used to wrap between 1 and 2 lines).
+        let cameras = vec![
+            "head_rgb".to_string(),
+            "left_wrist_rgb".to_string(),
+            "right_wrist_rgb_extended_camera_name".to_string(),
+        ];
+        panel.live.set_cameras(&cameras);
+        panel.render(&mut cx, t0);
+        window.draw(&mut cx, &panel);
+
+        assert!(visible(&cx, &panel, ids!(thumbs)));
+        assert!(visible(&cx, &panel, ids!(thumb_card0)));
+        assert!(visible(&cx, &panel, ids!(thumb_card1)));
+        assert!(visible(&cx, &panel, ids!(thumb_card2)));
+        assert!(!visible(&cx, &panel, ids!(thumb_card3)));
+
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label0)).text(), "head_rgb");
+        assert_eq!(
+            panel.root.label(&cx, ids!(thumb_label1)).text(),
+            "left_wrist_rgb"
+        );
+        assert_eq!(
+            panel.root.label(&cx, ids!(thumb_label2)).text(),
+            "right_wrist_rgb_extended_camera_name"
+        );
+        assert!(!panel
+            .root
+            .label(&cx, ids!(thumb_label2))
+            .text()
+            .contains("Hz"));
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "0.0 Hz");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate2)).text(), "0.0 Hz");
+
+        let rect = |cx: &Cx, panel: &OrchestrationPanel, path: &[LiveId]| {
+            panel.root.widget(cx, path).area().rect(cx)
+        };
+        let card0_before = rect(&cx, &panel, ids!(thumb_card0));
+        let card1_before = rect(&cx, &panel, ids!(thumb_card1));
+        let card2_before = rect(&cx, &panel, ids!(thumb_card2));
+        let rate0_before = rect(&cx, &panel, ids!(thumb_rate0));
+        let rate2_before = rect(&cx, &panel, ids!(thumb_rate2));
+        let live_view_before = rect(&cx, &panel, ids!(live_view));
+
+        assert_eq!(card0_before.size, dvec2(288.0, 244.0));
+        assert_eq!(card1_before.size, dvec2(288.0, 244.0));
+        assert_eq!(card2_before.size, dvec2(288.0, 244.0));
+        assert_eq!(card0_before.pos.y, card1_before.pos.y);
+        assert_eq!(card1_before.pos.y, card2_before.pos.y);
+
+        // Drive arrivals with a real decodable 8x8 baseline JPEG across 0.0 -> 9.5 -> 10.0 Hz;
+        // cards and below-fold row must not move, and decoded thumbnails must actually show.
+        const VALID_JPEG: &[u8] = &[
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x10, 0x0b, 0x0c,
+            0x0e, 0x0c, 0x0a, 0x10, 0x0e, 0x0d, 0x0e, 0x12, 0x11, 0x10, 0x13, 0x18, 0x28, 0x1a,
+            0x18, 0x16, 0x16, 0x18, 0x31, 0x23, 0x25, 0x1d, 0x28, 0x3a, 0x33, 0x3d, 0x3c, 0x39,
+            0x33, 0x38, 0x37, 0x40, 0x48, 0x5c, 0x4e, 0x40, 0x44, 0x57, 0x45, 0x37, 0x38, 0x50,
+            0x6d, 0x51, 0x57, 0x5f, 0x62, 0x67, 0x68, 0x67, 0x3e, 0x4d, 0x71, 0x79, 0x70, 0x64,
+            0x78, 0x5c, 0x65, 0x67, 0x63, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x11, 0x12, 0x12, 0x18,
+            0x15, 0x18, 0x2f, 0x1a, 0x1a, 0x2f, 0x63, 0x42, 0x38, 0x42, 0x63, 0x63, 0x63, 0x63,
+            0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63,
+            0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63,
+            0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63, 0x63,
+            0x63, 0x63, 0x63, 0x63, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00, 0x1f, 0x00,
+            0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+            0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+            0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05,
+            0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81,
+            0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62,
+            0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29,
+            0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
+            0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84,
+            0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+            0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5,
+            0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca,
+            0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5,
+            0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9,
+            0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00, 0x02, 0x01,
+            0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+            0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61,
+            0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23,
+            0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1,
+            0x17, 0x18, 0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39,
+            0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57,
+            0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
+            0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
+            0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
+            0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2,
+            0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7,
+            0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3,
+            0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00,
+            0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xe7, 0x2b, 0xa8, 0xe6, 0x3f, 0xff, 0xd9,
+        ];
+        for i in 0..19 {
+            let at = t0 + Duration::from_millis(100 * i);
+            for cam in &cameras {
+                panel.live.push(cam, VALID_JPEG, at);
+            }
+        }
+        let t_9_5 = t0 + Duration::from_millis(1850);
+        panel.render(&mut cx, t_9_5);
+        window.draw(&mut cx, &panel);
+        assert!(visible(&cx, &panel, ids!(thumb0)));
+        assert!(visible(&cx, &panel, ids!(thumb1)));
+        assert!(visible(&cx, &panel, ids!(thumb2)));
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate2)).text(), "9.5 Hz");
+
+        // An extra frame within RATE_DISPLAY_INTERVAL should not immediately flicker the text.
+        let t_within = t_9_5 + Duration::from_millis(50);
+        for cam in &cameras {
+            panel.live.push(cam, VALID_JPEG, t_within);
+        }
+        panel.render(&mut cx, t_within);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate2)).text(), "9.5 Hz");
+
+        // Continue steady 10 Hz arrivals across RATE_DISPLAY_INTERVAL -> 20 frames in window (10.0 Hz).
+        for i in 20..24 {
+            let at = t0 + Duration::from_millis(100 * i);
+            for cam in &cameras {
+                panel.live.push(cam, VALID_JPEG, at);
+            }
+        }
+        let t_10_0 = t_9_5 + Duration::from_millis(500);
+        panel.render(&mut cx, t_10_0);
+        window.draw(&mut cx, &panel);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate2)).text(), "10.0 Hz");
+
+        assert_eq!(rect(&cx, &panel, ids!(thumb_card0)), card0_before);
+        assert_eq!(rect(&cx, &panel, ids!(thumb_card1)), card1_before);
+        assert_eq!(rect(&cx, &panel, ids!(thumb_card2)), card2_before);
+        assert_eq!(rect(&cx, &panel, ids!(thumb_rate0)), rate0_before);
+        assert_eq!(rect(&cx, &panel, ids!(thumb_rate2)), rate2_before);
+        assert_eq!(rect(&cx, &panel, ids!(live_view)), live_view_before);
+
+        // Both camera name and Hz line must render on one unclipped horizontal row inside their card.
+        for (card_id, label_id, rate_id) in [
+            (
+                ids!(thumb_card0) as &[LiveId],
+                ids!(thumb_label0) as &[LiveId],
+                ids!(thumb_rate0) as &[LiveId],
+            ),
+            (ids!(thumb_card1), ids!(thumb_label1), ids!(thumb_rate1)),
+            (ids!(thumb_card2), ids!(thumb_label2), ids!(thumb_rate2)),
+        ] {
+            let card_rect = rect(&cx, &panel, card_id);
+            let name_rect = rect(&cx, &panel, label_id);
+            let rate_rect = rect(&cx, &panel, rate_id);
+            assert_eq!(name_rect.pos.y, rate_rect.pos.y);
+            assert_eq!(name_rect.size.y, rate_rect.size.y);
+            assert!(
+                name_rect.pos.x + name_rect.size.x <= rate_rect.pos.x,
+                "name {name_rect:?} overlaps rate {rate_rect:?}"
+            );
+            for path in [label_id, rate_id] {
+                let label_rect = rect(&cx, &panel, path);
+                let mut node = a11y_tree::Node::default();
+                panel
+                    .root
+                    .widget(&cx, path)
+                    .borrow::<Label>()
+                    .unwrap()
+                    .semantics(&cx, &mut node);
+                let lines = node.text.expect("caption text layout").lines;
+                assert_eq!(
+                    lines.len(),
+                    1,
+                    "expected 1 line for {path:?}, got {lines:?}"
+                );
+                let line = &lines[0].rect;
+                let left = f64::from(line.x);
+                let top = f64::from(line.y);
+                let right = left + f64::from(line.w);
+                let bottom = top + f64::from(line.h);
+                let eps = 0.5;
+                assert!(
+                    left >= label_rect.pos.x - eps
+                        && top >= label_rect.pos.y - eps
+                        && right <= label_rect.pos.x + label_rect.size.x + eps
+                        && bottom <= label_rect.pos.y + label_rect.size.y + eps,
+                    "{path:?} line {line:?} clipped outside label {label_rect:?}"
+                );
+                assert!(
+                    left >= card_rect.pos.x - eps
+                        && top >= card_rect.pos.y - eps
+                        && right <= card_rect.pos.x + card_rect.size.x + eps
+                        && bottom <= card_rect.pos.y + card_rect.size.y + eps,
+                    "{path:?} line {line:?} clipped outside card {card_rect:?}"
+                );
+            }
+        }
+
+        // Switching camera list clears stale textures even when slot 0 keeps the same camera name.
+        assert!(panel
+            .root
+            .widget(&cx, ids!(thumb0))
+            .borrow::<Image>()
+            .unwrap()
+            .has_content());
+        let t_same_slot0 = t_10_0 + Duration::from_millis(50);
+        panel.live.set_cameras(&["head_rgb".to_string()]);
+        panel.render(&mut cx, t_same_slot0);
+        assert!(visible(&cx, &panel, ids!(thumb_card0)));
+        assert!(!visible(&cx, &panel, ids!(thumb_card1)));
+        assert!(!visible(&cx, &panel, ids!(thumb_card2)));
+        assert!(!visible(&cx, &panel, ids!(thumb0)));
+        assert!(!panel
+            .root
+            .widget(&cx, ids!(thumb0))
+            .borrow::<Image>()
+            .unwrap()
+            .has_content());
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label0)).text(), "head_rgb");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "0.0 Hz");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label1)).text(), "");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate1)).text(), "");
+
+        // Switching to a different camera name also updates the label and clears stale frames.
+        let t_switch = t_same_slot0 + Duration::from_millis(50);
+        panel.live.set_cameras(&["new_cam".to_string()]);
+        panel.render(&mut cx, t_switch);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label0)).text(), "new_cam");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "0.0 Hz");
+
+        // High-FPS readout (1000.0 Hz) fits strictly inside ThumbRate without ellipsis truncation.
+        let t_high = t_switch + Duration::from_millis(50);
+        for _ in 0..2000 {
+            panel.live.push("new_cam", VALID_JPEG, t_high);
+        }
+        panel.render(&mut cx, t_high);
+        window.draw(&mut cx, &panel);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "1000.0 Hz");
+        let rate0_rect = rect(&cx, &panel, ids!(thumb_rate0));
+        let rate0_widget = panel.root.widget(&cx, ids!(thumb_rate0));
+        let mut rate0_node = a11y_tree::Node::default();
+        rate0_widget
+            .borrow::<Label>()
+            .unwrap()
+            .semantics(&cx, &mut rate0_node);
+        let rate0_lines = rate0_node.text.expect("high-fps rate layout").lines;
+        assert_eq!(rate0_lines.len(), 1);
+        let rline = &rate0_lines[0].rect;
+        assert!(
+            f64::from(rline.w) < rate0_rect.size.x - 1.0 && f64::from(rline.x) > rate0_rect.pos.x,
+            "1000.0 Hz did not fit cleanly inside {rate0_rect:?}: {rline:?}"
+        );
+
+        // A valid frame followed by a corrupt frame drops the stale texture and hides the image.
+        let t_valid = t_high + Duration::from_millis(50);
+        panel.live.push("new_cam", VALID_JPEG, t_valid);
+        panel.render(&mut cx, t_valid);
+        assert!(visible(&cx, &panel, ids!(thumb0)));
+        assert!(panel
+            .root
+            .widget(&cx, ids!(thumb0))
+            .borrow::<Image>()
+            .unwrap()
+            .has_content());
+        let t_corrupt = t_valid + Duration::from_millis(50);
+        panel
+            .live
+            .push("new_cam", &[0xff, 0xd8, 0xff, 0xd9], t_corrupt);
+        panel.render(&mut cx, t_corrupt);
+        assert!(!visible(&cx, &panel, ids!(thumb0)));
+        assert!(!panel
+            .root
+            .widget(&cx, ids!(thumb0))
+            .borrow::<Image>()
+            .unwrap()
+            .has_content());
+
+        // Narrow windows with all 4 slots: 2x2 grid at SMALL (696px), 1-per-row stack at 480px.
+        let four = vec![
+            "cam0".to_string(),
+            "cam1".to_string(),
+            "cam2".to_string(),
+            "cam3".to_string(),
+        ];
+        let t_four = t_corrupt + Duration::from_millis(50);
+        panel.live.set_cameras(&four);
+        window.size = SMALL;
+        panel.render(&mut cx, t_four);
+        window.draw(&mut cx, &panel);
+        let c0 = rect(&cx, &panel, ids!(thumb_card0));
+        let c1 = rect(&cx, &panel, ids!(thumb_card1));
+        let c2 = rect(&cx, &panel, ids!(thumb_card2));
+        let c3 = rect(&cx, &panel, ids!(thumb_card3));
+        for c in [c0, c1, c2, c3] {
+            assert_eq!(c.size, dvec2(288.0, 244.0));
+            assert!(
+                c.pos.x + c.size.x <= window.size.x,
+                "card {c:?} overflowed SMALL width {}",
+                window.size.x
+            );
+        }
+        assert_eq!(c0.pos.y, c1.pos.y);
+        assert!(
+            c2.pos.y > c0.pos.y,
+            "expected row wrap at SMALL: {c0:?} vs {c2:?}"
+        );
+        assert_eq!(c2.pos.y, c3.pos.y);
+
+        window.size = dvec2(480.0, 320.0);
+        window.draw(&mut cx, &panel);
+        let n0 = rect(&cx, &panel, ids!(thumb_card0));
+        let n1 = rect(&cx, &panel, ids!(thumb_card1));
+        let n2 = rect(&cx, &panel, ids!(thumb_card2));
+        let n3 = rect(&cx, &panel, ids!(thumb_card3));
+        for c in [n0, n1, n2, n3] {
+            assert_eq!(c.size, dvec2(288.0, 244.0));
+            assert!(
+                c.pos.x + c.size.x <= window.size.x,
+                "card {c:?} overflowed 480px width"
+            );
+        }
+        assert!(n1.pos.y > n0.pos.y && n2.pos.y > n1.pos.y && n3.pos.y > n2.pos.y);
     }
 
     #[test]
