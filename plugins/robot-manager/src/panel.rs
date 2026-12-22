@@ -103,8 +103,8 @@ fn unique(prefix: &str) -> String {
     )
 }
 impl RobotManagerPanel {
-    pub fn create(vm: &mut ScriptVm) -> Self {
-        let value = script_eval!(vm,{
+    fn template(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm,{
             use mod.prelude.widgets.* use mod.widgets.*
             mod.widgets.robotmanager.Page{padding:4 spacing:4
                 View{width:Fill height:32 flow:Right spacing:8
@@ -162,7 +162,10 @@ impl RobotManagerPanel {
                     }}
                 }
             }
-        });
+        })
+    }
+    pub fn create(vm: &mut ScriptVm) -> Self {
+        let value = Self::template(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             mode: Mode::Browse,
@@ -1320,6 +1323,9 @@ fn diagnostic(message: &str, language: Language) -> String {
 impl PluginPanel for RobotManagerPanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::template(vm))
     }
     fn wants_periodic_sync(&self) -> bool {
         true

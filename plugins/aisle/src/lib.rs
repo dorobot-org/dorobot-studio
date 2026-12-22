@@ -39,6 +39,17 @@ const PAGES: &[PanelDescriptor] = &[
         legacy_screen: None,
     },
 ];
+
+fn panel_source(vm: &mut ScriptVm, panel: &str) -> Result<ScriptValue, String> {
+    Ok(match panel {
+        "aisle_task" => script_eval!(vm,{use mod.widgets.* AisleTask{}}),
+        "aisle_scene" => script_eval!(vm,{use mod.widgets.* AisleScene{}}),
+        "aisle_run" => script_eval!(vm,{use mod.widgets.* AisleRun{}}),
+        "aisle_evidence" => script_eval!(vm,{use mod.widgets.* AisleEvidence{}}),
+        _ => return Err(format!("Unknown workbench page {panel}")),
+    })
+}
+
 impl StudioPlugin for AislePlugin {
     fn descriptor(&self) -> PluginDescriptor {
         PluginDescriptor {
@@ -52,13 +63,7 @@ impl StudioPlugin for AislePlugin {
         script_mod(vm);
     }
     fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
-        let value = match panel {
-            "aisle_task" => script_eval!(vm,{use mod.widgets.* AisleTask{}}),
-            "aisle_scene" => script_eval!(vm,{use mod.widgets.* AisleScene{}}),
-            "aisle_run" => script_eval!(vm,{use mod.widgets.* AisleRun{}}),
-            "aisle_evidence" => script_eval!(vm,{use mod.widgets.* AisleEvidence{}}),
-            _ => return Err(format!("Unknown workbench page {panel}")),
-        };
+        let value = panel_source(vm, panel)?;
         Ok(Box::new(Panel {
             root: WidgetRef::script_from_value(vm, value),
             page: panel.into(),
@@ -244,7 +249,7 @@ struct Panel {
     root: WidgetRef,
     page: String,
     model: RobotModelLoader,
-    light: Option<f64>,
+    light: Option<(f64, u64)>,
     frame: Option<(PathBuf, u64)>,
     draft: Option<(Robot, Option<PathBuf>)>,
     room_preview: Option<PathBuf>,
@@ -561,17 +566,13 @@ impl PluginPanel for Panel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
     }
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        panel_source(vm, &self.page).ok()
+    }
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
-        let Some(w) = context.backend.aisle() else {
-            self.label(
-                cx,
-                ids!(status),
-                "Open a local Studio workspace to run AISLE",
-            );
-            return;
-        };
         let light = frame::light_mode();
-        if self.light != Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.light != Some(style) {
             frame::apply_light(
                 cx,
                 &self.root,
@@ -585,15 +586,101 @@ impl PluginPanel for Panel {
                     (ids!(cohort), Themed::Bg),
                     (ids!(device), Themed::Bg),
                     (ids!(decision_card), Themed::Bg),
-                    (ids!(survey_card), Themed::Bg),
                     (ids!(joint_card), Themed::Bg),
                     (ids!(summary), Themed::Bg),
                     (ids!(plot), Themed::Bg),
+                    (ids!(nano), Themed::Both),
+                    (ids!(g1), Themed::Both),
+                    (ids!(reference), Themed::Both),
+                    (ids!(onboard), Themed::Both),
+                    (ids!(octos), Themed::Both),
+                    (ids!(codex), Themed::Both),
+                    (ids!(older), Themed::Both),
+                    (ids!(newer), Themed::Both),
+                    (ids!(revise), Themed::Both),
+                    (ids!(revise_codex), Themed::Both),
+                    (ids!(review_controller), Themed::Both),
+                    (ids!(robot_mode), Themed::Both),
+                    (ids!(joint_mode), Themed::Both),
+                    (ids!(room_mode), Themed::Both),
+                    (ids!(joint_previous), Themed::Both),
+                    (ids!(joint_next), Themed::Both),
+                    (ids!(import_survey), Themed::Both),
+                    (ids!(photo_octos), Themed::Both),
+                    (ids!(photo_codex), Themed::Both),
+                    (ids!(apply_draft), Themed::Both),
+                    (ids!(discard_draft), Themed::Both),
+                    (ids!(save_geometry), Themed::Both),
+                    (ids!(save_environment), Themed::Both),
+                    (ids!(default_room), Themed::Both),
+                    (ids!(standard), Themed::Both),
+                    (ids!(compliant), Themed::Both),
+                    (ids!(level), Themed::Both),
+                    (ids!(impact), Themed::Both),
+                    (ids!(original_visuals), Themed::Both),
+                    (ids!(compact_visuals), Themed::Both),
+                    (ids!(layout0), Themed::Both),
+                    (ids!(layout1), Themed::Both),
+                    (ids!(layout2), Themed::Both),
+                    (ids!(apply_seed), Themed::Both),
+                    (ids!(still), Themed::Both),
+                    (ids!(slide_pos), Themed::Both),
+                    (ids!(slide_neg), Themed::Both),
+                    (ids!(on_time), Themed::Both),
+                    (ids!(late_rgb), Themed::Both),
+                    (ids!(frozen_rgb), Themed::Both),
+                    (ids!(inspect), Themed::Both),
+                    (ids!(local_run), Themed::Both),
+                    (ids!(workers), Themed::Both),
+                    (ids!(connect), Themed::Both),
+                    (ids!(refresh), Themed::Both),
+                    (ids!(clock), Themed::Both),
+                    (ids!(period), Themed::Both),
+                    (ids!(queue_stream), Themed::Both),
+                    (ids!(queue_background), Themed::Both),
+                    (ids!(older_job), Themed::Both),
+                    (ids!(newer_job), Themed::Both),
+                    (ids!(sample_job), Themed::Both),
+                    (ids!(cancel_job), Themed::Both),
+                    (ids!(fetch_job), Themed::Both),
+                    (ids!(start_run), Themed::Both),
+                    (ids!(stop_run), Themed::Both),
+                    (ids!(trial_mode), Themed::Both),
+                    (ids!(evaluation_mode), Themed::Both),
+                    (ids!(device_mode), Themed::Both),
+                    (ids!(room_baseline), Themed::Both),
+                    (ids!(room_details), Themed::Both),
+                    (ids!(device_replay), Themed::Both),
+                    (ids!(device_listen), Themed::Both),
+                    (ids!(device_stop), Themed::Both),
+                    (ids!(device_folder), Themed::Both),
+                    (ids!(verify_archive), Themed::Both),
+                    (ids!(compare_archives), Themed::Both),
+                    (ids!(earlier_failure), Themed::Both),
+                    (ids!(later_failure), Themed::Both),
+                    (ids!(decision_rgb), Themed::Both),
+                    (ids!(previous_change), Themed::Both),
+                    (ids!(current_change), Themed::Both),
+                    (ids!(previous), Themed::Both),
+                    (ids!(next), Themed::Both),
+                    (ids!(folder), Themed::Both),
+                    (ids!(export), Themed::Both),
+                    (ids!(replay), Themed::Both),
+                    (ids!(train_reach), Themed::Both),
+                    (ids!(train_grasp), Themed::Both),
                 ],
                 light,
             );
-            self.light = Some(light);
+            self.light = Some(style);
         }
+        let Some(w) = context.backend.aisle() else {
+            self.label(
+                cx,
+                ids!(status),
+                "Open a local Studio workspace to run AISLE",
+            );
+            return;
+        };
         let kind = match self.page.as_str() {
             "aisle_evidence" => &w.evidence["kind"],
             "aisle_run" if !w.progress.is_null() => &w.progress["kind"],

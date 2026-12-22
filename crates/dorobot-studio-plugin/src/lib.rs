@@ -334,6 +334,17 @@ pub trait StudioPlugin {
 
 pub trait PluginPanel {
     fn root(&self) -> WidgetRef;
+    /// Re-evaluate the view template under the current stylesheet, without
+    /// constructing a panel or restarting its services. Existing plugins can
+    /// keep the default; dynamic views with framework controls supply the same
+    /// pure template used by their constructor.
+    fn reapply_source(&self, _vm: &mut ScriptVm) -> Option<ScriptValue> {
+        None
+    }
+    /// Refresh this existing view and, for composite panels, their mounted views.
+    fn reapply(&mut self, vm: &mut ScriptVm) {
+        reapply_panel_view(self, vm);
+    }
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>);
     /// Opt into the host's existing timer to receive asynchronous state and locale updates.
     /// Hidden, unmounted and disabled panels are never periodically synchronized.
@@ -361,6 +372,20 @@ pub trait PluginPanel {
     /// 额外调用，因此实现必须便宜，且只在确实有新内容时返回 `true`。
     fn wants_frame(&self) -> bool {
         false
+    }
+}
+
+/// Apply a panel's fresh view template without reconstructing its Rust state.
+/// ScriptReapply preserves typed text, selection, visibility and dynamic children.
+/// Composite panels use this for themselves and forward reapply to their children.
+pub fn reapply_panel_view<P: PluginPanel + ?Sized>(panel: &P, vm: &mut ScriptVm) {
+    let mut root = panel.root();
+    let value = panel.reapply_source(vm).or_else(|| {
+        let source = root.script_source();
+        (source != ScriptObject::ZERO).then(|| source.into())
+    });
+    if let Some(value) = value {
+        root.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), value);
     }
 }
 
@@ -611,10 +636,7 @@ impl PluginRegistry {
                 continue;
             }
             let widget = cx.with_vm(|vm| {
-                let value = script_eval!(vm, {
-                    use mod.prelude.widgets.* use mod.widgets.*
-                    mod.widgets.ux.SidebarButton{}
-                });
+                let value = Self::navigation_source(vm, false);
                 WidgetRef::script_from_value(vm, value)
             });
             widget.set_text(cx, descriptor.title);
@@ -639,10 +661,7 @@ impl PluginRegistry {
                     continue;
                 }
                 let widget = cx.with_vm(|vm| {
-                    let value = script_eval!(vm, {
-                        use mod.prelude.widgets.* use mod.widgets.*
-                        mod.widgets.ux.WorkspaceTab{}
-                    });
+                    let value = Self::navigation_source(vm, true);
                     WidgetRef::script_from_value(vm, value)
                 });
                 widget.set_text(cx, descriptor.title);
@@ -656,6 +675,20 @@ impl PluginRegistry {
             }
         }
         Self::mount_navigation(cx, container, &self.tab_buttons)
+    }
+
+    fn navigation_source(vm: &mut ScriptVm, tab: bool) -> ScriptValue {
+        if tab {
+            script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                mod.widgets.ux.WorkspaceTab{}
+            })
+        } else {
+            script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                mod.widgets.ux.SidebarButton{}
+            })
+        }
     }
 
     fn mount_navigation(
@@ -748,31 +781,17 @@ impl PluginRegistry {
         }
     }
 
-    /// 动态创建的根不在宿主 DSL 中，主题重载时单独重放它们的源对象。
+    /// Re-bake dynamic templates in the new style while retaining panel state.
     pub fn reapply(&mut self, cx: &mut Cx) {
         cx.with_vm(|vm| {
-            for panel in &self.mounted {
-                let mut root = panel.instance.root();
-                let source = root.script_source();
-                if source != ScriptObject::ZERO {
-                    root.script_apply(
-                        vm,
-                        &Apply::ScriptReapply,
-                        &mut Scope::empty(),
-                        source.into(),
-                    );
-                }
+            for panel in &mut self.mounted {
+                panel.instance.reapply(vm);
             }
-            for button in self.toolbox_buttons.iter().chain(&self.tab_buttons) {
-                let mut button = button.widget.clone();
-                let source = button.script_source();
-                if source != ScriptObject::ZERO {
-                    button.script_apply(
-                        vm,
-                        &Apply::ScriptReapply,
-                        &mut Scope::empty(),
-                        source.into(),
-                    );
+            for (buttons, tab) in [(&self.toolbox_buttons, false), (&self.tab_buttons, true)] {
+                for button in buttons {
+                    let mut widget = button.widget.clone();
+                    let value = Self::navigation_source(vm, tab);
+                    widget.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), value);
                 }
             }
         });

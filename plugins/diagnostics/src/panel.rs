@@ -65,7 +65,7 @@ pub(crate) struct DiagnosticsPanel {
     /// Whether the byte-cap scan window, not the line limit, ended the read.
     log_byte_capped: bool,
     loaded: bool,
-    light: Option<f64>,
+    light: Option<(f64, u64)>,
     rows_key: Option<(usize, Option<usize>)>,
     levels_key: Option<LogLevel>,
     head_text: String,
@@ -76,8 +76,8 @@ pub(crate) struct DiagnosticsPanel {
 }
 
 impl DiagnosticsPanel {
-    pub(crate) fn create(vm: &mut ScriptVm, runs_dir_override: Option<PathBuf>) -> Self {
-        let value = script_eval!(vm, {
+    fn template(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
 
@@ -142,7 +142,11 @@ impl DiagnosticsPanel {
                 notice := Label{width: Fill max_lines: 2 text: ""
                     draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
             }
-        });
+        })
+    }
+
+    pub(crate) fn create(vm: &mut ScriptVm, runs_dir_override: Option<PathBuf>) -> Self {
+        let value = Self::template(vm);
         let runs_dir = runs_dir_override.clone().unwrap_or_else(runtime::runs);
         Self {
             root: WidgetRef::script_from_value(vm, value),
@@ -536,9 +540,14 @@ impl PluginPanel for DiagnosticsPanel {
         self.root.clone()
     }
 
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::template(vm))
+    }
+
     fn sync(&mut self, cx: &mut Cx, _context: &PanelContext<'_>) {
         let light = frame::light_mode();
-        if self.light != Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.light != Some(style) {
             frame::apply_light(
                 cx,
                 &self.root,
@@ -558,7 +567,9 @@ impl PluginPanel for DiagnosticsPanel {
                 ],
                 light,
             );
-            self.light = Some(light);
+            let rows = run_slot_ids().map(|path| (path, Themed::Both));
+            frame::apply_light(cx, &self.root, &rows, light);
+            self.light = Some(style);
         }
         if !self.loaded {
             self.loaded = true;

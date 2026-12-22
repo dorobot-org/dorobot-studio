@@ -19,8 +19,8 @@ pub struct LiveMirrorPanel {
 }
 
 impl LiveMirrorPanel {
-    pub fn create(vm: &mut ScriptVm) -> Self {
-        let value = script_eval!(vm, {
+    fn source(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
             View {
@@ -35,7 +35,11 @@ impl LiveMirrorPanel {
                 viewer := RobotView { width: Fill height: Fill }
                 joints := Label {text: ""}
             }
-        });
+        })
+    }
+
+    pub fn create(vm: &mut ScriptVm) -> Self {
+        let value = Self::source(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             model: None,
@@ -132,6 +136,10 @@ impl LiveMirrorPanel {
 impl PluginPanel for LiveMirrorPanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::source(vm))
     }
 
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {

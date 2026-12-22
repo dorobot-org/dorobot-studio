@@ -125,14 +125,14 @@ pub(crate) struct DoraCliPanel {
     stream_note: String,
     history: VecDeque<String>,
     notice: String,
-    light: Option<f64>,
+    light: Option<(f64, u64)>,
     connected: bool,
     dirty: bool,
 }
 
 impl DoraCliPanel {
-    pub(crate) fn create(vm: &mut ScriptVm, program_override: Option<PathBuf>) -> Self {
-        let value = script_eval!(vm, {
+    fn template(vm: &mut ScriptVm) -> ScriptValue {
+        script_eval!(vm, {
             use mod.prelude.widgets.*
             use mod.widgets.*
 
@@ -252,7 +252,11 @@ impl DoraCliPanel {
                 notice := Label{width: Fill max_lines: 2 text: ""
                     draw_text +: {text_style: mod.widgets.ux.TEXT_META{}}}
             }
-        });
+        })
+    }
+
+    pub(crate) fn create(vm: &mut ScriptVm, program_override: Option<PathBuf>) -> Self {
+        let value = Self::template(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
             cli: None,
@@ -1062,9 +1066,14 @@ impl PluginPanel for DoraCliPanel {
         self.root.clone()
     }
 
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(Self::template(vm))
+    }
+
     fn sync(&mut self, cx: &mut Cx, _context: &PanelContext<'_>) {
         let light = frame::light_mode();
-        if self.light != Some(light) {
+        let style = (light, cx.reload_generation);
+        if self.light != Some(style) {
             frame::apply_light(
                 cx,
                 &self.root,
@@ -1090,7 +1099,13 @@ impl PluginPanel for DoraCliPanel {
                 ],
                 light,
             );
-            self.light = Some(light);
+            let rows: Vec<_> = topic_slot_ids().into_iter()
+                .chain(node_slot_ids())
+                .chain(param_slot_ids())
+                .map(|path| (path, Themed::Both))
+                .collect();
+            frame::apply_light(cx, &self.root, &rows, light);
+            self.light = Some(style);
             self.dirty = true;
         }
         if !self.connected {

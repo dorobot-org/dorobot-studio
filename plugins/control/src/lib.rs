@@ -7,6 +7,23 @@ use dorobot_studio_core::ui::play::PlayScreenWidgetRefExt;
 use dorobot_studio_plugin::*;
 use screen::HardwareScreenWidgetRefExt;
 
+fn hardware_source(vm: &mut ScriptVm) -> ScriptValue {
+    script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* HardwareScreen{} })
+}
+
+fn operate_source(vm: &mut ScriptVm) -> ScriptValue {
+    script_eval!(vm, {
+        use mod.prelude.widgets.* use mod.widgets.*
+        PlayScreen{
+            toolbar +: {align: Align{y: 0.5}
+                camera_hint := Label{width: Fit text: "Click camera/map · Drag 3D"
+                    draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}}}
+            }
+            upper +: {grid +: {persistence_key: "hardware-camera-layout.json"}}
+        }
+    })
+}
+
 pub struct ControlPlugin;
 impl StudioPlugin for ControlPlugin {
     fn descriptor(&self) -> PluginDescriptor {
@@ -44,22 +61,13 @@ impl StudioPlugin for ControlPlugin {
     fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
         match panel {
             "page_hardware" => {
-                let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* HardwareScreen{} });
+                let value = hardware_source(vm);
                 Ok(Box::new(HardwarePanel {
                     root: WidgetRef::script_from_value(vm, value),
                 }))
             }
             "hardware_teleop" => {
-                let value = script_eval!(vm, {
-                    use mod.prelude.widgets.* use mod.widgets.*
-                    PlayScreen{
-                        toolbar +: {align: Align{y: 0.5}
-                            camera_hint := Label{width: Fit text: "Click camera/map · Drag 3D"
-                                draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}}}
-                        }
-                        upper +: {grid +: {persistence_key: "hardware-camera-layout.json"}}
-                    }
-                });
+                let value = operate_source(vm);
                 Ok(Box::new(OperatePanel {
                     root: WidgetRef::script_from_value(vm, value),
                 }))
@@ -88,6 +96,9 @@ struct HardwarePanel {
 impl PluginPanel for HardwarePanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(hardware_source(vm))
     }
     fn visible_in(&self, context: &PanelContext<'_>) -> Option<bool> {
         Some(
@@ -220,6 +231,9 @@ struct OperatePanel {
 impl PluginPanel for OperatePanel {
     fn root(&self) -> WidgetRef {
         self.root.clone()
+    }
+    fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
+        Some(operate_source(vm))
     }
     fn visible_in(&self, context: &PanelContext<'_>) -> Option<bool> {
         Some(
