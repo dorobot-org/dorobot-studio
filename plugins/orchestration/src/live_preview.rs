@@ -7,6 +7,7 @@ use std::{
 
 pub const THUMB_SLOTS: usize = 4;
 pub const RATE_WINDOW: Duration = Duration::from_secs(2);
+pub const RATE_DISPLAY_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct Slot {
@@ -14,6 +15,8 @@ struct Slot {
     jpeg: Vec<u8>,
     arrivals: VecDeque<Instant>,
     dirty: bool,
+    displayed_hz: f64,
+    rate_updated_at: Option<Instant>,
 }
 
 impl Slot {
@@ -84,6 +87,26 @@ impl LiveThumbnails {
             })
             .count();
         count as f64 / RATE_WINDOW.as_secs_f64()
+    }
+
+    /// Rate for UI display, throttled to `RATE_DISPLAY_INTERVAL` so sliding-window boundary
+    /// ticks do not flicker on every frame, while still reacting immediately to start/stall.
+    pub fn displayed_rate_hz(&mut self, camera: &str, now: Instant) -> f64 {
+        let raw = self.rate_hz(camera, now);
+        let Some(slot) = self.slots.iter_mut().find(|slot| slot.camera == camera) else {
+            return 0.0;
+        };
+        let state_changed =
+            (raw == 0.0 && slot.displayed_hz != 0.0) || (raw > 0.0 && slot.displayed_hz == 0.0);
+        let due = slot.rate_updated_at.is_none_or(|last| {
+            now.checked_duration_since(last)
+                .is_some_and(|elapsed| elapsed >= RATE_DISPLAY_INTERVAL)
+        });
+        if state_changed || due {
+            slot.displayed_hz = raw;
+            slot.rate_updated_at = Some(now);
+        }
+        slot.displayed_hz
     }
 
     /// The slot's camera and newest frame, once per new frame.
@@ -170,5 +193,40 @@ mod tests {
         thumbs.set_cameras(&names(&["a"]));
         thumbs.push("a", JPEG, t0);
         let _ = thumbs.rate_hz("a", t0);
+    }
+
+    #[test]
+    fn displayed_rate_throttles_jitter_and_reports_start_and_stall_immediately() {
+        let t0 = Instant::now();
+        let mut thumbs = LiveThumbnails::default();
+        thumbs.set_cameras(&names(&["head_rgb"]));
+        // Initially 0.0 before any frames arrive.
+        assert_eq!(thumbs.displayed_rate_hz("head_rgb", t0), 0.0);
+
+        // First frame transitions 0 -> >0 immediately even before RATE_DISPLAY_INTERVAL.
+        let t1 = t0 + Duration::from_millis(100);
+        thumbs.push("head_rgb", JPEG, t1);
+        let first = thumbs.displayed_rate_hz("head_rgb", t1);
+        assert!(first > 0.0);
+
+        // Additional frames inside RATE_DISPLAY_INTERVAL do not flicker the displayed rate.
+        let t2 = t1 + Duration::from_millis(100);
+        thumbs.push("head_rgb", JPEG, t2);
+        let t3 = t1 + Duration::from_millis(200);
+        thumbs.push("head_rgb", JPEG, t3);
+        assert_eq!(thumbs.displayed_rate_hz("head_rgb", t3), first);
+
+        // Once RATE_DISPLAY_INTERVAL passes, the displayed rate refreshes.
+        let t4 = t1 + RATE_DISPLAY_INTERVAL;
+        let refreshed = thumbs.displayed_rate_hz("head_rgb", t4);
+        assert!(refreshed > first);
+
+        // When no frames arrive for RATE_WINDOW, displayed rate drops to 0.0 immediately
+        // even if less than RATE_DISPLAY_INTERVAL elapsed since the last refresh.
+        let t_near_end = t3 + RATE_WINDOW - Duration::from_millis(50);
+        let before_stall = thumbs.displayed_rate_hz("head_rgb", t_near_end);
+        assert!(before_stall > 0.0);
+        let t_stalled = t3 + RATE_WINDOW + Duration::from_millis(1);
+        assert_eq!(thumbs.displayed_rate_hz("head_rgb", t_stalled), 0.0);
     }
 }

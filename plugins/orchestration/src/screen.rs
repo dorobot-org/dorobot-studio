@@ -76,6 +76,40 @@ script_mod! {
     let Section = Label{draw_text +:{text_style:mod.widgets.ux.TEXT_TITLE{}}}
     let Detail = Label{width:Fill max_lines:0 draw_text +:{text_style:mod.widgets.ux.TEXT_META{}}}
     let Row = View{width:Fill height:Fit flow:Right spacing:8.0 align:Align{y:0.5}}
+    let ThumbFrame = View{
+        width:280.0 height:210.0 show_bg:true
+        draw_bg +:{color:#x18181D}
+    }
+    let ThumbName = Label{
+        width:Fill height:20.0 max_lines:1 text_overflow:Ellipsis
+        padding:Inset{left:0.0 right:0.0 top:0.0 bottom:0.0}
+        align:Align{x:0.0 y:0.5}
+        draw_text +:{text_style:mod.widgets.ux.TEXT_META{}}
+    }
+    let ThumbRate = Label{
+        width:64.0 height:20.0 max_lines:1 text_overflow:Ellipsis
+        padding:Inset{left:0.0 right:0.0 top:0.0 bottom:0.0}
+        align:Align{x:1.0 y:0.5}
+        draw_text +:{text_style:mod.widgets.ux.TEXT_META{}}
+    }
+    let ThumbFooter = View{
+        width:280.0 height:20.0 flow:Right spacing:6.0
+        padding:Inset{left:4.0 right:4.0 top:0.0 bottom:0.0}
+        align:Align{y:0.5}
+    }
+    let ThumbCard = View{
+        width:288.0 height:244.0 flow:Down spacing:6.0 padding:4.0 visible:false
+        show_bg:true
+        draw_bg +:{
+            pixel:fn(){
+                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                sdf.rect(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0)
+                sdf.fill_keep(vec4(0.5, 0.5, 0.55, 0.06))
+                sdf.stroke(vec4(0.5, 0.5, 0.55, 0.28), 1.0)
+                return sdf.result
+            }
+        }
+    }
     // A row of buttons that goes on in the next line where the page is too narrow.
     let Buttons = View{width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:8.0 align:Align{y:0.5}}
     let Action = mod.widgets.ux.ToolButton{}
@@ -201,17 +235,36 @@ script_mod! {
             recorder_timeout := Detail{visible:false}
             recorder_status := Detail{}
             gesture_refusal := Detail{visible:false}
-            Row{
-                thumb0 := Image{width:160.0 height:120.0 visible:false}
-                thumb1 := Image{width:160.0 height:120.0 visible:false}
-                thumb2 := Image{width:160.0 height:120.0 visible:false}
-                thumb3 := Image{width:160.0 height:120.0 visible:false}
-            }
-            Row{
-                thumb_label0 := Detail{width:160.0}
-                thumb_label1 := Detail{width:160.0}
-                thumb_label2 := Detail{width:160.0}
-                thumb_label3 := Detail{width:160.0}
+            thumbs := View{
+                width:Fill height:Fit flow:Flow.Right{wrap:true} spacing:12.0 visible:false
+                thumb_card0 := ThumbCard{
+                    ThumbFrame{thumb0 := Image{width:280.0 height:210.0 visible:false}}
+                    ThumbFooter{
+                        thumb_label0 := ThumbName{}
+                        thumb_rate0 := ThumbRate{}
+                    }
+                }
+                thumb_card1 := ThumbCard{
+                    ThumbFrame{thumb1 := Image{width:280.0 height:210.0 visible:false}}
+                    ThumbFooter{
+                        thumb_label1 := ThumbName{}
+                        thumb_rate1 := ThumbRate{}
+                    }
+                }
+                thumb_card2 := ThumbCard{
+                    ThumbFrame{thumb2 := Image{width:280.0 height:210.0 visible:false}}
+                    ThumbFooter{
+                        thumb_label2 := ThumbName{}
+                        thumb_rate2 := ThumbRate{}
+                    }
+                }
+                thumb_card3 := ThumbCard{
+                    ThumbFrame{thumb3 := Image{width:280.0 height:210.0 visible:false}}
+                    ThumbFooter{
+                        thumb_label3 := ThumbName{}
+                        thumb_rate3 := ThumbRate{}
+                    }
+                }
             }
             Row{
                 live_view := Action{text:"Open Live View"}
@@ -3262,6 +3315,12 @@ impl OrchestrationPanel {
     }
 
     fn render_thumbnails(&mut self, cx: &mut Cx, now: Instant) {
+        const CARDS: [&[LiveId]; THUMB_SLOTS] = [
+            ids!(thumb_card0),
+            ids!(thumb_card1),
+            ids!(thumb_card2),
+            ids!(thumb_card3),
+        ];
         const IMAGES: [&[LiveId]; THUMB_SLOTS] =
             [ids!(thumb0), ids!(thumb1), ids!(thumb2), ids!(thumb3)];
         const LABELS: [&[LiveId]; THUMB_SLOTS] = [
@@ -3270,23 +3329,48 @@ impl OrchestrationPanel {
             ids!(thumb_label2),
             ids!(thumb_label3),
         ];
+        const RATES: [&[LiveId]; THUMB_SLOTS] = [
+            ids!(thumb_rate0),
+            ids!(thumb_rate1),
+            ids!(thumb_rate2),
+            ids!(thumb_rate3),
+        ];
+        self.root
+            .widget(cx, ids!(thumbs))
+            .set_visible(cx, !self.live.cameras().is_empty());
         for slot in 0..THUMB_SLOTS {
+            let card = self.root.widget(cx, CARDS[slot]);
             let image = self.root.image(cx, IMAGES[slot]);
             let label = self.root.label(cx, LABELS[slot]);
+            let rate = self.root.label(cx, RATES[slot]);
             let Some(camera) = self.live.cameras().get(slot).cloned() else {
+                card.set_visible(cx, false);
+                image.set_texture(cx, None);
                 image.set_visible(cx, false);
-                label.set_text(cx, "");
+                if !label.text().is_empty() {
+                    label.set_text(cx, "");
+                }
+                if !rate.text().is_empty() {
+                    rate.set_text(cx, "");
+                }
                 continue;
             };
+            card.set_visible(cx, true);
+            if label.text() != camera {
+                // Camera changed for this slot: drop any stale frame from the previous camera.
+                image.set_texture(cx, None);
+                image.set_visible(cx, false);
+                label.set_text(cx, &camera);
+            }
             if let Some((_, jpeg)) = self.live.take_dirty(slot) {
                 let shown = image.load_jpg_from_data(cx, &jpeg).is_ok();
                 image.set_visible(cx, shown);
                 image.redraw(cx);
             }
-            label.set_text(
-                cx,
-                &format!("{camera} · {:.1} Hz", self.live.rate_hz(&camera, now)),
-            );
+            let rate_text = format!("{:.1} Hz", self.live.displayed_rate_hz(&camera, now));
+            if rate.text() != rate_text {
+                rate.set_text(cx, &rate_text);
+            }
         }
     }
 
@@ -13915,5 +13999,177 @@ mod tests {
             assert!(row.pos.y + row.size.y <= command.pos.y + command.size.y);
         }
         assert!(!command.intersects(live.rect(ids!(message))));
+    }
+
+    #[test]
+    fn thumbnail_cards_keep_fixed_height_and_do_not_jitter_layout_on_rate_changes() {
+        let t0 = Instant::now();
+        let (mut cx, mut panel) = panel_fixture(t0);
+        let mut window = Window::new(&mut cx);
+        window.size = dvec2(1280.0, 960.0);
+
+        // No cameras: container stays hidden so there is no dead gap.
+        panel.render(&mut cx, t0);
+        window.draw(&mut cx, &panel);
+        assert!(!visible(&cx, &panel, ids!(thumbs)));
+
+        // Three cameras (including a long name that used to wrap between 1 and 2 lines).
+        let cameras = vec![
+            "head_rgb".to_string(),
+            "left_wrist_rgb".to_string(),
+            "right_wrist_rgb_extended_camera_name".to_string(),
+        ];
+        panel.live.set_cameras(&cameras);
+        panel.render(&mut cx, t0);
+        window.draw(&mut cx, &panel);
+
+        assert!(visible(&cx, &panel, ids!(thumbs)));
+        assert!(visible(&cx, &panel, ids!(thumb_card0)));
+        assert!(visible(&cx, &panel, ids!(thumb_card1)));
+        assert!(visible(&cx, &panel, ids!(thumb_card2)));
+        assert!(!visible(&cx, &panel, ids!(thumb_card3)));
+
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label0)).text(), "head_rgb");
+        assert_eq!(
+            panel.root.label(&cx, ids!(thumb_label1)).text(),
+            "left_wrist_rgb"
+        );
+        assert_eq!(
+            panel.root.label(&cx, ids!(thumb_label2)).text(),
+            "right_wrist_rgb_extended_camera_name"
+        );
+        assert!(!panel
+            .root
+            .label(&cx, ids!(thumb_label2))
+            .text()
+            .contains("Hz"));
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "0.0 Hz");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate2)).text(), "0.0 Hz");
+
+        let rect = |cx: &Cx, panel: &OrchestrationPanel, path: &[LiveId]| {
+            panel.root.widget(cx, path).area().rect(cx)
+        };
+        let card0_before = rect(&cx, &panel, ids!(thumb_card0));
+        let card1_before = rect(&cx, &panel, ids!(thumb_card1));
+        let card2_before = rect(&cx, &panel, ids!(thumb_card2));
+        let rate0_before = rect(&cx, &panel, ids!(thumb_rate0));
+        let rate2_before = rect(&cx, &panel, ids!(thumb_rate2));
+        let live_view_before = rect(&cx, &panel, ids!(live_view));
+
+        assert_eq!(card0_before.size, dvec2(288.0, 244.0));
+        assert_eq!(card1_before.size, dvec2(288.0, 244.0));
+        assert_eq!(card2_before.size, dvec2(288.0, 244.0));
+        assert_eq!(card0_before.pos.y, card1_before.pos.y);
+        assert_eq!(card1_before.pos.y, card2_before.pos.y);
+
+        // Drive arrivals across 0.0 -> 9.5 -> 10.0 -> 30.0 Hz; cards and below-fold row must not move.
+        let jpeg = [0xff_u8, 0xd8, 0xff, 0xd9];
+        for i in 0..19 {
+            let at = t0 + Duration::from_millis(100 * i);
+            for cam in &cameras {
+                panel.live.push(cam, &jpeg, at);
+            }
+        }
+        let t_9_5 = t0 + Duration::from_millis(1850);
+        panel.render(&mut cx, t_9_5);
+        window.draw(&mut cx, &panel);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate2)).text(), "9.5 Hz");
+
+        // An extra frame within RATE_DISPLAY_INTERVAL should not immediately flicker the text.
+        let t_within = t_9_5 + Duration::from_millis(50);
+        for cam in &cameras {
+            panel.live.push(cam, &jpeg, t_within);
+        }
+        panel.render(&mut cx, t_within);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate2)).text(), "9.5 Hz");
+
+        // Continue steady 10 Hz arrivals across RATE_DISPLAY_INTERVAL -> 20 frames in window (10.0 Hz).
+        for i in 20..24 {
+            let at = t0 + Duration::from_millis(100 * i);
+            for cam in &cameras {
+                panel.live.push(cam, &jpeg, at);
+            }
+        }
+        let t_10_0 = t_9_5 + Duration::from_millis(500);
+        panel.render(&mut cx, t_10_0);
+        window.draw(&mut cx, &panel);
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate2)).text(), "10.0 Hz");
+
+        assert_eq!(rect(&cx, &panel, ids!(thumb_card0)), card0_before);
+        assert_eq!(rect(&cx, &panel, ids!(thumb_card1)), card1_before);
+        assert_eq!(rect(&cx, &panel, ids!(thumb_card2)), card2_before);
+        assert_eq!(rect(&cx, &panel, ids!(thumb_rate0)), rate0_before);
+        assert_eq!(rect(&cx, &panel, ids!(thumb_rate2)), rate2_before);
+        assert_eq!(rect(&cx, &panel, ids!(live_view)), live_view_before);
+
+        // Both camera name and Hz line must render on one unclipped horizontal row inside their card.
+        for (card_id, label_id, rate_id) in [
+            (
+                ids!(thumb_card0) as &[LiveId],
+                ids!(thumb_label0) as &[LiveId],
+                ids!(thumb_rate0) as &[LiveId],
+            ),
+            (ids!(thumb_card1), ids!(thumb_label1), ids!(thumb_rate1)),
+            (ids!(thumb_card2), ids!(thumb_label2), ids!(thumb_rate2)),
+        ] {
+            let card_rect = rect(&cx, &panel, card_id);
+            let name_rect = rect(&cx, &panel, label_id);
+            let rate_rect = rect(&cx, &panel, rate_id);
+            assert_eq!(name_rect.pos.y, rate_rect.pos.y);
+            assert_eq!(name_rect.size.y, rate_rect.size.y);
+            assert!(
+                name_rect.pos.x + name_rect.size.x <= rate_rect.pos.x,
+                "name {name_rect:?} overlaps rate {rate_rect:?}"
+            );
+            for path in [label_id, rate_id] {
+                let label_rect = rect(&cx, &panel, path);
+                let mut node = a11y_tree::Node::default();
+                panel
+                    .root
+                    .widget(&cx, path)
+                    .borrow::<Label>()
+                    .unwrap()
+                    .semantics(&cx, &mut node);
+                let lines = node.text.expect("caption text layout").lines;
+                assert_eq!(
+                    lines.len(),
+                    1,
+                    "expected 1 line for {path:?}, got {lines:?}"
+                );
+                let line = &lines[0].rect;
+                let left = f64::from(line.x);
+                let top = f64::from(line.y);
+                let right = left + f64::from(line.w);
+                let bottom = top + f64::from(line.h);
+                let eps = 0.5;
+                assert!(
+                    left >= label_rect.pos.x - eps
+                        && top >= label_rect.pos.y - eps
+                        && right <= label_rect.pos.x + label_rect.size.x + eps
+                        && bottom <= label_rect.pos.y + label_rect.size.y + eps,
+                    "{path:?} line {line:?} clipped outside label {label_rect:?}"
+                );
+                assert!(
+                    left >= card_rect.pos.x - eps
+                        && top >= card_rect.pos.y - eps
+                        && right <= card_rect.pos.x + card_rect.size.x + eps
+                        && bottom <= card_rect.pos.y + card_rect.size.y + eps,
+                    "{path:?} line {line:?} clipped outside card {card_rect:?}"
+                );
+            }
+        }
+
+        // Switching camera list hides removed slots and clears stale text/image state.
+        let t_switch = t_10_0 + Duration::from_millis(100);
+        panel.live.set_cameras(&["new_cam".to_string()]);
+        panel.render(&mut cx, t_switch);
+        assert!(visible(&cx, &panel, ids!(thumb_card0)));
+        assert!(!visible(&cx, &panel, ids!(thumb_card1)));
+        assert!(!visible(&cx, &panel, ids!(thumb_card2)));
+        assert!(!visible(&cx, &panel, ids!(thumb0)));
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label0)).text(), "new_cam");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate0)).text(), "0.0 Hz");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_label1)).text(), "");
+        assert_eq!(panel.root.label(&cx, ids!(thumb_rate1)).text(), "");
     }
 }
