@@ -787,10 +787,12 @@ impl PluginRegistry {
             for panel in &mut self.mounted {
                 panel.instance.reapply(vm);
             }
-            for button in self.toolbox_buttons.iter().chain(&self.tab_buttons) {
-                let mut widget = button.widget.clone();
-                let value = Self::navigation_source(vm, button.panel.is_some());
-                widget.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), value);
+            for (buttons, tab) in [(&self.toolbox_buttons, false), (&self.tab_buttons, true)] {
+                for button in buttons {
+                    let mut widget = button.widget.clone();
+                    let value = Self::navigation_source(vm, tab);
+                    widget.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), value);
+                }
             }
         });
     }

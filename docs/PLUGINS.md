@@ -69,7 +69,7 @@ DOROBOT_LEROBOT_PYTHON=/path/to/lerobot/.venv/bin/python \
 
 初始化顺序为共享控件注册、插件类型注册、界面工厂创建、容器挂载。宿主轮询后端，向当前可见实例同步快照，再将界面事件交给实例处理。离开面板触发 `on_disable`，保留实例以便重新进入；当前没有运行时删除插件库的机制。
 
-浅色／深色外观切换后，运行时创建的面板也需要在新样式下重新求值界面模板。将纯 `ScriptValue` 模板函数同时用于构造和 `PluginPanel::reapply_source`；模板函数只描述界面，不创建面板、连接设备或启动工作线程。SDK 对原有 `WidgetRef` 使用 `Apply::ScriptReapply`，保留已输入文字、选择、可见性、动态子控件及 Rust 业务状态，不会再次调用插件工厂。该钩子默认返回 `None`，已有第三方插件保持兼容。
+浅色／深色外观切换后，运行时创建的面板也需要在新样式下重新求值界面模板。将纯 `ScriptValue` 模板函数同时用于构造和 `PluginPanel::reapply_source`；模板函数只描述界面，不创建面板、连接设备或启动工作线程。SDK 对原有 `WidgetRef` 使用 `Apply::ScriptReapply`，保留已输入文字、选择、可见性、动态子控件及 Rust 业务状态，不会再次调用插件工厂。该钩子默认返回 `None`，已有第三方插件保持源码兼容。插件必须针对当前 SDK 与宿主一起从源码重新编译，这不是预编译插件的二进制兼容承诺。
 
 组合面板可覆写 `PluginPanel::reapply`，先调用 `reapply_panel_view(self, vm)`，再把重载转发给已经挂载的子面板；禁止通过重新调用工厂替换正在运行的实例。自绘控件的主题缓存同时记录明暗值与 `Cx::reload_generation`，防止样式重载恢复默认值后仍跳过同步。
 

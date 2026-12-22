@@ -2920,7 +2920,7 @@ fn remaining_plugins_appearance_reload_restores_slam_mapping_and_maps() {
 // Real stylesheet reloads complement the custom light-instance regressions.
 // The headless host follows app_main's module reload and widget lifecycle.
 
-fn full_framework_appearance_reload(host: &mut Drawn, light: bool) {
+fn full_framework_appearance_reapply(host: &mut Drawn, light: bool) {
     dorobot_flex::ui::frame::set_light_mode(if light { 1.0 } else { 0.0 });
     dorobot_ux::sync_appearance(&mut host.cx, light);
     assert!(
@@ -2945,6 +2945,10 @@ fn full_framework_appearance_reload(host: &mut Drawn, light: bool) {
         assert!(errors.is_empty(), "framework stylesheet reload: {errors:?}");
     });
     host.registry.reapply(&mut host.cx);
+}
+
+fn full_framework_appearance_reload(host: &mut Drawn, light: bool) {
+    full_framework_appearance_reapply(host, light);
     host.registry.mount(&mut host.cx, &host.pages).unwrap();
     host.frame();
     dorobot_ux::sync_appearance(&mut host.cx, light);
@@ -3680,4 +3684,417 @@ fn review_appearance_navigation_keeps_sidebar_and_tab_templates() {
         });
     }
     dorobot_flex::ui::frame::set_light_mode(0.0);
+}
+
+mod capture_review_tests {
+    use super::*;
+    use dorobot_flex::api::{
+        nexus::{NexusKind, NexusState},
+        RecordState, Screen,
+    };
+
+    struct RestoreLightMode(f64);
+
+    impl Drop for RestoreLightMode {
+        fn drop(&mut self) {
+            dorobot_flex::ui::frame::set_light_mode(self.0);
+        }
+    }
+
+    struct CaptureSnapshotBackend {
+        mock: MockBackend,
+        record: RecordState,
+        nexus: Option<NexusState>,
+    }
+
+    impl CaptureSnapshotBackend {
+        fn new() -> Self {
+            Self {
+                mock: MockBackend::new(),
+                record: RecordState::default(),
+                nexus: None,
+            }
+        }
+    }
+
+    impl Backend for CaptureSnapshotBackend {
+        fn screen(&self) -> Screen {
+            Screen::Record
+        }
+        fn library(&self) -> &dorobot_flex::api::LibraryState {
+            self.mock.library()
+        }
+        fn hardware(&self) -> &dorobot_flex::api::HardwareState {
+            self.mock.hardware()
+        }
+        fn record(&self) -> &RecordState {
+            &self.record
+        }
+        fn playback(&self) -> &dorobot_flex::api::PlaybackState {
+            self.mock.playback()
+        }
+        fn eval(&self) -> &dorobot_flex::api::EvalState {
+            self.mock.eval()
+        }
+        fn nexus(&self) -> Option<&NexusState> {
+            self.nexus.as_ref()
+        }
+        fn dispatch(&mut self, _: Intent) {
+            panic!("appearance regression must not dispatch a capture command");
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct CaptureButtonState {
+        uid: WidgetUid,
+        enabled: bool,
+        visible: bool,
+        text: String,
+    }
+
+    fn capture_button_state(cx: &Cx, root: &WidgetRef, path: &[LiveId]) -> CaptureButtonState {
+        let widget = root.widget(cx, path);
+        let enabled = {
+            let button = widget
+                .borrow::<Button>()
+                .unwrap_or_else(|| panic!("missing capture button {path:?}"));
+            button.enabled()
+        };
+        CaptureButtonState {
+            uid: widget.widget_uid(),
+            enabled,
+            visible: widget.visible(),
+            text: widget.as_button().text(),
+        }
+    }
+
+    fn sync_capture_panel(host: &mut Drawn, panel: &str, backend: &CaptureSnapshotBackend) {
+        host.registry.select(panel).unwrap();
+        host.registry
+            .sync(&mut host.cx, &appearance_context(backend));
+        host.target.draw(&mut host.cx, &host.pages, DRAWN_SIZE);
+        host.target.draw(&mut host.cx, &host.pages, DRAWN_SIZE);
+    }
+
+    fn reload_capture_controls(
+        host: &mut Drawn,
+        panel: &str,
+        backend: &CaptureSnapshotBackend,
+        expected: &[(&[LiveId], bool, bool)],
+        case: &str,
+    ) {
+        sync_capture_panel(host, panel, backend);
+        let root = host.pages.widget(&host.cx, &[LiveId::from_str(panel)]);
+        let before: Vec<_> = expected
+            .iter()
+            .map(|(path, enabled, visible)| {
+                let state = capture_button_state(&host.cx, &root, path);
+                assert_eq!(
+                    (state.enabled, state.visible),
+                    (*enabled, *visible),
+                    "{panel} {case} initial {path:?}"
+                );
+                state
+            })
+            .collect();
+
+        let root_uid = root.widget_uid();
+        for active in [true, false] {
+            if !active {
+                sync_capture_panel(host, "aisle_task", backend);
+            }
+            // Each snapshot makes a complete light -> dark -> light round trip,
+            // first while selected, then while mounted behind another panel.
+            for light in [false, true] {
+                assert_capture_controls(
+                    host, panel, root_uid, expected, &before, active, case,
+                    "before fresh template reapply",
+                );
+                let root = host.pages.widget(&host.cx, &[LiveId::from_str(panel)]);
+                let source = root.script_source();
+                assert_ne!(source, ScriptObject::ZERO, "{panel} {case}: missing root template");
+                let button_sources: Vec<_> = expected.iter().map(|(path, _, _)| {
+                    let source = root.widget(&host.cx, path).script_source();
+                    assert_ne!(source, ScriptObject::ZERO, "{panel} {case} {path:?}: missing button template");
+                    source
+                }).collect();
+                let generation = host.cx.reload_generation;
+                full_framework_appearance_reapply(host, light);
+                // No mount, business sync or draw can repair these controls
+                // before this assertion, including the currently visible panel.
+                assert_capture_controls(
+                    host, panel, root_uid, expected, &before, active, case,
+                    "immediately after fresh template reapply",
+                );
+                assert_eq!(host.cx.reload_generation, generation + 1);
+                let root = host.pages.widget(&host.cx, &[LiveId::from_str(panel)]);
+                assert_ne!(root.script_source(), source, "{panel} {case}: root template was not refreshed");
+                for ((path, _, _), source) in expected.iter().zip(button_sources) {
+                    assert_ne!(
+                        root.widget(&host.cx, path).script_source(), source,
+                        "{panel} {case} {path:?}: button template was not refreshed"
+                    );
+                }
+
+                host.registry.mount(&mut host.cx, &host.pages).unwrap();
+                host.registry
+                    .sync(&mut host.cx, &appearance_context(backend));
+                host.target.draw(&mut host.cx, &host.pages, DRAWN_SIZE);
+                host.target.draw(&mut host.cx, &host.pages, DRAWN_SIZE);
+                assert_capture_controls(
+                    host, panel, root_uid, expected, &before, active, case,
+                    "after the same busy snapshot sync and draw",
+                );
+                dorobot_ux::sync_appearance(&mut host.cx, light);
+                assert!(!host.cx.pending_style_reload, "capture {case}: stylesheet stayed pending");
+            }
+        }
+        sync_capture_panel(host, panel, backend);
+        assert_capture_controls(
+            host, panel, root_uid, expected, &before, true, case,
+            "after returning with the same busy snapshot",
+        );
+        host.cx.with_vm(|vm| {
+            let errors = vm.take_errors();
+            assert!(errors.is_empty(), "capture {case}: {errors:?}");
+        });
+    }
+
+    fn assert_capture_controls(
+        host: &Drawn,
+        panel: &str,
+        root_uid: WidgetUid,
+        expected: &[(&[LiveId], bool, bool)],
+        before: &[CaptureButtonState],
+        active: bool,
+        case: &str,
+        stage: &str,
+    ) {
+        assert_eq!(host.registry.selected(), Some(if active { panel } else { "aisle_task" }));
+        // Read the currently mounted root again so an obsolete handle cannot
+        // make a replacement or a changed parent visibility pass unnoticed.
+        let root = host.pages.widget(&host.cx, &[LiveId::from_str(panel)]);
+        assert_eq!(root.widget_uid(), root_uid, "{panel} {case} {stage}: root identity");
+        assert_eq!(root.visible(), active, "{panel} {case} {stage}: root visibility");
+        let other = host.pages.widget(&host.cx, ids!(aisle_task));
+        assert_eq!(other.visible(), !active, "{panel} {case} {stage}: other panel visibility");
+        if panel == "page_record" {
+            let nexus = expected[0].0[0] == live_id!(nexus_capture);
+            assert_eq!(root.widget(&host.cx, ids!(nexus_capture)).visible(), nexus,
+                "{panel} {case} {stage}: Nexus controls parent visibility");
+            assert_eq!(root.widget(&host.cx, ids!(transport)).visible(), !nexus,
+                "{panel} {case} {stage}: native controls parent visibility");
+        }
+        for ((path, _, _), previous) in expected.iter().zip(before) {
+            assert_eq!(
+                capture_button_state(&host.cx, &root, path),
+                *previous,
+                "{panel} {case} {path:?} {stage}, active={active}"
+            );
+        }
+    }
+
+    fn capture_host() -> Drawn {
+        dorobot_flex::ui::frame::set_light_mode(1.0);
+        let mut host = Drawn::new("aisle_task");
+        dorobot_ux::sync_appearance(&mut host.cx, true);
+        if host.cx.pending_style_reload {
+            full_framework_appearance_reload(&mut host, true);
+        }
+        host
+    }
+
+    #[test]
+    fn nexus_capture_appearance_reload_preserves_busy_record_review_and_stop_controls() {
+        let _light = RestoreLightMode(dorobot_flex::ui::frame::light_mode());
+        let mut host = capture_host();
+        let mut backend = CaptureSnapshotBackend::new();
+        let mut nexus = NexusState::default();
+        nexus.kind = Some(NexusKind::Capture);
+        nexus.busy = true;
+        backend.nexus = Some(nexus);
+        for (phase, pending) in [
+            ("ready", false),
+            ("ready", true),
+            ("recording", false),
+            ("recording", true),
+            ("review", false),
+            ("review", true),
+            ("saving", false),
+            ("saved", false),
+            ("stopping", true),
+        ] {
+            let nexus = backend.nexus.as_mut().unwrap();
+            nexus.snapshot.phase = phase.into();
+            nexus.command_pending = pending;
+            let ready = phase == "ready" && !pending;
+            let recording = phase == "recording" && !pending;
+            let review = phase == "review" && !pending;
+            let expected: &[(&[LiveId], bool, bool)] = &[
+                (ids!(nexus_capture.record), ready, phase == "ready"),
+                (ids!(nexus_capture.finish), recording, phase == "recording"),
+                (ids!(nexus_capture.save), review, phase == "review"),
+                (ids!(nexus_capture.discard), review, phase == "review"),
+                (ids!(nexus_capture.stop), phase != "stopping", true),
+            ];
+            reload_capture_controls(
+                &mut host,
+                "page_record",
+                &backend,
+                expected,
+                &format!("{phase}, pending={pending}"),
+            );
+        }
+    }
+
+    #[test]
+    fn nexus_setup_appearance_reload_preserves_busy_start_and_stop_controls() {
+        let _light = RestoreLightMode(dorobot_flex::ui::frame::light_mode());
+        let mut host = capture_host();
+        let mut backend = CaptureSnapshotBackend::new();
+        backend.nexus = Some(NexusState::default());
+        for (kind, busy, phase, pending) in [
+            (Some(NexusKind::Capture), true, "recording", false),
+            (Some(NexusKind::Capture), true, "recording", true),
+            (Some(NexusKind::Capture), true, "review", false),
+            (Some(NexusKind::Capture), true, "saving", false),
+            (Some(NexusKind::Capture), true, "stopping", true),
+            (Some(NexusKind::Train), true, "training", false),
+            (None, false, "stopped", false),
+        ] {
+            let nexus = backend.nexus.as_mut().unwrap();
+            nexus.kind = kind;
+            nexus.busy = busy;
+            nexus.snapshot.phase = phase.into();
+            nexus.command_pending = pending;
+            let capture = kind == Some(NexusKind::Capture);
+            let expected: &[(&[LiveId], bool, bool)] = &[
+                (ids!(start), !busy, true),
+                (
+                    ids!(stop),
+                    capture && busy && phase != "stopping",
+                    capture && busy,
+                ),
+            ];
+            reload_capture_controls(
+                &mut host,
+                "nexus_setup",
+                &backend,
+                expected,
+                &format!("{kind:?}, busy={busy}, {phase}, pending={pending}"),
+            );
+        }
+    }
+
+    #[test]
+    fn native_capture_appearance_reload_preserves_record_save_and_discard_guards() {
+        use dorobot_flex::api::{TakeReview, TakeVerdict};
+
+        let _light = RestoreLightMode(dorobot_flex::ui::frame::light_mode());
+        let mut host = capture_host();
+        let mut backend = CaptureSnapshotBackend::new();
+        backend.record.profile_label = "Offline test rig".into();
+        let paths: &[&[LiveId]] = &[
+            ids!(transport.btn_record),
+            ids!(transport.btn_save),
+            ids!(transport.btn_discard),
+            ids!(transport.btn_rerecord),
+        ];
+        // Expected permissions are explicit for each user-visible capture state.
+        // An ongoing recording keeps its Stop button available, including while
+        // background work is busy. Saving a reviewed take disables every action.
+        for (case, ready, recording, busy, take, permissions) in [
+            (
+                "not ready",
+                false,
+                false,
+                false,
+                false,
+                [false, false, false, false],
+            ),
+            (
+                "ready",
+                true,
+                false,
+                false,
+                false,
+                [true, false, false, false],
+            ),
+            (
+                "recording",
+                true,
+                true,
+                false,
+                false,
+                [true, false, false, false],
+            ),
+            (
+                "recording and busy",
+                true,
+                true,
+                true,
+                false,
+                [true, false, false, false],
+            ),
+            (
+                "finishing",
+                true,
+                false,
+                true,
+                false,
+                [false, false, false, false],
+            ),
+            (
+                "review",
+                true,
+                false,
+                false,
+                true,
+                [false, true, true, true],
+            ),
+            (
+                "saving",
+                true,
+                false,
+                true,
+                true,
+                [false, false, false, false],
+            ),
+            (
+                "saved",
+                true,
+                false,
+                false,
+                false,
+                [true, false, false, false],
+            ),
+        ] {
+            backend.record.ready_to_record = ready;
+            backend.record.recording = recording;
+            backend.record.busy = busy;
+            backend.record.last_take = take.then(|| TakeReview {
+                thumbnails: Vec::new(),
+                verdict: TakeVerdict::ReadyToSave,
+                warnings: Vec::new(),
+            });
+            let expected: Vec<_> = paths
+                .iter()
+                .zip(permissions)
+                .map(|(path, enabled)| (*path, enabled, true))
+                .collect();
+            sync_capture_panel(&mut host, "page_record", &backend);
+            let root = host.pages.widget(&host.cx, ids!(page_record));
+            assert_eq!(
+                root.button(&host.cx, ids!(transport.btn_record)).text(),
+                if recording { "Stop" } else { "Record" }
+            );
+            reload_capture_controls(
+                &mut host,
+                "page_record",
+                &backend,
+                &expected,
+                case,
+            );
+        }
+    }
 }

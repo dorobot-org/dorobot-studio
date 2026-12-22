@@ -320,6 +320,8 @@ fn flat(text: &str) -> String {
 pub struct DvizNavPanel {
     root: WidgetRef,
     session: &'static DvizSession,
+    /// The layout chosen at construction, independent of viewport availability.
+    embedded: bool,
     viewport: Option<WidgetRef>,
     /// The active connection and source whose scene the embedded map drew.
     navigation_source: Option<(u64, Option<String>)>,
@@ -444,6 +446,7 @@ impl DvizNavPanel {
         let panel = Self {
             root: WidgetRef::script_from_value(vm, value),
             session,
+            embedded,
             viewport,
             navigation_source: None,
             command_target: None,
@@ -494,7 +497,7 @@ impl DvizNavPanel {
     /// and the swatches back to their source, so those are set again too.
     fn apply_theme(&mut self, cx: &mut Cx, light: f64) {
         frame::apply_light(cx, &self.root, THEMED, light);
-        if self.viewport.is_some() {
+        if self.embedded {
             frame::apply_light(cx, &self.root, console_layout::THEMED, light);
             self.footer_connected = None;
         }
@@ -516,7 +519,7 @@ impl DvizNavPanel {
     /// Everything from a fresh snapshot.
     fn refresh(&mut self, cx: &mut Cx) {
         let snapshot = self.session.snapshot();
-        let embedded = self.viewport.is_some();
+        let embedded = self.embedded;
         let source = snapshot.navigation_source();
         let scene = if embedded {
             source.map(|(_, scene)| scene)
@@ -725,7 +728,7 @@ impl DvizNavPanel {
         let colors: Vec<[u8; 4]> = SWATCHES
             .iter()
             .map(|(_, entity)| {
-                if self.viewport.is_some() {
+                if self.embedded {
                     console_layer_color(entity)
                 } else {
                     layer_color(nav, entity)
@@ -758,7 +761,7 @@ impl PluginPanel for DvizNavPanel {
     }
 
     fn reapply_source(&self, vm: &mut ScriptVm) -> Option<ScriptValue> {
-        Some(Self::layout(vm, self.viewport.is_some()))
+        Some(Self::layout(vm, self.embedded))
     }
 
     fn sync(&mut self, cx: &mut Cx, _: &PanelContext<'_>) {
@@ -787,7 +790,7 @@ impl PluginPanel for DvizNavPanel {
         }
         let map = self.root.dviz_map2_d(cx, ids!(map));
         if let Some(command) = map.sent(actions) {
-            if self.viewport.is_none() {
+            if !self.embedded {
                 self.session.send_command(command);
             } else if let Some((generation, robot)) = &self.command_target {
                 self.session
@@ -837,6 +840,61 @@ impl PluginPanel for DvizNavPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reapply_preserves_constructor_layout_without_a_viewport() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let session: &'static DvizSession = Box::leak(Box::new(DvizSession::new()));
+        let (mut embedded, mut standalone) = cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            crate::DvizPlugin.register(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                Label{text: "Test viewport"}
+            });
+            let viewport = WidgetRef::script_from_value(vm, value);
+            let embedded = DvizNavPanel::create_with_viewport(vm, session, viewport);
+            let standalone = DvizNavPanel::create(vm, session);
+            assert!(vm.take_errors().is_empty());
+            (embedded, standalone)
+        });
+        let embedded_uid = embedded.root.widget_uid();
+        let standalone_uid = standalone.root.widget_uid();
+        // Temporarily unmount the viewport without changing the panel's layout.
+        let viewport = embedded.viewport.take().expect("embedded viewport");
+        let mount = embedded.root.widget(&cx, ids!(viewport_mount));
+        mount.borrow_mut::<View>().unwrap().children.clear();
+        cx.widget_tree_mark_dirty(mount.widget_uid());
+
+        cx.with_vm(|vm| {
+            embedded.reapply(vm);
+            standalone.reapply(vm);
+            assert!(vm.take_errors().is_empty());
+        });
+        embedded.mount_viewport(&mut cx);
+        assert_eq!(embedded.root.widget_uid(), embedded_uid);
+        assert!(!embedded
+            .root
+            .widget(&cx, ids!(navigation_columns))
+            .is_empty());
+        assert!(embedded.root.widget(&cx, ids!(toolbar)).is_empty());
+        let mount = embedded.root.widget(&cx, ids!(viewport_mount));
+        assert!(mount.borrow::<View>().unwrap().children.is_empty());
+        assert_eq!(standalone.root.widget_uid(), standalone_uid);
+        assert!(!standalone.root.widget(&cx, ids!(toolbar)).is_empty());
+        assert!(standalone
+            .root
+            .widget(&cx, ids!(navigation_columns))
+            .is_empty());
+
+        embedded.viewport = Some(viewport.clone());
+        embedded.mount_viewport(&mut cx);
+        assert_eq!(
+            embedded.root.widget(&cx, ids!(viewport)).widget_uid(),
+            viewport.widget_uid()
+        );
+    }
 
     #[test]
     fn embedded_tools_require_status_from_the_command_target() {
