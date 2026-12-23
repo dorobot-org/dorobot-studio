@@ -10,3 +10,7 @@ dorobot-studio-plugin = { path = "../../crates/dorobot-studio-plugin" }
 log = { workspace = true }
 makepad-widgets = { workspace = true }
 serde_json.workspace = true
+
+[dev-dependencies]
+# 复用工作区已锁定的 sha2 0.10.9（Cargo.lock 不引入任何新外部 crate）
+sha2 = "0.10"

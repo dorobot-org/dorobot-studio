@@ -2139,6 +2139,7 @@ dependencies = [
  "log",
  "makepad-widgets",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
