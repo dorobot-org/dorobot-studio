@@ -386,7 +386,7 @@ impl ScriptHook for RobotView {
 
     fn on_after_apply(
         &mut self,
-        _vm: &mut ScriptVm,
+        vm: &mut ScriptVm,
         apply: &Apply,
         _scope: &mut Scope,
         _value: ScriptValue,
@@ -395,7 +395,12 @@ impl ScriptHook for RobotView {
             self.camera = camera;
         }
         if apply.is_reload() {
-            self.pending_reapply_redraw = true;
+            if self.visible && self.view_rect.size.x <= 1.0 {
+                self.pending_reapply_redraw = false;
+                vm.with_cx_mut(|cx| cx.redraw_all());
+            } else {
+                self.pending_reapply_redraw = true;
+            }
         }
     }
 }
@@ -2170,5 +2175,29 @@ mod tests {
             assert!(rv.visible);
             assert!(!rv.pending_reapply_redraw);
         }
+    }
+
+    #[test]
+    fn reapply_requests_redraw_immediately_for_visible_collapsed_robot_view() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let (widget, source) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                RobotView{ visible: true }
+            });
+            (WidgetRef::script_from_value(vm, value), value)
+        });
+
+        cx.with_vm(|vm| {
+            let mut rv = widget.borrow_mut::<RobotView>().unwrap();
+            assert!(rv.visible);
+            assert!(rv.view_rect.size.x <= 1.0);
+            rv.on_after_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), source);
+            assert!(!rv.pending_reapply_redraw);
+        });
     }
 }
