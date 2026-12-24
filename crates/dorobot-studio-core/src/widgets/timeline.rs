@@ -117,7 +117,7 @@ pub enum TimelineAction {
     None,
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct Timeline {
     #[deref]
     view: View,
@@ -131,6 +131,8 @@ pub struct Timeline {
     // Playback state
     #[rust]
     is_playing: bool,
+    #[rust]
+    themed_dark_mode: Option<u64>,
     #[rust]
     playback_speed: f64,
 
@@ -159,6 +161,20 @@ pub struct Timeline {
     // Cached ruler rect
     #[rust]
     ruler_rect: Rect,
+}
+
+impl ScriptHook for Timeline {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
+        }
+    }
 }
 
 impl Widget for Timeline {
@@ -217,11 +233,14 @@ impl Widget for Timeline {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // Apply theme
         let dm = get_global_dark_mode();
-        for path in [ids!(ruler_area), ids!(track_area)] {
-            let mut view = self.view.view(cx, path);
-            script_apply_eval!(cx, view, {
-                draw_bg +: { dark_mode: #(dm) }
-            });
+        if self.themed_dark_mode != Some(dm.to_bits()) {
+            self.themed_dark_mode = Some(dm.to_bits());
+            for path in [ids!(ruler_area), ids!(track_area)] {
+                let mut view = self.view.view(cx, path);
+                script_apply_eval!(cx, view, {
+                    draw_bg +: { dark_mode: #(dm) }
+                });
+            }
         }
 
         // First draw the view structure

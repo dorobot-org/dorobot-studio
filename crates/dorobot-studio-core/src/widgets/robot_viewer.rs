@@ -258,6 +258,8 @@ pub struct RobotViewer {
     // Texture for displaying rendered frame
     #[rust]
     frame_texture: Option<Texture>,
+    #[rust]
+    themed_dark_mode: Option<u64>,
 
     // UI state
     #[rust]
@@ -291,6 +293,18 @@ impl ScriptHook for RobotViewer {
 
             // Start refresh timer (30 fps)
             self.refresh_timer = vm.with_cx_mut(|cx| cx.start_interval(0.033));
+        }
+    }
+
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
         }
     }
 }
@@ -359,49 +373,51 @@ impl Widget for RobotViewer {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // Apply theme to all themed elements
         let dm = makepad_app_shell::theme::get_global_dark_mode();
-
-        // Header / viewport / joint info backgrounds
-        for path in [ids!(header), ids!(viewport), ids!(joint_info)] {
-            let mut view = self.view.view(cx, path);
-            script_apply_eval!(cx, view, {
+        if self.themed_dark_mode != Some(dm.to_bits()) {
+            self.themed_dark_mode = Some(dm.to_bits());
+            // Header / viewport / joint info backgrounds
+            for path in [ids!(header), ids!(viewport), ids!(joint_info)] {
+                let mut view = self.view.view(cx, path);
+                script_apply_eval!(cx, view, {
+                    draw_bg +: { dark_mode: #(dm) }
+                });
+            }
+            let mut reset_btn = self.view.button(cx, ids!(header.reset_view_btn));
+            script_apply_eval!(cx, reset_btn, {
                 draw_bg +: { dark_mode: #(dm) }
+                draw_text +: { dark_mode: #(dm) }
             });
-        }
-        let mut reset_btn = self.view.button(cx, ids!(header.reset_view_btn));
-        script_apply_eval!(cx, reset_btn, {
-            draw_bg +: { dark_mode: #(dm) }
-            draw_text +: { dark_mode: #(dm) }
-        });
 
-        // Title, placeholder/loading labels, and per-joint name/value labels
-        for path in [
-            ids!(header.title) as &[LiveId],
-            ids!(viewport.placeholder.placeholder_label),
-            ids!(viewport.loading.loading_label),
-        ] {
-            let mut label = self.view.label(cx, path);
-            script_apply_eval!(cx, label, {
-                draw_text +: { dark_mode: #(dm) }
-            });
-        }
-        for path in [
-            ids!(joint_info.joint_0.name),
-            ids!(joint_info.joint_0.value),
-            ids!(joint_info.joint_1.name),
-            ids!(joint_info.joint_1.value),
-            ids!(joint_info.joint_2.name),
-            ids!(joint_info.joint_2.value),
-            ids!(joint_info.joint_3.name),
-            ids!(joint_info.joint_3.value),
-            ids!(joint_info.joint_4.name),
-            ids!(joint_info.joint_4.value),
-            ids!(joint_info.joint_5.name),
-            ids!(joint_info.joint_5.value),
-        ] {
-            let mut label = self.view.label(cx, path);
-            script_apply_eval!(cx, label, {
-                draw_text +: { dark_mode: #(dm) }
-            });
+            // Title, placeholder/loading labels, and per-joint name/value labels
+            for path in [
+                ids!(header.title) as &[LiveId],
+                ids!(viewport.placeholder.placeholder_label),
+                ids!(viewport.loading.loading_label),
+            ] {
+                let mut label = self.view.label(cx, path);
+                script_apply_eval!(cx, label, {
+                    draw_text +: { dark_mode: #(dm) }
+                });
+            }
+            for path in [
+                ids!(joint_info.joint_0.name),
+                ids!(joint_info.joint_0.value),
+                ids!(joint_info.joint_1.name),
+                ids!(joint_info.joint_1.value),
+                ids!(joint_info.joint_2.name),
+                ids!(joint_info.joint_2.value),
+                ids!(joint_info.joint_3.name),
+                ids!(joint_info.joint_3.value),
+                ids!(joint_info.joint_4.name),
+                ids!(joint_info.joint_4.value),
+                ids!(joint_info.joint_5.name),
+                ids!(joint_info.joint_5.value),
+            ] {
+                let mut label = self.view.label(cx, path);
+                script_apply_eval!(cx, label, {
+                    draw_text +: { dark_mode: #(dm) }
+                });
+            }
         }
 
         self.view.draw_walk(cx, scope, walk)

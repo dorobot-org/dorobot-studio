@@ -592,6 +592,30 @@ enum FolderRequest {
     Download(String),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct LiveControlsSnapshot {
+    selected_plugin: Option<String>,
+    screen: Screen,
+    nexus_record: bool,
+    workflow: dorobot_studio_core::api::workflow::WorkflowState,
+    recording: bool,
+    has_last_take: bool,
+    profile_label: String,
+    record_saved: u32,
+    has_nano: bool,
+    nano_active: bool,
+    has_live: bool,
+    live_task: String,
+    live_conn_phase: Option<dorobot_studio_core::api::live::ConnectionPhase>,
+    live_conn_has_dataset: bool,
+    rig_editing: bool,
+    external_stream: bool,
+    workflow_help: bool,
+    workflow_more: bool,
+    language: Language,
+    light_bits: u64,
+}
+
 #[derive(Script, ScriptHook)]
 pub struct App {
     #[live]
@@ -663,6 +687,9 @@ pub struct App {
     /// 上一次渲染双流程引导条的文字快照；仅在轨道/步骤/语言或样式重载变化时重设按钮文案。
     #[rust]
     flow_drawn: Option<(WorkflowTrack, Option<usize>, Language, u64)>,
+    /// 上一次同步工作流与实机控制条的状态快照；未变化时跳过无谓的 `script_apply_eval!` 重绘。
+    #[rust]
+    live_controls_drawn: Option<LiveControlsSnapshot>,
 }
 
 impl App {
@@ -1021,7 +1048,48 @@ impl App {
     fn nexus_record(&self) -> bool {
         self.backend.nexus().is_some_and(|state| state.kind == Some(NexusKind::Capture) && state.busy)
     }
-    fn sync_live_controls(&self, cx: &mut Cx) {
+    fn sync_live_controls(&mut self, cx: &mut Cx) {
+        let light = frame::light_mode();
+        let connection = self.backend.live_connection();
+        let record = self.backend.record();
+        let playback = self.backend.playback();
+        let snapshot = LiveControlsSnapshot {
+            selected_plugin: self.plugins.selected().map(str::to_owned),
+            screen: self.backend.screen(),
+            nexus_record: self.nexus_record(),
+            workflow: self.backend.workflow().clone(),
+            recording: record.recording,
+            has_last_take: record.last_take.is_some(),
+            profile_label: record.profile_label.clone(),
+            record_saved: record.saved,
+            has_nano: self.backend.hardware().nano.is_some(),
+            nano_active: self
+                .backend
+                .hardware()
+                .nano
+                .as_ref()
+                .is_some_and(|n| n.active),
+            has_live: playback.live.is_some(),
+            live_task: playback.stats.task.clone(),
+            live_conn_phase: connection.map(|c| c.phase),
+            live_conn_has_dataset: connection.is_some_and(|c| c.dataset.is_some()),
+            rig_editing: self.rig_editing,
+            external_stream: self.external_stream,
+            workflow_help: self.workflow_help,
+            workflow_more: self.workflow_more,
+            language: self.language,
+            light_bits: light.to_bits(),
+        };
+        let drifted = self
+            .ui
+            .widget(cx, ids!(workflow))
+            .borrow::<View>()
+            .is_some_and(|v| frame::light_needs_apply(frame::read_light(cx, &v.draw_bg), light));
+        if !drifted && self.live_controls_drawn.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.live_controls_drawn = Some(snapshot);
+
         if self.plugins.selected().is_some() {
             for path in [ids!(workflow), ids!(live_bar), ids!(gamepad_help)] {
                 self.ui.widget(cx, path).set_visible(cx, false);
@@ -1503,7 +1571,7 @@ mod navigation_tests {
             // 否则 `--tests` 构建缺字段，而 `--bin` 构建照样通过。
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
-            flow_track: WorkflowTrack::Sim, flow_drawn: None,
+            flow_track: WorkflowTrack::Sim, flow_drawn: None, live_controls_drawn: None,
         }
     }
 
@@ -1556,7 +1624,7 @@ mod navigation_tests {
             monitor_open: false, sidebar_width: 196.0, resizing_sidebar: false, data_screen: Screen::Library,
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
-            flow_track: WorkflowTrack::Sim, flow_drawn: None,
+            flow_track: WorkflowTrack::Sim, flow_drawn: None, live_controls_drawn: None,
         };
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -1834,6 +1902,45 @@ mod navigation_tests {
             }
         }
         assert_eq!(evaluated, 48);
+    }
+
+    #[test]
+    fn live_controls_snapshot_distinguishes_connection_phases() {
+        use dorobot_studio_core::api::live::ConnectionPhase;
+
+        let base = LiveControlsSnapshot {
+            selected_plugin: None,
+            screen: Screen::Live,
+            nexus_record: false,
+            workflow: dorobot_studio_core::api::workflow::WorkflowState::default(),
+            recording: false,
+            has_last_take: false,
+            profile_label: String::new(),
+            record_saved: 0,
+            has_nano: false,
+            nano_active: false,
+            has_live: false,
+            live_task: String::new(),
+            live_conn_phase: Some(ConnectionPhase::Connecting),
+            live_conn_has_dataset: false,
+            rig_editing: false,
+            external_stream: true,
+            workflow_help: false,
+            workflow_more: false,
+            language: Language::English,
+            light_bits: 0.0_f64.to_bits(),
+        };
+        let streaming = LiveControlsSnapshot {
+            live_conn_phase: Some(ConnectionPhase::Streaming),
+            ..base.clone()
+        };
+        let failed = LiveControlsSnapshot {
+            live_conn_phase: Some(ConnectionPhase::Error),
+            ..base.clone()
+        };
+        assert_ne!(base, streaming);
+        assert_ne!(base, failed);
+        assert_ne!(streaming, failed);
     }
 }
 
@@ -2963,6 +3070,7 @@ impl AppMain for App {
             }
         }
         if matches!(event, Event::LiveEdit | Event::ScriptReapply) && self.started {
+            self.live_controls_drawn = None;
             self.plugins.reapply(cx);
             let pages = self.ui.widget(cx, ids!(pages));
             let toolbox = self.ui.widget(cx, ids!(plugin_tools));

@@ -386,10 +386,26 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct LibraryScreen {
     #[deref]
     view: View,
+    #[rust]
+    last_synced: Option<(LibraryState, u64)>,
+}
+
+impl ScriptHook for LibraryScreen {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.last_synced = None;
+        }
+    }
 }
 
 impl Widget for LibraryScreen {
@@ -463,6 +479,19 @@ impl LibraryScreenRef {
         let Some(mut inner) = self.borrow_mut() else {
             return;
         };
+        let drifted = crate::ui::frame::light_needs_apply(
+            crate::ui::frame::read_light(cx, &inner.view.draw_bg),
+            light,
+        );
+        if !drifted
+            && inner
+                .last_synced
+                .as_ref()
+                .is_some_and(|(prev, prev_light)| prev == state && *prev_light == light.to_bits())
+        {
+            return;
+        }
+        inner.last_synced = Some((state.clone(), light.to_bits()));
         let root = &mut inner.view;
         root.widget(cx, ids!(left_col.no_datasets))
             .set_visible(cx, state.datasets.is_empty());
@@ -644,5 +673,80 @@ impl LibraryScreenRef {
                 None => cell.set_visible(cx, false),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{DatasetSummary, SyncState};
+
+    #[test]
+    fn script_reapply_invalidates_sync_cache_even_in_dark_mode() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        crate::ui::frame::set_light_mode(0.0);
+
+        let (screen_ref, source) = cx.with_vm(|vm| {
+            crate::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                LibraryScreen{}
+            });
+            let widget = WidgetRef::script_from_value(vm, value);
+            (widget.as_library_screen(), value)
+        });
+
+        let state = LibraryState {
+            datasets: vec![DatasetSummary {
+                id: "ds-1".into(),
+                name: "Demo Dataset".into(),
+                episodes: 3,
+                fps: 30.0,
+                robot: "Adora Nano".into(),
+                size_gb: 0.4,
+                good: 2,
+                bad: 1,
+                sync: SyncState::LocalOnly,
+                thumbnail: None,
+                path: std::path::PathBuf::from("/tmp/demo"),
+            }],
+            ..Default::default()
+        };
+
+        screen_ref.sync(&mut cx, &state);
+        assert!(screen_ref.borrow().unwrap().last_synced.is_some());
+        assert_eq!(
+            screen_ref
+                .borrow()
+                .unwrap()
+                .view
+                .label(&cx, ids!(left_col.grid.row_a.card_0.body.name))
+                .text(),
+            "Demo Dataset"
+        );
+
+        // Simulate an async style reload / ScriptReapply while dark mode (0.0)
+        // matches the DSL default `light: instance(0.0)`.
+        cx.with_vm(|vm| {
+            let mut inner = screen_ref.borrow_mut().unwrap();
+            inner.script_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), source);
+        });
+        assert!(screen_ref.borrow().unwrap().last_synced.is_none());
+
+        // Re-syncing the same state must repopulate dynamic labels instead of
+        // hitting a stale cache.
+        screen_ref.sync(&mut cx, &state);
+        assert!(screen_ref.borrow().unwrap().last_synced.is_some());
+        assert_eq!(
+            screen_ref
+                .borrow()
+                .unwrap()
+                .view
+                .label(&cx, ids!(left_col.grid.row_a.card_0.body.name))
+                .text(),
+            "Demo Dataset"
+        );
     }
 }

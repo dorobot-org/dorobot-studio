@@ -157,7 +157,7 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct VideoPlayer {
     #[deref]
     view: View,
@@ -165,6 +165,8 @@ pub struct VideoPlayer {
     // Video state
     #[rust]
     current_frame: u64,
+    #[rust]
+    themed_dark_mode: Option<u64>,
     #[rust]
     total_frames: u64,
     #[rust]
@@ -288,6 +290,20 @@ fn get_char_bitmap(c: char) -> Option<[u8; 7]> {
     }
 }
 
+impl ScriptHook for VideoPlayer {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.themed_dark_mode = None;
+        }
+    }
+}
+
 impl Widget for VideoPlayer {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
@@ -296,15 +312,18 @@ impl Widget for VideoPlayer {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // Apply theme
         let dm = get_global_dark_mode();
-        script_apply_eval!(cx, self.view, {
-            draw_bg +: { dark_mode: #(dm) }
-        });
-        let mut placeholder_label = self
-            .view
-            .label(cx, ids!(video_area.placeholder.placeholder_label));
-        script_apply_eval!(cx, placeholder_label, {
-            draw_text +: { dark_mode: #(dm) }
-        });
+        if self.themed_dark_mode != Some(dm.to_bits()) {
+            self.themed_dark_mode = Some(dm.to_bits());
+            script_apply_eval!(cx, self.view, {
+                draw_bg +: { dark_mode: #(dm) }
+            });
+            let mut placeholder_label = self
+                .view
+                .label(cx, ids!(video_area.placeholder.placeholder_label));
+            script_apply_eval!(cx, placeholder_label, {
+                draw_text +: { dark_mode: #(dm) }
+            });
+        }
 
         let step = self.view.draw_walk(cx, scope, walk);
         if step.is_done() {

@@ -402,7 +402,7 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct RecordScreen {
     #[rust]
     loaded_urdf: Option<(std::path::PathBuf, std::path::PathBuf)>,
@@ -412,8 +412,24 @@ pub struct RecordScreen {
     model_error: Option<String>,
     #[rust]
     latest_pose: Vec<f32>,
+    #[rust]
+    last_synced: Option<(RecordState, u64)>,
     #[deref]
     view: View,
+}
+
+impl ScriptHook for RecordScreen {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.last_synced = None;
+        }
+    }
 }
 
 impl Widget for RecordScreen {
@@ -487,6 +503,21 @@ impl RecordScreenRef {
             };
         } else { inner.finish_model(cx); }
         inner.sync_model_status(cx);
+        let drifted = dorobot_studio_core::ui::frame::light_needs_apply(
+            dorobot_studio_core::ui::frame::read_light(cx, &inner.view.draw_bg),
+            light,
+        );
+        let idle = !st.recording && st.previews.is_empty() && st.last_take.is_none();
+        if idle
+            && !drifted
+            && inner
+                .last_synced
+                .as_ref()
+                .is_some_and(|(prev, prev_light)| prev == st && *prev_light == light.to_bits())
+        {
+            return;
+        }
+        inner.last_synced = Some((st.clone(), light.to_bits()));
         let RecordScreen {
             view: root,
             ..

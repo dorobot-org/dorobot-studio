@@ -283,6 +283,8 @@ pub struct RobotView {
     #[rust]
     area: Area,
     #[rust(false)]
+    pending_reapply_redraw: bool,
+    #[rust(false)]
     initialized: bool,
     #[rust]
     robot: Option<Robot>,
@@ -384,13 +386,21 @@ impl ScriptHook for RobotView {
 
     fn on_after_apply(
         &mut self,
-        _vm: &mut ScriptVm,
-        _apply: &Apply,
+        vm: &mut ScriptVm,
+        apply: &Apply,
         _scope: &mut Scope,
         _value: ScriptValue,
     ) {
         if let Some(camera) = self.camera_before_reapply.take() {
             self.camera = camera;
+        }
+        if apply.is_reload() {
+            if self.visible && self.view_rect.size.x <= 1.0 {
+                self.pending_reapply_redraw = false;
+                vm.with_cx_mut(|cx| cx.redraw_all());
+            } else {
+                self.pending_reapply_redraw = true;
+            }
         }
     }
 }
@@ -1867,8 +1877,14 @@ impl WidgetNode for RobotView {
     }
 
     fn set_visible(&mut self, cx: &mut Cx, visible: bool) {
+        let changed = self.visible != visible;
         self.visible = visible;
-        self.area.redraw(cx);
+        if visible && (changed || self.pending_reapply_redraw) && self.view_rect.size.x <= 1.0 {
+            self.pending_reapply_redraw = false;
+            cx.redraw_all();
+        } else if changed {
+            self.area.redraw(cx);
+        }
     }
 }
 
@@ -1883,11 +1899,20 @@ impl Widget for RobotView {
         // pan: shift+drag, right-drag or middle-drag (XrCamera only orbits/zooms)
         // A late script re-apply (web: fires when resources finish loading)
         // resets #[rust] state — view_rect, camera viewport — after the last
-        // draw. Self-heal: any event in that state forces a redraw, which
-        // repopulates them; until then accept pointer input everywhere.
-        if self.view_rect.size.x <= 1.0 {
+        // draw. Only self-heal on re-apply or direct pointer interaction when
+        // visible; unrendered instances on hidden pages/windows also receive
+        // background Timer/Signal events and must not trigger 60 Hz full
+        // redraws while idle.
+        if self.visible
+            && self.view_rect.size.x <= 1.0
+            && matches!(
+                event,
+                Event::ScriptReapply | Event::LiveEdit | Event::MouseDown(_) | Event::Scroll(_)
+            )
+        {
             // state can be reset behind our back (web script re-apply);
             // self.area resets too, so redraw globally to repopulate
+            self.pending_reapply_redraw = false;
             cx.redraw_all();
         }
         let in_view = |abs: DVec2, rect: &Rect| rect.size.x <= 1.0 || rect.contains(abs);
@@ -2028,6 +2053,7 @@ impl Widget for RobotView {
             return DrawStep::done();
         }
         self.view_rect = rect;
+        self.pending_reapply_redraw = false;
 
         self.ensure_initialized(cx.cx);
         self.ensure_geometries(cx.cx);
@@ -2105,5 +2131,73 @@ impl Widget for RobotView {
         self.draw_bg.draw_abs(cx, rect);
         self.area = self.draw_bg.area();
         DrawStep::done()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reapply_marks_hidden_robot_view_for_one_shot_redraw_when_shown() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let (widget, source) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                RobotView{ visible: false }
+            });
+            (WidgetRef::script_from_value(vm, value), value)
+        });
+
+        {
+            let mut rv = widget.borrow_mut::<RobotView>().unwrap();
+            assert!(!rv.visible);
+            assert!(!rv.pending_reapply_redraw);
+            rv.set_visible(&mut cx, false);
+            assert!(!rv.pending_reapply_redraw);
+        }
+
+        cx.with_vm(|vm| {
+            let mut rv = widget.borrow_mut::<RobotView>().unwrap();
+            rv.on_after_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), source);
+        });
+
+        {
+            let mut rv = widget.borrow_mut::<RobotView>().unwrap();
+            assert!(rv.pending_reapply_redraw);
+            // Showing consumes the one-shot reapply redraw flag without leaving
+            // it armed for repeated no-op set_visible(true) calls.
+            rv.set_visible(&mut cx, true);
+            assert!(rv.visible);
+            assert!(!rv.pending_reapply_redraw);
+        }
+    }
+
+    #[test]
+    fn reapply_requests_redraw_immediately_for_visible_collapsed_robot_view() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let (widget, source) = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                RobotView{ visible: true }
+            });
+            (WidgetRef::script_from_value(vm, value), value)
+        });
+
+        cx.with_vm(|vm| {
+            let mut rv = widget.borrow_mut::<RobotView>().unwrap();
+            assert!(rv.visible);
+            assert!(rv.view_rect.size.x <= 1.0);
+            rv.on_after_apply(vm, &Apply::ScriptReapply, &mut Scope::empty(), source);
+            assert!(!rv.pending_reapply_redraw);
+        });
     }
 }
