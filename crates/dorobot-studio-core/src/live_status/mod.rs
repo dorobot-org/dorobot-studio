@@ -22,6 +22,7 @@
 //! 数据层见 [`run`]，传输见 [`zen`]，连接与选择的持有见 [`session`]，界面文字见
 //! [`strip`]。
 
+pub mod diagnostics_history;
 pub mod hub;
 pub mod model;
 pub mod run;
@@ -29,6 +30,12 @@ pub mod session;
 pub mod strip;
 pub mod zen;
 
+pub use diagnostics_history::{
+    history_key, metrics_key, query_diagnostics_history, subscribe_four_layer_metrics,
+    DiagnosticsHistoryQuery, DiagnosticsHistoryReply, DriverLayerMetrics, FourLayerMetrics,
+    FourLayers, HardwareLayerMetrics, MetricsSubscription, MiddlewareLayerMetrics, NpuMetrics,
+    TaskLayerMetrics,
+};
 pub use hub::{open_addresses, subscribe, watch, Feed, FlowSummary, Subscription, Watcher};
 pub use model::{LogLine, MAX_LOG_LINES};
 pub use run::{

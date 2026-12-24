@@ -133,3 +133,7 @@ jobs:
           else
             echo "The Nexus worker is absent from this revision."
           fi
+      - name: Test F-07.2 live status publisher
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tools/f072-live-status/tests -v
