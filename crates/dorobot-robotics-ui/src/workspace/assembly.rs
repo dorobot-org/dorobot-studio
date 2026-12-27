@@ -1708,3 +1708,66 @@ impl RoboticsPanel {
         self.theme = None;
     }
 }
+
+#[cfg(test)]
+pub(crate) fn format_sequence_receipt_line(
+    receipt: &crate::unified_orchestration::SequenceStepReceipt,
+    en: bool,
+) -> String {
+    let sec = receipt.elapsed_ms as f64 / 1000.0;
+    let step_no = receipt.index + 1;
+    if receipt.simulation_stub {
+        return if en {
+            format!(
+                "[STUB] #{step_no} {} · {sec:.2}s · Logical stub only (not physical arrival evidence) — {}",
+                receipt.label, receipt.message
+            )
+        } else {
+            format!(
+                "[模拟桩 STUB] 第{step_no}步 {} · 耗时 {sec:.2}s · 仅逻辑桩 · 不构成物理到位证据 — {}",
+                receipt.label, receipt.message
+            )
+        };
+    }
+    match receipt.observed_success {
+        Some(true) => {
+            if en {
+                format!(
+                    "[✓] #{step_no} {} · {sec:.2}s · Measured pass — {}",
+                    receipt.label, receipt.message
+                )
+            } else {
+                format!(
+                    "[✓] 第{step_no}步 {} · 耗时 {sec:.2}s · 实测通过 — {}",
+                    receipt.label, receipt.message
+                )
+            }
+        }
+        Some(false) => {
+            if en {
+                format!(
+                    "[✕] #{step_no} {} · {sec:.2}s · Measured fail — {}",
+                    receipt.label, receipt.message
+                )
+            } else {
+                format!(
+                    "[✕] 第{step_no}步 {} · 耗时 {sec:.2}s · 实测失败 — {}",
+                    receipt.label, receipt.message
+                )
+            }
+        }
+        None => {
+            if en {
+                format!(
+                    "[○] #{step_no} {} · {sec:.2}s · Unassessed — {}",
+                    receipt.label, receipt.message
+                )
+            } else {
+                format!(
+                    "[○] 第{step_no}步 {} · 耗时 {sec:.2}s · 未评估 — {}",
+                    receipt.label, receipt.message
+                )
+            }
+        }
+    }
+}

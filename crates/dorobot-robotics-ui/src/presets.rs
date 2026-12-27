@@ -150,10 +150,10 @@ pub(crate) fn example(
         ),
         principal_device: device_ref,
         contract: contract.clone(),
+        simulator: SimulatorBackend::Mujoco,
         layout: json!({"environment_id":if fixed{"g1-nearbench-blocks"}else{"flat"},"observation_profile_id":if fixed{"nexus-balanced-rgbd-v3"}else{"zealot.head-rgb.v1"},"instances":[]}),
         props: json!({"source":"environment_catalog"}),
-        simulator: Default::default(),
-        robot_initial_pose: Default::default(),
+        robot_initial_pose: RobotInitialPose::default(),
         builtin_sample: false,
     };
     let conditions = SuccessConditions {
@@ -188,6 +188,165 @@ pub(crate) fn example(
         call_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
         conditions,
         configuration,
+    };
+    (device, scene, task)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TeleopPreset {
+    G1Dex1Sim,
+    G1Dex1Real,
+}
+
+/// Pure-metadata 25-DoF Unitree G1 + Dex1 presets aligned with `dorobot/configs/robot_profiles/`.
+/// Allocates no simulation, subprocess, network connection or listening port.
+pub(crate) fn teleop_preset(
+    store: &ResourceStore,
+    preset: TeleopPreset,
+) -> (DeviceDefinition, SceneDefinition, TaskDefinition) {
+    let is_real = preset == TeleopPreset::G1Dex1Real;
+    let stem = if is_real { "g1-dex1-real" } else { "g1-dex1-sim" };
+    let scene_id = if is_real {
+        "g1-dex1-tabletop-real-scene"
+    } else {
+        "g1-dex1-tabletop-sim-scene"
+    };
+    let task_id = if is_real {
+        "g1-dex1-real-pick-task"
+    } else {
+        "g1-dex1-sample-pick-task"
+    };
+    let profile_id = if is_real {
+        "unitree_g1_23dof_dex1_real"
+    } else {
+        "unitree_g1_23dof_dex1"
+    };
+    let next = |id: String, versions: Vec<&ResourceMeta>| ResourceRef {
+        id: id.clone(),
+        version: versions
+            .iter()
+            .filter(|m| m.reference.id == id)
+            .map(|m| m.reference.version)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    };
+    let meta = |reference: ResourceRef, name: &str, description: &str| ResourceMeta {
+        reference,
+        name: name.into(),
+        description: description.into(),
+    };
+    let device_ref = next(
+        format!("{stem}-device"),
+        store.devices.values().map(|v| &v.meta).collect(),
+    );
+    let scene_ref = next(
+        scene_id.into(),
+        store.scenes.values().map(|v| &v.meta).collect(),
+    );
+    let task_ref = next(
+        task_id.into(),
+        store.tasks.values().map(|v| &v.meta).collect(),
+    );
+    let cameras = json!(["head_rgb", "left_wrist_rgb", "right_wrist_rgb"]);
+    let contract = RobotContract {
+        robot_profile: profile_id.into(),
+        base_mode: BaseMode::Fixed,
+        action_schema: "dorobot.g1-23dof-dex1.pos25.v1".into(),
+        observation_schema: "dorobot.g1-23dof-dex1.qpos25-rgb3.v1".into(),
+        physics_profile: if is_real {
+            "real.g1-dex1.arm-sdk.v1"
+        } else {
+            "mujoco.g1-dex1.sim.v1"
+        }
+        .into(),
+        sensor_profile: "dorobot.g1-3cam-rgb.v1".into(),
+    };
+    let device_cfg = if is_real {
+        json!({
+            "cameras": cameras,
+            "physical_device_id": "g1-01",
+            "arp_ws_url": "ws://192.168.123.164:8090/ws",
+            "zenoh_endpoint": "tcp/192.168.123.164:7447"
+        })
+    } else {
+        json!({
+            "cameras": cameras,
+            "physical_device_id": "g1-sim-01"
+        })
+    };
+    let device = DeviceDefinition {
+        meta: meta(
+            device_ref.clone(),
+            if is_real {
+                "Unitree G1 23-DoF + Dex1 (Real)"
+            } else {
+                "Unitree G1 23-DoF + Dex1 (Sim)"
+            },
+            "Pure metadata preset; requires explicit connection or simulation launch.",
+        ),
+        contract: contract.clone(),
+        configuration: device_cfg,
+        readiness: "unloaded".into(),
+    };
+    let scene = SceneDefinition {
+        meta: meta(
+            scene_ref.clone(),
+            if is_real {
+                "G1 Dex1 桌面工作台（实机）"
+            } else {
+                "G1 Dex1 桌面工作台（仿真）"
+            },
+            "Standard 25-DoF G1 Dex1 3-camera tabletop scene metadata.",
+        ),
+        principal_device: device_ref.clone(),
+        contract: contract.clone(),
+        simulator: SimulatorBackend::Mujoco,
+        layout: json!({"environment_id": "g1-dex1-tabletop", "instances": []}),
+        props: json!({
+            "cameras": ["head_rgb", "left_wrist_rgb", "right_wrist_rgb"],
+            "source": "teleop_preset"
+        }),
+        robot_initial_pose: RobotInitialPose::default(),
+        builtin_sample: false,
+    };
+    let conditions = SuccessConditions {
+        observables: measured_completion_rules(),
+        ..SuccessConditions::default()
+    };
+    let task = TaskDefinition {
+        meta: meta(
+            task_ref,
+            if is_real {
+                "G1 Dex1 Real Tabletop Task"
+            } else {
+                "G1 Dex1 Tabletop Starter Task"
+            },
+            "G1 23-DoF + Dex1 tabletop starter task",
+        ),
+        scene: scene_ref,
+        contract,
+        call_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        conditions,
+        configuration: json!({
+            "dorobot_task_spec": {
+                "schema_version": "dorobot.task.spec/v2",
+                "lifecycle_state": "draft",
+                "provenance_mode": if is_real { "real" } else { "sim" },
+                "canonical_profile_id": profile_id,
+                "principal_device_ref": device_ref.key(),
+                "target_episodes": 20,
+                "project": "local",
+                "dataflow_template": if is_real { "g1_xr_teleop_record.yml" } else { "g1_sim_vr_collect.yml" },
+                "abnormal_ratio": 0.0,
+                "initial_state_desc": "G1 23-DoF + Dex1 tabletop starter task",
+                "reset_countdown_sec": 3,
+                "atomic_steps": [],
+                "raw_dataset_roots": [],
+                "archived": false,
+                "source": {"kind": "local"}
+            }
+        }),
     };
     (device, scene, task)
 }

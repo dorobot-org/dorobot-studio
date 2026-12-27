@@ -1,0 +1,908 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="webvr-token" content="__WEBVR_CSRF_TOKEN__">
+<title>DoRobot PICO 4 VR 头显视角 & 仿真场景</title>
+<style>
+  :root {
+    --bg: #11151b;
+    --panel: #181e27;
+    --panel-2: #1f2733;
+    --border: #2c3748;
+    --text: #eef2f7;
+    --muted: #93a1b5;
+    --cyan: #38bdf8;
+    --blue: #2557a7;
+    --blue-hi: #356bc4;
+    --green: #4ade80;
+    --amber: #f59e0b;
+    --red: #d72f3d;
+    --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 12.5px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    overflow-x: hidden;
+  }
+  .shell {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 8px;
+  }
+  .vr-visor {
+    position: relative;
+    width: 1344px;
+    max-width: 100%;
+    margin: 0 auto;
+    background: #000000;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  }
+  #vrHeadsetCanvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1344 / 480;
+    background: #000000;
+  }
+  .bottom-grid {
+    display: grid;
+    grid-template-columns: 448px 1fr;
+    gap: 12px;
+    margin-top: 10px;
+    width: 1344px;
+    max-width: 100%;
+    height: 336px;
+  }
+  body.vr-only .bottom-grid { display: none; }
+  body.vr-only .shell { padding: 18px 8px; }
+  .sim-box {
+    position: relative;
+    width: 448px;
+    height: 336px;
+    background: #141921;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  }
+  #simSceneCanvas {
+    display: block;
+    width: 448px;
+    height: 336px;
+    background: #141921;
+  }
+  .sim-pill {
+    position: absolute;
+    left: 8px;
+    top: 8px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(17, 21, 27, 0.82);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    color: #dbeafe;
+    font: 600 11px/1.3 ui-monospace, SFMono-Regular, Consolas, monospace;
+    pointer-events: none;
+  }
+  .ctrl-dock {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+    height: 336px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  }
+  .dock-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+  .dock-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .btn-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 3px;
+    border-radius: 7px;
+    background: #131820;
+    border: 1px solid #263041;
+  }
+  .btn-group.safety {
+    border-color: rgba(215, 47, 61, 0.45);
+    background: rgba(68, 20, 26, 0.35);
+  }
+  .badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .badge {
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font: 600 10.5px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .badge.ok { border-color: var(--green); color: var(--green); }
+  .badge.warn { border-color: var(--amber); color: var(--amber); }
+  .badge.err { border-color: var(--red); color: #ff7b86; }
+  button {
+    appearance: none;
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  button:hover { border-color: #6b809c; background: #263142; }
+  button.primary { border-color: var(--blue-hi); background: var(--blue); color: #f8fafc; }
+  button.primary:hover { background: var(--blue-hi); border-color: #60a5fa; }
+  button.accept { border-color: #2e8b57; background: #1d5d3b; color: #f0fdf4; }
+  button.warn { border-color: #b47812; background: #5a3c0c; color: #fefce8; }
+  button.danger { border-color: #ef4444; background: var(--red); color: #ffffff; font-weight: 600; }
+  button.danger:hover { background: #b92836; border-color: #fca5a5; }
+  button.active-toggle { border-color: #22c55e; background: #166534; color: #f0fdf4; }
+  .controllers {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    flex: 1;
+    margin: 7px 0 5px 0;
+  }
+  .ctrl-card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .ctrl-title {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    margin-bottom: 3px;
+  }
+  .pad {
+    position: relative;
+    height: 92px;
+    background: radial-gradient(circle at center, #1b283b 0%, #0b111b 100%);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    touch-action: none;
+    cursor: crosshair;
+    margin-bottom: 4px;
+  }
+  .pad-cross {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      linear-gradient(to right, transparent calc(50% - 0.5px), #2a3a52 calc(50% - 0.5px), #2a3a52 calc(50% + 0.5px), transparent calc(50% + 0.5px)),
+      linear-gradient(to bottom, transparent calc(50% - 0.5px), #2a3a52 calc(50% - 0.5px), #2a3a52 calc(50% + 0.5px), transparent calc(50% + 0.5px));
+  }
+  .pad-dot {
+    position: absolute;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--cyan);
+    border: 2px solid #ffffff;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+  .pad-dot.right { background: var(--violet); }
+  .slider-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11px;
+    color: var(--muted);
+    margin: 2px 0;
+  }
+  .slider-row input[type=range] { flex: 1; accent-color: var(--cyan); margin: 0; }
+  .ctrl-btns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+    margin-top: 5px;
+  }
+  .hold-btn {
+    position: relative;
+    overflow: hidden;
+    user-select: none;
+  }
+  .hold-fill {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    width: 0%;
+    background: rgba(255, 85, 85, 0.45);
+    pointer-events: none;
+  }
+  .hold-btn span { position: relative; z-index: 1; }
+  .guidance-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 3px 6px;
+    margin-top: 2px;
+    margin-bottom: 3px;
+    border-radius: 5px;
+    background: #0d1522;
+    border: 1px solid #223249;
+    font-size: 10.5px;
+    line-height: 1.3;
+    color: #dbeafe;
+    white-space: nowrap;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .guidance-strip .g-next { overflow: hidden; text-overflow: ellipsis; }
+  .guidance-strip .g-xr { color: var(--green); flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 10px; }
+  .guidance-strip.alarm { border-color: var(--red); color: #fecaca; }
+  .guidance-strip.warn { border-color: var(--amber); color: #fef3c7; }
+  .guidance-strip.ok { border-color: var(--green); color: #dcfce7; }
+  .hint {
+    color: var(--muted);
+    font-size: 10.5px;
+    line-height: 1.3;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  code {
+    background: #070a0f;
+    border: 1px solid #1f2a3c;
+    border-radius: 3px;
+    padding: 0 4px;
+    color: var(--cyan);
+    font-size: 10px;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Official PICO 4 Ultra / Quest 3 Headset Triple-View Display (1344x480, matches dorobot/teleop/xr/display.py) -->
+  <div class="vr-visor" id="vrVisor">
+    <canvas id="vrHeadsetCanvas" width="1344" height="480"></canvas>
+  </div>
+
+  <!-- Bottom: 3D Simulation Scene (left) + PICO 4 Controller Dock (right) -->
+  <div class="bottom-grid" id="bottomGrid">
+    <div class="sim-box" id="simBox">
+      <canvas id="simSceneCanvas" width="448" height="336"></canvas>
+      <div class="sim-pill" id="simScenePill">仿真场景 · —</div>
+    </div>
+
+    <div class="ctrl-dock">
+      <div class="dock-bar">
+        <div class="dock-btns">
+          <div class="btn-group">
+            <button id="btn-cal" onclick="sendAction('vr_hud','calibrate')">标定 XR</button>
+            <button id="btn-start" onclick="sendAction('vr_hud','start')">开始</button>
+            <button onclick="sendAction('vr_hud','stop')">停止</button>
+          </div>
+          <div class="btn-group">
+            <button class="accept" onclick="sendAction('vr_hud','accept')">采纳</button>
+            <button class="warn" onclick="sendAction('vr_hud','discard')">放弃</button>
+            <button id="btn-next" onclick="sendAction('vr_hud','next')">下一条</button>
+            <button onclick="sendAction('vr_hud','home')">回 Home</button>
+          </div>
+          <div class="btn-group safety">
+            <button class="danger" onclick="sendAction('vr_hud','estop')">急停</button>
+            <button class="warn" onclick="sendAction('vr_hud','rearm')">复位</button>
+          </div>
+          <button id="btn-vr-only" onclick="toggleVrOnly()">全屏头显 (F)</button>
+        </div>
+        <div class="badges">
+          <span class="badge" id="b-dsim">DSIM: —</span>
+          <span class="badge" id="b-ep">EP: 0</span>
+        </div>
+      </div>
+
+      <div class="controllers">
+        <div class="ctrl-card">
+          <div class="ctrl-title">
+            <span>左手柄 (L) · PICO 4</span>
+            <span id="l-readout" style="color:var(--cyan);font-size:11px;font-family:ui-monospace,monospace;">0.30, 0.20, 1.00</span>
+          </div>
+          <div class="pad" id="pad-left"><div class="pad-cross"></div><div class="pad-dot" id="dot-left"></div></div>
+          <div class="slider-row"><span>Z 高度</span><input type="range" id="l-z" min="0.6" max="1.4" step="0.01" value="1.0"><span id="l-zv" style="width:30px;text-align:right;">1.00</span></div>
+          <div class="slider-row"><span>Trigger 夹爪</span><input type="range" id="l-trg" min="0" max="1" step="0.02" value="0"><span id="l-trgv" style="width:30px;text-align:right;">0%</span></div>
+          <div class="ctrl-btns">
+            <button id="l-grip-btn" onclick="toggleGrip('left')">Grip 握持使能: 松开</button>
+            <button class="danger" onclick="sendAction('vr_controller','estop')">X · 急停</button>
+            <button id="l-y-btn" onclick="triggerLeftY()" style="grid-column:span 2;">Y · 标步 / 重定基准</button>
+          </div>
+        </div>
+
+        <div class="ctrl-card">
+          <div class="ctrl-title">
+            <span>右手柄 (R) · PICO 4</span>
+            <span id="r-readout" style="color:var(--violet);font-size:11px;font-family:ui-monospace,monospace;">0.30, -0.20, 1.00</span>
+          </div>
+          <div class="pad" id="pad-right"><div class="pad-cross"></div><div class="pad-dot right" id="dot-right"></div></div>
+          <div class="slider-row"><span>Z 高度</span><input type="range" id="r-z" min="0.6" max="1.4" step="0.01" value="1.0"><span id="r-zv" style="width:30px;text-align:right;">1.00</span></div>
+          <div class="slider-row"><span>Trigger 夹爪</span><input type="range" id="r-trg" min="0" max="1" step="0.02" value="0"><span id="r-trgv" style="width:30px;text-align:right;">0%</span></div>
+          <div class="ctrl-btns">
+            <button id="r-grip-btn" onclick="toggleGrip('right')">Grip 握持使能: 松开</button>
+            <button id="btn-right-a" onclick="sendAction('vr_controller','record_toggle')">A · 开始/停/采纳</button>
+            <button class="warn hold-btn" id="btn-hold-b" onpointerdown="startHoldB()" onpointerup="cancelHoldB()" onpointerleave="cancelHoldB()" onpointercancel="cancelHoldB()">
+              <div class="hold-fill" id="hold-b-fill"></div>
+              <span id="hold-b-label">HOLD B (1s) 放弃</span>
+            </button>
+            <button id="btn-r3-next" onclick="sendAction('vr_controller','next')">R3 · 下一条</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="guidance-strip" id="guidanceStrip">
+        <span class="g-next" id="g-next">下一步：等待连接仿真状态...</span>
+        <span class="g-xr" id="g-xr"></span>
+      </div>
+      <div class="hint">
+        快捷键：<code>W/A/S/D/Q/E</code> 移动 · <code>G</code> Grip 握持使能（松手即停） · <code>T/O</code> 夹爪闭合/张开 · <code>R</code> 右 A(开始/停/采纳) · <code>Y</code> 左 Y(标步/重标) · <code>H</code> 回 Home · <code>N</code> 下一条 · <code>Shift+Esc / F12</code> 急停 · <code>F</code> 仅看头显
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+// Exact geometry and palette from dorobot/dorobot/teleop/xr/display.py
+const VR_PANES = {
+  head: { x: 352, y: 0, w: 640, h: 480 },
+  left_wrist: { x: 0, y: 240, w: 320, h: 240 },
+  right_wrist: { x: 1024, y: 240, w: 320, h: 240 },
+};
+const HUD_COLORS = {
+  WHITE: '#eeeeee',
+  GREEN: '#78e15f',
+  AMBER: '#ffbe46',
+  RED: '#ff5555',
+};
+
+let snap = null;
+let localPose = {
+  head_yaw_deg: 0, head_pitch_deg: 0,
+  left_xyz: [0.30, 0.20, 1.00], left_gripper: 0, left_grip_held: false,
+  right_xyz: [0.30, -0.20, 1.00], right_gripper: 0, right_grip_held: false
+};
+let draggingPad = null;
+let draggingSlider = false;
+let activeHand = 'left';
+let pollInFlight = false;
+let lastPoseSend = 0;
+let pendingPoseTimer = null;
+let holdBTimer = null;
+let holdBStart = 0;
+
+const CAM_NAMES = ['head', 'overview', 'left_wrist', 'right_wrist'];
+const camDisplayImgs = { head: null, overview: null, left_wrist: null, right_wrist: null };
+const camSeqs = { head: 0, overview: 0, left_wrist: 0, right_wrist: 0 };
+const camInFlight = { head: false, overview: false, left_wrist: false, right_wrist: false };
+let renderRafId = null;
+
+function scheduleRender() {
+  if (renderRafId !== null) return;
+  renderRafId = requestAnimationFrame(() => {
+    renderRafId = null;
+    if (snap) renderAllCameras(snap);
+  });
+}
+
+function fetchCameraFrame(c, seq) {
+  camSeqs[c] = seq;
+  camInFlight[c] = true;
+  const nextImg = new Image();
+  nextImg.decoding = 'async';
+  const commit = () => {
+    if (nextImg.naturalWidth > 0 && nextImg.naturalHeight > 0) {
+      camDisplayImgs[c] = nextImg;
+    }
+    camInFlight[c] = false;
+    scheduleRender();
+  };
+  nextImg.onload = () => {
+    if (typeof nextImg.decode === 'function') {
+      nextImg.decode().then(commit, commit);
+    } else {
+      commit();
+    }
+  };
+  nextImg.onerror = () => {
+    camInFlight[c] = false;
+  };
+  nextImg.src = `/api/camera/${c}.bmp?seq=${seq}`;
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function toggleVrOnly() {
+  document.body.classList.toggle('vr-only');
+}
+
+const CSRF_TOKEN = (document.querySelector('meta[name="webvr-token"]') || {}).content || '';
+
+async function sendAction(source, action, extra = {}) {
+  try {
+    const res = await fetch('/api/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-WebVR-Token': CSRF_TOKEN },
+      body: JSON.stringify({ source, action, ...extra })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (snap) {
+        snap.last_error_code = data.error_code || String(res.status);
+        snap.last_error = data.error || 'ACTION REFUSED';
+        scheduleRender();
+      }
+      await pollState();
+      return;
+    }
+    if (data.state) applySnapshot(data.state);
+  } catch (e) {
+    if (snap) {
+      snap.last_error = `NETWORK ERROR: ${e}`;
+      scheduleRender();
+    }
+  }
+}
+
+async function postPoseNow() {
+  lastPoseSend = Date.now();
+  try {
+    const res = await fetch('/api/pose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-WebVR-Token': CSRF_TOKEN },
+      body: JSON.stringify(localPose)
+    });
+    const data = await res.json();
+    if (res.ok && data.state) applySnapshot(data.state);
+  } catch (_) {}
+}
+
+function schedulePose(immediate = false) {
+  if (immediate) {
+    if (pendingPoseTimer) { clearTimeout(pendingPoseTimer); pendingPoseTimer = null; }
+    postPoseNow();
+    return;
+  }
+  const now = Date.now();
+  if (now - lastPoseSend >= 60) {
+    postPoseNow();
+  } else if (!pendingPoseTimer) {
+    pendingPoseTimer = setTimeout(() => {
+      pendingPoseTimer = null;
+      postPoseNow();
+    }, 60);
+  }
+}
+
+function triggerLeftY() {
+  const gs = snap && snap.guided_state;
+  sendAction('vr_controller', gs === 'Recording' ? 'mark_step' : 'calibrate');
+}
+
+function toggleGrip(hand) {
+  if (hand === 'left') localPose.left_grip_held = !localPose.left_grip_held;
+  else localPose.right_grip_held = !localPose.right_grip_held;
+  updateControllerWidgets();
+  schedulePose(true);
+}
+
+function startHoldB() {
+  cancelHoldB();
+  holdBStart = Date.now();
+  const pressedEarly = Boolean(snap && snap.guided_state === 'ReviewReady' && Number(snap.review_settle_remaining_ms || 0) > 0);
+  const fill = document.getElementById('hold-b-fill');
+  holdBTimer = setInterval(() => {
+    const pct = Math.min(100, ((Date.now() - holdBStart) / 1000) * 100);
+    fill.style.width = pct + '%';
+    if (pct >= 100) {
+      cancelHoldB();
+      sendAction('vr_controller', 'discard', { pressed_early: pressedEarly });
+    }
+  }, 30);
+}
+
+function cancelHoldB() {
+  if (holdBTimer) { clearInterval(holdBTimer); holdBTimer = null; }
+  document.getElementById('hold-b-fill').style.width = '0%';
+}
+
+function bindPad(id, hand) {
+  const el = document.getElementById(id);
+  const updateFromEvent = (ev) => {
+    const r = el.getBoundingClientRect();
+    const nx = clamp((ev.clientX - r.left) / r.width, 0, 1);
+    const ny = clamp((ev.clientY - r.top) / r.height, 0, 1);
+    const y = Number((0.50 - nx * 1.00).toFixed(3));
+    const x = Number((0.85 - ny * 0.85).toFixed(3));
+    if (hand === 'left') { localPose.left_xyz[0] = x; localPose.left_xyz[1] = y; }
+    else { localPose.right_xyz[0] = x; localPose.right_xyz[1] = y; }
+    updateControllerWidgets();
+    schedulePose(false);
+  };
+  el.addEventListener('pointerdown', (ev) => {
+    draggingPad = hand;
+    el.setPointerCapture(ev.pointerId);
+    updateFromEvent(ev);
+  });
+  el.addEventListener('pointermove', (ev) => {
+    if (draggingPad !== hand) return;
+    updateFromEvent(ev);
+  });
+  const end = () => {
+    if (draggingPad === hand) {
+      draggingPad = null;
+      schedulePose(true);
+    }
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+}
+bindPad('pad-left', 'left');
+bindPad('pad-right', 'right');
+
+function bindSlider(id, applyFn) {
+  const el = document.getElementById(id);
+  el.addEventListener('pointerdown', () => { draggingSlider = true; });
+  el.addEventListener('input', () => {
+    applyFn(Number(el.value));
+    updateControllerWidgets();
+    schedulePose(false);
+  });
+  const end = () => { draggingSlider = false; schedulePose(true); };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('change', end);
+}
+bindSlider('l-z', (v) => localPose.left_xyz[2] = v);
+bindSlider('l-trg', (v) => localPose.left_gripper = v);
+bindSlider('r-z', (v) => localPose.right_xyz[2] = v);
+bindSlider('r-trg', (v) => localPose.right_gripper = v);
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA')) return;
+  const k = ev.key.toLowerCase();
+  const key = ev.key;
+  const xyz = activeHand === 'left' ? localPose.left_xyz : localPose.right_xyz;
+  const step = 0.04;
+  if (k === 'w') { xyz[0] = clamp(xyz[0] + step, 0, 0.85); schedulePose(false); }
+  else if (k === 's') { xyz[0] = clamp(xyz[0] - step, 0, 0.85); schedulePose(false); }
+  else if (k === 'a') { xyz[1] = clamp(xyz[1] + step, -0.5, 0.5); schedulePose(false); }
+  else if (k === 'd') { xyz[1] = clamp(xyz[1] - step, -0.5, 0.5); schedulePose(false); }
+  else if (k === 'q') { xyz[2] = clamp(xyz[2] + step, 0.6, 1.4); schedulePose(false); }
+  else if (k === 'e') { xyz[2] = clamp(xyz[2] - step, 0.6, 1.4); schedulePose(false); }
+  else if (k === 'g') { toggleGrip(activeHand); }
+  else if (k === 't') { sendAction('vr_controller', 'pinch'); }
+  else if (k === 'o') { sendAction('vr_controller', 'open_palm'); }
+  else if (k === 'r') { sendAction('vr_controller', 'record_toggle'); }
+  else if (k === 'y') { triggerLeftY(); }
+  else if (k === 'h') { sendAction('vr_controller', 'home'); }
+  else if (k === 'n') { sendAction('vr_controller', 'next'); }
+  else if (k === 'f') { toggleVrOnly(); }
+  else if ((ev.shiftKey && key === 'Escape') || key === 'F12') { ev.preventDefault(); sendAction('vr_controller', 'estop'); }
+});
+
+function updateControllerWidgets() {
+  const lx = clamp((0.50 - localPose.left_xyz[1]) / 1.00, 0, 1) * 100;
+  const ly = clamp((0.85 - localPose.left_xyz[0]) / 0.85, 0, 1) * 100;
+  const rx = clamp((0.50 - localPose.right_xyz[1]) / 1.00, 0, 1) * 100;
+  const ry = clamp((0.85 - localPose.right_xyz[0]) / 0.85, 0, 1) * 100;
+  document.getElementById('dot-left').style.left = lx + '%';
+  document.getElementById('dot-left').style.top = ly + '%';
+  document.getElementById('dot-right').style.left = rx + '%';
+  document.getElementById('dot-right').style.top = ry + '%';
+  document.getElementById('l-z').value = localPose.left_xyz[2];
+  document.getElementById('l-zv').textContent = localPose.left_xyz[2].toFixed(2);
+  document.getElementById('l-trg').value = localPose.left_gripper;
+  document.getElementById('l-trgv').textContent = Math.round(localPose.left_gripper * 100) + '%';
+  document.getElementById('r-z').value = localPose.right_xyz[2];
+  document.getElementById('r-zv').textContent = localPose.right_xyz[2].toFixed(2);
+  document.getElementById('r-trg').value = localPose.right_gripper;
+  document.getElementById('r-trgv').textContent = Math.round(localPose.right_gripper * 100) + '%';
+  document.getElementById('l-readout').textContent = localPose.left_xyz.map(v => v.toFixed(2)).join(', ');
+  document.getElementById('r-readout').textContent = localPose.right_xyz.map(v => v.toFixed(2)).join(', ');
+  const lg = document.getElementById('l-grip-btn');
+  lg.textContent = 'Grip 握持使能: ' + (localPose.left_grip_held ? '按住' : '松开');
+  lg.className = localPose.left_grip_held ? 'active-toggle' : '';
+  const rg = document.getElementById('r-grip-btn');
+  rg.textContent = 'Grip 握持使能: ' + (localPose.right_grip_held ? '按住' : '松开');
+  rg.className = localPose.right_grip_held ? 'active-toggle' : '';
+}
+
+function fitDraw(ctx, pane, img) {
+  if (!img || !img.complete || img.naturalWidth === 0 || img.naturalHeight === 0) return;
+  const iw = img.naturalWidth || pane.w;
+  const ih = img.naturalHeight || pane.h;
+  const scale = Math.min(pane.w / iw, pane.h / ih);
+  const dw = Math.round(iw * scale);
+  const dh = Math.round(ih * scale);
+  const dx = pane.x + Math.floor((pane.w - dw) / 2);
+  const dy = pane.y + Math.floor((pane.h - dh) / 2);
+  ctx.drawImage(img, dx, dy, dw, dh);
+}
+
+function drawHudLines(ctx, x, y, width, lines) {
+  ctx.font = 'bold 21px ui-monospace, SFMono-Regular, Consolas, monospace';
+  ctx.textBaseline = 'alphabetic';
+  const maxW = width - 20;
+  lines.slice(0, 6).forEach(([text, color], idx) => {
+    let shown = String(text || '');
+    ctx.fillStyle = color;
+    if (ctx.measureText(shown).width > maxW) {
+      ctx.font = 'bold 17px ui-monospace, SFMono-Regular, Consolas, monospace';
+    } else {
+      ctx.font = 'bold 21px ui-monospace, SFMono-Regular, Consolas, monospace';
+    }
+    ctx.fillText(shown, x + 10, y + 34 + idx * 38, maxW);
+  });
+}
+
+function normalizeHudStates(s) {
+  const recRaw = String((s.recorder_status && s.recorder_status.state) || '').toUpperCase();
+  const gs = String(s.guided_state || 'Idle');
+  const stage = String(s.capture_stage || '');
+  let rec = 'IDLE';
+  if (recRaw === 'RECORDING' || gs === 'Recording') rec = 'RECORDING';
+  else if (recRaw === 'REVIEW_READY' || gs === 'ReviewReady') rec = 'REVIEW_READY';
+  else if (stage === 'ReadyToStart') rec = 'READY_START';
+  else if (recRaw === 'UPLOADED' || gs === 'Uploaded') rec = 'UPLOADED';
+  else if (recRaw === 'ERROR' || gs === 'Error') rec = 'ERROR';
+  else if (recRaw) rec = recRaw;
+
+  const arp = String(s.arp_state || 'Disconnected');
+  let gate = 'IDLE';
+  if (arp === 'TeleopEnabled') gate = 'TELEOP';
+  else if (arp === 'Estopped') gate = 'ESTOPPED';
+  else if (arp === 'LeaseHeld') gate = 'LEASE';
+  else if (arp === 'Connected') gate = 'READY';
+
+  const cal = Boolean(s.vr_pose && s.vr_pose.calibrated);
+  const gateReady = Boolean(s.start_gate && s.start_gate.ready);
+  let phase = 'IDLE';
+  if (arp === 'Estopped') phase = 'STOPPED';
+  else if (rec === 'REVIEW_READY') phase = 'REVIEW';
+  else if (rec === 'READY_START') phase = gateReady ? 'READY_OK' : 'ALIGN_10CM';
+  else if (arp === 'TeleopEnabled' && cal) phase = 'FOLLOW';
+  else if (arp === 'TeleopEnabled') phase = 'WAIT_CAL';
+
+  const prof = String(s.profile_id || 'G1');
+  const shortRobot = prof.includes('g1') ? 'G1-23' : prof.slice(0, 8).toUpperCase();
+  const ep = Number(s.completed_episodes || 0);
+  return { rec, gate, phase, robot: `${shortRobot} EP:${ep}` };
+}
+
+function renderVrHeadset(s) {
+  const cv = document.getElementById('vrHeadsetCanvas');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  // Pure pitch-black VR visor canvas (exact 1344x480 layout from dorobot/teleop/xr/display.py)
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+
+  // 3 onboard cameras: head center (352,0,640,480), left wrist (0,240,320,240), right wrist (1024,240,320,240)
+  if (camDisplayImgs.head && camDisplayImgs.head.naturalWidth > 0) {
+    fitDraw(ctx, VR_PANES.head, camDisplayImgs.head);
+  } else {
+    ctx.fillStyle = '#0d131c';
+    ctx.fillRect(VR_PANES.head.x, VR_PANES.head.y, VR_PANES.head.w, VR_PANES.head.h);
+    ctx.fillStyle = HUD_COLORS.AMBER;
+    ctx.font = 'bold 20px ui-monospace, SFMono-Regular, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('WAITING FOR VR HEAD STREAM...', VR_PANES.head.x + 320, 240);
+    ctx.textAlign = 'left';
+  }
+  if (camDisplayImgs.left_wrist && camDisplayImgs.left_wrist.naturalWidth > 0) {
+    fitDraw(ctx, VR_PANES.left_wrist, camDisplayImgs.left_wrist);
+  }
+  if (camDisplayImgs.right_wrist && camDisplayImgs.right_wrist.naturalWidth > 0) {
+    fitDraw(ctx, VR_PANES.right_wrist, camDisplayImgs.right_wrist);
+  }
+
+  const st = normalizeHudStates(s);
+  const recColor =
+    st.rec === 'RECORDING' || st.rec === 'ERROR'
+      ? HUD_COLORS.RED
+      : st.rec === 'REVIEW_READY'
+        ? HUD_COLORS.AMBER
+        : HUD_COLORS.WHITE;
+  const gateColor =
+    st.gate === 'TELEOP'
+      ? HUD_COLORS.GREEN
+      : st.gate === 'ESTOPPED'
+        ? HUD_COLORS.RED
+        : HUD_COLORS.WHITE;
+
+  // Top-left empty corner (0,0,320,240): exact 4 status lines
+  drawHudLines(ctx, 0, 0, 320, [
+    [`REC ${st.rec}`, recColor],
+    [`GATE ${st.gate}`, gateColor],
+    [`PHASE ${st.phase}`, HUD_COLORS.WHITE],
+    [`ROBOT ${st.robot}`, HUD_COLORS.WHITE],
+  ]);
+
+  // Top-right empty corner (1024,0,320,240): exact 4 official controller bindings
+  drawHudLines(ctx, 1024, 0, 320, [
+    ['A: REC START/STOP', HUD_COLORS.WHITE],
+    ['HOLD B: DISCARD', HUD_COLORS.WHITE],
+    ['X: E-STOP', HUD_COLORS.WHITE],
+    ['Y: MARK / RE-CENTER', HUD_COLORS.WHITE],
+  ]);
+
+  // Subtle edge message banner at top of head pane ONLY (never covers center y=80..480)
+  const msgLines = [];
+  let msgColor = HUD_COLORS.AMBER;
+  const ws = s.sim_workspace || {};
+  if (s.last_error) {
+    msgLines.push(String(s.last_error).slice(0, 56));
+    msgColor = HUD_COLORS.RED;
+  } else if (s.arp_state === 'Estopped') {
+    msgLines.push('E-STOP ACTIVE: PRESS RESET TO REARM');
+    msgColor = HUD_COLORS.RED;
+  } else if (!(s.vr_pose && s.vr_pose.calibrated)) {
+    msgLines.push('NOT CALIBRATED: PRESS CALIBRATE XR IN STUDIO');
+    msgColor = HUD_COLORS.AMBER;
+  } else if (st.rec === 'REVIEW_READY') {
+    msgLines.push('REVIEW READY: A = SAVE  |  HOLD B (1s) = DISCARD');
+    msgColor = HUD_COLORS.AMBER;
+  } else if (ws.task_success) {
+    msgLines.push('TASK SUCCESS');
+    msgColor = HUD_COLORS.GREEN;
+  }
+  if (msgLines.length > 0) {
+    const bh = 38 * msgLines.length + 6;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillRect(VR_PANES.head.x, 0, VR_PANES.head.w, bh);
+    drawHudLines(ctx, VR_PANES.head.x, 0, VR_PANES.head.w, msgLines.map(t => [t, msgColor]));
+  }
+}
+
+function renderSimScene(s) {
+  const cv = document.getElementById('simSceneCanvas');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const pill = document.getElementById('simScenePill');
+  if (pill) {
+    pill.textContent = `仿真场景 · ${s.dsim_backend_id || '3D Sim'}`;
+  }
+  ctx.fillStyle = '#141921';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  if (camDisplayImgs.overview && camDisplayImgs.overview.naturalWidth > 0) {
+    fitDraw(ctx, { x: 0, y: 0, w: cv.width, h: cv.height }, camDisplayImgs.overview);
+    if (s.sim_workspace && s.sim_workspace.task_success) {
+      ctx.fillStyle = 'rgba(6, 95, 70, 0.88)';
+      ctx.fillRect(144, cv.height - 42, 160, 28);
+      ctx.strokeStyle = HUD_COLORS.GREEN;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(144, cv.height - 42, 160, 28);
+      ctx.fillStyle = '#ecfdf5';
+      ctx.font = 'bold 14px ui-monospace, SFMono-Regular, Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('TASK SUCCESS', 224, cv.height - 23);
+      ctx.textAlign = 'left';
+    }
+  } else {
+    ctx.fillStyle = '#64748b';
+    ctx.font = '12px ui-monospace, SFMono-Regular, Consolas, monospace';
+    ctx.fillText('AWAITING 3D SIM SCENE...', 130, cv.height / 2);
+  }
+}
+
+function renderAllCameras(s) {
+  renderVrHeadset(s);
+  renderSimScene(s);
+}
+
+function applySnapshot(s) {
+  snap = s;
+  if (!draggingPad && !draggingSlider && s.vr_pose) {
+    localPose = { ...s.vr_pose, left_xyz: [...s.vr_pose.left_xyz], right_xyz: [...s.vr_pose.right_xyz] };
+    updateControllerWidgets();
+  }
+  const dsimEl = document.getElementById('b-dsim');
+  dsimEl.textContent = `DSIM: ${s.dsim_backend_id || (s.dsim_connected ? 'connected' : 'none')}`;
+  dsimEl.className = 'badge ' + (s.dsim_connected ? 'ok' : '');
+  const epEl = document.getElementById('b-ep');
+  epEl.textContent = `EP: ${s.completed_episodes || 0}`;
+  epEl.className = 'badge ' + ((s.completed_episodes || 0) > 0 ? 'ok' : '');
+
+  // Single dynamic primary CTA across the entire WebVR page.
+  const primaryIds = ['btn-cal', 'btn-start', 'btn-next', 'btn-right-a', 'btn-r3-next'];
+  for (const id of primaryIds) {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('primary');
+  }
+  const cal = Boolean(s.vr_pose && s.vr_pose.calibrated);
+  const arp = String(s.arp_state || 'Disconnected');
+  const gs = String(s.guided_state || 'Idle');
+  if (arp !== 'Estopped') {
+    const targetId = !cal ? 'btn-cal' : (gs === 'Uploaded' ? 'btn-next' : 'btn-right-a');
+    const el = document.getElementById(targetId);
+    if (el) el.classList.add('primary');
+  }
+
+  const holdLabel = document.getElementById('hold-b-label');
+  if (s.guided_state === 'ReviewReady' && s.review_settle_remaining_ms > 0) {
+    holdLabel.textContent = `HOLD B (静置 ${(s.review_settle_remaining_ms / 1000).toFixed(1)}s)`;
+  } else {
+    holdLabel.textContent = 'HOLD B (1s) 放弃';
+  }
+
+  const gStrip = document.getElementById('guidanceStrip');
+  const gNext = document.getElementById('g-next');
+  const gXr = document.getElementById('g-xr');
+  if (gStrip && gNext && s.next_step_zh) {
+    const sev = String(s.next_step_zh.severity || 'info');
+    gStrip.className = 'guidance-strip ' + (sev === 'alarm' || sev === 'warn' || sev === 'ok' ? sev : '');
+    gNext.textContent = `下一步：${s.next_step_zh.headline || ''} · ${s.next_step_zh.recommended_action || ''}`;
+  }
+  if (gXr) {
+    if (s.pico4_webxr_url) {
+      const xrState = s.xr_headset_connected ? '已连接' : '等待头显';
+      const maskedUrl = String(s.pico4_webxr_url).replace(/([?&]token=)[^&\s]+/i, '$1***');
+      gXr.textContent = `PICO 4 WebXR: ${maskedUrl} (${xrState})`;
+      gXr.style.color = s.xr_headset_connected ? 'var(--green)' : 'var(--amber)';
+    } else {
+      gXr.textContent = '';
+    }
+  }
+
+  const camSeqMap = s.dsim_camera_seqs || {};
+  for (const c of CAM_NAMES) {
+    const seq = c === 'overview'
+      ? Number(camSeqMap.overview || camSeqMap.studio_workstation || s.dsim_preview_seq || 0)
+      : Number(camSeqMap[c] || 0);
+    if (seq > 0 && seq !== camSeqs[c] && !camInFlight[c]) {
+      fetchCameraFrame(c, seq);
+    }
+  }
+  scheduleRender();
+}
+
+async function pollState() {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+    const res = await fetch('/api/state', { cache: 'no-store' });
+    if (res.ok) applySnapshot(await res.json());
+  } catch (_) {}
+  finally { pollInFlight = false; }
+}
+
+updateControllerWidgets();
+pollState();
+setInterval(pollState, 100);
+</script>
+</body>
+</html>
