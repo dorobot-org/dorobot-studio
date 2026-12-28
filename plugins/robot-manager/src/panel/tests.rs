@@ -216,7 +216,7 @@ fn registry_timer_route_adopts_real_background_preview_and_locale_without_user_a
     let inspector=root.widget(&cx,ids!(rm_context));let first=inspector.borrow::<View>().unwrap().children[0].1.widget_uid();
     for _ in 0..3 {assert!(registry.sync_periodic(&mut cx,&context(Language::English)));}
     assert_eq!(inspector.borrow::<View>().unwrap().children[0].1.widget_uid(),first,"Idle ticks rebuilt the page");
-    assert!(registry.sync_periodic(&mut cx,&context(Language::Chinese)));assert_eq!(root.label(&mut cx,ids!(rm_title)).text(),"机器人管理");
+    assert!(registry.sync_periodic(&mut cx,&context(Language::Chinese)));assert_eq!(root.label(&mut cx,ids!(rm_title)).text(),"机器人库");
     cx.with_vm(|vm|{let errors=vm.take_errors();assert!(errors.is_empty(),"{errors:?}");});
 }
 fn description(id: &str, category: &str) -> std::sync::Arc<RobotAsset> {
@@ -315,5 +315,30 @@ fn search_archive_revision_configuration_and_task_navigation_use_exact_version_r
         panel.take_navigation().as_deref(),
         Some("robotics_training_lab")
     );
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn quick_fill_presets_populate_import_draft_fields() {
+    let (mut cx, mut panel, mut backend) = setup();
+    let ctx = PanelContext {
+        backend: &backend,
+        language: Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    panel.sync(&mut cx, &ctx);
+    assert!(!panel.root.button(&cx, ids!(rm_quick_g1)).is_empty());
+    click(&mut cx, &mut panel, &mut backend, ids!(rm_quick_g1));
+    assert_eq!(panel.input("name"), "Unitree G1");
+    assert!(panel.input("package").ends_with("data/g1"));
+    assert!(panel.input("urdf").ends_with("data/g1/g1.urdf"));
+    assert_eq!(panel.input("source"), "Unitree");
+    assert_eq!(panel.input("license"), "BSD-3-Clause");
+    click(&mut cx, &mut panel, &mut backend, ids!(rm_quick_so101));
+    assert_eq!(panel.input("name"), "SO-101");
+    assert!(panel.input("urdf").ends_with("so101_new_calib.urdf"));
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
 }

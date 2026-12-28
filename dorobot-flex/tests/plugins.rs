@@ -224,16 +224,16 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     let children = container.borrow::<View>().unwrap().children.clone();
     let labels: Vec<_> = children.iter().map(|(_, child)| child.text()).collect();
     assert_eq!(labels, [
+        "Robot Library",
         "Robot control",
         "Data collection",
         "Training & inference",
         "AISLE Studio",
         "Dviz",
         "SLAM Nav",
-        "Run diagnostics",
         "Training",
         "Assembly",
-        "Robots",
+        "Run diagnostics",
         "Component debug",
     ]);
 }

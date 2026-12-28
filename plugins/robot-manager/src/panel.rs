@@ -102,20 +102,88 @@ fn unique(prefix: &str) -> String {
             .as_nanos()
     )
 }
+struct BuiltinImportPreset {
+    button_id: &'static str,
+    name: &'static str,
+    data_subdir: &'static str,
+    urdf_rel: &'static str,
+    category_index: usize,
+    source: &'static str,
+    license: &'static str,
+    zh_label: &'static str,
+    en_label: &'static str,
+}
+const BUILTIN_IMPORT_PRESETS: &[BuiltinImportPreset] = &[
+    BuiltinImportPreset {
+        button_id: "rm_quick_g1",
+        name: "Unitree G1",
+        data_subdir: "g1",
+        urdf_rel: "g1.urdf",
+        category_index: 0,
+        source: "Unitree",
+        license: "BSD-3-Clause",
+        zh_label: "快速填入：Unitree G1（人形）",
+        en_label: "Quick fill: Unitree G1 (Humanoid)",
+    },
+    BuiltinImportPreset {
+        button_id: "rm_quick_nano",
+        name: "Adora Nano",
+        data_subdir: "adora_nano",
+        urdf_rel: "adora_nano.urdf",
+        category_index: 5,
+        source: "DoRobot",
+        license: "Apache-2.0",
+        zh_label: "快速填入：Adora Nano（移动操作）",
+        en_label: "Quick fill: Adora Nano (Mobile manipulator)",
+    },
+    BuiltinImportPreset {
+        button_id: "rm_quick_so101",
+        name: "SO-101",
+        data_subdir: "so101",
+        urdf_rel: "so101_new_calib.urdf",
+        category_index: 3,
+        source: "TheRobotStudio",
+        license: "Apache-2.0",
+        zh_label: "快速填入：SO-101（固定机械臂）",
+        en_label: "Quick fill: SO-101 (Fixed arm)",
+    },
+];
+fn locate_builtin_robot_dir(data_root: &std::path::Path, subdir: &str, urdf_rel: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    candidates.push(data_root.join(subdir));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("data").join(subdir));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("data").join(subdir));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            candidates.push(anc.join("data").join(subdir));
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for anc in manifest_dir.ancestors().take(4) {
+        candidates.push(anc.join("data").join(subdir));
+    }
+    candidates
+        .into_iter()
+        .find(|dir| dir.join(urdf_rel).is_file())
+}
 impl RobotManagerPanel {
     fn template(vm: &mut ScriptVm) -> ScriptValue {
         script_eval!(vm,{
             use mod.prelude.widgets.* use mod.widgets.*
             mod.widgets.robotmanager.Page{padding:4 spacing:4
                 View{width:Fill height:32 flow:Right spacing:8
-                    rm_title:=mod.widgets.robotmanager.Title{text:"Robots"}
-                    rm_new:=mod.widgets.robotmanager.Action{text:"Import robot"}
+                    rm_title:=mod.widgets.robotmanager.Title{text:"Robot Library"}
+                    rm_new:=mod.widgets.robotmanager.Primary{text:"+ Import robot"}
                     rm_fit:=mod.widgets.robotmanager.Action{text:"Fit" enabled:false}
                     rm_refresh:=mod.widgets.robotmanager.Action{text:"Refresh"}
                 }
                 View{width:Fill height:Fill flow:Right spacing:4
                     mod.widgets.robotics.Page{width:224 padding:8 spacing:8
-                        rm_library:=mod.widgets.robotmanager.Title{text:"Description library"}
+                        rm_library:=mod.widgets.robotmanager.Title{text:"Robot list"}
                         rm_search:=mod.widgets.robotmanager.Input{empty_text:"Search"}
                         rm_filter:=mod.widgets.robotmanager.Pick{labels:["All types"]}
                         rm_show_archived:=mod.widgets.robotmanager.Action{width:Fill text:"Show archived"}
@@ -124,13 +192,13 @@ impl RobotManagerPanel {
                         rm_devices:=mod.widgets.robotmanager.Pick{labels:["Select"]}
                     }
                     mod.widgets.robotics.Page{width:Fill height:Fill padding:4 spacing:4
-                        rm_preview_state:=mod.widgets.robotmanager.Caption{max_lines:4 text:"Select a description to preview"}
+                        rm_preview_state:=mod.widgets.robotmanager.Caption{max_lines:4 text:"Select a robot on the left, or click a quick-import preset on the right"}
                         View{width:Fill height:Fill flow:Overlay
                             rm_viewport:=mod.widgets.RobotView{width:Fill height:Fill visible:false
                                 sky_horizon:#xE1E3E6 sky_zenith:#xE7E9EC ground_color:#xD0D3D8 ground2_color:#xC4C8CE grid_color:#x8A919B
                             }
                             rm_empty:=mod.widgets.robotics.Page{width:Fill height:Fill align:Align{x:0.5 y:0.5} padding:24
-                                rm_empty_message:=mod.widgets.robotmanager.Body{text:"Select a description to preview" max_lines:5}
+                                rm_empty_message:=mod.widgets.robotmanager.Body{text:"No robot selected yet.\n\n1. Click a built-in preset on the right (Unitree G1 / Adora Nano / SO-101) or '+ Import robot' above.\n2. Click 'Validate and import' to preview the 3D model here." max_lines:8}
                             }
                         }
                         rm_capabilities:=mod.widgets.robotmanager.Caption{text:"" max_lines:4}
@@ -377,16 +445,35 @@ impl RobotManagerPanel {
                         if self.revision_import {
                             "导入新版本"
                         } else {
-                            "导入新的机器人"
+                            "导入机器人模型"
                         },
                         if self.revision_import {
                             "Import new version"
                         } else {
-                            "Import a new robot"
+                            "Import robot model"
                         },
                     )
                     .to_string();
                 self.heading(cx, &parent, &title);
+                if !self.revision_import {
+                    let step1 = self
+                        .tr(
+                            "第 1 步：一键填入内置机型（或直接在下方手填本地目录）",
+                            "Step 1: Quick-fill a built-in robot (or enter a local package below)",
+                        )
+                        .to_string();
+                    self.body(cx, &parent, &step1);
+                    for preset in BUILTIN_IMPORT_PRESETS {
+                        self.action(cx, &parent, preset.button_id, preset.zh_label, preset.en_label);
+                    }
+                }
+                let step2 = self
+                    .tr(
+                        "第 2 步：确认模型名称、目录与 URDF 文件",
+                        "Step 2: Confirm name, package folder, and URDF file",
+                    )
+                    .to_string();
+                self.body(cx, &parent, &step2);
                 self.field(cx, &parent, "name", "显示名称", "Display name");
                 self.field(
                     cx,
@@ -412,6 +499,13 @@ impl RobotManagerPanel {
                 if self.import_options_expanded {
                     self.field(cx, &parent, "srdf", "可选SRDF文件", "Optional SRDF file");
                 }
+                let step3 = self
+                    .tr(
+                        "第 3 步：确认分类与来源后点击「校验并导入」",
+                        "Step 3: Confirm type & source, then click Validate and import",
+                    )
+                    .to_string();
+                self.body(cx, &parent, &step3);
                 self.picker(
                     cx,
                     &parent,
@@ -728,8 +822,25 @@ impl RobotManagerPanel {
                     let note=self.tr("此配置保留原场景、策略与验证记录。新描述库不改写既有设备或G1固定/自由基座配置。","This configuration retains its scenes, policies and validation evidence. The library does not rewrite existing devices or G1 base configurations.").to_string();
                     self.body(cx, &parent, &note);
                 } else {
-                    let note=self.tr("从左侧选择资产或配置，或导入本地机器人目录包。","Select a description or configuration, or import a local robot package.").to_string();
+                    let guide_title = self.tr("快速开始：导入机器人", "Quick start: Import a robot").to_string();
+                    self.heading(cx, &parent, &guide_title);
+                    let note = self
+                        .tr(
+                            "点击下方内置机型可直接自动填好路径与分类，确认后点「校验并导入」即可在中间预览 3D 模型；也可点最下方按钮手动导入任意本地 URDF 文件夹。",
+                            "Pick a built-in robot below to auto-fill its URDF path and type, then click 'Validate and import' for 3D preview; or import any local URDF folder manually.",
+                        )
+                        .to_string();
                     self.body(cx, &parent, &note);
+                    for preset in BUILTIN_IMPORT_PRESETS {
+                        self.action(cx, &parent, preset.button_id, preset.zh_label, preset.en_label);
+                    }
+                    self.action(
+                        cx,
+                        &parent,
+                        "rm_manual_import",
+                        "手动导入本地 URDF 目录…",
+                        "Import local URDF folder manually…",
+                    );
                 }
             }
         }
@@ -747,11 +858,11 @@ impl RobotManagerPanel {
     }
     fn localize(&mut self, cx: &mut Cx) {
         for (path, zh, en) in [
-            (ids!(rm_title) as &[LiveId], "机器人管理", "Robots"),
-            (ids!(rm_new), "导入机器人", "Import robot"),
+            (ids!(rm_title) as &[LiveId], "机器人库", "Robot Library"),
+            (ids!(rm_new), "+ 导入机器人", "+ Import robot"),
             (ids!(rm_fit), "聚焦", "Fit"),
             (ids!(rm_refresh), "刷新", "Refresh"),
-            (ids!(rm_library), "描述资产库", "Description library"),
+            (ids!(rm_library), "机器人列表", "Robot list"),
             (ids!(rm_configurations), "本体配置", "Configurations"),
             (ids!(rm_browse), "详情", "Details"),
             (ids!(rm_configure_mode), "创建配置", "Configure"),
@@ -767,6 +878,18 @@ impl RobotManagerPanel {
             (ids!(rm_accept), "确认", "Confirm"),
         ] {
             self.root.widget(cx, path).set_text(cx, self.tr(zh, en));
+        }
+        if self.selected.is_none() && self.mode == Mode::Browse {
+            let empty_title = self.tr(
+                "在左侧选择机器人，或在右侧点击内置机型一键填入导入",
+                "Select a robot on the left, or click a built-in preset on the right to import",
+            );
+            let empty_body = self.tr(
+                "还没有选中任何机器人模型。\n\n快速开始：\n1. 在右侧直接点「快速填入：Unitree G1 / Adora Nano / SO-101」（或点左上角「+ 导入机器人」）\n2. 点击「校验并导入」，中间即可直接 3D 预览模型并配置任务。",
+                "No robot selected yet.\n\nQuick start:\n1. Click a built-in preset on the right (Unitree G1 / Adora Nano / SO-101) or '+ Import robot' above.\n2. Click 'Validate and import' to preview the 3D model here and configure tasks.",
+            );
+            self.root.label(cx, ids!(rm_preview_state)).set_text(cx, empty_title);
+            self.root.label(cx, ids!(rm_empty_message)).set_text(cx, empty_body);
         }
         let mut search = self.root.widget(cx, ids!(rm_search));
         let search_text = search.as_text_input().text();
@@ -1578,18 +1701,62 @@ impl PluginPanel for RobotManagerPanel {
             self.build(cx, &s);
             return true;
         }
-        if self.clicked(cx, ids!(rm_new), a) {
+        if self.clicked(cx, ids!(rm_new), a) || self.clicked(cx, ids!(rm_manual_import), a) {
             self.import_id = unique("robot");
             self.revision_import = false;
             self.switch(cx, &s, Mode::Import);
             self.notice(
                 cx,
                 self.tr(
-                    "新导入草稿，尚未校验或保存。",
-                    "New import draft; not validated or saved.",
+                    "新导入草稿：可直接点上方内置机型一键填入，或手动选择本地 URDF 目录。",
+                    "New import draft: click a built-in preset above or choose a local URDF folder.",
                 ),
             );
             return true;
+        }
+        for preset in BUILTIN_IMPORT_PRESETS {
+            if self.clicked(cx, &[LiveId::from_str(preset.button_id)], a) {
+                self.import_id = unique("robot");
+                self.revision_import = false;
+                self.drafts.insert("name", preset.name.to_string());
+                self.drafts.insert("source", preset.source.to_string());
+                self.drafts.insert("license", preset.license.to_string());
+                self.drafts.remove("srdf");
+                self.category = preset.category_index;
+                if let Some(dir) = locate_builtin_robot_dir(&s.data_root, preset.data_subdir, preset.urdf_rel) {
+                    let urdf = dir.join(preset.urdf_rel);
+                    self.drafts.insert("package", dir.display().to_string());
+                    self.drafts.insert("urdf", urdf.display().to_string());
+                    self.mode = Mode::Import;
+                    self.build(cx, &s);
+                    self.preview_key.clear();
+                    self.refresh_preview(cx, &s);
+                    let msg = format!(
+                        "{} {}",
+                        preset.name,
+                        self.tr(
+                            "路径与分类已自动填好，直接点下方「校验并导入」即可预览 3D 模型。",
+                            "fields auto-filled. Click 'Validate and import' below to preview.",
+                        )
+                    );
+                    self.notice(cx, &msg);
+                } else {
+                    self.mode = Mode::Import;
+                    self.build(cx, &s);
+                    self.preview_key.clear();
+                    self.refresh_preview(cx, &s);
+                    let msg = format!(
+                        "{} {}",
+                        preset.name,
+                        self.tr(
+                            "未自动找到本地模型目录，请点「选择」手动指定目录和 URDF 文件。",
+                            "local model folder was not found automatically; click Choose to pick it.",
+                        )
+                    );
+                    self.notice(cx, &msg);
+                }
+                return true;
+            }
         }
         if self.clicked(cx, ids!(rm_browse), a) {
             self.switch(cx, &s, Mode::Browse);
