@@ -4,13 +4,50 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "dorobot-train-gateway"
+path = "src/bin/dorobot_train_gateway.rs"
+
 [dependencies]
 dorobot-studio-core = { path = "../dorobot-studio-core", default-features = false }
 dorobot-studio-plugin = { path = "../dorobot-studio-plugin" }
+dorobot-sim-protocol = { workspace = true }
+dorobot-types = { workspace = true }
 dorobot-ux.workspace = true
 makepad-widgets.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+log.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+
+# Moved from dorobot-studio-core so all robotics business modules live strictly inside our plugin crate.
+parquet = { workspace = true }
+arrow-array = "56"
+arrow-schema = "56"
+sha2 = "0.10"
+ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+libc = "0.2"
+zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tcp"] }
+
+# TLS, async WSS & constant-time auth (ring-only, zero C / aws-lc-sys deps)
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "rt-multi-thread", "sync"] }
+rustls = { version = "0.23.36", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pki-types = { version = "1.13.2", default-features = false, features = ["std"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "logging", "tls12"] }
+subtle = { version = "2.6.1", default-features = false, features = ["std"] }
+sha1 = { version = "0.10.7", default-features = false, features = ["std"] }
+base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+
+# Pure-Rust zero-C crates for embedded PICO 4 TLS/JPEG and training tar extraction
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring", "pem"] }
+jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
+tar = { version = "0.4.46", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

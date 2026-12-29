@@ -1,7 +1,9 @@
 //! Studio-local overview camera over the renderer-only shared-texture adapter.
 //! Orbit and analytic zoom behavior derive from the Nexus viewport component.
-use crate::{display_adapter::DisplayAdapter, workspace::Lab};
-use dorobot_studio_core::api::robotics::RoboticsSnapshot;
+use crate::{
+    display_adapter::DisplayAdapter, unified_orchestration::DsimOrbitState, workspace::Lab,
+};
+use dorobot_studio_core::api::{nexus::NexusPreview, robotics::RoboticsSnapshot};
 use makepad_widgets::*;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -120,10 +122,18 @@ impl Orbit {
             .iter()
             .chain(self.lookat.iter())
             .all(|v| v.is_finite())
-            && (-360. ..=360.).contains(&self.azimuth)
-            && (-85. ..=85.).contains(&self.elevation)
+            && (-89. ..=89.).contains(&self.elevation)
             && (0.15..=50.).contains(&self.distance)
             && self.lookat.iter().map(|v| v * v).sum::<f64>() <= 10000f64.powi(2)
+    }
+    fn normalized(mut self) -> Self {
+        if self.azimuth.is_finite() {
+            self.azimuth = (self.azimuth + 180.).rem_euclid(360.) - 180.;
+        }
+        if self.elevation.is_finite() {
+            self.elevation = self.elevation.clamp(-89., 89.);
+        }
+        self
     }
     fn payload(&self) -> Value {
         json!({"azimuth":self.azimuth,"elevation":self.elevation,"distance":self.distance,"lookat":self.lookat})
@@ -133,7 +143,7 @@ impl Orbit {
             return;
         }
         self.azimuth = (self.azimuth - dx * 180. / height + 180.).rem_euclid(360.) - 180.;
-        self.elevation = (self.elevation + dy * 180. / height).clamp(-85., 85.);
+        self.elevation = (self.elevation + dy * 180. / height).clamp(-89., 89.);
     }
     fn pan(&mut self, dx: f64, dy: f64, height: f64) {
         if ![dx, dy, height].iter().all(|v| v.is_finite()) || height < 1. {
@@ -259,13 +269,42 @@ impl ZoomTween {
 script_mod! {
     use mod.prelude.widgets.* use mod.widgets.*
     mod.widgets.robotics.Viewport = #(RoboticsViewport::register_widget(vm)){
-        width:Fill height:Fill flow:Overlay display_copy:mod.draw.DrawCachedQuad{}
-        show_bg:true draw_bg+:{light:instance(1.0) pixel:fn(){return mix(#x20242B,#xB8C1CC,self.light)}}
-        robotics_gpu_frame := Image{width:Fill height:Fill fit:ImageFit.Smallest visible:false}
+        width:Fill height:Fill flow:Overlay align:Align{x:0.5 y:0.5} display_copy:mod.draw.DrawCachedQuad{}
+        show_bg:true draw_bg+:{light:instance(1.0) pixel:fn(){return mix(#x181C22,#xE8ECF2,self.light)}}
+        robotics_gpu_frame := Image{width:Fill height:Fill fit:ImageFit.CropToFill crop:0.0 visible:false}
         View{width:Fill height:Fill align:Align{x:0.5 y:0.5} padding:24
             robotics_gpu_hint := mod.widgets.robotics.Caption{width:Fill max_lines:6 text:"尚无已加载场景的真实观测。"}
         }
     }
+}
+
+/// Convert packed RGB8 bytes (`[r, g, b, ...]`) into Makepad `VecBGRAu8_32` pixels.
+pub(crate) fn rgb8_to_bgra_u32(rgb: &[u8]) -> Vec<u32> {
+    rgb.chunks_exact(3)
+        .map(|chunk| {
+            let r = chunk[0] as u32;
+            let g = chunk[1] as u32;
+            let b = chunk[2] as u32;
+            (0xFFu32 << 24) | (r << 16) | (g << 8) | b
+        })
+        .collect()
+}
+
+/// Free-camera orbit update emitted in DSIM live mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DsimOrbitCommand {
+    pub azimuth: f64,
+    pub elevation: f64,
+    pub distance: f64,
+    pub lookat: [f64; 3],
+    pub reset: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) enum RoboticsViewportAction {
+    #[default]
+    None,
+    DsimOrbit(DsimOrbitCommand),
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -308,8 +347,29 @@ pub struct RoboticsViewport {
     sent_size: Option<[u32; 2]>,
     #[rust]
     size_changed: Option<Instant>,
+    #[rust]
+    dsim_mode: bool,
+    #[rust]
+    dsim_orbit_supported: bool,
+    #[rust]
+    dsim_backend_key: String,
+    #[rust]
+    dsim_default_orbit: Option<Orbit>,
+    #[rust]
+    dsim_seq: u64,
+    #[rust]
+    dsim_orbit_dirty: bool,
+    #[rust]
+    dsim_orbit_flush_frame: NextFrame,
+    #[rust]
+    last_dsim_orbit_emit: Option<Instant>,
+    #[rust]
+    pending_dsim_command: Option<DsimOrbitCommand>,
 }
 impl RoboticsViewport {
+    fn orbit_interactive(&self) -> bool {
+        self.ready && self.active && (!self.dsim_mode || self.dsim_orbit_supported)
+    }
     fn cancel_zoom(&mut self) {
         self.zoom = None;
         self.zoom_frame = NextFrame::default();
@@ -321,8 +381,60 @@ impl RoboticsViewport {
         camera["show_grid"] = json!(self.grid);
         camera
     }
+    fn emit_dsim_orbit(&mut self, cx: &mut Cx, force: bool, reset: bool) {
+        if !self.dsim_mode || !self.dsim_orbit_supported || !self.ready || !self.active {
+            return;
+        }
+        if !reset
+            && !force
+            && self
+                .last_dsim_orbit_emit
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(50))
+        {
+            self.dsim_orbit_dirty = true;
+            if self.dsim_orbit_flush_frame == NextFrame::default() {
+                self.dsim_orbit_flush_frame = cx.new_next_frame();
+            }
+            return;
+        }
+        let norm = self.orbit.clone().normalized();
+        let cmd = DsimOrbitCommand {
+            azimuth: norm.azimuth,
+            elevation: norm.elevation,
+            distance: norm.distance,
+            lookat: norm.lookat,
+            reset,
+        };
+        self.dsim_orbit_dirty = false;
+        self.dsim_orbit_flush_frame = NextFrame::default();
+        self.last_dsim_orbit_emit = Some(Instant::now());
+        self.pending_dsim_command = Some(cmd);
+        cx.widget_action(self.widget_uid(), RoboticsViewportAction::DsimOrbit(cmd));
+    }
+    fn flush_dirty_orbit(&mut self, cx: &mut Cx, force: bool) {
+        if !self.dsim_mode || !self.dsim_orbit_dirty {
+            self.dsim_orbit_flush_frame = NextFrame::default();
+            return;
+        }
+        if force
+            || self
+                .last_dsim_orbit_emit
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(50))
+        {
+            self.emit_dsim_orbit(cx, true, false);
+        } else if self.dsim_orbit_flush_frame == NextFrame::default() {
+            self.dsim_orbit_flush_frame = cx.new_next_frame();
+        }
+    }
     fn submit(&mut self, cx: &mut Cx) {
         if !self.ready || !self.active {
+            return;
+        }
+        if self.dsim_mode {
+            if self.dsim_orbit_supported {
+                self.emit_dsim_orbit(cx, false, false);
+            }
+            self.view.redraw(cx);
             return;
         }
         let camera = self.camera();
@@ -330,15 +442,32 @@ impl RoboticsViewport {
         self.view.redraw(cx);
     }
     fn fit(&mut self, cx: &mut Cx) {
+        if self.dsim_mode && !self.dsim_orbit_supported {
+            return;
+        }
         self.cancel_zoom();
         let (center, radius) = self.bounds.unwrap_or(([0., 0., 0.85], 1.0));
         let rect = self.view.area().clipped_rect(cx);
         self.orbit
             .fit(center, radius, (rect.size.x / rect.size.y.max(1.)).max(0.1));
-        self.submit(cx);
+        if self.dsim_mode {
+            self.emit_dsim_orbit(cx, true, false);
+            self.view.redraw(cx);
+        } else {
+            self.submit(cx);
+        }
     }
     fn reset(&mut self, cx: &mut Cx) {
+        if self.dsim_mode && !self.dsim_orbit_supported {
+            return;
+        }
         self.cancel_zoom();
+        if self.dsim_mode {
+            self.orbit = self.dsim_default_orbit.clone().unwrap_or_default();
+            self.emit_dsim_orbit(cx, true, true);
+            self.view.redraw(cx);
+            return;
+        }
         self.orbit = Orbit::default();
         if let Some(anchor)=self.follow.anchor {
             self.orbit.lookat=std::array::from_fn(|i|anchor[i]+self.orbit.lookat[i]);
@@ -359,8 +488,11 @@ impl RoboticsViewport {
         self.bounds=None;
     }
     fn sync_hint(&mut self, cx: &mut Cx) {
-        let visible =
-            self.ready && self.display.visible && self.display.identity() == Some(&self.identity);
+        let visible = if self.dsim_mode {
+            self.ready && self.dsim_seq > 0
+        } else {
+            self.ready && self.display.visible && self.display.identity() == Some(&self.identity)
+        };
         self.view
             .widget(cx, ids!(robotics_gpu_frame))
             .set_visible(cx, visible);
@@ -392,6 +524,11 @@ impl RoboticsViewport {
             .set_text(cx, &message);
     }
     fn tick(&mut self, cx: &mut Cx) {
+        if self.dsim_mode {
+            self.flush_dirty_orbit(cx, false);
+            self.sync_hint(cx);
+            return;
+        }
         if !self.active || !self.ready || !self.identity.is_object() {
             if self.display.identity().is_some() {
                 self.retire(cx);
@@ -448,6 +585,11 @@ impl RoboticsViewport {
         self.orbit.distance = distance;
         if settled {
             self.zoom = None;
+            if self.dsim_mode {
+                self.emit_dsim_orbit(cx, true, false);
+                self.view.redraw(cx);
+                return;
+            }
         } else {
             self.zoom_frame = cx.new_next_frame();
         }
@@ -462,14 +604,20 @@ impl Widget for RoboticsViewport {
         if self.zoom_frame.is_event(event).is_some() {
             self.advance_zoom(cx);
         }
+        if self.dsim_orbit_flush_frame.is_event(event).is_some() {
+            self.dsim_orbit_flush_frame = NextFrame::default();
+            self.flush_dirty_orbit(cx, false);
+        }
         if matches!(event, Event::WindowLostFocus(_) | Event::FingerCancel(_)) {
             self.drag = None;
             self.cancel_zoom();
+            self.flush_dirty_orbit(cx, true);
         }
         let area = self.view.area();
         let height = area.rect(cx).size.y.max(1.);
+        let can_orbit = self.orbit_interactive();
         match event.hits(cx, area) {
-            Hit::FingerDown(fe) if self.ready && self.active => {
+            Hit::FingerDown(fe) if can_orbit => {
                 self.cancel_zoom();
                 cx.set_key_focus(area);
                 if fe.tap_count == 2 && fe.is_primary_hit() {
@@ -503,9 +651,10 @@ impl Widget for RoboticsViewport {
                     .is_some_and(|(digit, _, _)| *digit == fe.digit_id.0)
                 {
                     self.drag = None;
+                    self.flush_dirty_orbit(cx, true);
                 }
             }
-            Hit::FingerScroll(fe) if self.ready && self.active => {
+            Hit::FingerScroll(fe) if can_orbit => {
                 if let Event::Scroll(scroll) = event {
                     scroll.handled_x.set(true);
                     scroll.handled_y.set(true);
@@ -527,22 +676,23 @@ impl Widget for RoboticsViewport {
                     }
                 }
             }
-            Hit::FingerPinch(fe) if self.ready && self.active => {
+            Hit::FingerPinch(fe) if can_orbit => {
                 self.cancel_zoom();
                 self.orbit.pinch(fe.scale);
                 self.submit(cx);
             }
-            Hit::FingerHoverIn(_) | Hit::FingerHoverOver(_) => cx.set_cursor(if self.ready {
+            Hit::FingerHoverIn(_) | Hit::FingerHoverOver(_) => cx.set_cursor(if can_orbit {
                 MouseCursor::Grab
             } else {
                 MouseCursor::Default
             }),
-            Hit::KeyDown(key) if self.ready && self.active => match key.key_code {
+            Hit::KeyDown(key) if can_orbit => match key.key_code {
                 KeyCode::KeyF => self.fit(cx),
                 KeyCode::KeyR => self.reset(cx),
                 KeyCode::Escape => {
                     self.drag = None;
                     self.cancel_zoom();
+                    self.flush_dirty_orbit(cx, true);
                 }
                 _ => {}
             },
@@ -567,6 +717,19 @@ impl RoboticsViewportRef {
         let Some(mut viewport) = self.borrow_mut() else {
             return;
         };
+        let was_dsim_mode = viewport.dsim_mode;
+        if was_dsim_mode {
+            viewport.retire(cx);
+            viewport.identity = Value::Null;
+        }
+        viewport.dsim_mode = false;
+        viewport.dsim_orbit_supported = false;
+        viewport.dsim_seq = 0;
+        viewport.dsim_backend_key.clear();
+        viewport.dsim_default_orbit = None;
+        viewport.dsim_orbit_dirty = false;
+        viewport.dsim_orbit_flush_frame = NextFrame::default();
+        viewport.pending_dsim_command = None;
         let identity = s
             .latest_frame
             .as_ref()
@@ -586,10 +749,9 @@ impl RoboticsViewportRef {
         }
         viewport.ready = ready;
         viewport.active = true;
-        viewport.owner = if lab == Lab::Training {
-            PresentationOwner::Training
-        } else {
-            PresentationOwner::Assembly
+        viewport.owner = match lab {
+            Lab::Training => PresentationOwner::Training,
+            Lab::Assembly => PresentationOwner::Assembly,
         };
         if viewport.light != light {
             viewport.light = light;
@@ -618,12 +780,145 @@ impl RoboticsViewportRef {
         }
         viewport.tick(cx);
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_dsim_preview(
+        &self,
+        cx: &mut Cx,
+        preview: Option<&NexusPreview>,
+        default_orbit: Option<DsimOrbitState>,
+        active_orbit: Option<DsimOrbitState>,
+        orbit_supported: bool,
+        light: bool,
+        en: bool,
+        backend_id: &str,
+    ) {
+        let Some(mut viewport) = self.borrow_mut() else {
+            return;
+        };
+        let was_dsim_mode = viewport.dsim_mode;
+        if viewport.display.identity().is_some() || !was_dsim_mode {
+            viewport.retire(cx);
+            viewport.identity = Value::Null;
+        }
+        if viewport.light != light {
+            viewport.light = light;
+            let value = if light { 1.0 } else { 0.0 };
+            script_apply_eval!(cx,viewport.view,{draw_bg+:{light:#(value)}});
+        }
+        viewport.en = en;
+        viewport.dsim_mode = true;
+        viewport.dsim_orbit_supported = orbit_supported;
+        viewport.active = true;
+        let backend_changed = viewport.dsim_backend_key != backend_id;
+        if !was_dsim_mode
+            || backend_changed
+            || (viewport.dsim_default_orbit.is_none() && default_orbit.is_some())
+        {
+            viewport.dsim_backend_key = backend_id.to_string();
+            if let Some(d) = default_orbit {
+                let def_candidate = Orbit {
+                    azimuth: d.azimuth,
+                    elevation: d.elevation,
+                    distance: d.distance,
+                    lookat: d.lookat,
+                }
+                .normalized();
+                if def_candidate.valid() {
+                    viewport.dsim_default_orbit = Some(def_candidate.clone());
+                    let act_candidate = active_orbit
+                        .map(|a| {
+                            Orbit {
+                                azimuth: a.azimuth,
+                                elevation: a.elevation,
+                                distance: a.distance,
+                                lookat: a.lookat,
+                            }
+                            .normalized()
+                        })
+                        .filter(|o| o.valid())
+                        .unwrap_or(def_candidate);
+                    viewport.orbit = act_candidate;
+                    viewport.bounds = Some((d.lookat, 0.9));
+                } else {
+                    viewport.dsim_default_orbit = None;
+                    viewport.orbit = Orbit::default();
+                    viewport.bounds = Some(([0.0, 0.0, 0.85], 0.9));
+                }
+            } else {
+                viewport.dsim_default_orbit = None;
+                viewport.orbit = Orbit::default();
+                viewport.bounds = Some(([0.0, 0.0, 0.85], 0.9));
+            }
+        }
+        let valid_preview = preview.filter(|p| {
+            p.width > 0
+                && p.height > 0
+                && (p.width as usize)
+                    .checked_mul(p.height as usize)
+                    .and_then(|px| px.checked_mul(3))
+                    == Some(p.rgb.len())
+        });
+        if let Some(p) = valid_preview {
+            viewport.ready = true;
+            if viewport.dsim_seq != p.sequence {
+                let bgra = rgb8_to_bgra_u32(&p.rgb);
+                let texture = Texture::new_with_format(
+                    cx,
+                    TextureFormat::VecBGRAu8_32 {
+                        data: Some(bgra),
+                        width: p.width as usize,
+                        height: p.height as usize,
+                        updated: TextureUpdated::Full,
+                    },
+                );
+                viewport
+                    .view
+                    .image(cx, ids!(robotics_gpu_frame))
+                    .set_texture(cx, Some(texture));
+                viewport.dsim_seq = p.sequence;
+                viewport.view.redraw(cx);
+            }
+        } else {
+            viewport.ready = false;
+            viewport.dsim_seq = 0;
+            viewport
+                .view
+                .image(cx, ids!(robotics_gpu_frame))
+                .set_texture(cx, None);
+        }
+        viewport.sync_hint(cx);
+    }
+    /// Release GPU texture while preserving DSIM orbit state across layout toggles (e.g. compare/single view).
+    pub fn pause_dsim_preview(&self, cx: &mut Cx) {
+        if let Some(mut viewport) = self.borrow_mut() {
+            viewport.active = false;
+            viewport.ready = false;
+            viewport.dsim_seq = 0;
+            viewport.drag = None;
+            viewport.cancel_zoom();
+            viewport
+                .view
+                .image(cx, ids!(robotics_gpu_frame))
+                .set_texture(cx, None);
+        }
+    }
+    pub fn take_pending_dsim_orbit(&self) -> Option<DsimOrbitCommand> {
+        self.borrow_mut()?.pending_dsim_command.take()
+    }
     pub fn release(&self, cx: &mut Cx) {
         if let Some(mut viewport) = self.borrow_mut() {
             viewport.active = false;
             viewport.retire(cx);
             viewport.identity = Value::Null;
             viewport.ready = false;
+            viewport.dsim_mode = false;
+            viewport.dsim_orbit_supported = false;
+            viewport.dsim_seq = 0;
+            viewport.dsim_backend_key.clear();
+            viewport.dsim_default_orbit = None;
+            viewport.dsim_orbit_dirty = false;
+            viewport.dsim_orbit_flush_frame = NextFrame::default();
+            viewport.pending_dsim_command = None;
         }
     }
     pub fn fit(&self, cx: &mut Cx) {
