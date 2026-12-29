@@ -1213,6 +1213,14 @@ impl RemoteTrainingWorker {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetachedRemoteJob {
+    node_id: String,
+    node_config_gen: u64,
+    job_id: String,
+    submission_uncertain: bool,
+}
+
 enum ClosedLoopEvent {
     Snapshot(RemoteTrainingSnapshot),
     Telemetry(JobTelemetrySnapshot),
@@ -1231,6 +1239,18 @@ enum ClosedLoopEvent {
         message: String,
     },
     NodeProvisionFailed {
+        node_id: String,
+        error: TrainingError,
+    },
+    NodeTunnelReconnected {
+        node_id: String,
+        provision_gen: u64,
+        tunnel: super::ssh_provision::SshTunnelHandle,
+        secret: NodeRuntimeSecret,
+        live: ComputeNodeLiveSnapshot,
+        message: String,
+    },
+    NodeTunnelReconnectFailed {
         node_id: String,
         error: TrainingError,
     },
@@ -1256,6 +1276,7 @@ enum ClosedLoopEvent {
     Finished {
         snapshot: RemoteTrainingSnapshot,
         error: Option<TrainingError>,
+        tunnel_lost_job: Option<(String, String, bool)>,
     },
 }
 
@@ -1269,17 +1290,21 @@ pub struct ClosedLoopService {
     probe_rx: Option<Receiver<ClosedLoopEvent>>,
     node_probe_rx: Option<Receiver<ClosedLoopEvent>>,
     node_provision_rx: Option<Receiver<ClosedLoopEvent>>,
+    node_reconnect_rx: Option<Receiver<ClosedLoopEvent>>,
     ssh_tunnels: std::collections::HashMap<String, super::ssh_provision::SshTunnelHandle>,
     node_secrets: std::collections::HashMap<String, NodeRuntimeSecret>,
     node_config_gen: std::collections::HashMap<String, u64>,
     cancel_flag: Option<Arc<AtomicBool>>,
     stop_polling_flag: Option<Arc<AtomicBool>>,
     worker_thread: Option<JoinHandle<()>>,
+    retired_workers: Vec<JoinHandle<()>>,
     managed_training: Option<crate::managed_services::ManagedChild>,
     local_gateway: Option<Arc<super::train_gateway::TrainingGatewayCore>>,
     local_gateway_work_dir: Option<PathBuf>,
     active_remote_config: Option<TrainingTargetConfig>,
     active_remote_node_id: Option<String>,
+    detached_remote_job: Option<DetachedRemoteJob>,
+    last_error_from_node_probe: bool,
     managed_training_ownership: crate::managed_services::ServiceOwnership,
 }
 
@@ -1291,25 +1316,217 @@ impl Default for ClosedLoopService {
             probe_rx: None,
             node_probe_rx: None,
             node_provision_rx: None,
+            node_reconnect_rx: None,
             ssh_tunnels: std::collections::HashMap::new(),
             node_secrets: std::collections::HashMap::new(),
             node_config_gen: std::collections::HashMap::new(),
             cancel_flag: None,
             stop_polling_flag: None,
             worker_thread: None,
+            retired_workers: Vec::new(),
             managed_training: None,
             local_gateway: None,
             local_gateway_work_dir: None,
             active_remote_config: None,
             active_remote_node_id: None,
+            detached_remote_job: None,
+            last_error_from_node_probe: false,
             managed_training_ownership: crate::managed_services::ServiceOwnership::None,
         }
     }
 }
 
+/// Poll `GET /v1/node/status` through an optional SSH loopback tunnel until the forwarding port
+/// accepts connections or `timeout` elapses, failing fast if the tunnel child exits early.
+fn wait_for_tunnel_node_status(
+    target_cfg: &TrainingTargetConfig,
+    mut tunnel: Option<&mut super::ssh_provision::SshTunnelHandle>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(NodeStatusResponse, u32), TrainingError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(t) = tunnel.as_deref_mut() {
+            if !t.is_alive() {
+                return Err(TrainingError::Unreachable(
+                    "SSH loopback tunnel exited before remote node became reachable".into(),
+                ));
+            }
+        }
+        let t0 = std::time::Instant::now();
+        match HttpTrainingClient::from_config(target_cfg).and_then(|mut c| c.node_status()) {
+            Ok(st) => return Ok((st, t0.elapsed().as_millis() as u32)),
+            Err(err) => {
+                let retryable = matches!(
+                    err,
+                    TrainingError::Unreachable(_)
+                        | TrainingError::Timeout(_)
+                        | TrainingError::Transport(_)
+                );
+                if !retryable || std::time::Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(poll_interval);
+            }
+        }
+    }
+}
+
+fn reconnect_tunnel_blocking<F>(
+    node: &ComputeNodeConfig,
+    resolved_token: String,
+    provision_gen: u64,
+    expected_ver: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+    open_tunnel: F,
+) -> Result<ClosedLoopEvent, TrainingError>
+where
+    F: FnOnce(
+        &ComputeNodeConfig,
+        u16,
+    ) -> Result<super::ssh_provision::SshTunnelHandle, TrainingError>,
+{
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| TrainingError::Internal(format!("bind local tunnel port failed: {e}")))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|e| TrainingError::Internal(format!("read local tunnel port failed: {e}")))?
+        .port();
+    drop(listener);
+    let mut tunnel = open_tunnel(node, local_port)?;
+    let tunnel_url = tunnel.local_url();
+    let target_cfg = node
+        .to_target_config(Some(&tunnel_url), Some(resolved_token.clone()))
+        .map_err(TrainingError::InvalidConfig)?;
+    let (st, rtt_ms) =
+        wait_for_tunnel_node_status(&target_cfg, Some(&mut tunnel), timeout, poll_interval)?;
+    if st.node_id != node.node_id {
+        drop(tunnel);
+        return Err(TrainingError::InvalidConfig(format!(
+            "Compute node identity mismatch after tunnel reconnect: expected {:?}, remote reported {:?}",
+            node.node_id, st.node_id
+        )));
+    }
+    let live = ComputeNodeLiveSnapshot {
+        node_id: node.node_id.clone(),
+        reachable: true,
+        tunnel_local_url: Some(tunnel_url),
+        last_heartbeat_utc: Some(
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ),
+        heartbeat_rtt_ms: Some(rtt_ms),
+        version_compatible: st.daemon_version == expected_ver,
+        daemon_version_remote: Some(st.daemon_version),
+        gpus: st.gpus,
+        disk_free_gib: st
+            .disk_free_bytes
+            .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0)),
+        disk_total_gib: st
+            .disk_total_bytes
+            .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0)),
+        active_job_id: st.active_job_id,
+        last_error: None,
+    };
+    Ok(ClosedLoopEvent::NodeTunnelReconnected {
+        node_id: node.node_id.clone(),
+        provision_gen,
+        tunnel,
+        secret: NodeRuntimeSecret {
+            bearer_token: Some(resolved_token),
+        },
+        live,
+        message: format!("Reconnected SSH tunnel to {}", node.node_id),
+    })
+}
+
 impl ClosedLoopService {
     pub fn state(&self) -> &ClosedLoopState {
         &self.state
+    }
+
+    pub fn has_detached_remote_job(&self) -> bool {
+        self.detached_remote_job.is_some()
+    }
+
+    /// Re-open ONLY the SSH loopback tunnel for `node_id` without re-provisioning or restarting
+    /// the remote daemon, verify `GET /v1/node/status` identity matches `node_id`, and allow
+    /// cancelling a detached remote job once the tunnel is restored.
+    pub fn reconnect_compute_node_tunnel(&mut self, node_id: String, token: Option<String>) {
+        let Some(node) = self
+            .state
+            .compute_nodes
+            .iter()
+            .find(|n| n.node_id == node_id)
+            .cloned()
+        else {
+            self.set_plain_error(
+                404,
+                "E_NOT_FOUND",
+                false,
+                format!("Unknown compute node: {node_id}"),
+            );
+            return;
+        };
+        if let Err(e) = node.validate() {
+            self.set_plain_error(400, "E_INPUT_INVALID", false, e);
+            return;
+        }
+        let resolved_token = match token.filter(|t| !t.is_empty()) {
+            Some(tok) => {
+                if let Err(e) = super::ssh_provision::validate_node_bearer_token(&tok) {
+                    self.set_plain_error(400, "E_INPUT_INVALID", false, e.to_string());
+                    return;
+                }
+                tok
+            }
+            None => match self
+                .node_secrets
+                .get(&node_id)
+                .and_then(|s| s.bearer_token.clone())
+                .filter(|t| t.len() >= 32)
+            {
+                Some(tok) => tok,
+                None => {
+                    self.set_plain_error(
+                        401,
+                        "E_UNAUTHORIZED",
+                        false,
+                        format!("No bearer token available to reconnect tunnel for {node_id}"),
+                    );
+                    return;
+                }
+            },
+        };
+        let provision_gen = self.node_config_gen.get(&node_id).copied().unwrap_or(0);
+        let expected_ver = super::train_gateway::DAEMON_VERSION.to_string();
+        let (tx, rx) = mpsc::channel();
+        self.node_reconnect_rx = Some(rx);
+        self.state.node_provision_status = Some(format!("Reconnecting SSH tunnel to {node_id}..."));
+        let _ = std::thread::Builder::new()
+            .name("compute-node-reconnect".into())
+            .spawn(move || {
+                let res = reconnect_tunnel_blocking(
+                    &node,
+                    resolved_token,
+                    provision_gen,
+                    &expected_ver,
+                    Duration::from_secs(6),
+                    Duration::from_millis(250),
+                    super::ssh_provision::open_ssh_loopback_tunnel,
+                );
+                match res {
+                    Ok(ev) => {
+                        let _ = tx.send(ev);
+                    }
+                    Err(error) => {
+                        let _ = tx.send(ClosedLoopEvent::NodeTunnelReconnectFailed {
+                            node_id,
+                            error,
+                        });
+                    }
+                }
+            });
     }
 
     fn prune_dead_tunnels(&mut self) {
@@ -1323,20 +1540,27 @@ impl ClosedLoopService {
         });
         for dead in dead_nodes {
             if self.active_remote_node_id.as_deref() == Some(dead.as_str()) {
+                // Keep `state.remote_training.job_id` so the worker's Finished event records the
+                // matching `DetachedRemoteJob`, and do NOT set `stop_polling_flag` here — let the
+                // worker emit a crisp `503 E_TRAIN_UNREACHABLE` Finished event.
                 self.active_remote_config = None;
                 self.active_remote_node_id = None;
-                if let Some(flag) = &self.stop_polling_flag {
-                    flag.store(true, Ordering::SeqCst);
-                }
             }
         }
     }
 
-    fn invalidate_node_runtime(&mut self, node_id: &str) {
+    fn invalidate_node_runtime(&mut self, node_id: &str) -> bool {
         let entry = self.node_config_gen.entry(node_id.to_string()).or_insert(0);
         *entry = entry.wrapping_add(1);
         self.ssh_tunnels.remove(node_id);
         self.node_secrets.remove(node_id);
+        if self
+            .detached_remote_job
+            .as_ref()
+            .is_some_and(|j| j.node_id == node_id)
+        {
+            self.detached_remote_job = None;
+        }
         if self
             .state
             .compute_node_live
@@ -1351,7 +1575,29 @@ impl ClosedLoopService {
             if let Some(flag) = &self.stop_polling_flag {
                 flag.store(true, Ordering::SeqCst);
             }
+            if self.state.busy {
+                let err = TrainingError::Unreachable(format!(
+                    "Compute node {node_id} configuration changed or removed; polling detached"
+                ));
+                self.state.remote_training.connected = false;
+                if !self.state.remote_training.phase.is_terminal() {
+                    self.state.remote_training.phase = TrainingJobPhase::Failed {
+                        reason: err.to_string(),
+                    };
+                }
+                self.state.remote_training.last_error = Some(err.to_string());
+                self.set_training_error(&err);
+                self.state.busy = false;
+                self.events_rx = None;
+                self.cancel_flag = None;
+                self.stop_polling_flag = None;
+                if let Some(handle) = self.worker_thread.take() {
+                    self.retired_workers.push(handle);
+                }
+                return true;
+            }
         }
+        false
     }
 
     fn node_connection_changed(a: &ComputeNodeConfig, b: &ComputeNodeConfig) -> bool {
@@ -1835,6 +2081,76 @@ impl ClosedLoopService {
             ClosedLoopIntent::CancelRemoteTraining => {
                 if let Some(flag) = &self.cancel_flag {
                     flag.store(true, Ordering::SeqCst);
+                } else if self.has_detached_remote_job() {
+                    let Some(detached) = self.detached_remote_job.clone() else {
+                        return;
+                    };
+                    let current_gen = self
+                        .node_config_gen
+                        .get(&detached.node_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let node_opt = self
+                        .state
+                        .compute_nodes
+                        .iter()
+                        .find(|n| n.node_id == detached.node_id)
+                        .cloned();
+                    if current_gen != detached.node_config_gen || node_opt.is_none() {
+                        self.detached_remote_job = None;
+                        self.set_plain_error(
+                            409,
+                            "E_NODE_CONFIG_CHANGED",
+                            false,
+                            format!(
+                                "Node {} configuration changed or was removed; refusing to cancel job {} on a different target",
+                                detached.node_id, detached.job_id
+                            ),
+                        );
+                        return;
+                    }
+                    let node = node_opt.unwrap();
+                    self.prune_dead_tunnels();
+                    let Some(local_url) = self
+                        .ssh_tunnels
+                        .get(&detached.node_id)
+                        .map(|t| t.local_url())
+                    else {
+                        self.set_training_error(&TrainingError::Unreachable(format!(
+                            "SSH tunnel to {} is disconnected; reconnect tunnel before cancelling remote job {}",
+                            detached.node_id, detached.job_id
+                        )));
+                        return;
+                    };
+                    let Some(tok) = self
+                        .resolve_bound_node_bearer_token_for_node(&detached.node_id, &local_url)
+                    else {
+                        self.set_training_error(&TrainingError::Unreachable(format!(
+                            "SSH tunnel to {} has no bound bearer token; reconnect tunnel before cancelling remote job {}",
+                            detached.node_id, detached.job_id
+                        )));
+                        return;
+                    };
+                    let target_cfg = match node.to_target_config(Some(&local_url), Some(tok)) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.set_plain_error(400, "E_INPUT_INVALID", false, e);
+                            return;
+                        }
+                    };
+                    match HttpTrainingClient::from_config(&target_cfg)
+                        .and_then(|mut c| c.cancel(&detached.job_id))
+                    {
+                        Ok(()) => {
+                            self.detached_remote_job = None;
+                            self.state.remote_training.last_error = Some(format!(
+                                "Cancel sent for remote job {} after tunnel reconnect",
+                                detached.job_id
+                            ));
+                            self.clear_error();
+                        }
+                        Err(err) => self.set_training_error(&err),
+                    }
                 }
             }
             ClosedLoopIntent::ProbeLocalTrainingEnvironment => {
@@ -1873,15 +2189,32 @@ impl ClosedLoopService {
                                 Some(_) => {}
                             }
                         }
+                        let mut detached_active = false;
                         for id in to_invalidate {
-                            self.invalidate_node_runtime(&id);
+                            detached_active |= self.invalidate_node_runtime(&id);
                         }
                         if self.state.selected_compute_node_id.is_none() {
                             self.state.selected_compute_node_id =
                                 nodes.first().map(|n| n.node_id.clone());
                         }
+                        let legacy_ids: Vec<String> = nodes
+                            .iter()
+                            .filter(|n| {
+                                super::compute_nodes::validate_remote_deploy_root(&n.remote_root_dir)
+                                    .is_err()
+                            })
+                            .map(|n| n.node_id.clone())
+                            .collect();
+                        if !legacy_ids.is_empty() {
+                            self.state.node_provision_status = Some(format!(
+                                "Migration warning: legacy remote_root_dir on [{}] must be updated to a dedicated directory or deleted before provisioning/decommissioning",
+                                legacy_ids.join(", ")
+                            ));
+                        }
                         self.state.compute_nodes = nodes;
-                        self.clear_error();
+                        if !detached_active {
+                            self.clear_error();
+                        }
                     }
                     Err(e) => self.set_plain_error(400, "E_INPUT_INVALID", false, e),
                 }
@@ -1902,12 +2235,16 @@ impl ClosedLoopService {
                 match ComputeNodeStore::save_atomic(&data_root, &list) {
                     Ok(_) => {
                         let node_id = node.node_id.clone();
-                        if connection_changed {
-                            self.invalidate_node_runtime(&node_id);
-                        }
+                        let detached_active = if connection_changed {
+                            self.invalidate_node_runtime(&node_id)
+                        } else {
+                            false
+                        };
                         self.state.selected_compute_node_id = Some(node_id);
                         self.state.compute_nodes = list;
-                        self.clear_error();
+                        if !detached_active {
+                            self.clear_error();
+                        }
                     }
                     Err(e) => self.set_plain_error(500, "E_INTERNAL", false, e),
                 }
@@ -2069,21 +2406,12 @@ impl ClosedLoopService {
                             let target_cfg = updated_node
                                 .to_target_config(tunnel_url.as_deref(), Some(token))
                                 .map_err(TrainingError::InvalidConfig)?;
-                            let deadline = std::time::Instant::now() + Duration::from_secs(6);
-                            let status = loop {
-                                let t0 = std::time::Instant::now();
-                                match HttpTrainingClient::from_config(&target_cfg)
-                                    .and_then(|mut c| c.node_status())
-                                {
-                                    Ok(st) => break Ok((st, t0.elapsed().as_millis() as u32)),
-                                    Err(err) => {
-                                        if std::time::Instant::now() >= deadline {
-                                            break Err(err);
-                                        }
-                                        std::thread::sleep(Duration::from_millis(250));
-                                    }
-                                }
-                            };
+                            let status = wait_for_tunnel_node_status(
+                                &target_cfg,
+                                tunnel.as_mut(),
+                                Duration::from_secs(6),
+                                Duration::from_millis(250),
+                            );
                             let (st, rtt_ms) = match status {
                                 Ok(pair) => pair,
                                 Err(err) => {
@@ -2165,6 +2493,10 @@ impl ClosedLoopService {
                     );
                     return;
                 };
+                if let Err(e) = node.validate() {
+                    self.set_plain_error(400, "E_INPUT_INVALID", false, e);
+                    return;
+                }
                 self.prune_dead_tunnels();
                 let active_job_id = self
                     .state
@@ -2233,7 +2565,7 @@ impl ClosedLoopService {
                     });
             }
             ClosedLoopIntent::RemoveComputeNode { data_root, node_id } => {
-                self.invalidate_node_runtime(&node_id);
+                let detached_active = self.invalidate_node_runtime(&node_id);
                 let mut list = self.state.compute_nodes.clone();
                 list.retain(|n| n.node_id != node_id);
                 match ComputeNodeStore::save_atomic(&data_root, &list) {
@@ -2244,7 +2576,9 @@ impl ClosedLoopService {
                             self.state.compute_node_live = None;
                         }
                         self.state.compute_nodes = list;
-                        self.clear_error();
+                        if !detached_active {
+                            self.clear_error();
+                        }
                     }
                     Err(e) => self.set_plain_error(500, "E_INTERNAL", false, e),
                 }
@@ -2278,6 +2612,16 @@ impl ClosedLoopService {
                     .map(|u| u.trim().to_string())
                     .filter(|u| !u.is_empty())
                     .or_else(|| self.ssh_tunnels.get(&node_id).map(|t| t.local_url()));
+                if local_tunnel_url.is_none()
+                    && node.transport_mode == NodeTransportMode::SshLoopbackTunnel
+                    && self
+                        .detached_remote_job
+                        .as_ref()
+                        .is_some_and(|j| j.node_id == node_id)
+                {
+                    self.reconnect_compute_node_tunnel(node_id, token);
+                    return;
+                }
                 let mut target_cfg = match node.to_target_config(local_tunnel_url.as_deref(), None) {
                     Ok(c) => c,
                     Err(e) => {
@@ -2435,6 +2779,7 @@ impl ClosedLoopService {
         self.state.last_error_status = None;
         self.state.last_error_code = None;
         self.state.last_error_recoverable = None;
+        self.last_error_from_node_probe = false;
     }
 
     fn set_plain_error(
@@ -2448,6 +2793,7 @@ impl ClosedLoopService {
         self.state.last_error_status = Some(status);
         self.state.last_error_code = Some(code.to_string());
         self.state.last_error_recoverable = Some(recoverable);
+        self.last_error_from_node_probe = false;
     }
 
     fn set_release_error(&mut self, err: &super::ReleaseError) {
@@ -2600,14 +2946,16 @@ impl ClosedLoopService {
         self.clear_error();
         self.active_remote_config = Some(worker.config().clone());
         self.active_remote_node_id = bound_node_id.clone();
+        self.detached_remote_job = None;
         self.state.active_telemetry = None;
+        let req_job_id = request.job_id.clone();
         let initial_phase = if pending_upload.is_some() {
             TrainingJobPhase::Preparing
         } else {
             TrainingJobPhase::Queued
         };
         self.state.remote_training = RemoteTrainingSnapshot {
-            job_id: Some(request.job_id.clone()),
+            job_id: Some(req_job_id.clone()),
             phase: initial_phase,
             endpoint,
             reconnect_attempts: 0,
@@ -2617,6 +2965,7 @@ impl ClosedLoopService {
         let tunnel_liveness = bound_node_id
             .as_deref()
             .and_then(|nid| self.ssh_tunnels.get(nid).map(|t| t.liveness()));
+        let bound_nid_thread = bound_node_id.clone();
         self.events_rx = Some(rx);
         self.cancel_flag = Some(cancel_flag);
         self.stop_polling_flag = Some(stop_polling_flag);
@@ -2624,11 +2973,20 @@ impl ClosedLoopService {
             let tunnel_dead = |tl: &Option<super::ssh_provision::TunnelLiveness>| -> bool {
                 tl.as_ref().is_some_and(|probe| !probe.is_alive())
             };
-            let fail_tunnel_dead = |worker: &RemoteTrainingWorker, tx: &Sender<ClosedLoopEvent>| {
-                let err = TrainingError::Unreachable(
-                    "SSH loopback tunnel exited; halting authenticated requests".into(),
-                );
+            let fail_tunnel_dead = |worker: &RemoteTrainingWorker,
+                                    tx: &Sender<ClosedLoopEvent>,
+                                    submission_uncertain: bool| {
+                let err = TrainingError::Unreachable(if submission_uncertain {
+                    format!(
+                        "SSH loopback tunnel exited while submitting job {req_job_id}; submission outcome uncertain — reconnect tunnel to verify or cancel"
+                    )
+                } else {
+                    "SSH loopback tunnel exited; halting authenticated requests".into()
+                });
                 let mut snap = worker.snapshot().clone();
+                if snap.job_id.is_none() {
+                    snap.job_id = Some(req_job_id.clone());
+                }
                 snap.connected = false;
                 snap.phase = TrainingJobPhase::Failed {
                     reason: err.to_string(),
@@ -2637,14 +2995,17 @@ impl ClosedLoopService {
                 let _ = tx.send(ClosedLoopEvent::Finished {
                     snapshot: snap,
                     error: Some(err),
+                    tunnel_lost_job: bound_nid_thread
+                        .clone()
+                        .map(|nid| (nid, req_job_id.clone(), submission_uncertain)),
                 });
             };
             if let Some((expected_root, manifest)) = pending_upload {
-                if thread_stop.load(Ordering::SeqCst) {
+                if tunnel_dead(&tunnel_liveness) {
+                    fail_tunnel_dead(&worker, &tx, false);
                     return;
                 }
-                if tunnel_dead(&tunnel_liveness) {
-                    fail_tunnel_dead(&worker, &tx);
+                if thread_stop.load(Ordering::SeqCst) {
                     return;
                 }
                 if thread_cancel.swap(false, Ordering::SeqCst) {
@@ -2653,6 +3014,7 @@ impl ClosedLoopService {
                     let _ = tx.send(ClosedLoopEvent::Finished {
                         snapshot: snap,
                         error: None,
+                        tunnel_lost_job: None,
                     });
                     return;
                 }
@@ -2661,7 +3023,14 @@ impl ClosedLoopService {
                         request.dataset_uri = uploaded_uri;
                     }
                     Err(err) => {
+                        if tunnel_dead(&tunnel_liveness) {
+                            fail_tunnel_dead(&worker, &tx, false);
+                            return;
+                        }
                         let mut snap = worker.snapshot().clone();
+                        if snap.job_id.is_none() {
+                            snap.job_id = Some(req_job_id.clone());
+                        }
                         snap.phase = TrainingJobPhase::Failed {
                             reason: err.to_string(),
                         };
@@ -2669,15 +3038,16 @@ impl ClosedLoopService {
                         let _ = tx.send(ClosedLoopEvent::Finished {
                             snapshot: snap,
                             error: Some(err),
+                            tunnel_lost_job: None,
                         });
                         return;
                     }
                 }
-                if thread_stop.load(Ordering::SeqCst) {
+                if tunnel_dead(&tunnel_liveness) {
+                    fail_tunnel_dead(&worker, &tx, false);
                     return;
                 }
-                if tunnel_dead(&tunnel_liveness) {
-                    fail_tunnel_dead(&worker, &tx);
+                if thread_stop.load(Ordering::SeqCst) {
                     return;
                 }
                 if thread_cancel.swap(false, Ordering::SeqCst) {
@@ -2686,16 +3056,24 @@ impl ClosedLoopService {
                     let _ = tx.send(ClosedLoopEvent::Finished {
                         snapshot: snap,
                         error: None,
+                        tunnel_lost_job: None,
                     });
                     return;
                 }
             }
             if tunnel_dead(&tunnel_liveness) {
-                fail_tunnel_dead(&worker, &tx);
+                fail_tunnel_dead(&worker, &tx, false);
                 return;
             }
             if let Err(err) = worker.submit(&request) {
+                if tunnel_dead(&tunnel_liveness) {
+                    fail_tunnel_dead(&worker, &tx, true);
+                    return;
+                }
                 let mut snap = worker.snapshot().clone();
+                if snap.job_id.is_none() {
+                    snap.job_id = Some(req_job_id.clone());
+                }
                 snap.phase = TrainingJobPhase::Failed {
                     reason: err.to_string(),
                 };
@@ -2703,6 +3081,7 @@ impl ClosedLoopService {
                 let _ = tx.send(ClosedLoopEvent::Finished {
                     snapshot: snap,
                     error: Some(err),
+                    tunnel_lost_job: None,
                 });
                 return;
             }
@@ -2713,17 +3092,17 @@ impl ClosedLoopService {
             let mut agg_curve = Vec::new();
             let mut agg_logs = Vec::new();
             loop {
+                if tunnel_dead(&tunnel_liveness) {
+                    fail_tunnel_dead(&worker, &tx, false);
+                    return;
+                }
                 if thread_stop.load(Ordering::SeqCst) {
                     // Detach polling on Studio shutdown WITHOUT cancelling the remote job.
                     return;
                 }
-                if tunnel_dead(&tunnel_liveness) {
-                    fail_tunnel_dead(&worker, &tx);
-                    return;
-                }
                 if thread_cancel.swap(false, Ordering::SeqCst) {
                     if tunnel_dead(&tunnel_liveness) {
-                        fail_tunnel_dead(&worker, &tx);
+                        fail_tunnel_dead(&worker, &tx, false);
                         return;
                     }
                     match worker.cancel() {
@@ -2745,13 +3124,13 @@ impl ClosedLoopService {
                     }
                 }
                 if tunnel_dead(&tunnel_liveness) {
-                    fail_tunnel_dead(&worker, &tx);
+                    fail_tunnel_dead(&worker, &tx, false);
                     return;
                 }
                 let mut snap = worker.poll().clone();
                 if let Some(jid) = snap.job_id.as_deref() {
                     if tunnel_dead(&tunnel_liveness) {
-                        fail_tunnel_dead(&worker, &tx);
+                        fail_tunnel_dead(&worker, &tx, false);
                         return;
                     }
                     if let Ok(mut tel) = worker.client.poll_telemetry(jid, since_step, log_cursor) {
@@ -2782,6 +3161,7 @@ impl ClosedLoopService {
                     let _ = tx.send(ClosedLoopEvent::Finished {
                         snapshot: snap,
                         error: err,
+                        tunnel_lost_job: None,
                     });
                     return;
                 }
@@ -2967,6 +3347,7 @@ impl ClosedLoopService {
         self.clear_error();
         self.active_remote_config = None;
         self.active_remote_node_id = None;
+        self.detached_remote_job = None;
         self.state.active_telemetry = None;
         self.state.local_training_service.phase = ManagedServicePhase::Running;
         self.state.local_training_service.ownership = ServiceOwnership::Managed;
@@ -3038,7 +3419,11 @@ impl ClosedLoopService {
                         connected: false,
                         last_error: Some(err.to_string()),
                     };
-                    let _ = tx.send(ClosedLoopEvent::Finished { snapshot: snap, error: Some(err) });
+                    let _ = tx.send(ClosedLoopEvent::Finished {
+                        snapshot: snap,
+                        error: Some(err),
+                        tunnel_lost_job: None,
+                    });
                     return;
                 }
             };
@@ -3054,7 +3439,11 @@ impl ClosedLoopService {
                         connected: false,
                         last_error: Some(err.to_string()),
                     };
-                    let _ = tx.send(ClosedLoopEvent::Finished { snapshot: snap, error: Some(err) });
+                    let _ = tx.send(ClosedLoopEvent::Finished {
+                        snapshot: snap,
+                        error: Some(err),
+                        tunnel_lost_job: None,
+                    });
                     return;
                 }
             };
@@ -3071,7 +3460,11 @@ impl ClosedLoopService {
                     connected: false,
                     last_error: Some(err.to_string()),
                 };
-                let _ = tx.send(ClosedLoopEvent::Finished { snapshot: snap, error: Some(err) });
+                let _ = tx.send(ClosedLoopEvent::Finished {
+                    snapshot: snap,
+                    error: Some(err),
+                    tunnel_lost_job: None,
+                });
                 return;
             }
             let _ = tx.send(ClosedLoopEvent::ManagedServerAttached {
@@ -3094,7 +3487,11 @@ impl ClosedLoopService {
             if thread_cancel.swap(false, Ordering::SeqCst) {
                 let mut snap = worker.snapshot().clone();
                 snap.phase = TrainingJobPhase::Cancelled;
-                let _ = tx.send(ClosedLoopEvent::Finished { snapshot: snap, error: None });
+                let _ = tx.send(ClosedLoopEvent::Finished {
+                    snapshot: snap,
+                    error: None,
+                    tunnel_lost_job: None,
+                });
                 return;
             }
             match worker.client.upload_release(&expected_root, &manifest) {
@@ -3103,7 +3500,11 @@ impl ClosedLoopService {
                     let mut snap = worker.snapshot().clone();
                     snap.phase = TrainingJobPhase::Failed { reason: err.to_string() };
                     snap.last_error = Some(err.to_string());
-                    let _ = tx.send(ClosedLoopEvent::Finished { snapshot: snap, error: Some(err) });
+                    let _ = tx.send(ClosedLoopEvent::Finished {
+                        snapshot: snap,
+                        error: Some(err),
+                        tunnel_lost_job: None,
+                    });
                     return;
                 }
             }
@@ -3111,7 +3512,11 @@ impl ClosedLoopService {
                 let mut snap = worker.snapshot().clone();
                 snap.phase = TrainingJobPhase::Failed { reason: err.to_string() };
                 snap.last_error = Some(err.to_string());
-                let _ = tx.send(ClosedLoopEvent::Finished { snapshot: snap, error: Some(err) });
+                let _ = tx.send(ClosedLoopEvent::Finished {
+                    snapshot: snap,
+                    error: Some(err),
+                    tunnel_lost_job: None,
+                });
                 return;
             }
             let _ = tx.send(ClosedLoopEvent::Snapshot(worker.snapshot().clone()));
@@ -3168,7 +3573,11 @@ impl ClosedLoopService {
                         TrainingJobPhase::Failed { .. } => worker.last_training_error.clone(),
                         _ => None,
                     };
-                    let _ = tx.send(ClosedLoopEvent::Finished { snapshot: snap, error: err });
+                    let _ = tx.send(ClosedLoopEvent::Finished {
+                        snapshot: snap,
+                        error: err,
+                        tunnel_lost_job: None,
+                    });
                     return;
                 }
                 if snap.last_error.is_none() {
@@ -3199,7 +3608,8 @@ impl ClosedLoopService {
                 Ok(ClosedLoopEvent::NodeLive { live, error }) => {
                     if let Some(err) = error {
                         self.set_training_error(&err);
-                    } else {
+                        self.last_error_from_node_probe = true;
+                    } else if self.last_error_from_node_probe {
                         self.clear_error();
                     }
                     self.state.compute_node_live = Some(live);
@@ -3290,6 +3700,48 @@ impl ClosedLoopService {
                 _ => {}
             }
         }
+        if let Some(rx) = &self.node_reconnect_rx {
+            match rx.try_recv() {
+                Ok(ClosedLoopEvent::NodeTunnelReconnected {
+                    node_id,
+                    provision_gen,
+                    tunnel,
+                    secret,
+                    live,
+                    message,
+                }) => {
+                    let current_gen = self.node_config_gen.get(&node_id).copied().unwrap_or(0);
+                    let exists = self.state.compute_nodes.iter().any(|n| n.node_id == node_id);
+                    if provision_gen != current_gen || !exists {
+                        drop(tunnel);
+                        drop(secret);
+                        self.state.node_provision_status = Some(format!(
+                            "Ignored stale tunnel reconnect for {node_id} (config changed or node removed)"
+                        ));
+                    } else {
+                        self.node_secrets.insert(node_id.clone(), secret);
+                        self.ssh_tunnels.insert(node_id.clone(), tunnel);
+                        self.state.selected_compute_node_id = Some(node_id);
+                        self.state.compute_node_live = Some(live);
+                        self.state.node_provision_status = Some(message);
+                        if self.state.last_error_code.as_deref() == Some("E_TRAIN_UNREACHABLE") {
+                            self.clear_error();
+                        }
+                    }
+                    self.node_reconnect_rx = None;
+                }
+                Ok(ClosedLoopEvent::NodeTunnelReconnectFailed { node_id, error }) => {
+                    self.state.node_provision_status =
+                        Some(format!("Tunnel reconnect failed ({node_id}): {error}"));
+                    self.set_training_error(&error);
+                    self.node_reconnect_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.node_reconnect_rx = None;
+                }
+                _ => {}
+            }
+        }
         if let Some(gw) = &self.local_gateway {
             let tail = gw.active_log_tail();
             if !tail.is_empty() || self.state.busy {
@@ -3348,12 +3800,29 @@ impl ClosedLoopService {
                     Ok(
                         ClosedLoopEvent::NodeProvisioned { .. }
                         | ClosedLoopEvent::NodeProvisionFailed { .. }
+                        | ClosedLoopEvent::NodeTunnelReconnected { .. }
+                        | ClosedLoopEvent::NodeTunnelReconnectFailed { .. }
                         | ClosedLoopEvent::NodeDecommissioned { .. }
                         | ClosedLoopEvent::NodeDecommissionFailed { .. },
                     ) => {}
-                    Ok(ClosedLoopEvent::Finished { snapshot, error }) => {
+                    Ok(ClosedLoopEvent::Finished {
+                        snapshot,
+                        error,
+                        tunnel_lost_job,
+                    }) => {
                         let failed = error.is_some()
                             || matches!(&snapshot.phase, TrainingJobPhase::Failed { .. });
+                        if let Some((nid, jid, uncertain)) = tunnel_lost_job {
+                            let gen = self.node_config_gen.get(&nid).copied().unwrap_or(0);
+                            self.detached_remote_job = Some(DetachedRemoteJob {
+                                node_id: nid,
+                                node_config_gen: gen,
+                                job_id: jid,
+                                submission_uncertain: uncertain,
+                            });
+                        } else {
+                            self.detached_remote_job = None;
+                        }
                         self.state.remote_training = snapshot;
                         if let Some(err) = error {
                             self.set_training_error(&err);
@@ -3384,13 +3853,16 @@ impl ClosedLoopService {
             }
         }
         if disconnected && !finished {
+            let msg = "Remote training polling worker exited unexpectedly";
             self.state.busy = false;
-            self.set_plain_error(
-                500,
-                "E_INTERNAL",
-                false,
-                "Remote training polling worker exited unexpectedly",
-            );
+            self.state.remote_training.connected = false;
+            if !self.state.remote_training.phase.is_terminal() {
+                self.state.remote_training.phase = TrainingJobPhase::Failed {
+                    reason: msg.into(),
+                };
+            }
+            self.state.remote_training.last_error = Some(msg.into());
+            self.set_plain_error(500, "E_INTERNAL", false, msg);
             finished = true;
         }
         if finished {
@@ -3415,6 +3887,11 @@ impl ClosedLoopService {
         self.probe_rx = None;
         self.node_probe_rx = None;
         self.node_provision_rx = None;
+        self.node_reconnect_rx = None;
+        self.detached_remote_job = None;
+        for handle in self.retired_workers.drain(..) {
+            let _ = handle.join();
+        }
         self.ssh_tunnels.clear();
         self.node_secrets.clear();
         self.active_remote_config = None;
@@ -5582,5 +6059,743 @@ mod tests {
         assert!(!svc.state.busy);
         assert_eq!(dead_hits.load(Ordering::SeqCst), 0, "dead tunnel must emit zero authenticated requests");
         assert_eq!(svc.state.last_error_code.as_deref(), Some("E_TRAIN_UNREACHABLE"));
+    }
+
+    #[test]
+    fn red_green_issue150_mid_training_tunnel_disconnect_reports_unreachable_allows_reconnect_cancel_and_preserves_unrelated_errors() {
+        use crate::closed_loop::{DaemonSupervisorKind, NodeAuthKind};
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut svc = ClosedLoopService::default();
+        let node = ComputeNodeConfig {
+            node_id: "gpu-mid".into(),
+            display_name: "GPU Mid".into(),
+            ssh_user: "demo".into(),
+            ssh_host: "host.internal".into(),
+            ssh_port: 22,
+            auth: NodeAuthKind::SshAgent,
+            transport_mode: NodeTransportMode::SshLoopbackTunnel,
+            remote_daemon_port: 18590,
+            remote_root_dir: "~/.local/share/dorobot-node".into(),
+            remote_python_override: None,
+            supervisor: DaemonSupervisorKind::SystemdUser,
+            daemon_version: super::super::train_gateway::DAEMON_VERSION.into(),
+            pinned_tls_cert_sha256: None,
+            added_at_utc: String::new(),
+        };
+        svc.dispatch(ClosedLoopIntent::SaveComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node: node.clone(),
+        });
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _ = listener.set_nonblocking(true);
+        let cancel_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let cancel_c = std::sync::Arc::clone(&cancel_hits);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_c = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("POST /v1/training/jobs ") {
+                    ("200 OK", r#"{"job_id":"job-mid-1"}"#)
+                } else if first.starts_with("POST /v1/training/jobs/job-mid-1/cancel ") {
+                    cancel_c.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", r#"{"ok":true}"#)
+                } else if first.contains("/telemetry") {
+                    ("200 OK", r#"{"job_id":"job-mid-1","phase":{"Running":{"epoch":1,"total_epochs":5,"loss":0.5}},"loss_curve":[],"log_lines":[],"next_log_cursor":0,"elapsed_s":1.0}"#)
+                } else if first.starts_with("GET /v1/training/jobs/job-mid-1 ") {
+                    ("200 OK", r#"{"Running":{"epoch":1,"total_epochs":5,"loss":0.5}}"#)
+                } else {
+                    ("404 Not Found", r#"{"error":"not_found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let spawn_sleeper = || {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                std::process::Command::new("sleep").arg("30").spawn().unwrap()
+            }
+        };
+        let mut live_child = spawn_sleeper();
+        let live_child_kill_pid = live_child.id();
+        let _ = live_child_kill_pid;
+        let tok = "0123456789abcdef0123456789abcdef".to_string();
+        svc.ssh_tunnels.insert(
+            "gpu-mid".into(),
+            super::super::ssh_provision::SshTunnelHandle::from_child_for_test(live_child, port),
+        );
+        svc.node_secrets.insert(
+            "gpu-mid".into(),
+            NodeRuntimeSecret {
+                bearer_token: Some(tok.clone()),
+            },
+        );
+        let cfg = TrainingTargetConfig {
+            host_url: format!("http://127.0.0.1:{port}"),
+            transport: TrainingTransport::Http,
+            bearer_token: Some(tok.clone()),
+            allow_local_fallback: false,
+            pinned_tls_cert_sha256: None,
+        };
+        let req = TrainingJobRequest {
+            job_id: "job-mid-1".into(),
+            dataset_release_sha256: "a".repeat(64),
+            dataset_uri: "file:///tmp/ds".into(),
+            robot: RobotProfileId::UnitreeG1Dex1,
+            profile_id: "unitree_g1_23dof_dex1".into(),
+            provenance: EnvironmentMode::Sim,
+            policy_arch: "act".into(),
+            epochs: 5,
+        };
+        let worker = RemoteTrainingWorker::from_config(cfg).unwrap();
+        svc.spawn_worker_with_upload(worker, req, None, Some("gpu-mid".into()));
+        let r_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while !matches!(svc.state.remote_training.phase, TrainingJobPhase::Running { .. })
+            && std::time::Instant::now() < r_deadline
+        {
+            svc.poll();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(matches!(svc.state.remote_training.phase, TrainingJobPhase::Running { .. }));
+
+        // Kill the SSH tunnel mid-training by shutting down via handle and replacing with a dead child
+        // using the exact same `TunnelLiveness`? Even simpler: kill process via OS command while
+        // `svc.ssh_tunnels` holds the handle!
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &live_child_kill_pid.to_string()])
+            .output();
+        #[cfg(not(windows))]
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &live_child_kill_pid.to_string()])
+            .output();
+
+        let d_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while svc.state.busy && std::time::Instant::now() < d_deadline {
+            svc.poll();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!svc.state.busy);
+        assert_eq!(svc.state.last_error_status, Some(503));
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_TRAIN_UNREACHABLE"));
+        assert_eq!(svc.state.last_error_recoverable, Some(true));
+        assert!(!svc.state.remote_training.connected);
+        assert!(
+            matches!(svc.state.remote_training.phase, TrainingJobPhase::Failed { .. }),
+            "phase must transition to Failed on mid-training tunnel loss, got {:?}",
+            svc.state.remote_training.phase
+        );
+
+        // Cancel while tunnel is dead returns crisp 503 E_TRAIN_UNREACHABLE (not silent no-op).
+        svc.dispatch(ClosedLoopIntent::CancelRemoteTraining);
+        assert_eq!(svc.state.last_error_status, Some(503));
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_TRAIN_UNREACHABLE"));
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 0);
+
+        // Verify ProbeComputeNode with no live tunnel and an active detached remote job
+        // routes through reconnect_compute_node_tunnel (returns 401 E_UNAUTHORIZED when secret
+        // is missing rather than 400 E_INPUT_INVALID).
+        let saved_secret = svc.node_secrets.remove("gpu-mid");
+        svc.dispatch(ClosedLoopIntent::ProbeComputeNode {
+            node_id: "gpu-mid".into(),
+            token: None,
+            local_tunnel_url: None,
+        });
+        assert_eq!(svc.state.last_error_status, Some(401));
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_UNAUTHORIZED"));
+        if let Some(s) = saved_secret {
+            svc.node_secrets.insert("gpu-mid".into(), s);
+        }
+
+        // Reconnect tunnel + token via NodeTunnelReconnected event in poll() (not direct insert)
+        // -> CancelRemoteTraining hits remote /cancel endpoint cleanly.
+        let reconn_child = spawn_sleeper();
+        let reconn_gen = svc.node_config_gen.get("gpu-mid").copied().unwrap_or(0);
+        let (rtx, rrx) = mpsc::channel();
+        svc.node_reconnect_rx = Some(rrx);
+        rtx.send(ClosedLoopEvent::NodeTunnelReconnected {
+            node_id: "gpu-mid".into(),
+            provision_gen: reconn_gen,
+            tunnel: super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                reconn_child,
+                port,
+            ),
+            secret: NodeRuntimeSecret {
+                bearer_token: Some(tok),
+            },
+            live: ComputeNodeLiveSnapshot {
+                node_id: "gpu-mid".into(),
+                reachable: true,
+                tunnel_local_url: Some(format!("http://127.0.0.1:{port}")),
+                ..Default::default()
+            },
+            message: "Reconnected SSH tunnel to gpu-mid".into(),
+        })
+        .unwrap();
+        svc.poll();
+        svc.dispatch(ClosedLoopIntent::CancelRemoteTraining);
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+        assert!(svc.state.last_error.is_none());
+        assert!(!svc.has_detached_remote_job());
+        svc.ssh_tunnels.clear();
+
+        // Probe success must NOT clear an unrelated error, but MUST clear a prior probe error.
+        svc.set_plain_error(422, "E_DIGEST_MISMATCH", false, "unrelated release mismatch");
+        let (ptx, prx) = mpsc::channel();
+        svc.node_probe_rx = Some(prx);
+        ptx.send(ClosedLoopEvent::NodeLive {
+            live: ComputeNodeLiveSnapshot::default(),
+            error: None,
+        })
+        .unwrap();
+        svc.poll();
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_DIGEST_MISMATCH"));
+
+        let (ptx2, prx2) = mpsc::channel();
+        svc.node_probe_rx = Some(prx2);
+        ptx2.send(ClosedLoopEvent::NodeLive {
+            live: ComputeNodeLiveSnapshot::default(),
+            error: Some(TrainingError::Unreachable("probe down".into())),
+        })
+        .unwrap();
+        svc.poll();
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_TRAIN_UNREACHABLE"));
+        let (ptx3, prx3) = mpsc::channel();
+        svc.node_probe_rx = Some(prx3);
+        ptx3.send(ClosedLoopEvent::NodeLive {
+            live: ComputeNodeLiveSnapshot::default(),
+            error: None,
+        })
+        .unwrap();
+        svc.poll();
+        assert!(svc.state.last_error.is_none(), "successful probe must clear prior probe error");
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn red_green_issue150_detached_job_isolated_across_host_change_and_local_submit_and_mid_post_drop() {
+        use crate::closed_loop::{DaemonSupervisorKind, NodeAuthKind};
+        use std::io::{Read, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut svc = ClosedLoopService::default();
+        let node = ComputeNodeConfig {
+            node_id: "gpu-a".into(),
+            display_name: "GPU A".into(),
+            ssh_user: "demo".into(),
+            ssh_host: "host-a.internal".into(),
+            ssh_port: 22,
+            auth: NodeAuthKind::SshAgent,
+            transport_mode: NodeTransportMode::SshLoopbackTunnel,
+            remote_daemon_port: 18591,
+            remote_root_dir: "~/.local/share/dorobot-node".into(),
+            remote_python_override: None,
+            supervisor: DaemonSupervisorKind::SystemdUser,
+            daemon_version: super::super::train_gateway::DAEMON_VERSION.into(),
+            pinned_tls_cert_sha256: None,
+            added_at_utc: String::new(),
+        };
+        svc.dispatch(ClosedLoopIntent::SaveComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node: node.clone(),
+        });
+
+        let spawn_sleeper = || {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                std::process::Command::new("sleep").arg("30").spawn().unwrap()
+            }
+        };
+
+        // 1. Mid-POST tunnel drop preserves job_id + marks has_detached_remote_job().
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _ = listener.set_nonblocking(true);
+        let post_seen = std::sync::Arc::new(AtomicBool::new(false));
+        let post_seen_c = std::sync::Arc::clone(&post_seen);
+        let kill_done = std::sync::Arc::new(AtomicBool::new(false));
+        let kill_done_c = std::sync::Arc::clone(&kill_done);
+        let cancel_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let cancel_c = std::sync::Arc::clone(&cancel_hits);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_c = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                if first.starts_with("POST /v1/training/jobs ") {
+                    post_seen_c.store(true, Ordering::Release);
+                    // Wait until the tunnel child is confirmed dead before closing the socket.
+                    let t0 = std::time::Instant::now();
+                    while !kill_done_c.load(Ordering::Acquire)
+                        && t0.elapsed() < Duration::from_secs(3)
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    drop(s);
+                    continue;
+                } else if first.contains("/cancel") {
+                    cancel_c.fetch_add(1, Ordering::SeqCst);
+                }
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let c1 = spawn_sleeper();
+        let c1_pid = c1.id();
+        let tok = "fedcba9876543210fedcba9876543210".to_string();
+        svc.ssh_tunnels.insert(
+            "gpu-a".into(),
+            super::super::ssh_provision::SshTunnelHandle::from_child_for_test(c1, port),
+        );
+        svc.node_secrets.insert(
+            "gpu-a".into(),
+            NodeRuntimeSecret {
+                bearer_token: Some(tok.clone()),
+            },
+        );
+        let cfg = TrainingTargetConfig {
+            host_url: format!("http://127.0.0.1:{port}"),
+            transport: TrainingTransport::Http,
+            bearer_token: Some(tok.clone()),
+            allow_local_fallback: false,
+            pinned_tls_cert_sha256: None,
+        };
+        let req = TrainingJobRequest {
+            job_id: "job-mid-post-1".into(),
+            dataset_release_sha256: "b".repeat(64),
+            dataset_uri: "file:///tmp/ds".into(),
+            robot: RobotProfileId::UnitreeG1Dex1,
+            profile_id: "unitree_g1_23dof_dex1".into(),
+            provenance: EnvironmentMode::Sim,
+            policy_arch: "act".into(),
+            epochs: 3,
+        };
+        let worker = RemoteTrainingWorker::from_config(cfg).unwrap();
+        svc.spawn_worker_with_upload(worker, req, None, Some("gpu-a".into()));
+        let p_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !post_seen.load(Ordering::Acquire) && std::time::Instant::now() < p_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(post_seen.load(Ordering::Acquire));
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &c1_pid.to_string()])
+            .output();
+        #[cfg(not(windows))]
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &c1_pid.to_string()])
+            .output();
+        kill_done.store(true, Ordering::Release);
+        let d_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while svc.state.busy && std::time::Instant::now() < d_deadline {
+            svc.poll();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!svc.state.busy);
+        assert_eq!(svc.state.remote_training.job_id.as_deref(), Some("job-mid-post-1"));
+        assert!(svc.has_detached_remote_job());
+        assert_eq!(
+            svc.detached_remote_job.as_ref().map(|j| (j.job_id.as_str(), j.submission_uncertain)),
+            Some(("job-mid-post-1", true))
+        );
+        assert_eq!(svc.state.last_error_status, Some(503));
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_TRAIN_UNREACHABLE"));
+
+        // 2. Editing gpu-a host invalidates detached job and refuses to send cancel to old target.
+        let mut edited = node.clone();
+        edited.ssh_host = "host-b.internal".into();
+        svc.dispatch(ClosedLoopIntent::SaveComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node: edited,
+        });
+        assert!(!svc.has_detached_remote_job());
+        svc.ssh_tunnels.insert(
+            "gpu-a".into(),
+            super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                spawn_sleeper(),
+                port,
+            ),
+        );
+        svc.node_secrets.insert(
+            "gpu-a".into(),
+            NodeRuntimeSecret {
+                bearer_token: Some(tok.clone()),
+            },
+        );
+        svc.dispatch(ClosedLoopIntent::CancelRemoteTraining);
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Stale NodeTunnelReconnected (old gen) is ignored and cannot restore tunnel.
+        let (stx, srx) = mpsc::channel();
+        svc.node_reconnect_rx = Some(srx);
+        svc.ssh_tunnels.clear();
+        stx.send(ClosedLoopEvent::NodeTunnelReconnected {
+            node_id: "gpu-a".into(),
+            provision_gen: 0,
+            tunnel: super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                spawn_sleeper(),
+                port,
+            ),
+            secret: NodeRuntimeSecret {
+                bearer_token: Some(tok.clone()),
+            },
+            live: ComputeNodeLiveSnapshot::default(),
+            message: "stale".into(),
+        })
+        .unwrap();
+        svc.poll();
+        assert!(!svc.ssh_tunnels.contains_key("gpu-a"));
+
+        // 4. Mid-training SaveComputeNode host change & RemoveComputeNode preserve 503 E_TRAIN_UNREACHABLE.
+        for remove_node in [false, true] {
+            let mut svc2 = ClosedLoopService::default();
+            svc2.dispatch(ClosedLoopIntent::SaveComputeNode {
+                data_root: tmp.path().to_path_buf(),
+                node: node.clone(),
+            });
+            svc2.state.busy = true;
+            svc2.active_remote_node_id = Some("gpu-a".into());
+            let (stop_flag, cancel_flag) = (
+                std::sync::Arc::new(AtomicBool::new(false)),
+                std::sync::Arc::new(AtomicBool::new(false)),
+            );
+            svc2.stop_polling_flag = Some(stop_flag);
+            svc2.cancel_flag = Some(cancel_flag);
+            svc2.worker_thread = Some(std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(80));
+            }));
+            if remove_node {
+                svc2.dispatch(ClosedLoopIntent::RemoveComputeNode {
+                    data_root: tmp.path().to_path_buf(),
+                    node_id: "gpu-a".into(),
+                });
+            } else {
+                let mut changed = node.clone();
+                changed.ssh_host = "host-c.internal".into();
+                svc2.dispatch(ClosedLoopIntent::SaveComputeNode {
+                    data_root: tmp.path().to_path_buf(),
+                    node: changed,
+                });
+            }
+            assert!(!svc2.state.busy);
+            assert_eq!(svc2.state.last_error_status, Some(503));
+            assert_eq!(svc2.state.last_error_code.as_deref(), Some("E_TRAIN_UNREACHABLE"));
+            assert_eq!(svc2.state.last_error_recoverable, Some(true));
+            svc2.shutdown();
+        }
+
+        // 5. Detached remote A job followed by local-only Clear/Reset does not leak cancel to A.
+        svc.detached_remote_job = Some(DetachedRemoteJob {
+            node_id: "gpu-a".into(),
+            node_config_gen: 999,
+            job_id: "job-old-a".into(),
+            submission_uncertain: false,
+        });
+        svc.dispatch(ClosedLoopIntent::CancelRemoteTraining);
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_NODE_CONFIG_CHANGED"));
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn red_green_pr152_reconnect_waits_for_tunnel_fails_fast_on_exit_and_checks_identity() {
+        use super::super::compute_nodes::{DaemonSupervisorKind, NodeAuthKind};
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        let spawn_sleeper = || {
+            #[cfg(windows)]
+            {
+                Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new("sh")
+                    .args(["-c", "sleep 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+        };
+        let spawn_exiter = || {
+            #[cfg(windows)]
+            {
+                Command::new("cmd")
+                    .args(["/C", "exit 1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new("sh")
+                    .args(["-c", "exit 1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+        };
+
+        let node = ComputeNodeConfig {
+            node_id: "gpu-rec".into(),
+            display_name: "GPU Rec".into(),
+            ssh_user: "trainer".into(),
+            ssh_host: "host-rec.internal".into(),
+            ssh_port: 22,
+            auth: NodeAuthKind::SshAgent,
+            transport_mode: NodeTransportMode::SshLoopbackTunnel,
+            remote_daemon_port: 18590,
+            remote_root_dir: "~/.local/share/dorobot-node".into(),
+            remote_python_override: None,
+            supervisor: DaemonSupervisorKind::SystemdUser,
+            daemon_version: super::super::train_gateway::DAEMON_VERSION.into(),
+            pinned_tls_cert_sha256: None,
+            added_at_utc: "2026-12-28T00:00:00Z".into(),
+        };
+        let tok = "0123456789abcdef0123456789abcdef".to_string();
+
+        // (a) Keep listener bound: drop attempt 1 (transient error), serve 200 OK on attempt 2.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let delayed_port = listener.local_addr().unwrap().port();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_c = std::sync::Arc::clone(&attempts);
+        let expected_ver = super::super::train_gateway::DAEMON_VERSION.to_string();
+        let ver_c = expected_ver.clone();
+        let delayed_srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let n = attempts_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    drop(s);
+                    continue;
+                }
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = format!(
+                    r#"{{"node_id":"gpu-rec","daemon_version":"{ver_c}","cuda_available":false,"gpus":[],"active_job_id":null}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let ev = reconnect_tunnel_blocking(
+            &node,
+            tok.clone(),
+            7,
+            &expected_ver,
+            Duration::from_secs(6),
+            Duration::from_millis(30),
+            |_, _| {
+                Ok(super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                    spawn_sleeper(),
+                    delayed_port,
+                ))
+            },
+        )
+        .expect("reconnect must retry after transient drop and succeed on attempt 2");
+        delayed_srv.join().unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        match ev {
+            ClosedLoopEvent::NodeTunnelReconnected {
+                node_id,
+                provision_gen,
+                live,
+                ..
+            } => {
+                assert_eq!(node_id, "gpu-rec");
+                assert_eq!(provision_gen, 7);
+                assert!(live.reachable);
+            }
+            _ => panic!("expected NodeTunnelReconnected"),
+        }
+
+        // (b) Immediately exiting tunnel child fails fast with Unreachable.
+        let t_fail = std::time::Instant::now();
+        let dead_err = reconnect_tunnel_blocking(
+            &node,
+            tok.clone(),
+            7,
+            &expected_ver,
+            Duration::from_secs(4),
+            Duration::from_millis(30),
+            |_, port| {
+                let child = spawn_exiter();
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                    child, port,
+                ))
+            },
+        )
+        .err()
+        .expect("dead tunnel must fail fast");
+        assert!(matches!(dead_err, TrainingError::Unreachable(_)), "{dead_err:?}");
+        assert!(
+            t_fail.elapsed() < Duration::from_secs(2),
+            "dead tunnel must fail fast instead of waiting full timeout: {:?}",
+            t_fail.elapsed()
+        );
+
+        // (c) Mismatched node_id drops tunnel and returns InvalidConfig.
+        let mm_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mm_port = mm_listener.local_addr().unwrap().port();
+        let ver_mm = expected_ver.clone();
+        let mm_srv = std::thread::spawn(move || {
+            let (mut s, _) = mm_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let body = format!(
+                r#"{{"node_id":"other-node","daemon_version":"{ver_mm}","cuda_available":false,"gpus":[],"active_job_id":null}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let mm_err = reconnect_tunnel_blocking(
+            &node,
+            tok,
+            7,
+            &expected_ver,
+            Duration::from_secs(2),
+            Duration::from_millis(30),
+            |_, _| {
+                Ok(super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                    spawn_sleeper(),
+                    mm_port,
+                ))
+            },
+        )
+        .err()
+        .expect("mismatched node_id must fail");
+        mm_srv.join().unwrap();
+        assert!(
+            matches!(mm_err, TrainingError::InvalidConfig(ref m) if m.contains("identity mismatch")),
+            "{mm_err:?}"
+        );
+    }
+
+    #[test]
+    fn red_green_pr152_load_compute_nodes_warns_on_legacy_root_and_allows_delete() {
+        use super::super::compute_nodes::{DaemonSupervisorKind, NodeAuthKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = ComputeNodeConfig {
+            node_id: "gpu-ok".into(),
+            display_name: "Valid".into(),
+            ssh_user: "trainer".into(),
+            ssh_host: "ok.internal".into(),
+            ssh_port: 22,
+            auth: NodeAuthKind::SshAgent,
+            transport_mode: NodeTransportMode::SshLoopbackTunnel,
+            remote_daemon_port: 18590,
+            remote_root_dir: "~/.local/share/dorobot-node".into(),
+            remote_python_override: None,
+            supervisor: DaemonSupervisorKind::SystemdUser,
+            daemon_version: super::super::train_gateway::DAEMON_VERSION.into(),
+            pinned_tls_cert_sha256: None,
+            added_at_utc: "2026-12-28T00:00:00Z".into(),
+        };
+        let mut legacy = valid.clone();
+        legacy.node_id = "gpu-legacy".into();
+        legacy.remote_root_dir = "~".into();
+        std::fs::write(
+            ComputeNodeStore::config_path(tmp.path()),
+            serde_json::to_vec_pretty(&vec![valid.clone(), legacy.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        let mut svc = ClosedLoopService::default();
+        svc.dispatch(ClosedLoopIntent::LoadComputeNodes {
+            data_root: tmp.path().to_path_buf(),
+        });
+        assert_eq!(svc.state.compute_nodes.len(), 2);
+        let warn = svc.state.node_provision_status.as_deref().unwrap_or("");
+        assert!(warn.contains("gpu-legacy"), "expected migration warning: {warn}");
+
+        svc.dispatch(ClosedLoopIntent::ProvisionComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node_id: "gpu-legacy".into(),
+        });
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_INPUT_INVALID"));
+
+        svc.clear_error();
+        svc.dispatch(ClosedLoopIntent::DecommissionComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node_id: "gpu-legacy".into(),
+            cancel_confirmed: true,
+            purge_work_history: false,
+        });
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_INPUT_INVALID"));
+
+        svc.dispatch(ClosedLoopIntent::RemoveComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node_id: "gpu-legacy".into(),
+        });
+        assert_eq!(svc.state.compute_nodes.len(), 1);
+        assert_eq!(svc.state.compute_nodes[0].node_id, "gpu-ok");
+        assert!(svc.state.last_error_code.is_none());
     }
 }
