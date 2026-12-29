@@ -406,6 +406,11 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
         self.sent_stop.take()
     }
 
+    /// Whether the latest stop was confirmed by both robot and gateway (holding a valid rearm epoch).
+    pub fn has_confirmed_stop_epoch(&self) -> bool {
+        self.rearm_epoch.is_some()
+    }
+
     fn name_stop(&mut self, stop_id: &str) {
         self.transport.name_stop(stop_id);
         self.sent_stop = Some(stop_id.to_owned());
