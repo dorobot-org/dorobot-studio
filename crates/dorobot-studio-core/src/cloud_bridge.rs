@@ -52,6 +52,8 @@ pub struct PersistedCloudAuth {
     pub saved_username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_token_origin: Option<String>,
     #[serde(default)]
     pub auto_login_preset_dev: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -74,6 +76,7 @@ impl std::fmt::Debug for PersistedCloudAuth {
                     }
                 }),
             )
+            .field("saved_token_origin", &self.saved_token_origin)
             .field("auto_login_preset_dev", &self.auto_login_preset_dev)
             .field("env_presets", &self.env_presets)
             .finish()
@@ -88,6 +91,30 @@ impl PersistedCloudAuth {
             self.env_presets.clone()
         }
     }
+}
+
+/// Return `saved_token` ONLY when `target_url` matches the exact canonical HTTP origin
+/// that issued the token. Legacy records lacking `saved_token_origin` are accepted only
+/// when `!use_local_demo_server` and `cloud_url` shares the exact canonical origin.
+pub fn resolve_bound_token_for_url<'a>(
+    saved_token: Option<&'a str>,
+    saved_token_origin: Option<&str>,
+    cloud_url: &str,
+    use_local_demo_server: bool,
+    target_url: &str,
+) -> Option<&'a str> {
+    let tok = saved_token.map(str::trim).filter(|t| !t.is_empty())?;
+    let target_origin = canonical_http_origin(target_url)?;
+    if let Some(bound) = saved_token_origin {
+        return (canonical_http_origin(bound).as_deref() == Some(target_origin.as_str()))
+            .then_some(tok);
+    }
+    if !use_local_demo_server
+        && canonical_http_origin(cloud_url).as_deref() == Some(target_origin.as_str())
+    {
+        return Some(tok);
+    }
+    None
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -460,18 +487,48 @@ pub fn save_persisted_cloud_auth_to(
     state_dir: &Path,
     data: &PersistedCloudAuth,
 ) -> Result<PathBuf, String> {
+    use std::io::Write;
     fs::create_dir_all(state_dir).map_err(|e| format!("create state dir: {e}"))?;
     let target = state_dir.join(CLOUD_AUTH_FILE);
-    let tmp = state_dir.join(format!("{CLOUD_AUTH_FILE}.tmp"));
+    let tmp = state_dir.join(format!(
+        ".{CLOUD_AUTH_FILE}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let json = serde_json::to_string_pretty(data)
         .map_err(|e| format!("serialize cloud_auth: {e}"))?;
-    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write cloud_auth tmp: {e}"))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    fs::rename(&tmp, &target).map_err(|e| format!("commit cloud_auth: {e}"))?;
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("create cloud_auth tmp: {e}"))?;
+    let write_and_sync = (|| -> Result<(), String> {
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("write cloud_auth tmp: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync cloud_auth tmp: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod 0600 cloud_auth tmp: {e}"))?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_and_sync {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("commit cloud_auth: {e}"));
+    }
     Ok(target)
 }
 
@@ -541,6 +598,7 @@ mod tests {
             use_local_demo_server: false,
             saved_username: "bob".into(),
             saved_token: Some("drc_opaque_token".into()),
+            saved_token_origin: Some("https://cloud.example.com".into()),
             auto_login_preset_dev: false,
             env_presets: default_env_presets(),
         };

@@ -25,7 +25,224 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_EPISODE_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_EPISODE_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_EPISODE_MULTIPART_OVERHEAD_BYTES: usize = 64 * 1024;
+
+fn tar_checksum_valid(hdr: &[u8]) -> bool {
+    if hdr.len() < 512 {
+        return false;
+    }
+    let cksum_str = match std::str::from_utf8(&hdr[148..156]) {
+        Ok(s) => s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()),
+        Err(_) => return false,
+    };
+    let Ok(expected) = u32::from_str_radix(cksum_str, 8) else {
+        return false;
+    };
+    let actual: u32 = hdr
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| if (148..156).contains(&i) { b' ' as u32 } else { b as u32 })
+        .sum();
+    actual == expected
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<usize, String> {
+    let s = std::str::from_utf8(field)
+        .map_err(|_| "non-UTF8 tar octal field".to_string())?
+        .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    if s.is_empty() {
+        return Ok(0);
+    }
+    usize::from_str_radix(s, 8).map_err(|_| format!("malformed tar octal size: {s:?}"))
+}
+
+fn normalize_tar_entry_path(raw: &str) -> Result<String, String> {
+    let mut s = raw.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_prefix('/') {
+        s = rest.to_string();
+    }
+    if s.split('/').any(|seg| seg == "..") {
+        return Err(format!("tar entry contains path traversal: {raw:?}"));
+    }
+    Ok(s)
+}
+
+fn parse_pax_path(data: &[u8]) -> Result<Option<String>, String> {
+    let mut pos = 0usize;
+    let mut found = None;
+    while pos < data.len() {
+        let Some(sp) = data[pos..].iter().position(|&b| b == b' ') else {
+            return Err("malformed PAX extended header record".into());
+        };
+        let len_str = std::str::from_utf8(&data[pos..pos + sp])
+            .map_err(|_| "non-UTF8 PAX length".to_string())?;
+        let rec_len: usize = len_str
+            .parse()
+            .map_err(|_| format!("invalid PAX record length: {len_str:?}"))?;
+        if rec_len == 0 || pos.checked_add(rec_len).is_none_or(|end| end > data.len()) {
+            return Err("truncated PAX extended header record".into());
+        }
+        let rec = &data[pos + sp + 1..pos + rec_len];
+        let rec_str = std::str::from_utf8(rec)
+            .map_err(|_| "non-UTF8 PAX record payload".to_string())?
+            .trim_end_matches('\n');
+        if let Some(val) = rec_str.strip_prefix("path=") {
+            found = Some(val.to_string());
+        }
+        pos += rec_len;
+    }
+    Ok(found)
+}
+
+/// Complete tar provenance scanner supporting USTAR `prefix`, GNU `././@LongLink`, and PAX `path`.
+/// Returns `Ok(None)` for non-tar synthetic upload payloads or valid tars without provenance.
+/// Fails closed (`Err`) on truncated tars, invalid checksums, malformed octal sizes, duplicate
+/// `dorobot_episode_provenance.json` entries, or invalid provenance JSON/types.
+fn scan_tar_provenance(tar_bytes: &[u8]) -> Result<Option<serde_json::Value>, String> {
+    if tar_bytes.len() < 512 {
+        return Ok(None);
+    }
+    let first = &tar_bytes[0..512];
+    if first.iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
+    if &first[257..262] != b"ustar" {
+        return Ok(None);
+    }
+    if !tar_checksum_valid(first) {
+        return Err("invalid tar header checksum".into());
+    }
+    let mut offset = 0usize;
+    let mut gnu_long_name: Option<String> = None;
+    let mut pax_path: Option<String> = None;
+    let mut found_prov: Option<serde_json::Value> = None;
+    while offset < tar_bytes.len() {
+        let end_hdr = offset
+            .checked_add(512)
+            .ok_or_else(|| "tar header offset overflow".to_string())?;
+        if end_hdr > tar_bytes.len() {
+            return Err("truncated tar header".into());
+        }
+        let hdr = &tar_bytes[offset..end_hdr];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !tar_checksum_valid(hdr) {
+            return Err("invalid tar header checksum".into());
+        }
+        let size = parse_tar_octal(&hdr[124..136])?;
+        let typeflag = hdr[156];
+        let data_start = end_hdr;
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or_else(|| "tar entry size overflow".to_string())?;
+        if data_end > tar_bytes.len() {
+            return Err("truncated tar entry payload".into());
+        }
+        let payload = &tar_bytes[data_start..data_end];
+        let padded = (size.checked_add(511).ok_or_else(|| "tar pad overflow".to_string())?) & !511;
+        offset = data_start
+            .checked_add(padded)
+            .ok_or_else(|| "tar next offset overflow".to_string())?;
+
+        if typeflag == b'L' {
+            let s = std::str::from_utf8(payload)
+                .map_err(|_| "non-UTF8 GNU LongLink name".to_string())?
+                .trim_end_matches('\0');
+            gnu_long_name = Some(s.to_string());
+            continue;
+        }
+        if typeflag == b'x' {
+            if let Some(p) = parse_pax_path(payload)? {
+                pax_path = Some(p);
+            }
+            continue;
+        }
+        let raw_name = if let Some(p) = pax_path.take() {
+            let _ = gnu_long_name.take();
+            p
+        } else if let Some(l) = gnu_long_name.take() {
+            l
+        } else {
+            let name_raw = &hdr[0..100];
+            let name_end = name_raw.iter().position(|&b| b == 0).unwrap_or(100);
+            let base = std::str::from_utf8(&name_raw[..name_end])
+                .map_err(|_| "non-UTF8 tar entry name".to_string())?;
+            let pref_raw = &hdr[345..500];
+            let pref_end = pref_raw.iter().position(|&b| b == 0).unwrap_or(155);
+            let pref = std::str::from_utf8(&pref_raw[..pref_end])
+                .map_err(|_| "non-UTF8 tar entry prefix".to_string())?;
+            if pref.is_empty() {
+                base.to_string()
+            } else {
+                format!("{pref}/{base}")
+            }
+        };
+        let norm = normalize_tar_entry_path(&raw_name)?;
+        if norm == "dorobot_episode_provenance.json" {
+            if found_prov.is_some() {
+                return Err("duplicate dorobot_episode_provenance.json entry in tar".into());
+            }
+            found_prov = Some(validate_episode_provenance_json(payload)?);
+        }
+    }
+    Ok(found_prov)
+}
+
+fn validate_episode_provenance_json(raw: &[u8]) -> Result<serde_json::Value, String> {
+    let prov: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|e| format!("invalid provenance JSON: {e}"))?;
+    if !prov.is_object() {
+        return Err("provenance must be a JSON object".into());
+    }
+    if prov.get("episode_index").and_then(|v| v.as_u64()).is_none() {
+        return Err("provenance missing u64 episode_index".into());
+    }
+    for bool_key in ["shared_data_bucket", "data_cropped_to_episode"] {
+        if let Some(v) = prov.get(bool_key) {
+            if !v.is_boolean() {
+                return Err(format!("provenance {bool_key} must be a boolean"));
+            }
+        }
+    }
+    if let Some(slices_val) = prov.get("video_slices") {
+        if !slices_val.is_null() {
+            let Some(slices) = slices_val.as_object() else {
+                return Err("provenance video_slices must be a JSON object".into());
+            };
+            for (cam, entry) in slices {
+                let Some(obj) = entry.as_object() else {
+                    return Err(format!("video_slices.{cam} must be a JSON object"));
+                };
+                if !obj
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    return Err(format!("video_slices.{cam} missing non-empty path"));
+                }
+                let from_ts = obj
+                    .get("from_timestamp_s")
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| format!("video_slices.{cam} missing from_timestamp_s"))?;
+                let to_ts = obj
+                    .get("to_timestamp_s")
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| format!("video_slices.{cam} missing to_timestamp_s"))?;
+                if !from_ts.is_finite() || !to_ts.is_finite() || from_ts < 0.0 || to_ts < from_ts {
+                    return Err(format!(
+                        "video_slices.{cam} has invalid range [{from_ts}, {to_ts}]"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(prov)
+}
 const PBKDF2_ITERS: u32 = 100_000;
 const SESSION_TTL_MS: f64 = 43_200_000.0; // 12h
 const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
@@ -643,14 +860,15 @@ fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<DemoState>>) {
                 "ok": true,
                 "local_test_server": true,
                 "version": "0.1.0",
-                "capabilities": ["auth_login", "projects", "edit_leases", "optimistic_commit"]
+                "capabilities": ["auth_login", "projects", "edit_leases", "optimistic_commit"],
+                "max_episode_upload_bytes": MAX_EPISODE_UPLOAD_BYTES
             }),
         );
         return;
     }
 
     let max_body = if path.ends_with("/episodes") && method == "POST" {
-        MAX_EPISODE_UPLOAD_BYTES
+        MAX_EPISODE_UPLOAD_BYTES.saturating_add(MAX_EPISODE_MULTIPART_OVERHEAD_BYTES)
     } else {
         MAX_CREATE_TASK_BYTES
     };
@@ -1593,6 +1811,25 @@ fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<DemoState>>) {
         } else {
             body
         };
+        if archive_bytes.len() > MAX_EPISODE_UPLOAD_BYTES {
+            write_json(
+                &mut stream,
+                "413 Payload Too Large",
+                &serde_json::json!({"error_code": "E_CLOUD_PAYLOAD_TOO_LARGE"}),
+            );
+            return;
+        }
+        let validated_provenance = match scan_tar_provenance(&archive_bytes) {
+            Ok(p) => p,
+            Err(msg) => {
+                write_json(
+                    &mut stream,
+                    "422 Unprocessable Entity",
+                    &serde_json::json!({"error_code": "E_CLOUD_VALIDATION_FAILED", "detail": msg}),
+                );
+                return;
+            }
+        };
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = g.tasks.values().find(|t| t.task.dataset_id == dataset_id) {
             if task.task.status == "CANCELLED" {
@@ -1685,17 +1922,28 @@ fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<DemoState>>) {
         }
         g.record_order.push(rid.clone());
         g.records.insert(rid.clone(), (rec, archive_bytes));
-        write_json(
-            &mut stream,
-            "201 Created",
-            &serde_json::json!({
-                "record_id": rid,
-                "dataset_id": dataset_id,
-                "episode_index": ep_idx,
-                "sha256": sha,
-                "dataset_revision": ds_rev,
-            }),
-        );
+        let mut resp_json = serde_json::json!({
+            "record_id": rid,
+            "dataset_id": dataset_id,
+            "episode_index": ep_idx,
+            "sha256": sha,
+            "dataset_revision": ds_rev,
+        });
+        if let Some(prov) = validated_provenance {
+            if let Some(obj) = resp_json.as_object_mut() {
+                obj.insert("provenance_validated".into(), serde_json::Value::Bool(true));
+                if let Some(v) = prov.get("shared_data_bucket") {
+                    obj.insert("shared_data_bucket".into(), v.clone());
+                }
+                if let Some(v) = prov.get("data_cropped_to_episode") {
+                    obj.insert("data_cropped_to_episode".into(), v.clone());
+                }
+                if let Some(v) = prov.get("video_slices") {
+                    obj.insert("video_slices".into(), v.clone());
+                }
+            }
+        }
+        write_json(&mut stream, "201 Created", &resp_json);
         return;
     }
 
@@ -2135,6 +2383,142 @@ mod tests {
         let dl = dora.download_record(&receipt.record_id).unwrap();
         assert_eq!(dl.bytes.len(), payload.len());
         assert_eq!(dl.bytes, payload);
+        srv.stop();
+    }
+
+    #[test]
+    fn red_green_issue150_demo_server_advertises_upload_limit_and_validates_provenance() {
+        let mut srv = LocalCloudDemoServer::start().unwrap();
+        let url = srv.base_url().to_string();
+        let health = CloudTaskClient::probe_health(&url, CloudEndpointPolicy::default()).unwrap();
+        assert_eq!(
+            health.max_episode_upload_bytes,
+            Some(MAX_EPISODE_UPLOAD_BYTES as u64)
+        );
+
+        let (dora, _) =
+            CloudTaskClient::login_password(&url, "dora", "dora123", CloudEndpointPolicy::default())
+                .unwrap();
+
+        let make_tar_with_prov = |prov: &[u8]| -> Vec<u8> {
+            let mut buf = vec![0u8; 512];
+            let name = b"dorobot_episode_provenance.json";
+            buf[..name.len()].copy_from_slice(name);
+            buf[100..108].copy_from_slice(b"0000644\0");
+            let size_oct = format!("{:011o}\0", prov.len());
+            buf[124..136].copy_from_slice(size_oct.as_bytes());
+            buf[148..156].fill(b' ');
+            buf[156] = b'0';
+            buf[257..263].copy_from_slice(b"ustar\0");
+            buf[263..265].copy_from_slice(b"00");
+            let sum: u32 = buf.iter().map(|&b| b as u32).sum();
+            let sum_str = format!("{sum:06o}\0 ");
+            buf[148..156].copy_from_slice(sum_str.as_bytes());
+            buf.extend_from_slice(prov);
+            let pad = (512 - (prov.len() % 512)) % 512;
+            buf.extend(std::iter::repeat(0u8).take(pad + 1024));
+            buf
+        };
+
+        let bad_tar = make_tar_with_prov(
+            br#"{"episode_index":0,"video_slices":{"head":{"path":"videos/head/file-000.mp4","from_timestamp_s":1.0,"to_timestamp_s":0.5}}}"#,
+        );
+        let err = dora
+            .upload_episode("ds-prov-bad", &bad_tar, "ep-000000.tar", "idem-prov-bad")
+            .unwrap_err();
+        let c = err.contract();
+        assert_eq!(c.status_code, 422);
+        assert_eq!(c.error_code, "E_CLOUD_VALIDATION_FAILED");
+        assert!(!c.recoverable);
+
+        // Helper for exact USTAR checksummed tar entries.
+        let append_entry = |buf: &mut Vec<u8>, name: &[u8], typeflag: u8, payload: &[u8]| {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name);
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            let size_oct = format!("{:011o}\0", payload.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[148..156].fill(b' ');
+            hdr[156] = typeflag;
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            let sum_str = format!("{sum:06o}\0 ");
+            hdr[148..156].copy_from_slice(sum_str.as_bytes());
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(payload);
+            let pad = (512 - (payload.len() % 512)) % 512;
+            buf.extend(std::iter::repeat(0u8).take(pad));
+        };
+        let finish_tar = |mut buf: Vec<u8>| -> Vec<u8> {
+            buf.extend(std::iter::repeat(0u8).take(1024));
+            buf
+        };
+        let bad_prov = br#"{"episode_index":0,"video_slices":{"head":{"path":"videos/head/file-000.mp4","from_timestamp_s":2.0,"to_timestamp_s":1.0}}}"#;
+
+        // `./dorobot_episode_provenance.json` must still be validated.
+        let mut dot_slash = Vec::new();
+        append_entry(&mut dot_slash, b"./dorobot_episode_provenance.json", b'0', bad_prov);
+        let err_ds = dora
+            .upload_episode("ds-prov-ds", &finish_tar(dot_slash), "ep.tar", "idem-ds")
+            .unwrap_err();
+        assert_eq!(err_ds.contract().status_code, 422);
+        assert_eq!(err_ds.contract().error_code, "E_CLOUD_VALIDATION_FAILED");
+
+        // PAX extended header overriding path to dorobot_episode_provenance.json must be validated.
+        let pax_rec = "40 path=dorobot_episode_provenance.json\n".as_bytes();
+        let mut pax_tar = Vec::new();
+        append_entry(&mut pax_tar, b"PaxHeaders.0/x", b'x', pax_rec);
+        append_entry(&mut pax_tar, b"placeholder.txt", b'0', bad_prov);
+        let err_pax = dora
+            .upload_episode("ds-prov-pax", &finish_tar(pax_tar), "ep.tar", "idem-pax")
+            .unwrap_err();
+        assert_eq!(err_pax.contract().status_code, 422);
+        assert_eq!(err_pax.contract().error_code, "E_CLOUD_VALIDATION_FAILED");
+
+        // Duplicate provenance entries must fail closed with 422.
+        let good_prov = br#"{"episode_index":0,"shared_data_bucket":true,"data_cropped_to_episode":true,"video_slices":{"head":{"path":"videos/head/file-000.mp4","from_timestamp_s":0.0,"to_timestamp_s":0.5}}}"#;
+        let mut dup_tar = Vec::new();
+        append_entry(&mut dup_tar, b"dorobot_episode_provenance.json", b'0', good_prov);
+        append_entry(&mut dup_tar, b"./dorobot_episode_provenance.json", b'0', good_prov);
+        let err_dup = dora
+            .upload_episode("ds-prov-dup", &finish_tar(dup_tar), "ep.tar", "idem-dup")
+            .unwrap_err();
+        assert_eq!(err_dup.contract().status_code, 422);
+        assert_eq!(err_dup.contract().error_code, "E_CLOUD_VALIDATION_FAILED");
+
+        // Wrong type for video_slices (`[]` instead of object) must fail closed.
+        let mut arr_tar = Vec::new();
+        append_entry(
+            &mut arr_tar,
+            b"dorobot_episode_provenance.json",
+            b'0',
+            br#"{"episode_index":0,"video_slices":[]}"#,
+        );
+        let err_arr = dora
+            .upload_episode("ds-prov-arr", &finish_tar(arr_tar), "ep.tar", "idem-arr")
+            .unwrap_err();
+        assert_eq!(err_arr.contract().status_code, 422);
+        assert_eq!(err_arr.contract().error_code, "E_CLOUD_VALIDATION_FAILED");
+
+        // Truncated tar payload must fail closed.
+        let mut trunc_tar = Vec::new();
+        append_entry(&mut trunc_tar, b"dorobot_episode_provenance.json", b'0', good_prov);
+        trunc_tar.truncate(512 + 10);
+        let err_trunc = dora
+            .upload_episode("ds-prov-trunc", &trunc_tar, "ep.tar", "idem-trunc")
+            .unwrap_err();
+        assert_eq!(err_trunc.contract().status_code, 422);
+        assert_eq!(err_trunc.contract().error_code, "E_CLOUD_VALIDATION_FAILED");
+
+        // Multipart framing overhead constant is positive and separate from archive payload cap.
+        assert!(MAX_EPISODE_MULTIPART_OVERHEAD_BYTES >= 4096);
+
+        let good_tar = make_tar_with_prov(good_prov);
+        let ok = dora
+            .upload_episode("ds-prov-good", &good_tar, "ep-000000.tar", "idem-prov-good")
+            .unwrap();
+        assert_eq!(ok.dataset_id, "ds-prov-good");
         srv.stop();
     }
 }

@@ -267,6 +267,8 @@ pub struct EpisodeMetadata {
     pub data_file: Option<(u64, u64)>,
     /// camera -> (chunk, file, starting timestamp in that file).
     pub video_files: HashMap<String, (u64, u64, f64)>,
+    /// camera -> ending timestamp in that file when declared by `videos/<cam>/to_timestamp`.
+    pub video_to_timestamps: HashMap<String, f64>,
 }
 
 /// Episode data frame
@@ -423,6 +425,7 @@ impl LeRobotDataset {
                     length,
                     data_file: None,
                     video_files: HashMap::new(),
+                    video_to_timestamps: HashMap::new(),
                 });
             }
         } else {
@@ -455,17 +458,27 @@ impl LeRobotDataset {
                         }
                     };
                     let mut video_files = HashMap::new();
+                    let mut video_to_timestamps = HashMap::new();
                     for (key, _) in &info.features {
                         let prefix = format!("videos/{key}");
                         let c_opt = row_u64(&row, &format!("{prefix}/chunk_index"));
                         let f_opt = row_u64(&row, &format!("{prefix}/file_index"));
                         let t_opt = row_f64(&row, &format!("{prefix}/from_timestamp"));
+                        let to_opt = row_f64(&row, &format!("{prefix}/to_timestamp"));
                         match (c_opt, f_opt, t_opt) {
                             (Some(c), Some(f), Some(t)) => {
                                 if !t.is_finite() || t < 0.0 {
                                     return Err(DatasetError::InvalidFormat(
                                         "invalid video timestamp".into(),
                                     ));
+                                }
+                                if let Some(to_ts) = to_opt {
+                                    if !to_ts.is_finite() || to_ts < t {
+                                        return Err(DatasetError::InvalidFormat(
+                                            "invalid video to_timestamp".into(),
+                                        ));
+                                    }
+                                    video_to_timestamps.insert(key.clone(), to_ts);
                                 }
                                 video_files.insert(key.clone(), (c, f, t));
                             }
@@ -502,6 +515,7 @@ impl LeRobotDataset {
                         length,
                         data_file,
                         video_files,
+                        video_to_timestamps,
                     });
                 }
             }
@@ -819,7 +833,22 @@ impl LeRobotDataset {
             return Ok(out);
         }
         let chunk_dir = format!("chunk-{:03}", episode_index / self.info.chunks_size.max(1));
-        Ok(self.find_video_paths(&chunk_dir, episode_index))
+        let found = self.find_video_paths(&chunk_dir, episode_index);
+        if !video_features.is_empty() {
+            for key in &video_features {
+                if !Self::is_safe_path_component(key) {
+                    return Err(DatasetError::InvalidFormat(format!(
+                        "unsafe video feature key: {key:?}"
+                    )));
+                }
+                if !found.get(*key).is_some_and(|p| p.is_file()) {
+                    return Err(DatasetError::MissingFile(format!(
+                        "missing v2 video for feature {key:?} in episode {episode_index} under videos/{chunk_dir}"
+                    )));
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Find episode data file with various naming conventions.
@@ -1259,5 +1288,50 @@ mod regression_tests {
         fs::write(root.join("meta/info.json"), r#"{"fps":0}"#).unwrap();
         assert!(LeRobotDataset::open(&root).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn red_green_issue150_v2_missing_video_returns_error() {
+        let root = root("v2_missing_video");
+        let _ = fs::remove_dir_all(&root);
+        let meta = root.join("meta");
+        let vid_dir = root.join("videos/chunk-000/observation.images.head_rgb");
+        fs::create_dir_all(&meta).unwrap();
+        fs::create_dir_all(&vid_dir).unwrap();
+        fs::write(
+            meta.join("info.json"),
+            serde_json::json!({
+                "codebase_version": "v2.1",
+                "robot_type": "so100",
+                "fps": 30.0,
+                "chunks_size": 1000,
+                "total_episodes": 2,
+                "total_frames": 10,
+                "features": {
+                    "observation.images.head_rgb": {"dtype": "video", "shape": [2, 2, 3]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            meta.join("episodes.jsonl"),
+            "{\"episode_index\":0,\"tasks\":[\"pick\"],\"length\":5}\n\
+             {\"episode_index\":1,\"tasks\":[\"pick\"],\"length\":5}\n",
+        )
+        .unwrap();
+        fs::write(
+            meta.join("tasks.jsonl"),
+            "{\"task_index\":0,\"task\":\"pick\"}\n",
+        )
+        .unwrap();
+        fs::write(vid_dir.join("episode_000000.mp4"), b"fixture").unwrap();
+        let ds = LeRobotDataset::open(&root).unwrap();
+        assert!(ds.episode_video_paths(0).is_ok());
+        let err = ds.episode_video_paths(1).unwrap_err();
+        assert!(
+            matches!(err, DatasetError::MissingFile(ref m) if m.contains("head_rgb")),
+            "expected MissingFile for missing v2 video, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(root);
     }
 }
