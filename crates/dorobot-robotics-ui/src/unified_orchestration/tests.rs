@@ -4241,6 +4241,7 @@ struct MockExternalArpHooks {
     publish_idle_then_estop_on_rearm: Arc<AtomicBool>,
     publish_pre_idle_pre_estop_post_idle_on_rearm: Arc<AtomicBool>,
     publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm: Arc<AtomicBool>,
+    publish_undated_estop_during_rearm: Arc<AtomicBool>,
     svc_rx_counter: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>,
     mono_ns: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -4254,6 +4255,7 @@ impl Default for MockExternalArpHooks {
             publish_idle_then_estop_on_rearm: Arc::new(AtomicBool::new(false)),
             publish_pre_idle_pre_estop_post_idle_on_rearm: Arc::new(AtomicBool::new(false)),
             publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm: Arc::new(AtomicBool::new(false)),
+            publish_undated_estop_during_rearm: Arc::new(AtomicBool::new(false)),
             svc_rx_counter: Arc::new(Mutex::new(None)),
             mono_ns: Arc::new(std::sync::atomic::AtomicU64::new(1_000_000)),
         }
@@ -4306,6 +4308,41 @@ fn publish_robot_state_custom(
                     "boot": boot,
                     "mono_ns": mono_ns
                 }
+            }
+        }
+    });
+    z_sess
+        .put(format!("robot/{robot_id}/state"), msg.to_string())
+        .wait()
+        .unwrap();
+}
+
+fn publish_robot_state_undated(
+    z_sess: &zenoh::Session,
+    robot_id: &str,
+    gate_state: &str,
+    robot_state: &str,
+    stop_id: &str,
+    stop_confirmed: bool,
+    status_age_ms: u64,
+) {
+    use zenoh::Wait;
+    let msg = json!({
+        "stream": "robot.state",
+        "schema": "robot.state.v1",
+        "payload": {
+            "gate_state": gate_state,
+            "phase": "NONE",
+            "robot_state": robot_state,
+            "lease_holder": "",
+            "robot": {
+                "freeze": if stop_confirmed { "confirmed" } else { "unconfirmed" },
+                "fault": null,
+                "recoverable": false,
+                "recover_prompt": null,
+                "status_age_ms": status_age_ms,
+                "stop_confirmed": stop_confirmed,
+                "stop_request": stop_id
             }
         }
     });
@@ -4563,6 +4600,21 @@ fn spawn_mock_external_arp_zenoh_with_hooks(
                                     "sticky-rearm-stop",
                                     true,
                                 );
+                                wait_rx_counter(&rx, before + 2);
+                            } else if hooks_t.publish_undated_estop_during_rearm.load(Ordering::Acquire) {
+                                let rx = hooks_t.svc_rx_counter.lock().unwrap().clone();
+                                let before = rx.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
+                                for sid in ["undated-in-rpc-1", "undated-in-rpc-2"] {
+                                    publish_robot_state_undated(
+                                        &z_t,
+                                        robot_id,
+                                        "ESTOPPED",
+                                        "ESTOPPED",
+                                        sid,
+                                        true,
+                                        5,
+                                    );
+                                }
                                 wait_rx_counter(&rx, before + 2);
                             }
                             json!({"status":"ok","value":{"control_epoch":n.to_string()}})
@@ -5455,6 +5507,63 @@ fn red_green_issue145_b2_heartbeat_loss_estop_rearms_cleanly() {
     });
     hooks.fail_estop_vendor.store(false, Ordering::Release);
     hooks.fail_heartbeat.store(false, Ordering::Release);
+
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_pr151_undated_gate_rearms_cleanly_and_relatches_on_post_rpc_estop() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, _ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-151-undated");
+    hooks
+        .publish_undated_estop_during_rearm
+        .store(true, Ordering::Release);
+
+    let mut svc = UnifiedOrchService::new();
+    *hooks.svc_rx_counter.lock().unwrap() = Some(svc.robot_state_rx_counter());
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-151-undated".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-151-undated".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "151-undated connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "151-undated estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+
+    // Non-RNC/1 gate omits `sent` and emits ESTOPPED while `_rearm` waits for driver ack.
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    let rearmed = wait_for(&mut svc, Duration::from_secs(4), "151-undated rearmed", |s| {
+        s.arp_state == ArpState::Connected
+    });
+    assert_ne!(rearmed.last_error_code.as_deref(), Some("E_ESTOP_LATCHED"));
+
+    // Post-RPC undated ESTOPPED must immediately re-latch fail-closed against rearm_fence.
+    publish_robot_state_undated(
+        &z_sess,
+        "g1-151-undated",
+        "ESTOPPED",
+        "ESTOPPED",
+        "undated-post-rpc",
+        true,
+        5,
+    );
+    wait_for(
+        &mut svc,
+        Duration::from_secs(4),
+        "151-undated post-rpc relatch",
+        |s| s.arp_state == ArpState::Estopped,
+    );
 
     svc.shutdown();
     stop.store(true, Ordering::Release);

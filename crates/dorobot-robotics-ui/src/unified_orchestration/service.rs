@@ -86,12 +86,6 @@ struct RearmDrainResult {
     post_marker_same_host_at: Option<Instant>,
 }
 
-fn is_candidate_post_rearm_non_estop(sample: &ArrivedRobotState, before_rpc: Instant) -> bool {
-    !is_robot_state_estopped(&sample.msg)
-        && sample.received > before_rpc
-        && !(sample.msg.sent().is_some_and(Sent::is_here) && sample.at <= before_rpc)
-}
-
 impl RobotStateInbox {
     fn push(&mut self, sample: ArrivedRobotState) {
         if !self.newest.admits(&sample.msg) {
@@ -115,14 +109,16 @@ impl RobotStateInbox {
     /// Drain frames known to precede the completed rearm RPC (`received <= after_rpc`).
     /// Frames with `received > after_rpc` stay queued so they are evaluated against `rearm_fence`.
     /// Within the RPC window `(before_rpc, after_rpc]`:
-    /// - undated `ESTOPPED` frames (`sent().is_none()`) are NEVER drained as pre-rearm; they are
-    ///   retained in `post_marker_in_rpc` fail-closed so `[IDLE(post), ESTOPPED(post), IDLE(pre_delayed)]`
-    ///   or standalone `ESTOPPED(post)` cannot be swallowed.
-    /// - the LAST dated non-`ESTOPPED` frame `M` with a non-empty `boot` id (and on same-host Linux,
-    ///   `M.at > before_rpc`) acts as the causal marker: an earlier `ESTOPPED` frame is drained as
-    ///   `pre_rearm` only when it shares `M`'s `boot` id (so `NewestSent` proved `mono_ns <= M`)
-    ///   and, on same-host Linux, `at <= M.at`. Cross-boot or undated `ESTOPPED` frames stay in
-    ///   `post_marker_in_rpc` fail-closed.
+    /// - when a dated non-`ESTOPPED` frame `M` with a non-empty `boot` id exists (and on same-host
+    ///   Linux, `M.at > before_rpc`), the LAST such frame acts as the causal marker: an earlier
+    ///   `ESTOPPED` frame is drained as `pre_rearm` only when it shares `M`'s `boot` id (so
+    ///   `NewestSent` proved `mono_ns <= M`) and, on same-host Linux, `at <= M.at`. Cross-boot or
+    ///   undated `ESTOPPED` frames stay in `post_marker_in_rpc` fail-closed.
+    /// - when NO dated non-`ESTOPPED` marker exists (non-RNC/1 gates that omit `sent`, whose
+    ///   `_rearm` RPC emits `ESTOPPED` while waiting for the driver release ack), all `in_rpc`
+    ///   frames drain into `pre_rearm`; post-RPC freshness relies on the periodic (<= 500 ms)
+    ///   `robot.state` frames arriving after `after_rpc` being evaluated against `rearm_fence`
+    ///   (where any undated post-RPC `ESTOPPED` fails closed and re-latches immediately).
     /// Note: on remote-host dated streams lacking a gateway rearm epoch, a late pre-rearm frame
     /// with a newer `mono_ns` still fails closed conservatively and may require retrying rearm.
     fn drain_pre_rearm(&mut self, before_rpc: Instant, after_rpc: Instant) -> RearmDrainResult {
@@ -183,13 +179,9 @@ impl RobotStateInbox {
                 }
             }
         } else {
-            for item in in_rpc {
-                if is_robot_state_estopped(&item.msg) && item.msg.sent().is_none() {
-                    post_marker_in_rpc.push(item);
-                } else {
-                    pre_rearm.push(item);
-                }
-            }
+            // Non-RNC/1 gates omit `sent` and emit ESTOPPED while `_rearm` waits for driver ack;
+            // drain all in-RPC frames and rely on post-RPC frames against `rearm_fence` to re-latch.
+            pre_rearm.extend(in_rpc);
         }
         RearmDrainResult {
             pre_rearm,
@@ -4425,8 +4417,9 @@ mod tests {
         assert_eq!(drain_post.post_marker_in_rpc.len(), 1);
         assert!(is_robot_state_estopped(&drain_post.post_marker_in_rpc[0].msg));
 
-        // Undated [IDLE(post), ESTOPPED(post), IDLE(pre_delayed)], standalone undated ESTOPPED,
-        // and cross-boot [IDLE(B1), ESTOPPED(B1), IDLE(B2)] all keep ESTOPPED fail-closed.
+        // Non-RNC/1 undated streams (no `sent` marker) drain in-RPC frames so `_rearm` can complete,
+        // while any post-RPC undated ESTOPPED stays queued and fails `is_post_rearm_estop_fresh` -> true.
+        // Cross-boot [IDLE(B1), ESTOPPED(B1), IDLE(B2)] keeps ESTOPPED fail-closed.
         let mut rpc_undated = RobotStateInbox::default();
         rpc_undated.push(ArrivedRobotState {
             msg: make_msg(GateState::Idle, "post-idle", false, None),
@@ -4445,19 +4438,33 @@ mod tests {
         });
         let d_undated =
             rpc_undated.drain_pre_rearm(t0 + Duration::from_millis(1), t0 + Duration::from_millis(10));
-        assert_eq!(d_undated.post_marker_in_rpc.len(), 1);
-        assert!(is_robot_state_estopped(&d_undated.post_marker_in_rpc[0].msg));
+        assert_eq!(d_undated.pre_rearm.len(), 3);
+        assert!(d_undated.post_marker_in_rpc.is_empty());
 
         let mut rpc_solo_undated = RobotStateInbox::default();
         rpc_solo_undated.push(ArrivedRobotState {
-            msg: make_msg(GateState::Estopped, "solo-post", true, None),
+            msg: make_msg(GateState::Estopped, "solo-in-rpc", true, None),
             at: t0,
             received: t0 + Duration::from_millis(2),
         });
+        let post_rpc_undated = ArrivedRobotState {
+            msg: make_msg(GateState::Estopped, "post-rpc-estop", true, None),
+            at: t0,
+            received: t0 + Duration::from_millis(12),
+        };
+        rpc_solo_undated.push(post_rpc_undated);
         let d_solo = rpc_solo_undated
             .drain_pre_rearm(t0 + Duration::from_millis(1), t0 + Duration::from_millis(10));
-        assert_eq!(d_solo.post_marker_in_rpc.len(), 1);
-        assert!(is_robot_state_estopped(&d_solo.post_marker_in_rpc[0].msg));
+        assert_eq!(d_solo.pre_rearm.len(), 1);
+        assert!(d_solo.post_marker_in_rpc.is_empty());
+        let queued = rpc_solo_undated.drain_all();
+        assert_eq!(queued.len(), 1);
+        let post_rpc_fence = RearmFence {
+            rearmed_at: t0 + Duration::from_millis(10),
+            last_sent_before_rearm: None,
+            last_stop_confirmed_before_rearm: Some(true),
+        };
+        assert!(is_post_rearm_estop_fresh(&post_rpc_fence, &queued[0]));
 
         let mut rpc_xboot = RobotStateInbox::default();
         rpc_xboot.push(ArrivedRobotState {
