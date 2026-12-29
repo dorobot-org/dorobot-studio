@@ -15,9 +15,10 @@ use super::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// Exact allowlist of Python worker scripts deployed to remote GPU nodes (§5.3).
@@ -63,6 +64,14 @@ pub trait SshCommandRunner: Send + Sync {
         remote_command: &str,
     ) -> Result<SshCommandOutput, TrainingError>;
 
+    fn run_ssh_with_stdin(
+        &self,
+        cfg: &ComputeNodeConfig,
+        secret: Option<&NodeRuntimeSecret>,
+        remote_command: &str,
+        stdin_bytes: &[u8],
+    ) -> Result<SshCommandOutput, TrainingError>;
+
     fn upload_file(
         &self,
         cfg: &ComputeNodeConfig,
@@ -70,6 +79,24 @@ pub trait SshCommandRunner: Send + Sync {
         local_path: &Path,
         remote_path: &str,
     ) -> Result<(), TrainingError>;
+}
+
+/// Strictly validate a node bearer token before writing it to remote `token.env` or HTTP headers.
+pub fn validate_node_bearer_token(token: &str) -> Result<&str, TrainingError> {
+    if !(32..=256).contains(&token.len()) {
+        return Err(TrainingError::InvalidConfig(
+            "Node bearer token must be 32..=256 ASCII characters".into(),
+        ));
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'='))
+    {
+        return Err(TrainingError::InvalidConfig(
+            "Node bearer token contains disallowed characters".into(),
+        ));
+    }
+    Ok(token)
 }
 
 /// Generate a 256-bit CSPRNG bearer token encoded as 64 lowercase hex characters.
@@ -100,12 +127,6 @@ pub fn build_ssh_base_args(cfg: &ComputeNodeConfig) -> Result<Vec<String>, Train
             args.push("BatchMode=yes".to_string());
             args.push("-i".to_string());
             args.push(key_path.to_string_lossy().into_owned());
-        }
-        NodeAuthKind::InteractivePasswordPrompt => {
-            args.push("-o".to_string());
-            args.push("PreferredAuthentications=password,keyboard-interactive".to_string());
-            args.push("-o".to_string());
-            args.push("PubkeyAuthentication=no".to_string());
         }
     }
     args.push("--".to_string());
@@ -202,7 +223,6 @@ pub fn render_systemd_unit(cfg: &ComputeNodeConfig) -> Result<String, TrainingEr
     let root = expand_remote_root_for_systemd(&cfg.remote_root_dir);
     let bind_host = match cfg.transport_mode {
         NodeTransportMode::SshLoopbackTunnel => "127.0.0.1",
-        NodeTransportMode::PinnedTlsDirect => "0.0.0.0",
     };
     let py_flag = match cfg.remote_python_override.as_deref().map(str::trim) {
         Some(py) if !py.is_empty() => {
@@ -211,12 +231,6 @@ pub fn render_systemd_unit(cfg: &ComputeNodeConfig) -> Result<String, TrainingEr
         }
         _ => String::new(),
     };
-    let tls_flags = match cfg.transport_mode {
-        NodeTransportMode::SshLoopbackTunnel => String::new(),
-        NodeTransportMode::PinnedTlsDirect => {
-            format!(" --tls-cert {root}/tls/cert.pem --tls-key {root}/tls/key.pem")
-        }
-    };
     Ok(format!(
         "[Unit]\n\
 Description=DoRobot Training Gateway Daemon ({node_id})\n\
@@ -224,7 +238,7 @@ After=network-online.target\n\n\
 [Service]\n\
 Type=simple\n\
 EnvironmentFile=%h/.config/dorobot-node/token.env\n\
-ExecStart={root}/bin/dorobot-train-gateway --node-id {node_id} --host {bind_host} --port {port} --work-dir {root}/work --worker-dir {root}/worker{py_flag}{tls_flags}\n\
+ExecStart={root}/bin/dorobot-train-gateway --node-id {node_id} --host {bind_host} --port {port} --work-dir {root}/work --worker-dir {root}/worker{py_flag}\n\
 KillMode=control-group\n\
 Restart=on-failure\n\
 RestartSec=3\n\n\
@@ -235,7 +249,6 @@ WantedBy=default.target\n",
         bind_host = bind_host,
         port = cfg.remote_daemon_port,
         py_flag = py_flag,
-        tls_flags = tls_flags,
     ))
 }
 
@@ -244,7 +257,6 @@ pub fn render_pidfile_script(cfg: &ComputeNodeConfig) -> Result<String, Training
     let root = expand_remote_root_for_sh(&cfg.remote_root_dir);
     let bind_host = match cfg.transport_mode {
         NodeTransportMode::SshLoopbackTunnel => "127.0.0.1",
-        NodeTransportMode::PinnedTlsDirect => "0.0.0.0",
     };
     let py_flag = match cfg.remote_python_override.as_deref().map(str::trim) {
         Some(py) if !py.is_empty() => {
@@ -252,12 +264,6 @@ pub fn render_pidfile_script(cfg: &ComputeNodeConfig) -> Result<String, Training
             format!(" --python \"{}\"", expand_remote_root_for_sh(&safe_py))
         }
         _ => String::new(),
-    };
-    let tls_flags = match cfg.transport_mode {
-        NodeTransportMode::SshLoopbackTunnel => String::new(),
-        NodeTransportMode::PinnedTlsDirect => {
-            format!(" --tls-cert \"{root}/tls/cert.pem\" --tls-key \"{root}/tls/key.pem\"")
-        }
     };
     Ok(format!(
         "#!/usr/bin/env sh\n\
@@ -278,14 +284,13 @@ if [ -f \"$PID_FILE\" ]; then\n\
     kill -9 \"$OLD_PID\" 2>/dev/null || true\n\
   fi\n\
 fi\n\
-nohup \"{root}/bin/dorobot-train-gateway\" --node-id \"{node_id}\" --host \"{bind_host}\" --port {port} --work-dir \"{root}/work\" --worker-dir \"{root}/worker\"{py_flag}{tls_flags} >\"{root}/daemon.log\" 2>&1 </dev/null &\n\
+nohup \"{root}/bin/dorobot-train-gateway\" --node-id \"{node_id}\" --host \"{bind_host}\" --port {port} --work-dir \"{root}/work\" --worker-dir \"{root}/worker\"{py_flag} >\"{root}/daemon.log\" 2>&1 </dev/null &\n\
 echo $! > \"$PID_FILE\"\n",
         root = root,
         node_id = cfg.node_id,
         bind_host = bind_host,
         port = cfg.remote_daemon_port,
         py_flag = py_flag,
-        tls_flags = tls_flags,
     ))
 }
 
@@ -305,31 +310,45 @@ impl SshCommandRunner for SystemOpenSshRunner {
     fn run_ssh(
         &self,
         cfg: &ComputeNodeConfig,
-        secret: Option<&NodeRuntimeSecret>,
+        _secret: Option<&NodeRuntimeSecret>,
         remote_command: &str,
     ) -> Result<SshCommandOutput, TrainingError> {
         let base_args = build_ssh_base_args(cfg)?;
-        if matches!(cfg.auth, NodeAuthKind::InteractivePasswordPrompt) {
-            if secret
-                .and_then(|s| s.ssh_password.as_deref())
-                .is_none_or(|p| p.is_empty())
-            {
-                return Err(TrainingError::Unauthorized(
-                    "Interactive SSH password required in memory (never saved to disk)".into(),
-                ));
-            }
-        }
         let mut cmd = Command::new("ssh");
         cmd.args(&base_args)
             .arg(remote_command)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if matches!(cfg.auth, NodeAuthKind::InteractivePasswordPrompt) {
-            // Never pass password via argv or persistent file.
-            cmd.env("SSH_ASKPASS_REQUIRE", "force");
-        }
         let output = cmd.output().map_err(Self::map_ssh_io_error)?;
+        Ok(SshCommandOutput {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    fn run_ssh_with_stdin(
+        &self,
+        cfg: &ComputeNodeConfig,
+        _secret: Option<&NodeRuntimeSecret>,
+        remote_command: &str,
+        stdin_bytes: &[u8],
+    ) -> Result<SshCommandOutput, TrainingError> {
+        let base_args = build_ssh_base_args(cfg)?;
+        let mut cmd = Command::new("ssh");
+        cmd.args(&base_args)
+            .arg(remote_command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(Self::map_ssh_io_error)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(stdin_bytes)
+                .map_err(|e| TrainingError::Transport(format!("SSH stdin write failed: {e}")))?;
+        }
+        let output = child.wait_with_output().map_err(Self::map_ssh_io_error)?;
         Ok(SshCommandOutput {
             exit_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -340,7 +359,7 @@ impl SshCommandRunner for SystemOpenSshRunner {
     fn upload_file(
         &self,
         cfg: &ComputeNodeConfig,
-        secret: Option<&NodeRuntimeSecret>,
+        _secret: Option<&NodeRuntimeSecret>,
         local_path: &Path,
         remote_path: &str,
     ) -> Result<(), TrainingError> {
@@ -359,15 +378,6 @@ impl SshCommandRunner for SystemOpenSshRunner {
                 "Unsafe remote upload path: {remote_path:?}"
             )));
         }
-        if matches!(cfg.auth, NodeAuthKind::InteractivePasswordPrompt)
-            && secret
-                .and_then(|s| s.ssh_password.as_deref())
-                .is_none_or(|p| p.is_empty())
-        {
-            return Err(TrainingError::Unauthorized(
-                "Interactive SSH password required in memory (never saved to disk)".into(),
-            ));
-        }
         let mut cmd = Command::new("scp");
         cmd.arg("-P").arg(cfg.ssh_port.to_string());
         cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
@@ -378,9 +388,6 @@ impl SshCommandRunner for SystemOpenSshRunner {
             NodeAuthKind::SshKeyFile { key_path } => {
                 cmd.arg("-o").arg("BatchMode=yes");
                 cmd.arg("-i").arg(key_path);
-            }
-            NodeAuthKind::InteractivePasswordPrompt => {
-                cmd.env("SSH_ASKPASS_REQUIRE", "force");
             }
         }
         cmd.arg("--")
@@ -402,25 +409,56 @@ impl SshCommandRunner for SystemOpenSshRunner {
     }
 }
 
+/// Cloneable liveness probe shared between `ClosedLoopService` and its background
+/// training worker so requests halt immediately after the SSH tunnel exits.
+#[derive(Clone)]
+pub(crate) struct TunnelLiveness(Arc<Mutex<Child>>);
+
+impl TunnelLiveness {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .is_some_and(|mut c| matches!(c.try_wait(), Ok(None)))
+    }
+}
+
 pub struct SshTunnelHandle {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     local_port: u16,
 }
 
 impl SshTunnelHandle {
+    #[cfg(test)]
+    pub(crate) fn from_child_for_test(child: Child, local_port: u16) -> Self {
+        Self {
+            child: Arc::new(Mutex::new(child)),
+            local_port,
+        }
+    }
+
     pub fn local_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.local_port)
     }
 
+    pub(crate) fn liveness(&self) -> TunnelLiveness {
+        TunnelLiveness(Arc::clone(&self.child))
+    }
+
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.child
+            .lock()
+            .ok()
+            .is_some_and(|mut c| matches!(c.try_wait(), Ok(None)))
     }
 }
 
 impl Drop for SshTunnelHandle {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -450,7 +488,10 @@ pub fn open_ssh_loopback_tunnel(
     let child = cmd
         .spawn()
         .map_err(|e| TrainingError::Unreachable(format!("SSH tunnel spawn failed: {e}")))?;
-    Ok(SshTunnelHandle { child, local_port })
+    Ok(SshTunnelHandle {
+        child: Arc::new(Mutex::new(child)),
+        local_port,
+    })
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, TrainingError> {
@@ -580,6 +621,10 @@ impl<R: SshCommandRunner> NodeProvisionManager<R> {
         workbench_dir: &Path,
     ) -> Result<String, TrainingError> {
         cfg.validate().map_err(TrainingError::InvalidConfig)?;
+        let token = match secret.and_then(|s| s.bearer_token.as_deref()) {
+            Some(raw) if !raw.is_empty() => validate_node_bearer_token(raw)?.to_string(),
+            _ => generate_bearer_token_256bit(),
+        };
         let sh_root = expand_remote_root_for_sh(&cfg.remote_root_dir);
         let scp_root = expand_remote_root_for_scp(&cfg.remote_root_dir);
         let bin_sha = sha256_file_hex(local_binary)?;
@@ -622,14 +667,12 @@ impl<R: SshCommandRunner> NodeProvisionManager<R> {
                 detail: format!("Remote daemon SHA-256 verification failed: {}", v_out.stderr.trim()),
             });
         }
-        let token = secret
-            .and_then(|s| s.bearer_token.clone())
-            .filter(|t| t.len() >= 32)
-            .unwrap_or_else(generate_bearer_token_256bit);
-        let tok_cmd = format!(
-            "umask 077 && printf 'DOROBOT_TRAIN_TOKEN=%s\\n' '{token}' > \"$HOME/.config/dorobot-node/token.env\" && chmod 600 \"$HOME/.config/dorobot-node/token.env\""
-        );
-        let t_out = self.runner.run_ssh(cfg, secret, &tok_cmd)?;
+        let tok_cmd =
+            "umask 077 && cat > \"$HOME/.config/dorobot-node/token.env\" && chmod 600 \"$HOME/.config/dorobot-node/token.env\"";
+        let tok_stdin = format!("DOROBOT_TRAIN_TOKEN={token}\n");
+        let t_out = self
+            .runner
+            .run_ssh_with_stdin(cfg, secret, tok_cmd, tok_stdin.as_bytes())?;
         if t_out.exit_code != 0 {
             return Err(TrainingError::Internal("Failed to write protected token.env".into()));
         }
@@ -845,6 +888,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct MockRunner {
         commands: Arc<Mutex<Vec<String>>>,
+        stdin_payloads: Arc<Mutex<Vec<Vec<u8>>>>,
         uploads: Arc<Mutex<Vec<String>>>,
         probe_stdout: String,
     }
@@ -860,6 +904,22 @@ mod tests {
             Ok(SshCommandOutput {
                 exit_code: 0,
                 stdout: self.probe_stdout.clone(),
+                stderr: String::new(),
+            })
+        }
+
+        fn run_ssh_with_stdin(
+            &self,
+            _cfg: &ComputeNodeConfig,
+            _secret: Option<&NodeRuntimeSecret>,
+            remote_command: &str,
+            stdin_bytes: &[u8],
+        ) -> Result<SshCommandOutput, TrainingError> {
+            self.commands.lock().unwrap().push(remote_command.to_string());
+            self.stdin_payloads.lock().unwrap().push(stdin_bytes.to_vec());
+            Ok(SshCommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
                 stderr: String::new(),
             })
         }
@@ -1130,5 +1190,59 @@ mod tests {
         assert!(uploads.contains(&".local/share/dorobot-node/worker/machine_telemetry.py".to_string()), "{uploads:?}");
         assert!(uploads.iter().all(|u| !u.contains("~/")), "{uploads:?}");
         assert!(pid_sh.contains("OLD_PID="), "pidfile script must gracefully stop old pid: {pid_sh}");
+    }
+
+    #[test]
+    fn red_green_issue145_token_env_written_via_stdin_and_charset_validated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("dorobot-train-gateway");
+        fs::write(&fake_bin, b"elf").unwrap();
+        let wb = tmp.path().join("wb");
+        fs::create_dir_all(&wb).unwrap();
+        fs::write(wb.join("train_worker.py"), b"# w\n").unwrap();
+
+        let cfg = node(DaemonSupervisorKind::SystemdUser);
+        let good_tok = "Abcdef0123456789-_~+/=0123456789abcdef";
+        let secret = NodeRuntimeSecret {
+            bearer_token: Some(good_tok.into()),
+        };
+        let runner = MockRunner::default();
+        let mgr = NodeProvisionManager::new(runner.clone());
+        mgr.provision_daemon(&cfg, Some(&secret), &fake_bin, &wb).unwrap();
+
+        let cmds = runner.commands.lock().unwrap().clone();
+        assert!(
+            cmds.iter().all(|c| !c.contains(good_tok)),
+            "bearer token must NEVER appear in ssh command argv: {cmds:?}"
+        );
+        let stdins = runner.stdin_payloads.lock().unwrap().clone();
+        assert_eq!(stdins.len(), 1);
+        assert_eq!(
+            String::from_utf8(stdins[0].clone()).unwrap(),
+            format!("DOROBOT_TRAIN_TOKEN={good_tok}\n")
+        );
+
+        for bad in [
+            "too-short-token",
+            "0123456789abcdef'0123456789abcdef",
+            "0123456789abcdef\n0123456789abcdef",
+            "0123456789abcdef\r\n0123456789abcdef",
+            "0123456789abcdef;id;0123456789abcdef",
+            "0123456789abcdef$(id)0123456789abcdef",
+            "0123456789abcdef 0123456789abcdef",
+        ] {
+            let bad_secret = NodeRuntimeSecret {
+                bearer_token: Some(bad.into()),
+            };
+            let bad_runner = MockRunner::default();
+            let bad_mgr = NodeProvisionManager::new(bad_runner.clone());
+            let err = bad_mgr
+                .provision_daemon(&cfg, Some(&bad_secret), &fake_bin, &wb)
+                .unwrap_err();
+            assert!(matches!(err, TrainingError::InvalidConfig(_)), "expected InvalidConfig for {bad:?}, got {err:?}");
+            assert!(bad_runner.commands.lock().unwrap().is_empty(), "invalid token must fail BEFORE any SSH command");
+            assert!(bad_runner.uploads.lock().unwrap().is_empty(), "invalid token must fail BEFORE any SCP upload");
+            assert!(bad_runner.stdin_payloads.lock().unwrap().is_empty());
+        }
     }
 }

@@ -15,8 +15,6 @@ pub const COMPUTE_NODES_FILE: &str = "compute_nodes.json";
 pub enum NodeAuthKind {
     SshAgent,
     SshKeyFile { key_path: PathBuf },
-    /// Password is collected strictly in-memory for the active operation and never serialized to disk.
-    InteractivePasswordPrompt,
 }
 
 impl Default for NodeAuthKind {
@@ -30,7 +28,6 @@ impl Default for NodeAuthKind {
 pub enum NodeTransportMode {
     #[default]
     SshLoopbackTunnel,
-    PinnedTlsDirect,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,14 +65,12 @@ pub struct ComputeNodeConfig {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct NodeRuntimeSecret {
     pub bearer_token: Option<String>,
-    pub ssh_password: Option<String>,
 }
 
 impl std::fmt::Debug for NodeRuntimeSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeRuntimeSecret")
             .field("bearer_token", &self.bearer_token.as_ref().map(|_| "[REDACTED]"))
-            .field("ssh_password", &self.ssh_password.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -87,12 +82,6 @@ impl Drop for NodeRuntimeSecret {
                 *b = 0;
             }
             tok.clear();
-        }
-        if let Some(ref mut pwd) = self.ssh_password {
-            for b in unsafe { pwd.as_bytes_mut() } {
-                *b = 0;
-            }
-            pwd.clear();
         }
     }
 }
@@ -291,18 +280,6 @@ impl ComputeNodeConfig {
             }
         }
         match self.transport_mode {
-            NodeTransportMode::PinnedTlsDirect => {
-                let pin = self
-                    .pinned_tls_cert_sha256
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !is_valid_sha256_hex(pin) {
-                    return Err(
-                        "PinnedTlsDirect requires a 64-hex lowercase pinned_tls_cert_sha256".into(),
-                    );
-                }
-            }
             NodeTransportMode::SshLoopbackTunnel => {
                 if let Some(ref pin) = self.pinned_tls_cert_sha256 {
                     let trimmed = pin.trim();
@@ -315,6 +292,28 @@ impl ComputeNodeConfig {
         Ok(())
     }
 
+    /// Return true only for canonical plain HTTP loopback URLs (`127.0.0.1`, `localhost`, `[::1]`)
+    /// carrying no userinfo, path, query, or fragment.
+    pub(crate) fn is_loopback_http_url(raw: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(raw.trim()) else {
+            return false;
+        };
+        if parsed.scheme() != "http"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.port().is_none()
+            || !matches!(parsed.path(), "" | "/")
+        {
+            return false;
+        }
+        matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+    }
+
     /// Build a safe `TrainingTargetConfig` for this node using an ephemeral in-memory bearer token.
     pub fn to_target_config(
         &self,
@@ -324,17 +323,19 @@ impl ComputeNodeConfig {
         self.validate()?;
         let (host_url, pinned) = match self.transport_mode {
             NodeTransportMode::SshLoopbackTunnel => {
-                let url = local_tunnel_url
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.remote_daemon_port));
+                let url = match local_tunnel_url.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(u) => {
+                        if !Self::is_loopback_http_url(u) {
+                            return Err(format!(
+                                "SSH loopback tunnel URL must be http://127.0.0.1:<port>, localhost, or [::1]: {u:?}"
+                            ));
+                        }
+                        u.to_string()
+                    }
+                    None => format!("http://127.0.0.1:{}", self.remote_daemon_port),
+                };
                 (url, None)
             }
-            NodeTransportMode::PinnedTlsDirect => (
-                format!("https://{}:{}", self.ssh_host, self.remote_daemon_port),
-                self.pinned_tls_cert_sha256.clone(),
-            ),
         };
         Ok(super::training::TrainingTargetConfig {
             host_url,
@@ -360,8 +361,16 @@ impl ComputeNodeStore {
         }
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("read {} failed: {e}", path.display()))?;
-        let nodes: Vec<ComputeNodeConfig> = serde_json::from_str(&raw)
-            .map_err(|e| format!("parse {} failed: {e}", path.display()))?;
+        let nodes: Vec<ComputeNodeConfig> = serde_json::from_str(&raw).map_err(|e| {
+            if raw.contains("pinned_tls_direct") || raw.contains("interactive_password_prompt") {
+                format!(
+                    "parse {} failed: {e} (legacy pinned_tls_direct / interactive_password_prompt modes were removed; migrate transport_mode to ssh_loopback_tunnel and auth to ssh_agent or ssh_key_file)",
+                    path.display()
+                )
+            } else {
+                format!("parse {} failed: {e}", path.display())
+            }
+        })?;
         for n in &nodes {
             n.validate()?;
         }
@@ -429,18 +438,14 @@ mod tests {
         bad_root.remote_root_dir = "/tmp;rm -rf /".into();
         assert!(bad_root.validate().is_err());
 
-        let mut bad_tls = sample_node();
-        bad_tls.transport_mode = NodeTransportMode::PinnedTlsDirect;
-        bad_tls.pinned_tls_cert_sha256 = None;
-        assert!(bad_tls.validate().is_err());
-
-        let mut ok_tls = sample_node();
-        ok_tls.transport_mode = NodeTransportMode::PinnedTlsDirect;
-        ok_tls.pinned_tls_cert_sha256 = Some("a".repeat(64));
-        assert!(ok_tls.validate().is_ok());
+        let node = sample_node();
+        assert!(node.to_target_config(Some("http://127.0.0.1:18590"), None).is_ok());
+        assert!(node.to_target_config(Some("http://evil.example:18590"), None).is_err());
+        assert!(node.to_target_config(Some("https://127.0.0.1:18590"), None).is_err());
+        assert!(node.to_target_config(Some("http://127.0.0.1:18590/?x=1"), None).is_err());
+        assert!(node.to_target_config(Some("http://user@127.0.0.1:18590"), None).is_err());
 
         let tmp = tempfile::tempdir().unwrap();
-        let node = sample_node();
         let saved = ComputeNodeStore::save_atomic(tmp.path(), &[node.clone()]).unwrap();
         let raw = fs::read_to_string(&saved).unwrap();
         assert!(!raw.contains("bearer_token"));
@@ -450,11 +455,16 @@ mod tests {
 
         let sec = NodeRuntimeSecret {
             bearer_token: Some("super-secret-token".into()),
-            ssh_password: Some("hunter2".into()),
         };
         let dbg = format!("{sec:?}");
         assert!(!dbg.contains("super-secret-token"));
-        assert!(!dbg.contains("hunter2"));
         assert!(dbg.contains("[REDACTED]"));
+
+        // Legacy removed transport/auth modes fail with an explicit migration hint.
+        let legacy_tmp = tempfile::tempdir().unwrap();
+        let legacy_path = ComputeNodeStore::config_path(legacy_tmp.path());
+        fs::write(&legacy_path, r#"[{"transport_mode":"pinned_tls_direct"}]"#).unwrap();
+        let leg_err = ComputeNodeStore::load(legacy_tmp.path()).unwrap_err();
+        assert!(leg_err.contains("ssh_loopback_tunnel"), "{leg_err}");
     }
 }
