@@ -170,18 +170,15 @@ impl UnifiedEpisodeMediaReader {
         Vec::new()
     }
 
+    #[cfg(test)]
+    pub(crate) fn video_meta_range(&self, ep: u64, cam: &str) -> Option<(f64, f64)> {
+        self.video_meta
+            .get(&(ep, cam.to_string()))
+            .map(|vm| (vm.from_ts, vm.to_ts))
+    }
+
     fn find_episode_parquet(&self, episode_index: u64) -> Option<PathBuf> {
-        let chunk_idx = episode_index / self.dataset.info.chunks_size.max(1);
-        let file_idx = episode_index % 1000;
-        let candidates = [
-            self.root
-                .join(format!("data/chunk-{chunk_idx:03}/file-{file_idx:03}.parquet")),
-            self.root
-                .join(format!("data/chunk-{chunk_idx:03}/episode_{episode_index:06}.parquet")),
-            self.root
-                .join(format!("data/chunk-{chunk_idx:03}/file-000.parquet")),
-        ];
-        candidates.into_iter().find(|p| p.is_file())
+        self.dataset.episode_parquet_path(episode_index).ok()
     }
 
     pub fn load_episode_media(&self, episode_index: u64) -> Result<EpisodeMedia, String> {
@@ -264,7 +261,9 @@ impl UnifiedEpisodeMediaReader {
         }
 
         for cam_key in &cam_keys {
-            if camera_sources.contains_key(cam_key) {
+            if camera_sources.contains_key(cam_key)
+                || !LeRobotDataset::is_safe_path_component(cam_key)
+            {
                 continue;
             }
             let d_h = self
@@ -341,7 +340,11 @@ fn parse_episode_video_metadata(
         .info
         .features
         .iter()
-        .filter(|(k, _)| k.starts_with("observation.images."))
+        .filter(|(k, f)| {
+            k.starts_with("observation.images.")
+                || f.dtype == "video"
+                || f.dtype.contains("video")
+        })
         .map(|(k, _)| k.clone())
         .collect();
     for pq in pq_files {
@@ -361,7 +364,11 @@ fn parse_episode_video_metadata(
             let Some(ep_idx) = row_u64(&row, "episode_index") else {
                 continue;
             };
+            let ep_len = row_u64(&row, "length").unwrap_or(0) as f64;
             for cam in &cam_keys {
+                if !LeRobotDataset::is_safe_path_component(cam) {
+                    continue;
+                }
                 let c_key = format!("videos/{cam}/chunk_index");
                 let f_key = format!("videos/{cam}/file_index");
                 let from_key = format!("videos/{cam}/from_timestamp");
@@ -369,8 +376,13 @@ fn parse_episode_video_metadata(
                 if let (Some(c_idx), Some(f_idx)) = (row_u64(&row, &c_key), row_u64(&row, &f_key)) {
                     let mp4 = root.join(format!("videos/{cam}/chunk-{c_idx:03}/file-{f_idx:03}.mp4"));
                     if mp4.is_file() {
-                        let from_ts = row_f64(&row, &from_key).unwrap_or(0.0);
-                        let to_ts = row_f64(&row, &to_key).unwrap_or(from_ts);
+                        let from_ts = row_f64(&row, &from_key)
+                            .filter(|v| v.is_finite() && *v >= 0.0)
+                            .unwrap_or(0.0);
+                        let derived_to = from_ts + ep_len / ds.info.fps.max(1.0);
+                        let to_ts = row_f64(&row, &to_key)
+                            .filter(|v| v.is_finite() && *v >= from_ts)
+                            .unwrap_or(derived_to);
                         out.insert(
                             (ep_idx, cam.clone()),
                             VideoMetaEntry {

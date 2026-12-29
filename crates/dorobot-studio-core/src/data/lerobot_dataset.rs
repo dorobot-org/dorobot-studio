@@ -442,22 +442,39 @@ impl LeRobotDataset {
                     let length = row_u64(&row, "length").ok_or_else(|| {
                         DatasetError::InvalidFormat("episode length missing".into())
                     })?;
-                    let data_file =
-                        row_u64(&row, "data/chunk_index").zip(row_u64(&row, "data/file_index"));
+                    let data_file = match (
+                        row_u64(&row, "data/chunk_index"),
+                        row_u64(&row, "data/file_index"),
+                    ) {
+                        (Some(c), Some(f)) => Some((c, f)),
+                        (None, None) => None,
+                        _ => {
+                            return Err(DatasetError::InvalidFormat(format!(
+                                "partial data file metadata in episode {episode_index}"
+                            )));
+                        }
+                    };
                     let mut video_files = HashMap::new();
                     for (key, _) in &info.features {
                         let prefix = format!("videos/{key}");
-                        if let (Some(c), Some(f), Some(t)) = (
-                            row_u64(&row, &format!("{prefix}/chunk_index")),
-                            row_u64(&row, &format!("{prefix}/file_index")),
-                            row_f64(&row, &format!("{prefix}/from_timestamp")),
-                        ) {
-                            if !t.is_finite() || t < 0.0 {
-                                return Err(DatasetError::InvalidFormat(
-                                    "invalid video timestamp".into(),
-                                ));
+                        let c_opt = row_u64(&row, &format!("{prefix}/chunk_index"));
+                        let f_opt = row_u64(&row, &format!("{prefix}/file_index"));
+                        let t_opt = row_f64(&row, &format!("{prefix}/from_timestamp"));
+                        match (c_opt, f_opt, t_opt) {
+                            (Some(c), Some(f), Some(t)) => {
+                                if !t.is_finite() || t < 0.0 {
+                                    return Err(DatasetError::InvalidFormat(
+                                        "invalid video timestamp".into(),
+                                    ));
+                                }
+                                video_files.insert(key.clone(), (c, f, t));
                             }
-                            video_files.insert(key.clone(), (c, f, t));
+                            (None, None, None) => {}
+                            _ => {
+                                return Err(DatasetError::InvalidFormat(format!(
+                                    "partial video metadata for feature {key} in episode {episode_index}"
+                                )));
+                            }
                         }
                     }
                     let mut task_ids = Vec::new();
@@ -710,25 +727,109 @@ impl LeRobotDataset {
         })
     }
 
-    /// Find episode data file with various naming conventions
+    /// Resolve the parquet data file for `episode_index` using dataset metadata (`data_file`)
+    /// or explicit `episode_index` column lookup, returning an error if missing.
+    pub fn episode_parquet_path(&self, episode_index: u64) -> Result<PathBuf, DatasetError> {
+        let _ep = self.get_episode_metadata(episode_index).ok_or_else(|| {
+            DatasetError::InvalidFormat(format!(
+                "episode {episode_index} not found in dataset metadata"
+            ))
+        })?;
+        let chunk_dir = format!("chunk-{:03}", episode_index / self.info.chunks_size.max(1));
+        self.find_episode_file(&chunk_dir, episode_index)
+    }
+
+    /// Return true when `key` is a single safe path component (no separators, drive colons,
+    /// control characters, empty string, `.`, or `..`). Dots inside feature names such as
+    /// `observation.images.head` are permitted.
+    pub fn is_safe_path_component(key: &str) -> bool {
+        !key.is_empty()
+            && key != "."
+            && key != ".."
+            && !key.contains('/')
+            && !key.contains('\\')
+            && !key.contains(':')
+            && !key.chars().any(|c| c.is_control())
+    }
+
+    /// Resolve video files referenced by `episode_index` using dataset metadata (`video_files`)
+    /// or legacy v2 naming. For v3 datasets (or when `data_file` / `video_files` metadata is
+    /// present), every declared video feature must have a safe key, complete metadata, and an
+    /// existing file on disk.
+    pub fn episode_video_paths(
+        &self,
+        episode_index: u64,
+    ) -> Result<HashMap<String, PathBuf>, DatasetError> {
+        let ep = self.get_episode_metadata(episode_index).ok_or_else(|| {
+            DatasetError::InvalidFormat(format!(
+                "episode {episode_index} not found in dataset metadata"
+            ))
+        })?;
+        let video_features: Vec<&String> = self
+            .info
+            .features
+            .iter()
+            .filter(|(_, feature)| feature.dtype == "video" || feature.dtype.contains("video"))
+            .map(|(name, _)| name)
+            .collect();
+        let is_v3 = ep.data_file.is_some()
+            || self
+                .info
+                .codebase_version
+                .trim_start_matches('v')
+                .starts_with("3.");
+        if !ep.video_files.is_empty() || (is_v3 && !video_features.is_empty()) {
+            let mut out = HashMap::new();
+            for key in &video_features {
+                if !Self::is_safe_path_component(key) {
+                    return Err(DatasetError::InvalidFormat(format!(
+                        "unsafe video feature key: {key:?}"
+                    )));
+                }
+                let Some((chunk, file, _)) = ep.video_files.get(*key) else {
+                    return Err(DatasetError::InvalidFormat(format!(
+                        "missing video metadata for feature {key:?} in episode {episode_index}"
+                    )));
+                };
+                let path = self
+                    .root_path
+                    .join(format!("videos/{key}/chunk-{chunk:03}/file-{file:03}.mp4"));
+                if !path.is_file() {
+                    return Err(DatasetError::MissingFile(path.display().to_string()));
+                }
+                out.insert((*key).clone(), path);
+            }
+            for (key, (chunk, file, _)) in &ep.video_files {
+                if out.contains_key(key) {
+                    continue;
+                }
+                if !Self::is_safe_path_component(key) {
+                    return Err(DatasetError::InvalidFormat(format!(
+                        "unsafe video feature key: {key:?}"
+                    )));
+                }
+                let path = self
+                    .root_path
+                    .join(format!("videos/{key}/chunk-{chunk:03}/file-{file:03}.mp4"));
+                if !path.is_file() {
+                    return Err(DatasetError::MissingFile(path.display().to_string()));
+                }
+                out.insert(key.clone(), path);
+            }
+            return Ok(out);
+        }
+        let chunk_dir = format!("chunk-{:03}", episode_index / self.info.chunks_size.max(1));
+        Ok(self.find_video_paths(&chunk_dir, episode_index))
+    }
+
+    /// Find episode data file with various naming conventions.
+    /// Metadata-referenced v3 `data_file` always takes precedence over legacy v2 filenames so
+    /// decoy `episode_*.parquet` files can never shadow v3 buckets.
     fn find_episode_file(
         &self,
         chunk_dir: &str,
         episode_index: u64,
     ) -> Result<PathBuf, DatasetError> {
-        // v2.0 format: episode_XXX.parquet
-        let v2_patterns = [
-            format!("episode_{:06}.parquet", episode_index),
-            format!("episode_{}.parquet", episode_index),
-        ];
-
-        for pattern in &v2_patterns {
-            let path = self.root_path.join("data").join(chunk_dir).join(pattern);
-            if path.exists() {
-                return Ok(path);
-            }
-        }
-
         if let Some((chunk, file)) = self
             .get_episode_metadata(episode_index)
             .and_then(|e| e.data_file)
@@ -741,6 +842,27 @@ impl LeRobotDataset {
             }
             return Err(DatasetError::MissingFile(path.display().to_string()));
         }
+
+        let is_v3 = self
+            .info
+            .codebase_version
+            .trim_start_matches('v')
+            .starts_with("3.");
+        if !is_v3 {
+            // v2.0 format: episode_XXX.parquet
+            let v2_patterns = [
+                format!("episode_{:06}.parquet", episode_index),
+                format!("episode_{}.parquet", episode_index),
+            ];
+
+            for pattern in &v2_patterns {
+                let path = self.root_path.join("data").join(chunk_dir).join(pattern);
+                if path.exists() {
+                    return Ok(path);
+                }
+            }
+        }
+
         // Older v3 exports may lack file indexes. Search the episode column,
         // never assume the first file contains the requested episode.
         for path in parquet_files(&self.root_path.join("data"))? {

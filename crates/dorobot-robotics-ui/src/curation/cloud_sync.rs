@@ -5,14 +5,18 @@ use dorobot_studio_core::collection_task_client::{
     CloudTaskClient, CloudTaskError, CommitEditsRequest, EditConflictPayload, EpisodeEditPatch,
     UploadEpisodeReceipt,
 };
+use dorobot_studio_core::data::LeRobotDataset;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const LEASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 pub const LEASE_TTL_MS: u64 = 60_000;
+/// Maximum allowed uncompressed tar size for a single-episode cloud upload (128 MiB).
+pub const MAX_EPISODE_TAR_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UploadItemStatus {
@@ -108,15 +112,29 @@ impl UploadQueueState {
         client: &CloudTaskClient,
         item: &UploadQueueItem,
     ) -> Result<UploadEpisodeReceipt, CloudTaskError> {
-        let (tar_bytes, idem_key) = pack_single_episode_tar(
+        struct TempArchiveGuard(PathBuf);
+        impl Drop for TempArchiveGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dorobot-ep-{}-{}.tar",
+            item.episode_index,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let guard = TempArchiveGuard(tmp_path);
+        let (_written, idem_key) = pack_single_episode_tar_to_file(
             &item.local_dataset_root,
             item.episode_index,
             &item.environment_mode,
             &item.robot_profile,
+            MAX_EPISODE_TAR_BYTES,
+            &guard.0,
         )
         .map_err(CloudTaskError::ValidationFailed)?;
         let filename = format!("ep-{:06}.tar", item.episode_index);
-        client.upload_episode(&item.dataset_id, &tar_bytes, &filename, &idem_key)
+        client.upload_episode_file(&item.dataset_id, &guard.0, &filename, &idem_key)
     }
 
     pub fn summary_lines(&self, en: bool) -> String {
@@ -144,111 +162,309 @@ impl UploadQueueState {
     }
 }
 
+const MAX_DIR_FILES: usize = 10_000;
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_no_symlink_or_reparse_chain(root: &Path, path: &Path) -> Result<(), String> {
+    let root_meta =
+        fs::symlink_metadata(root).map_err(|e| format!("stat {}: {e}", root.display()))?;
+    if is_reparse_or_symlink(&root_meta) {
+        return Err(format!(
+            "refusing symlink or reparse point in episode archive: {}",
+            root.display()
+        ));
+    }
+    if path == root {
+        return Ok(());
+    }
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|e| format!("strip_prefix {}: {e}", path.display()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur)
+                    .map_err(|e| format!("stat {}: {e}", cur.display()))?;
+                if is_reparse_or_symlink(&meta) {
+                    return Err(format!(
+                        "refusing symlink or reparse point in episode archive: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "unsafe path component in episode archive: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let dir_meta =
+        fs::symlink_metadata(dir).map_err(|e| format!("stat {}: {e}", dir.display()))?;
+    if is_reparse_or_symlink(&dir_meta) || !dir_meta.is_dir() {
+        return Ok(());
+    }
     let rd = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for path in entries {
         let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() {
+        if is_reparse_or_symlink(&meta) {
             continue;
         }
         if meta.is_dir() {
             collect_dir_files(&path, out)?;
         } else if meta.is_file() {
+            if out.len() >= MAX_DIR_FILES {
+                return Err(format!(
+                    "directory traversal limit exceeded ({MAX_DIR_FILES} files) under {}",
+                    dir.display()
+                ));
+            }
             out.push(path);
         }
     }
     Ok(())
 }
 
-fn append_dir_to_tar<W: std::io::Write>(
-    builder: &mut tar::Builder<W>,
-    base_root: &Path,
-    dir: &Path,
-    episode_filter: Option<u64>,
-) -> Result<(), String> {
-    let mut files = Vec::new();
-    collect_dir_files(dir, &mut files)?;
-    let selected: Vec<PathBuf> = if let Some(ep_idx) = episode_filter {
-        let p_file = format!("file-{ep_idx:03}.");
-        let p_ep = format!("episode_{ep_idx:06}.");
-        let matched: Vec<PathBuf> = files
-            .iter()
-            .filter(|p| {
-                let name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                name.starts_with(&p_file) || name.starts_with(&p_ep)
-            })
-            .cloned()
-            .collect();
-        if matched.is_empty() {
-            files
-        } else {
-            matched
-        }
-    } else {
-        files
-    };
-    for path in selected {
-        let rel = path
-            .strip_prefix(base_root)
-            .map_err(|e| format!("strip_prefix: {e}"))?;
-        builder
-            .append_path_with_name(&path, rel)
-            .map_err(|e| format!("tar append {}: {e}", rel.display()))?;
-    }
-    Ok(())
+struct LimitedHashingWriter<W: Write> {
+    inner: W,
+    written: u64,
+    max_bytes: u64,
+    hasher: Sha256,
 }
 
-/// Pack a local LeRobot v3 episode directory slice into an uncompressed USTAR `.tar` archive
-/// plus provenance metadata (`environment_mode`, `robot_profile`, `episode_index`), returning
-/// `(tar_bytes, idempotency_key)` where `idempotency_key` embeds the archive SHA-256 prefix.
-pub fn pack_single_episode_tar(
-    dataset_root: &Path,
-    episode_index: u64,
-    environment_mode: &str,
-    robot_profile: &str,
-) -> Result<(Vec<u8>, String), String> {
-    if !dataset_root.join("meta").join("info.json").is_file() {
+impl<W: Write> LimitedHashingWriter<W> {
+    fn new(inner: W, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            written: 0,
+            max_bytes,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(mut self) -> io::Result<(W, u64, String)> {
+        self.inner.flush()?;
+        let sha = format!("{:x}", self.hasher.finalize());
+        Ok((self.inner, self.written, sha))
+    }
+}
+
+impl<W: Write> Write for LimitedHashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tar archive size overflow"))?;
+        if next > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("episode tar exceeds maximum allowed size ({} bytes)", self.max_bytes),
+            ));
+        }
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn open_verified_regular_file(
+    root: &Path,
+    root_canon: &Path,
+    path: &Path,
+) -> Result<(File, u64), String> {
+    ensure_no_symlink_or_reparse_chain(root, path)?;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if is_reparse_or_symlink(&meta) {
         return Err(format!(
-            "Dataset root missing meta/info.json: {}",
-            dataset_root.display()
+            "refusing symlink or reparse point in episode archive: {}",
+            path.display()
         ));
     }
-    let mut out = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut out);
-        for top in ["meta", "data", "videos", "images"] {
-            let sub = dataset_root.join(top);
-            if sub.is_dir() {
-                let ep_filter = if top == "meta" {
-                    None
-                } else {
-                    Some(episode_index)
+    if !meta.is_file() {
+        return Err(format!(
+            "expected regular file in episode archive: {}",
+            path.display()
+        ));
+    }
+    let file_canon =
+        fs::canonicalize(path).map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
+    if !file_canon.starts_with(root_canon) {
+        return Err(format!(
+            "refusing path escaping dataset root: {}",
+            path.display()
+        ));
+    }
+    let file = File::open(&file_canon).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
+    if is_reparse_or_symlink(&opened_meta) || !opened_meta.is_file() {
+        return Err(format!(
+            "expected regular file handle in episode archive: {}",
+            path.display()
+        ));
+    }
+    Ok((file, opened_meta.len()))
+}
+
+struct CollectedEpisodeSlice {
+    root_canon: PathBuf,
+    files: Vec<PathBuf>,
+    data_file: String,
+    shared_data_bucket: bool,
+    video_slices: BTreeMap<String, serde_json::Value>,
+}
+
+fn collect_single_episode_files(
+    dataset_root: &Path,
+    episode_index: u64,
+) -> Result<CollectedEpisodeSlice, String> {
+    ensure_no_symlink_or_reparse_chain(dataset_root, dataset_root)?;
+    let root_canon = fs::canonicalize(dataset_root)
+        .map_err(|e| format!("canonicalize {}: {e}", dataset_root.display()))?;
+    let dataset = LeRobotDataset::open(dataset_root)
+        .map_err(|e| format!("open dataset {}: {e}", dataset_root.display()))?;
+    let ep = dataset
+        .get_episode_metadata(episode_index)
+        .ok_or_else(|| format!("episode {episode_index} not found in dataset metadata"))?;
+
+    let mut selected = BTreeSet::<PathBuf>::new();
+
+    // 1. Metadata tree (non-symlink regular files, bounded traversal).
+    let meta_dir = dataset_root.join("meta");
+    if meta_dir.exists() {
+        ensure_no_symlink_or_reparse_chain(dataset_root, &meta_dir)?;
+        if meta_dir.is_dir() {
+            let mut meta_files = Vec::new();
+            collect_dir_files(&meta_dir, &mut meta_files)?;
+            selected.extend(meta_files);
+        }
+    }
+
+    // 2. Exact parquet data file resolved from LeRobot metadata (never fall back to whole dir).
+    let parquet_path = dataset
+        .episode_parquet_path(episode_index)
+        .map_err(|e| format!("resolve parquet for episode {episode_index}: {e}"))?;
+    let (_pq_fh, _pq_len) = open_verified_regular_file(dataset_root, &root_canon, &parquet_path)?;
+    let data_file = parquet_path
+        .strip_prefix(dataset_root)
+        .map_err(|e| format!("strip_prefix parquet: {e}"))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let shared_data_bucket = ep.data_file.is_some()
+        && dataset
+            .episodes
+            .iter()
+            .any(|other| other.episode_index != episode_index && other.data_file == ep.data_file);
+    selected.insert(parquet_path);
+
+    // 3. Exact video files resolved from LeRobot metadata (never fall back to whole dir).
+    let video_paths = dataset
+        .episode_video_paths(episode_index)
+        .map_err(|e| format!("resolve videos for episode {episode_index}: {e}"))?;
+    let mut video_slices = BTreeMap::new();
+    for (cam_key, path) in video_paths {
+        if !LeRobotDataset::is_safe_path_component(&cam_key) {
+            return Err(format!("unsafe video camera key in episode archive: {cam_key:?}"));
+        }
+        let (_vh, _vlen) = open_verified_regular_file(dataset_root, &root_canon, &path)?;
+        let rel_vid = path
+            .strip_prefix(dataset_root)
+            .map_err(|e| format!("strip_prefix video: {e}"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let from_ts = ep
+            .video_files
+            .get(&cam_key)
+            .map(|(_, _, t)| *t)
+            .unwrap_or(0.0);
+        video_slices.insert(
+            cam_key,
+            serde_json::json!({
+                "path": rel_vid,
+                "from_timestamp_s": from_ts,
+            }),
+        );
+        selected.insert(path);
+    }
+
+    // 4. External PNG frame directories: images/<cam>/episode-NNNNNN or episode_NNNNNN only.
+    let images_dir = dataset_root.join("images");
+    if images_dir.exists() {
+        ensure_no_symlink_or_reparse_chain(dataset_root, &images_dir)?;
+        if images_dir.is_dir() {
+            let rd = fs::read_dir(&images_dir)
+                .map_err(|e| format!("read_dir {}: {e}", images_dir.display()))?;
+            let mut cam_dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            cam_dirs.sort();
+            for cam_dir in cam_dirs {
+                let Some(cam_name) = cam_dir.file_name().and_then(|n| n.to_str()) else {
+                    continue;
                 };
-                append_dir_to_tar(&mut builder, dataset_root, &sub, ep_filter)?;
+                if !LeRobotDataset::is_safe_path_component(cam_name) {
+                    return Err(format!("unsafe camera directory name in images/: {cam_name:?}"));
+                }
+                let Ok(meta) = fs::symlink_metadata(&cam_dir) else {
+                    continue;
+                };
+                if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    continue;
+                }
+                for ep_dir_name in [
+                    format!("episode-{episode_index:06}"),
+                    format!("episode_{episode_index:06}"),
+                ] {
+                    let ep_dir = cam_dir.join(ep_dir_name);
+                    if let Ok(ep_meta) = fs::symlink_metadata(&ep_dir) {
+                        if !is_reparse_or_symlink(&ep_meta) && ep_meta.is_dir() {
+                            let mut img_files = Vec::new();
+                            collect_dir_files(&ep_dir, &mut img_files)?;
+                            selected.extend(img_files);
+                        }
+                    }
+                }
             }
         }
-        let prov = serde_json::json!({
-            "episode_index": episode_index,
-            "environment_mode": environment_mode,
-            "robot_profile": robot_profile,
-        });
-        let prov_bytes = serde_json::to_vec(&prov).map_err(|e| e.to_string())?;
-        let mut hdr = tar::Header::new_ustar();
-        hdr.set_size(prov_bytes.len() as u64);
-        hdr.set_mode(0o644);
-        hdr.set_cksum();
-        builder
-            .append_data(&mut hdr, "dorobot_episode_provenance.json", &prov_bytes[..])
-            .map_err(|e| format!("append provenance: {e}"))?;
-        builder.finish().map_err(|e| format!("tar finish: {e}"))?;
     }
-    let sha = format!("{:x}", Sha256::digest(&out));
+
+    Ok(CollectedEpisodeSlice {
+        root_canon,
+        files: selected.into_iter().collect(),
+        data_file,
+        shared_data_bucket,
+        video_slices,
+    })
+}
+
+fn build_episode_idempotency_key(dataset_root: &Path, episode_index: u64, sha_hex: &str) -> String {
     let ds_slug = dataset_root
         .file_name()
         .and_then(|n| n.to_str())
@@ -256,8 +472,176 @@ pub fn pack_single_episode_tar(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect::<String>();
-    let idem_key = format!("ep-{ds_slug}-ep{episode_index}-{}", &sha[..16]);
+    format!("ep-{ds_slug}-ep{episode_index}-{}", &sha_hex[..16])
+}
+
+/// Stream a single-episode LeRobot v3 USTAR `.tar` archive into `writer` with a hard byte cap,
+/// returning `(bytes_written, idempotency_key)`.
+///
+/// **v3 Bucketed Slice Contract**: LeRobot v3 datasets may pack multiple episodes into shared
+/// `data/chunk-XXX/file-YYY.parquet` and `videos/<cam>/chunk-XXX/file-YYY.mp4` bucket files.
+/// This packer always includes the exact metadata-referenced bucket file(s) without falling back
+/// to unrelated chunks or sibling directories, and records `data_file`, `shared_data_bucket`, and
+/// `video_slices` (`path` + `from_timestamp_s`) in `dorobot_episode_provenance.json` so receivers
+/// slice the exact episode rows and video range.
+pub fn pack_single_episode_tar_to_writer<W: Write>(
+    dataset_root: &Path,
+    episode_index: u64,
+    environment_mode: &str,
+    robot_profile: &str,
+    max_bytes: u64,
+    writer: W,
+) -> Result<(u64, String), String> {
+    let slice = collect_single_episode_files(dataset_root, episode_index)?;
+    let prov = serde_json::json!({
+        "episode_index": episode_index,
+        "environment_mode": environment_mode,
+        "robot_profile": robot_profile,
+        "data_file": slice.data_file,
+        "shared_data_bucket": slice.shared_data_bucket,
+        "video_slices": slice.video_slices,
+    });
+    let prov_bytes = serde_json::to_vec(&prov).map_err(|e| e.to_string())?;
+
+    // Fast pre-flight byte estimate including 512-byte headers, block padding, and EOF trailer.
+    let pad512 = |len: u64| -> Option<u64> {
+        let rem = len % 512;
+        if rem == 0 {
+            Some(len)
+        } else {
+            len.checked_add(512 - rem)
+        }
+    };
+    let mut est_bytes = 1024u64;
+    let mut verified_files: Vec<(PathBuf, u64)> = Vec::with_capacity(slice.files.len());
+    for path in slice.files {
+        let (_fh, len) = open_verified_regular_file(dataset_root, &slice.root_canon, &path)?;
+        let padded = pad512(len).ok_or_else(|| "tar archive size overflow".to_string())?;
+        est_bytes = est_bytes
+            .checked_add(512)
+            .and_then(|n| n.checked_add(padded))
+            .ok_or_else(|| "tar archive size overflow".to_string())?;
+        if est_bytes > max_bytes {
+            return Err(format!(
+                "episode tar exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        verified_files.push((path, len));
+    }
+    let prov_padded = pad512(prov_bytes.len() as u64)
+        .ok_or_else(|| "tar archive size overflow".to_string())?;
+    est_bytes = est_bytes
+        .checked_add(512)
+        .and_then(|n| n.checked_add(prov_padded))
+        .ok_or_else(|| "tar archive size overflow".to_string())?;
+    if est_bytes > max_bytes {
+        return Err(format!(
+            "episode tar exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+
+    let limited = LimitedHashingWriter::new(writer, max_bytes);
+    let mut builder = tar::Builder::new(limited);
+    for (path, expected_len) in verified_files {
+        let rel = path
+            .strip_prefix(dataset_root)
+            .map_err(|e| format!("strip_prefix: {e}"))?;
+        let (mut fh, actual_len) =
+            open_verified_regular_file(dataset_root, &slice.root_canon, &path)?;
+        if actual_len != expected_len {
+            return Err(format!(
+                "file size changed during episode archive build: {}",
+                rel.display()
+            ));
+        }
+        builder
+            .append_file(rel, &mut fh)
+            .map_err(|e| format!("tar append {}: {e}", rel.display()))?;
+    }
+    let mut hdr = tar::Header::new_ustar();
+    hdr.set_size(prov_bytes.len() as u64);
+    hdr.set_mode(0o644);
+    hdr.set_cksum();
+    builder
+        .append_data(&mut hdr, "dorobot_episode_provenance.json", &prov_bytes[..])
+        .map_err(|e| format!("append provenance: {e}"))?;
+    builder.finish().map_err(|e| format!("tar finish: {e}"))?;
+    let limited = builder.into_inner().map_err(|e| format!("tar finalize: {e}"))?;
+    let (_inner, written, sha) = limited.finish().map_err(|e| format!("tar flush: {e}"))?;
+    Ok((written, build_episode_idempotency_key(dataset_root, episode_index, &sha)))
+}
+
+/// Stream a single-episode tar archive directly to a newly created `dest_path` (mode `0o600` on
+/// unix) with a hard byte cap.
+pub fn pack_single_episode_tar_to_file(
+    dataset_root: &Path,
+    episode_index: u64,
+    environment_mode: &str,
+    robot_profile: &str,
+    max_bytes: u64,
+    dest_path: &Path,
+) -> Result<(u64, String), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(dest_path)
+        .map_err(|e| format!("create archive {}: {e}", dest_path.display()))?;
+    let writer = BufWriter::new(file);
+    let res = pack_single_episode_tar_to_writer(
+        dataset_root,
+        episode_index,
+        environment_mode,
+        robot_profile,
+        max_bytes,
+        writer,
+    );
+    if res.is_err() {
+        let _ = fs::remove_file(dest_path);
+    }
+    res
+}
+
+/// Pack a local LeRobot v3 episode into an in-memory USTAR `.tar` archive bounded by `max_bytes`.
+fn pack_single_episode_tar_with_limit(
+    dataset_root: &Path,
+    episode_index: u64,
+    environment_mode: &str,
+    robot_profile: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, String), String> {
+    let mut out = Vec::new();
+    let (_written, idem_key) = pack_single_episode_tar_to_writer(
+        dataset_root,
+        episode_index,
+        environment_mode,
+        robot_profile,
+        max_bytes,
+        &mut out,
+    )?;
     Ok((out, idem_key))
+}
+
+/// Pack a local LeRobot v3 episode directory slice into an uncompressed USTAR `.tar` archive
+/// plus provenance metadata (`environment_mode`, `robot_profile`, `episode_index`), bounded by
+/// `MAX_EPISODE_TAR_BYTES`.
+pub fn pack_single_episode_tar(
+    dataset_root: &Path,
+    episode_index: u64,
+    environment_mode: &str,
+    robot_profile: &str,
+) -> Result<(Vec<u8>, String), String> {
+    pack_single_episode_tar_with_limit(
+        dataset_root,
+        episode_index,
+        environment_mode,
+        robot_profile,
+        MAX_EPISODE_TAR_BYTES,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -410,17 +794,27 @@ mod tests {
     };
     use dorobot_studio_core::local_cloud_demo_server::LocalCloudDemoServer;
 
-    fn make_minimal_dataset_dir(name: &str) -> PathBuf {
+    fn make_minimal_dataset_dir_for_ep(name: &str, ep_idx: i64) -> PathBuf {
+        use crate::unified_orchestration::sim_loopback::{
+            append_v3_episodes_parquet, upsert_v3_tasks_parquet,
+        };
         let dir = std::env::temp_dir().join(format!("{name}_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(dir.join("meta")).unwrap();
+        let meta_dir = dir.join("meta");
+        fs::create_dir_all(&meta_dir).unwrap();
         fs::create_dir_all(dir.join("data").join("chunk-000")).unwrap();
+        upsert_v3_tasks_parquet(&meta_dir, "demo_task").unwrap();
+        append_v3_episodes_parquet(&meta_dir, ep_idx, "demo_task", 10, 0, 0, 0, 10).unwrap();
         fs::write(
-            dir.join("meta").join("info.json"),
-            r#"{"robot_type":"unitree_g1_23dof_dex1","fps":30.0,"total_episodes":1,"total_frames":10}"#,
+            meta_dir.join("info.json"),
+            r#"{"robot_type":"unitree_g1_23dof_dex1","fps":30.0,"chunks_size":1000,"total_episodes":1,"total_frames":10}"#,
         )
         .unwrap();
         fs::write(dir.join("data").join("chunk-000").join("file-000.parquet"), b"PAR1fake").unwrap();
         dir
+    }
+
+    fn make_minimal_dataset_dir(name: &str) -> PathBuf {
+        make_minimal_dataset_dir_for_ep(name, 0)
     }
 
     #[test]
@@ -636,8 +1030,8 @@ mod tests {
             .unwrap();
 
         // Two distinct local episode directories (ep0 & ep1).
-        let ep0_dir = make_minimal_dataset_dir("g19_ep0");
-        let ep1_dir = make_minimal_dataset_dir("g19_ep1");
+        let ep0_dir = make_minimal_dataset_dir_for_ep("g19_ep0", 0);
+        let ep1_dir = make_minimal_dataset_dir_for_ep("g19_ep1", 1);
         fs::write(
             ep1_dir.join("data").join("chunk-000").join("file-000.parquet"),
             b"PAR1episode-one-distinct-bytes",
@@ -803,12 +1197,19 @@ mod tests {
 
     #[test]
     fn red_green_g35_pack_single_episode_tar_slices_per_episode_parquet() {
+        use crate::unified_orchestration::sim_loopback::{
+            append_v3_episodes_parquet, upsert_v3_tasks_parquet,
+        };
         let dir = std::env::temp_dir().join(format!("dorobot_g35_slice_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(dir.join("meta")).unwrap();
+        let meta_dir = dir.join("meta");
+        fs::create_dir_all(&meta_dir).unwrap();
         fs::create_dir_all(dir.join("data").join("chunk-000")).unwrap();
+        upsert_v3_tasks_parquet(&meta_dir, "demo_task").unwrap();
+        append_v3_episodes_parquet(&meta_dir, 0, "demo_task", 80, 0, 0, 0, 80).unwrap();
+        append_v3_episodes_parquet(&meta_dir, 1, "demo_task", 79, 0, 1, 80, 159).unwrap();
         fs::write(
-            dir.join("meta").join("info.json"),
-            r#"{"robot_type":"unitree_g1_23dof_dex1","fps":20.0,"total_episodes":2,"total_frames":159}"#,
+            meta_dir.join("info.json"),
+            r#"{"robot_type":"unitree_g1_23dof_dex1","fps":20.0,"chunks_size":1000,"total_episodes":2,"total_frames":159}"#,
         )
         .unwrap();
         fs::write(dir.join("data").join("chunk-000").join("file-000.parquet"), b"EP0DATA").unwrap();
@@ -824,16 +1225,374 @@ mod tests {
 
         let (ep0_tar, _) = pack_single_episode_tar(&dir, 0, "sim", "unitree_g1_23dof_dex1").unwrap();
         let p0 = tar_paths(&ep0_tar);
-        assert!(p0.iter().any(|p| p.ends_with("file-000.parquet")), "ep0 tar missing file-000: {p0:?}");
-        assert!(!p0.iter().any(|p| p.ends_with("file-001.parquet")), "ep0 tar must exclude file-001: {p0:?}");
+        assert!(p0.iter().any(|p| p == "data/chunk-000/file-000.parquet"), "ep0 tar missing file-000: {p0:?}");
+        assert!(!p0.iter().any(|p| p == "data/chunk-000/file-001.parquet"), "ep0 tar must exclude file-001: {p0:?}");
         assert!(p0.iter().any(|p| p == "meta/info.json"));
 
         let (ep1_tar, _) = pack_single_episode_tar(&dir, 1, "sim", "unitree_g1_23dof_dex1").unwrap();
         let p1 = tar_paths(&ep1_tar);
-        assert!(p1.iter().any(|p| p.ends_with("file-001.parquet")), "ep1 tar missing file-001: {p1:?}");
-        assert!(!p1.iter().any(|p| p.ends_with("file-000.parquet")), "ep1 tar must exclude file-000: {p1:?}");
+        assert!(p1.iter().any(|p| p == "data/chunk-000/file-001.parquet"), "ep1 tar missing file-001: {p1:?}");
+        assert!(!p1.iter().any(|p| p == "data/chunk-000/file-000.parquet"), "ep1 tar must exclude file-000: {p1:?}");
         assert!(p1.iter().any(|p| p == "meta/info.json"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_shared_bucket_v3_dataset(
+        tag: &str,
+    ) -> (PathBuf, PathBuf) {
+        use crate::unified_orchestration::sim_loopback::{
+            encode_rgb8_png, upsert_v3_tasks_parquet, write_parquet_atomic,
+        };
+        use arrow_array::{
+            builder::{BinaryBuilder, Float32Builder, ListBuilder, StringBuilder, StructBuilder},
+            Float64Array, Int64Array, RecordBatch,
+        };
+        use arrow_schema::{DataType, Field, Fields, Schema};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("dorobot_145_{tag}_{}", uuid::Uuid::new_v4()));
+        let meta_dir = dir.join("meta");
+        let ep_meta_dir = meta_dir.join("episodes").join("chunk-000");
+        let data_dir = dir.join("data").join("chunk-000");
+        let vid_dir = dir.join("videos").join("observation.images.head").join("chunk-000");
+        let img_ep0 = dir.join("images").join("observation.images.head").join("episode-000000");
+        let img_ep3 = dir.join("images").join("observation.images.head").join("episode-000003");
+        for d in [&ep_meta_dir, &data_dir, &vid_dir, &img_ep0, &img_ep3] {
+            fs::create_dir_all(d).unwrap();
+        }
+        upsert_v3_tasks_parquet(&meta_dir, "shared_bucket_task").unwrap();
+        fs::write(img_ep0.join("frame-000000.png"), encode_rgb8_png(2, 2, &[200u8; 12]).unwrap()).unwrap();
+        fs::write(img_ep3.join("frame-000000.png"), encode_rgb8_png(2, 2, &[42u8; 12]).unwrap()).unwrap();
+        fs::write(vid_dir.join("file-000.mp4"), b"MP4_BUCKET_0").unwrap();
+        fs::write(vid_dir.join("file-007.mp4"), b"MP4_BUCKET_7").unwrap();
+
+        let write_bucket_parquet = |path: &Path, eps: &[(i64, u8)]| {
+            let (mut ep_col, mut fr_col, mut idx_col, mut task_col, mut ts_col) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut sb_state = ListBuilder::new(Float32Builder::new());
+            let mut sb_action = ListBuilder::new(Float32Builder::new());
+            let sfields = Fields::from(vec![
+                Field::new("bytes", DataType::Binary, true),
+                Field::new("path", DataType::Utf8, true),
+            ]);
+            let mut img_b = StructBuilder::new(
+                sfields.clone(),
+                vec![Box::new(BinaryBuilder::new()), Box::new(StringBuilder::new())],
+            );
+            for (ep, val) in eps {
+                for f in 0..3i64 {
+                    ep_col.push(*ep);
+                    fr_col.push(f);
+                    idx_col.push(ep * 3 + f);
+                    task_col.push(0i64);
+                    ts_col.push(f as f64 / 20.0);
+                    sb_state.values().append_value(*ep as f32 + f as f32 * 0.1);
+                    sb_state.append(true);
+                    sb_action.values().append_value(*ep as f32);
+                    sb_action.append(true);
+                    let png = encode_rgb8_png(2, 2, &[*val; 12]).unwrap();
+                    img_b.field_builder::<BinaryBuilder>(0).unwrap().append_value(&png);
+                    img_b
+                        .field_builder::<StringBuilder>(1)
+                        .unwrap()
+                        .append_value(format!("images/observation.images.head/episode-{ep:06}/frame-{f:06}.png"));
+                    img_b.append(true);
+                }
+            }
+            let st_arr = sb_state.finish();
+            let ac_arr = sb_action.finish();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("episode_index", DataType::Int64, false),
+                Field::new("frame_index", DataType::Int64, false),
+                Field::new("index", DataType::Int64, false),
+                Field::new("task_index", DataType::Int64, false),
+                Field::new("timestamp", DataType::Float64, false),
+                Field::new("observation.state", arrow_array::Array::data_type(&st_arr).clone(), false),
+                Field::new("action", arrow_array::Array::data_type(&ac_arr).clone(), false),
+                Field::new("observation.images.head", DataType::Struct(sfields), true),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ep_col)),
+                    Arc::new(Int64Array::from(fr_col)),
+                    Arc::new(Int64Array::from(idx_col)),
+                    Arc::new(Int64Array::from(task_col)),
+                    Arc::new(Float64Array::from(ts_col)),
+                    Arc::new(st_arr),
+                    Arc::new(ac_arr),
+                    Arc::new(img_b.finish()),
+                ],
+            )
+            .unwrap();
+            write_parquet_atomic(path, schema, &batch).unwrap();
+        };
+        write_bucket_parquet(&data_dir.join("file-000.parquet"), &[(0, 10), (1, 20)]);
+        write_bucket_parquet(&data_dir.join("file-007.parquet"), &[(2, 30), (3, 40)]);
+
+        let ep_schema = Arc::new(Schema::new(vec![
+            Field::new("episode_index", DataType::Int64, false),
+            Field::new("length", DataType::Int64, false),
+            Field::new("data/chunk_index", DataType::Int64, false),
+            Field::new("data/file_index", DataType::Int64, false),
+            Field::new("videos/observation.images.head/chunk_index", DataType::Int64, false),
+            Field::new("videos/observation.images.head/file_index", DataType::Int64, false),
+            Field::new("videos/observation.images.head/from_timestamp", DataType::Float64, false),
+        ]));
+        let ep_batch = RecordBatch::try_new(
+            ep_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3])),
+                Arc::new(Int64Array::from(vec![3, 3, 3, 3])),
+                Arc::new(Int64Array::from(vec![0, 0, 0, 0])),
+                Arc::new(Int64Array::from(vec![0, 0, 7, 7])),
+                Arc::new(Int64Array::from(vec![0, 0, 0, 0])),
+                Arc::new(Int64Array::from(vec![0, 0, 7, 7])),
+                Arc::new(Float64Array::from(vec![0.0, 0.15, 0.0, 0.15])),
+            ],
+        )
+        .unwrap();
+        write_parquet_atomic(&ep_meta_dir.join("file-000.parquet"), ep_schema, &ep_batch).unwrap();
+        fs::write(
+            meta_dir.join("info.json"),
+            serde_json::json!({
+                "codebase_version": "v3.0",
+                "robot_type": "unitree_g1_23dof_dex1",
+                "fps": 20.0,
+                "chunks_size": 1000,
+                "total_episodes": 4,
+                "total_frames": 12,
+                "features": {
+                    "observation.state": {"dtype": "float32", "shape": [1], "names": ["j0"]},
+                    "action": {"dtype": "float32", "shape": [1], "names": ["j0"]},
+                    "observation.images.head": {"dtype": "video", "shape": [2, 2, 3]}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (dir, data_dir)
+    }
+
+    #[test]
+    fn red_green_issue145_shared_bucket_media_lookup_and_tar_provenance() {
+        use crate::curation::media_reader::{CameraMediaSource, UnifiedEpisodeMediaReader};
+        let (dir, data_dir) = make_shared_bucket_v3_dataset("bucket_tar");
+        fs::write(data_dir.join("episode_000003.parquet"), b"DECOY_V2").unwrap();
+
+        let reader = UnifiedEpisodeMediaReader::open(&dir).unwrap();
+        let m1 = reader.load_episode_media(1).unwrap();
+        assert_eq!(m1.frames.len(), 3);
+        assert!(matches!(
+            m1.camera_sources.get("observation.images.head"),
+            Some(CameraMediaSource::EmbeddedParquetPng { parquet_path, .. })
+                if parquet_path.ends_with("file-000.parquet")
+        ));
+        let m3 = reader.load_episode_media(3).unwrap();
+        assert_eq!(m3.frames.len(), 3);
+        assert!((m3.frames[0].state[0] - 3.0).abs() < 1e-4);
+        assert!(
+            reader.video_meta_range(3, "observation.images.head")
+                .is_some_and(|(from_ts, to_ts)| to_ts > from_ts && (to_ts - 0.30).abs() < 1e-6)
+        );
+
+        let (ep3_tar, _) = pack_single_episode_tar(&dir, 3, "sim", "unitree_g1_23dof_dex1").unwrap();
+        let mut ar = tar::Archive::new(ep3_tar.as_slice());
+        let mut entries = Vec::new();
+        let mut prov_json = serde_json::Value::Null;
+        for entry in ar.entries().unwrap() {
+            let mut e = entry.unwrap();
+            let p = e.path().unwrap().to_string_lossy().replace('\\', "/");
+            if p == "dorobot_episode_provenance.json" {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut e, &mut buf).unwrap();
+                prov_json = serde_json::from_slice(&buf).unwrap();
+            }
+            entries.push(p);
+        }
+        assert!(entries.iter().any(|p| p == "data/chunk-000/file-007.parquet"), "{entries:?}");
+        assert!(entries.iter().any(|p| p == "videos/observation.images.head/chunk-000/file-007.mp4"), "{entries:?}");
+        assert!(entries.iter().any(|p| p == "images/observation.images.head/episode-000003/frame-000000.png"), "{entries:?}");
+        assert!(!entries.iter().any(|p| p.contains("episode_000003.parquet")), "{entries:?}");
+        assert!(!entries.iter().any(|p| p.contains("data/chunk-000/file-000.parquet")), "{entries:?}");
+        assert!(!entries.iter().any(|p| p.contains("file-000.mp4")), "{entries:?}");
+        assert!(!entries.iter().any(|p| p.contains("episode-000000")), "{entries:?}");
+        assert_eq!(prov_json["data_file"], "data/chunk-000/file-007.parquet");
+        assert_eq!(prov_json["shared_data_bucket"], true);
+        assert_eq!(
+            prov_json["video_slices"]["observation.images.head"]["path"],
+            "videos/observation.images.head/chunk-000/file-007.mp4"
+        );
+        assert!(
+            (prov_json["video_slices"]["observation.images.head"]["from_timestamp_s"]
+                .as_f64()
+                .unwrap_or(-1.0)
+                - 0.15)
+                .abs()
+                < 1e-6
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_issue145_episode_upload_fail_closed_and_partial_metadata() {
+        use crate::unified_orchestration::sim_loopback::{upsert_v3_tasks_parquet, write_parquet_atomic};
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let (dir, data_dir) = make_shared_bucket_v3_dataset("fail_closed");
+        assert!(pack_single_episode_tar(&dir, 99, "sim", "unitree_g1_23dof_dex1").is_err());
+        assert!(pack_single_episode_tar_with_limit(&dir, 3, "sim", "unitree_g1_23dof_dex1", 1024).is_err());
+        assert!(!LeRobotDataset::is_safe_path_component("../escape"));
+        assert!(!LeRobotDataset::is_safe_path_component("a/b"));
+        assert!(LeRobotDataset::is_safe_path_component("observation.images.head"));
+        fs::remove_file(data_dir.join("file-007.parquet")).unwrap();
+        assert!(pack_single_episode_tar(&dir, 3, "sim", "unitree_g1_23dof_dex1").is_err());
+        let _ = fs::remove_dir_all(&dir);
+
+        // Partial video metadata and partial data/chunk_index rows both fail closed.
+        for (tag, schema_fields, cols) in [
+            (
+                "partial_vid",
+                vec![
+                    Field::new("episode_index", DataType::Int64, false),
+                    Field::new("length", DataType::Int64, false),
+                    Field::new("videos/observation.images.head/chunk_index", DataType::Int64, false),
+                    Field::new("videos/observation.images.head/file_index", DataType::Int64, false),
+                ],
+                vec![
+                    Arc::new(Int64Array::from(vec![0])) as arrow_array::ArrayRef,
+                    Arc::new(Int64Array::from(vec![3])),
+                    Arc::new(Int64Array::from(vec![0])),
+                    Arc::new(Int64Array::from(vec![0])),
+                ],
+            ),
+            (
+                "partial_data",
+                vec![
+                    Field::new("episode_index", DataType::Int64, false),
+                    Field::new("length", DataType::Int64, false),
+                    Field::new("data/chunk_index", DataType::Int64, false),
+                ],
+                vec![
+                    Arc::new(Int64Array::from(vec![0])) as arrow_array::ArrayRef,
+                    Arc::new(Int64Array::from(vec![3])),
+                    Arc::new(Int64Array::from(vec![0])),
+                ],
+            ),
+        ] {
+            let p_dir = std::env::temp_dir().join(format!("dorobot_145_{tag}_{}", uuid::Uuid::new_v4()));
+            let p_meta = p_dir.join("meta");
+            let p_ep = p_meta.join("episodes").join("chunk-000");
+            fs::create_dir_all(&p_ep).unwrap();
+            upsert_v3_tasks_parquet(&p_meta, tag).unwrap();
+            fs::write(
+                p_meta.join("info.json"),
+                serde_json::json!({
+                    "codebase_version": "v3.0",
+                    "robot_type": "unitree_g1_23dof_dex1",
+                    "fps": 20.0,
+                    "chunks_size": 1000,
+                    "total_episodes": 1,
+                    "total_frames": 3,
+                    "features": { "observation.images.head": {"dtype": "video", "shape": [2, 2, 3]} }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let schema = Arc::new(Schema::new(schema_fields));
+            let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+            write_parquet_atomic(&p_ep.join("file-000.parquet"), schema, &batch).unwrap();
+            assert!(LeRobotDataset::open(&p_dir).is_err(), "{tag} must fail closed");
+            let _ = fs::remove_dir_all(&p_dir);
+        }
+    }
+
+    #[test]
+    fn red_green_issue145_streaming_upload_byte_parity_and_temp_cleanup() {
+        use std::io::Read;
+        let (dir, _) = make_shared_bucket_v3_dataset("stream_upload");
+        let (ep3_tar, _) = pack_single_episode_tar(&dir, 3, "sim", "unitree_g1_23dof_dex1").unwrap();
+        let run_upload_mock = |status_line: &'static str, body: &'static str| -> Vec<u8> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let got_c = std::sync::Arc::clone(&got);
+            let srv = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut raw = Vec::new();
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = s.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                content_len = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                                    })
+                                    .unwrap_or(0);
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if raw.len() >= he + content_len {
+                                *got_c.lock().unwrap() = raw[he..he + content_len].to_vec();
+                                break;
+                            }
+                        }
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            let client = CloudTaskClient::new(&format!("http://127.0.0.1:{port}"), "tok").unwrap();
+            let item = UploadQueueItem {
+                local_dataset_root: dir.clone(),
+                dataset_id: "ds-stream".into(),
+                episode_index: 3,
+                environment_mode: "sim".into(),
+                robot_profile: "unitree_g1_23dof_dex1".into(),
+                status: UploadItemStatus::PendingManualUpload,
+            };
+            let res = UploadQueueState::upload_one(&client, &item);
+            let _ = srv.join();
+            assert_eq!(res.is_ok(), status_line.starts_with("200"), "{res:?}");
+            let out = got.lock().unwrap().clone();
+            out
+        };
+        let count_ep_tars = || {
+            fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.starts_with("dorobot-ep-3-") && n.ends_with(".tar")
+                })
+                .count()
+        };
+        let before_tmp = count_ep_tars();
+        let uploaded_ok = run_upload_mock(
+            "200 OK",
+            r#"{"record_id":"r1","dataset_id":"ds-stream","episode_index":3,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","dataset_revision":1}"#,
+        );
+        assert_eq!(count_ep_tars(), before_tmp, "temp tar leaked after upload success");
+        assert!(uploaded_ok.windows(ep3_tar.len()).any(|w| w == ep3_tar.as_slice()));
+        let _ = run_upload_mock("500 Internal Server Error", r#"{"error":"boom"}"#);
+        assert_eq!(count_ep_tars(), before_tmp, "temp tar leaked after upload failure");
         let _ = fs::remove_dir_all(&dir);
     }
 
