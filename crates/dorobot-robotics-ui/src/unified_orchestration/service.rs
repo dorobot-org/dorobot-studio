@@ -31,21 +31,25 @@ use dorobot_studio_core::{
     },
     collection_task_client::CollectionTask,
     guided_session::{
-        action_joint_topic, joint_state_topic, recorder_command_topic, recorder_status_topic,
-        tracking_status_topic, xr_gesture_topic, GuidedCollectionSession, GuidedState,
-        JointTelemetry, RecorderCmd, RecorderState, RecorderStatus, SafetyState, TrackingState,
-        TrackingStatus,
+        action_joint_topic, joint_state_topic, monotonic_ns, recorder_command_topic,
+        recorder_status_topic, tracking_status_topic, xr_gesture_topic, GuidedCollectionSession,
+        GuidedState, JointTelemetry, RecorderCmd, RecorderState, RecorderStatus, SafetyState,
+        TrackingState, TrackingStatus,
     },
-    robot_state::{parse_robot_state, robot_state_topic, GateState},
+    robot_state::{
+        parse_robot_state, robot_state_topic, GateState, NewestSent, RobotStateMsg, Sent,
+        StatusAge,
+    },
 };
 use dorobot_sim_protocol::{
     ClientError, ControlAction, DsimError, DsimFrame, SimControlError, StudioSimClient, TAG_IMAGE,
     TAG_JOINT_COMMAND, TAG_JOINT_STATE, TAG_TIME,
 };
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
         Arc, Mutex, RwLock,
     },
@@ -56,8 +60,174 @@ use uuid::Uuid;
 use zenoh::{handlers::RingChannel, pubsub::Subscriber, sample::Sample, Wait};
 
 const MAX_TRACE: usize = 64;
+const MAX_ROBOT_STATE_QUEUE: usize = 32;
 const DISCARD_SETTLE_DURATION: Duration = Duration::from_secs(2);
 const GRASP_RADIUS_M: f32 = 0.15;
+
+struct ArrivedRobotState {
+    msg: RobotStateMsg,
+    at: Instant,
+    received: Instant,
+}
+
+fn is_robot_state_estopped(msg: &RobotStateMsg) -> bool {
+    msg.gate_state == GateState::Estopped || msg.robot_state.as_deref() == Some("ESTOPPED")
+}
+
+#[derive(Default)]
+struct RobotStateInbox {
+    queue: VecDeque<ArrivedRobotState>,
+    newest: NewestSent,
+}
+
+impl RobotStateInbox {
+    fn push(&mut self, sample: ArrivedRobotState) {
+        if !self.newest.admits(&sample.msg) {
+            return;
+        }
+        if self.queue.len() >= MAX_ROBOT_STATE_QUEUE {
+            // Preserve unhandled ESTOPPED frames by evicting the oldest non-estopped frame first.
+            if let Some(pos) = self
+                .queue
+                .iter()
+                .position(|s| !is_robot_state_estopped(&s.msg))
+            {
+                self.queue.remove(pos);
+            } else {
+                self.queue.pop_front();
+            }
+        }
+        self.queue.push_back(sample);
+    }
+
+    /// Drain frames known to precede the completed rearm RPC:
+    /// - frames with `received <= before_rpc` are always pre-rearm;
+    /// - frames in `(before_rpc, after_rpc]` are drained only up to the first non-ESTOPPED
+    ///   marker so an in-RPC transition (`IDLE`/`CONNECTED` followed by a new `ESTOPPED`)
+    ///   remains queued and is processed immediately instead of being swallowed.
+    fn drain_pre_rearm(
+        &mut self,
+        before_rpc: Instant,
+        after_rpc: Instant,
+    ) -> Vec<ArrivedRobotState> {
+        let mut drained = Vec::new();
+        while let Some(front) = self.queue.front() {
+            if front.received <= before_rpc {
+                if let Some(item) = self.queue.pop_front() {
+                    drained.push(item);
+                }
+            } else if front.received <= after_rpc {
+                if !is_robot_state_estopped(&front.msg) {
+                    break;
+                }
+                if let Some(item) = self.queue.pop_front() {
+                    drained.push(item);
+                }
+            } else {
+                break;
+            }
+        }
+        drained
+    }
+
+    fn drain_all(&mut self) -> Vec<ArrivedRobotState> {
+        self.queue.drain(..).collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RearmFence {
+    rearmed_at: Instant,
+    last_sent_before_rearm: Option<Sent>,
+    last_stop_confirmed_before_rearm: Option<bool>,
+}
+
+/// Uses `Sent`/`counts_from` and `NewestSent` with orchestration-specific rearm freshness
+/// filtering (does NOT claim exact equivalence with `real_teleop/safety.rs::answers_stop`).
+/// On same-host Linux (`sent.is_here()`), `CLOCK_MONOTONIC` separates late pre-rearm frames from
+/// post-rearm frames even with identical sticky `stop_request` ids. On remote-host, Windows/macOS
+/// (no `boot_id`), or undated streams lacking a gateway rearm boundary, post-rearm arrivals fail
+/// closed conservatively.
+fn is_post_rearm_estop_fresh(fence: &RearmFence, sample: &ArrivedRobotState) -> bool {
+    let stop_confirmed_changed = matches!(
+        (
+            fence.last_stop_confirmed_before_rearm,
+            sample.msg.robot.as_ref().map(|r| r.stop_confirmed),
+        ),
+        (Some(prev), Some(cur)) if prev != cur
+    ) || matches!(
+        (
+            fence.last_stop_confirmed_before_rearm,
+            sample.msg.robot.as_ref().map(|r| r.stop_confirmed),
+        ),
+        (None, Some(true))
+    );
+    if sample.msg.gate_state != GateState::Estopped {
+        // Robot-only ESTOPPED (e.g. gate_state=IDLE, robot_state="ESTOPPED"): avoid latching on
+        // an expired pre-rearm driver report while never clearing `rearm_fence`.
+        if let Some(StatusAge::Ms(age_ms)) = sample.msg.robot.as_ref().map(|r| r.status_age) {
+            if sample.msg.sent().is_some_and(Sent::is_here) {
+                let reported = sample.at.checked_sub(Duration::from_millis(age_ms));
+                return reported.is_some_and(|r| r > fence.rearmed_at);
+            }
+            let same_boot_not_newer = sample
+                .msg
+                .sent()
+                .zip(fence.last_sent_before_rearm.as_ref())
+                .is_some_and(|(s, prev)| {
+                    s.boot.is_some() && s.boot == prev.boot && s.mono_ns <= prev.mono_ns
+                });
+            if same_boot_not_newer
+                && !stop_confirmed_changed
+                && sample
+                    .received
+                    .checked_sub(Duration::from_millis(age_ms))
+                    .is_some_and(|r| r <= fence.rearmed_at)
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(sent) = sample.msg.sent() {
+        if sent.is_here() {
+            return sample.at > fence.rearmed_at;
+        }
+        if sample.received <= fence.rearmed_at {
+            return false;
+        }
+        if let Some(prev) = &fence.last_sent_before_rearm {
+            if sent.boot.is_some()
+                && sent.boot == prev.boot
+                && sent.mono_ns <= prev.mono_ns
+                && !stop_confirmed_changed
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    sample.received > fence.rearmed_at || stop_confirmed_changed
+}
+
+/// Decide whether a non-`ESTOPPED` `robot.state` frame is strictly newer than the last completed
+/// rearm so stale pre-rearm frames cannot prematurely clear `rearm_fence`.
+fn is_post_rearm_non_estop_fresh(fence: &RearmFence, sample: &ArrivedRobotState) -> bool {
+    if let Some(sent) = sample.msg.sent() {
+        if sent.is_here() {
+            return sample.at > fence.rearmed_at;
+        }
+        if sample.received <= fence.rearmed_at {
+            return false;
+        }
+        if let Some(prev) = &fence.last_sent_before_rearm {
+            if sent.boot.is_some() && sent.boot == prev.boot && sent.mono_ns <= prev.mono_ns {
+                return false;
+            }
+        }
+        return true;
+    }
+    sample.received > fence.rearmed_at
+}
 const GRASP_CLOSE_THRESHOLD: f32 = 0.65;
 const GRASP_RELEASE_THRESHOLD: f32 = 0.35;
 const TARGET_PLACE_RADIUS_M: f32 = 0.14;
@@ -99,6 +269,8 @@ pub struct UnifiedOrchService {
     state: UnifiedOrchSnapshot,
     #[cfg(test)]
     shared_snap: Arc<RwLock<UnifiedOrchSnapshot>>,
+    #[cfg(test)]
+    robot_state_rx_count: Arc<AtomicU64>,
     estop_pending: Arc<AtomicBool>,
     pending_orbit: Arc<Mutex<Option<PendingDsimOrbit>>>,
     orbit_notified: Arc<AtomicBool>,
@@ -129,6 +301,8 @@ impl UnifiedOrchService {
     fn new_inner(#[cfg(test)] pico4_test_cert_dir: Option<PathBuf>) -> Self {
         let initial = UnifiedOrchSnapshot::default();
         let shared_snap = Arc::new(RwLock::new(initial.clone()));
+        #[cfg(test)]
+        let robot_state_rx_count = Arc::new(AtomicU64::new(0));
         let estop_pending = Arc::new(AtomicBool::new(false));
         let pending_orbit = Arc::new(Mutex::new(None));
         let orbit_notified = Arc::new(AtomicBool::new(false));
@@ -136,6 +310,8 @@ impl UnifiedOrchService {
         let (snap_tx, snap_rx) = mpsc::channel();
         let worker_tx = cmd_tx.clone();
         let worker_shared = Arc::clone(&shared_snap);
+        #[cfg(test)]
+        let worker_rx_count = Arc::clone(&robot_state_rx_count);
         let worker_estop = Arc::clone(&estop_pending);
         let worker_orbit = Arc::clone(&pending_orbit);
         let worker_orbit_flag = Arc::clone(&orbit_notified);
@@ -152,6 +328,8 @@ impl UnifiedOrchService {
                     worker_orbit_flag,
                     #[cfg(test)]
                     pico4_test_cert_dir,
+                    #[cfg(test)]
+                    worker_rx_count,
                 )
             })
             .ok();
@@ -159,6 +337,8 @@ impl UnifiedOrchService {
             state: initial,
             #[cfg(test)]
             shared_snap,
+            #[cfg(test)]
+            robot_state_rx_count,
             estop_pending,
             pending_orbit,
             orbit_notified,
@@ -175,6 +355,11 @@ impl UnifiedOrchService {
     #[cfg(test)]
     pub(crate) fn shared_snapshot(&self) -> Arc<RwLock<UnifiedOrchSnapshot>> {
         Arc::clone(&self.shared_snap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn robot_state_rx_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.robot_state_rx_count)
     }
 
     pub fn dispatch(&mut self, intent: UnifiedOrchIntent) {
@@ -280,7 +465,7 @@ struct WorkerState {
     zenoh: Option<zenoh::Session>,
     recorder_status_sub: Option<Subscriber<zenoh::handlers::RingChannelHandler<Sample>>>,
     joint_state_sub: Option<Subscriber<zenoh::handlers::RingChannelHandler<Sample>>>,
-    robot_state_sub: Option<Subscriber<zenoh::handlers::RingChannelHandler<Sample>>>,
+    robot_state_sub: Option<(Subscriber<()>, Arc<Mutex<RobotStateInbox>>)>,
     dsim: Option<StudioSimClient>,
     dsim_control_host_port: Option<(String, u16)>,
     guided: Option<GuidedCollectionSession>,
@@ -296,7 +481,11 @@ struct WorkerState {
     active_sequence: Option<ActiveSequence>,
     last_error_from_orbit: bool,
     synced_home_seq: u64,
-    last_rearmed_stop_id: Option<String>,
+    rearm_fence: Option<RearmFence>,
+    last_robot_state_sent: Option<Sent>,
+    last_robot_stop_confirmed: Option<bool>,
+    #[cfg(test)]
+    robot_state_rx_count: Arc<AtomicU64>,
     estop_pending: Arc<AtomicBool>,
     managed_dsim: Option<ManagedChild>,
     pico4_server: Option<Pico4WebXrServer>,
@@ -348,7 +537,11 @@ impl WorkerState {
             active_sequence: None,
             last_error_from_orbit: false,
             synced_home_seq: 0,
-            last_rearmed_stop_id: None,
+            rearm_fence: None,
+            last_robot_state_sent: None,
+            last_robot_stop_confirmed: None,
+            #[cfg(test)]
+            robot_state_rx_count: Arc::new(AtomicU64::new(0)),
             estop_pending,
             managed_dsim: None,
             pico4_server: None,
@@ -540,7 +733,9 @@ impl WorkerState {
         self.snap.capture_stage = CaptureStage::Idle;
         self.snap.home_seq = 0;
         self.synced_home_seq = 0;
-        self.last_rearmed_stop_id = None;
+        self.rearm_fence = None;
+        self.last_robot_state_sent = None;
+        self.last_robot_stop_confirmed = None;
         self.snap.start_gate_enforced = false;
         self.snap.start_gate = StartGateStatus::default();
         self.snap.recorder_status = None;
@@ -583,14 +778,34 @@ impl WorkerState {
             .with(RingChannel::new(16))
             .wait()
             .map_err(|e| UnifiedOrchError::TransportUnreachable(e.to_string()))?;
+        let inbox = Arc::new(Mutex::new(RobotStateInbox::default()));
+        let inbox_cb = Arc::clone(&inbox);
+        #[cfg(test)]
+        let rx_count_cb = Arc::clone(&self.robot_state_rx_count);
         let rs_sub = session
             .declare_subscriber(robot_state_topic(robot_id))
-            .with(RingChannel::new(16))
+            .callback(move |sample| {
+                let received = Instant::now();
+                let received_ns = monotonic_ns();
+                if let Some(msg) = parse_robot_state(&sample.payload().to_bytes()) {
+                    if let Some(at) = msg.counts_from(received, received_ns) {
+                        inbox_cb
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(ArrivedRobotState { msg, at, received });
+                        #[cfg(test)]
+                        rx_count_cb.fetch_add(1, Ordering::Release);
+                    }
+                }
+            })
             .wait()
             .map_err(|e| UnifiedOrchError::TransportUnreachable(e.to_string()))?;
         self.recorder_status_sub = Some(rec_sub);
         self.joint_state_sub = Some(js_sub);
-        self.robot_state_sub = Some(rs_sub);
+        self.robot_state_sub = Some((rs_sub, inbox));
+        self.rearm_fence = None;
+        self.last_robot_state_sent = None;
+        self.last_robot_stop_confirmed = None;
         Ok(())
     }
 
@@ -1647,7 +1862,9 @@ impl WorkerState {
                     self.last_published_joint = None;
                     self.snap.home_seq = 0;
                     self.synced_home_seq = 0;
-                    self.last_rearmed_stop_id = None;
+                    self.rearm_fence = None;
+                    self.last_robot_state_sent = None;
+                    self.last_robot_stop_confirmed = None;
                     self.snap.start_gate = StartGateStatus::default();
                     self.refresh_start_gate_authority();
                     if self.snap.sim_loopback_active {
@@ -1867,7 +2084,7 @@ impl WorkerState {
             UnifiedOrchIntent::TriggerEstop => {
                 let stop_id = new_stop_id();
                 self.snap.last_stop_id = Some(stop_id.clone());
-                self.last_rearmed_stop_id = None;
+                self.rearm_fence = None;
                 self.snap.pending_next_episode = false;
                 self.review_ready_since = None;
                 self.snap.review_settle_remaining_ms = 0;
@@ -1963,7 +2180,6 @@ impl WorkerState {
                 {
                     return Err(self.set_error(UnifiedOrchError::EstopLatched));
                 }
-                let pre_rearm_stop_id = self.snap.last_stop_id.clone();
                 self.clear_error();
                 if let Some(dsim) = &mut self.dsim {
                     match dsim
@@ -1979,6 +2195,9 @@ impl WorkerState {
                         Err(e) => return Err(self.set_error(map_dsim_error(e))),
                     }
                 }
+                let before_rearm = Instant::now();
+                let mut rearmed_at: Option<Instant> = None;
+                let mut skipped_noop_external = false;
                 if let Some(arp) = &mut self.arp {
                     if !self.arp_is_external && self.snap.sim_loopback_active {
                         let mode = select_teleop_mode(arp, &self.snap.profile_id);
@@ -1992,7 +2211,10 @@ impl WorkerState {
                         }
                         self.snap.arp_state = arp.state();
                         self.snap.heartbeat_ok = true;
-                    } else {
+                        rearmed_at = Some(Instant::now());
+                    } else if arp.state() == ArpState::Estopped
+                        || self.snap.arp_state == ArpState::Estopped
+                    {
                         // External physical ARP: call backend rearm into disarmed Connected state only.
                         // Never auto-stand or auto-enable teleop; operator must explicitly re-enable.
                         if let Err(e) = arp.rearm_disarmed("Studio operator rearm") {
@@ -2002,48 +2224,63 @@ impl WorkerState {
                         }
                         self.snap.arp_state = arp.state();
                         self.snap.heartbeat_ok = false;
+                        rearmed_at = Some(Instant::now());
+                    } else {
+                        // External ARP is not estopped: never treat no-op rearm_disarmed as a reset
+                        // boundary (would otherwise swallow queued remote E-STOP frames).
+                        skipped_noop_external = true;
                     }
-                    self.last_rearmed_stop_id = pre_rearm_stop_id.clone();
                 } else {
                     self.snap.arp_state = ArpState::Disconnected;
                 }
-                // Inspect buffered robot.state telemetry instead of discarding blindly: ignore only
-                // stale pre-rearm frames, and immediately re-latch if a newer stop_request arrived.
-                let mut buffered_rs = Vec::new();
-                if let Some(sub) = &self.robot_state_sub {
-                    while let Ok(Some(sample)) = sub.try_recv() {
-                        if let Some(msg) = parse_robot_state(&sample.payload().to_bytes()) {
-                            buffered_rs.push(msg);
-                        }
-                    }
+                if skipped_noop_external {
+                    let pending = if let Some((_, inbox)) = &self.robot_state_sub {
+                        inbox.lock().unwrap_or_else(|e| e.into_inner()).drain_all()
+                    } else {
+                        Vec::new()
+                    };
+                    self.apply_robot_state_updates(pending);
+                    return Ok(());
                 }
-                for msg in buffered_rs {
-                    let release_on = msg.mode.release_stop.text() == Some("on");
-                    if self.snap.release_stop_enabled != release_on {
-                        self.snap.release_stop_enabled = release_on;
-                    }
-                    if msg.gate_state == GateState::Estopped
-                        && msg
-                            .robot
-                            .as_ref()
-                            .and_then(|r| r.stop_request.text())
-                            .is_some_and(|id| Some(id) != pre_rearm_stop_id.as_deref())
-                    {
-                        if let Some(arp) = &mut self.arp {
-                            arp.mark_remote_estop();
+                // Record freshness baseline from pre-rearm samples only; stop draining at the
+                // first non-ESTOPPED marker in (before_rearm, after_rearm] and immediately process
+                // any remaining queued samples so an in-RPC post-rearm E-STOP latches immediately.
+                if let Some(after_rearm) = rearmed_at {
+                    let (pre_rearm_samples, remaining_samples) =
+                        if let Some((_, inbox)) = &self.robot_state_sub {
+                            let mut guard = inbox.lock().unwrap_or_else(|e| e.into_inner());
+                            let pre = guard.drain_pre_rearm(before_rearm, after_rearm);
+                            let rem = guard.drain_all();
+                            (pre, rem)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                    for sample in pre_rearm_samples {
+                        let release_on = sample.msg.mode.release_stop.text() == Some("on");
+                        if self.snap.release_stop_enabled != release_on {
+                            self.snap.release_stop_enabled = release_on;
                         }
-                        self.snap.arp_state = ArpState::Estopped;
-                        self.snap.heartbeat_ok = false;
-                        self.last_rearmed_stop_id = None;
-                        if self.active_sequence.take().is_some()
-                            || self.snap.sequence_run.phase == SequenceRunPhase::Running
-                        {
-                            self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
-                            self.snap.sequence_run.error =
-                                Some("Halted by remote E-STOP".into());
+                        if let Some(sent) = sample.msg.sent() {
+                            self.last_robot_state_sent = Some(sent.clone());
                         }
-                        self.refresh_start_gate_authority();
+                        if let Some(report) = &sample.msg.robot {
+                            self.last_robot_stop_confirmed = Some(report.stop_confirmed);
+                        }
                     }
+                    if remaining_samples.is_empty() {
+                        self.rearm_fence = Some(RearmFence {
+                            rearmed_at: after_rearm,
+                            last_sent_before_rearm: self.last_robot_state_sent.clone(),
+                            last_stop_confirmed_before_rearm: self.last_robot_stop_confirmed,
+                        });
+                    } else {
+                        // An in-RPC non-ESTOPPED marker was already observed: remaining samples
+                        // are strictly post-rearm and must apply without fencing against after_rearm.
+                        self.rearm_fence = None;
+                        self.apply_robot_state_updates(remaining_samples);
+                    }
+                } else {
+                    self.rearm_fence = None;
                 }
                 // Always invalidate calibration on rearm and NEVER overwrite real tracking LOST with OK!
                 self.snap.vr_pose.calibrated = false;
@@ -2864,6 +3101,57 @@ impl WorkerState {
         }
     }
 
+    fn apply_robot_state_updates(&mut self, robot_state_updates: Vec<ArrivedRobotState>) {
+        for sample in robot_state_updates {
+            let release_on = sample.msg.mode.release_stop.text() == Some("on");
+            if self.snap.release_stop_enabled != release_on {
+                self.snap.release_stop_enabled = release_on;
+                self.dirty = true;
+            }
+            if let Some(sent) = sample.msg.sent() {
+                self.last_robot_state_sent = Some(sent.clone());
+            }
+            if let Some(report) = &sample.msg.robot {
+                self.last_robot_stop_confirmed = Some(report.stop_confirmed);
+            }
+            if is_robot_state_estopped(&sample.msg) {
+                if let Some(fence) = &self.rearm_fence {
+                    if !is_post_rearm_estop_fresh(fence, &sample) {
+                        continue;
+                    }
+                }
+                self.rearm_fence = None;
+                if let Some(arp) = &mut self.arp {
+                    if arp.state() != ArpState::Estopped {
+                        arp.mark_remote_estop();
+                    }
+                }
+                if self.snap.arp_state != ArpState::Estopped {
+                    self.snap.arp_state = ArpState::Estopped;
+                    self.snap.heartbeat_ok = false;
+                    self.snap.vr_pose.calibrated = false;
+                    self.snap.vr_pose.left_grip_held = false;
+                    self.snap.vr_pose.right_grip_held = false;
+                    self.prev_left_grip_held = false;
+                    self.prev_right_grip_held = false;
+                    if self.active_sequence.take().is_some()
+                        || self.snap.sequence_run.phase == SequenceRunPhase::Running
+                    {
+                        self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
+                        self.snap.sequence_run.error = Some("Halted by remote E-STOP".into());
+                    }
+                    self.snap.capture_stage = CaptureStage::Idle;
+                    self.refresh_start_gate_authority();
+                    self.dirty = true;
+                }
+            } else if let Some(fence) = &self.rearm_fence {
+                if is_post_rearm_non_estop_fresh(fence, &sample) {
+                    self.rearm_fence = None;
+                }
+            }
+        }
+    }
+
     fn tick(&mut self) {
         let mut dsim_died: Option<Vec<String>> = None;
         if let Some(child) = self.managed_dsim.as_mut() {
@@ -2902,13 +3190,39 @@ impl WorkerState {
             self.dirty = true;
         }
         if let Some(arp) = &mut self.arp {
-            let prev_state = arp.state();
+            let prev_state = self.snap.arp_state;
             let prev_hb = self.snap.heartbeat_ok;
             let hb_res = arp.maintain_lease();
             self.snap.arp_state = arp.state();
             self.snap.heartbeat_ok =
                 matches!(self.snap.arp_state, ArpState::LeaseHeld | ArpState::TeleopEnabled)
                     && hb_res.is_ok();
+            if self.snap.arp_state == ArpState::Estopped && prev_state != ArpState::Estopped {
+                self.rearm_fence = None;
+                self.snap.stop_confirmed = arp.has_confirmed_stop_epoch();
+                self.snap.vr_pose.calibrated = false;
+                self.snap.vr_pose.left_grip_held = false;
+                self.snap.vr_pose.right_grip_held = false;
+                self.prev_left_grip_held = false;
+                self.prev_right_grip_held = false;
+                if self.active_sequence.take().is_some()
+                    || self.snap.sequence_run.phase == SequenceRunPhase::Running
+                {
+                    self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
+                    self.snap.sequence_run.error =
+                        Some("Halted by ARP heartbeat loss E-STOP".into());
+                }
+                self.snap.capture_stage = CaptureStage::Idle;
+                self.refresh_start_gate_authority();
+                if !self.snap.stop_confirmed {
+                    self.snap.status =
+                        "ARP heartbeat lost — E-STOP UNCONFIRMED (verify physical remote)".into();
+                    let _ = self.set_error(UnifiedOrchError::StopUnconfirmed(
+                        "ARP heartbeat loss emergency stop unconfirmed".into(),
+                    ));
+                }
+                self.dirty = true;
+            }
             if self.snap.arp_state != prev_state || self.snap.heartbeat_ok != prev_hb {
                 self.dirty = true;
             }
@@ -3021,59 +3335,12 @@ impl WorkerState {
         }
         // Process authoritative robot.state safety telemetry BEFORE stepping active sequences
         // so an incoming remote E-STOP always halts the sequence before dispatching another step.
-        let mut robot_state_updates = Vec::new();
-        if let Some(sub) = &self.robot_state_sub {
-            while let Ok(Some(sample)) = sub.try_recv() {
-                if let Some(msg) = parse_robot_state(&sample.payload().to_bytes()) {
-                    robot_state_updates.push(msg);
-                }
-            }
-        }
-        for msg in robot_state_updates {
-            let release_on = msg.mode.release_stop.text() == Some("on");
-            if self.snap.release_stop_enabled != release_on {
-                self.snap.release_stop_enabled = release_on;
-                self.dirty = true;
-            }
-            if msg.gate_state == GateState::Estopped {
-                let is_stale_rearmed = self.last_rearmed_stop_id.is_some()
-                    && msg
-                        .robot
-                        .as_ref()
-                        .and_then(|r| r.stop_request.text())
-                        .is_some_and(|id| Some(id) == self.last_rearmed_stop_id.as_deref());
-                if is_stale_rearmed {
-                    continue;
-                }
-                self.last_rearmed_stop_id = None;
-                if let Some(arp) = &mut self.arp {
-                    if arp.state() != ArpState::Estopped {
-                        arp.mark_remote_estop();
-                    }
-                }
-                if self.snap.arp_state != ArpState::Estopped {
-                    self.snap.arp_state = ArpState::Estopped;
-                    self.snap.heartbeat_ok = false;
-                    self.snap.vr_pose.calibrated = false;
-                    self.snap.vr_pose.left_grip_held = false;
-                    self.snap.vr_pose.right_grip_held = false;
-                    self.prev_left_grip_held = false;
-                    self.prev_right_grip_held = false;
-                    if self.active_sequence.take().is_some()
-                        || self.snap.sequence_run.phase == SequenceRunPhase::Running
-                    {
-                        self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
-                        self.snap.sequence_run.error =
-                            Some("Halted by remote E-STOP".into());
-                    }
-                    self.snap.capture_stage = CaptureStage::Idle;
-                    self.refresh_start_gate_authority();
-                    self.dirty = true;
-                }
-            } else if self.last_rearmed_stop_id.is_some() {
-                self.last_rearmed_stop_id = None;
-            }
-        }
+        let robot_state_updates = if let Some((_, inbox)) = &self.robot_state_sub {
+            inbox.lock().unwrap_or_else(|e| e.into_inner()).drain_all()
+        } else {
+            Vec::new()
+        };
+        self.apply_robot_state_updates(robot_state_updates);
 
         self.step_active_sequence();
 
@@ -3261,8 +3528,13 @@ fn run_worker(
     pending_orbit: Arc<Mutex<Option<PendingDsimOrbit>>>,
     orbit_notified: Arc<AtomicBool>,
     #[cfg(test)] pico4_test_cert_dir: Option<PathBuf>,
+    #[cfg(test)] robot_state_rx_count: Arc<AtomicU64>,
 ) {
     let mut state = WorkerState::new(cmd_tx, shared_snap, Arc::clone(&estop_pending));
+    #[cfg(test)]
+    {
+        state.robot_state_rx_count = robot_state_rx_count;
+    }
     #[cfg(test)]
     if let Some(dir) = pico4_test_cert_dir {
         state.pico4_test_cert_dir = Some(dir);
@@ -3789,5 +4061,250 @@ mod tests {
         assert_eq!(state.snap.dsim_phase, "error");
         assert_eq!(state.snap.dsim_service.phase, ManagedServicePhase::Failed);
         assert!(state.snap.dsim_service.error_en.is_some());
+    }
+
+    #[test]
+    fn red_green_issue145_ab_rearm_freshness_gate_unit() {
+        use dorobot_studio_core::robot_state::{host_boot_id, GatePhase, RobotReport, Said};
+
+        let t0 = Instant::now();
+        let make_msg = |gate_state, stop_id: &str, stop_confirmed: bool, sent: Option<Sent>| {
+            RobotStateMsg {
+                gate_state,
+                phase: GatePhase::None,
+                robot_state: Some(if gate_state == GateState::Estopped {
+                    "ESTOPPED".into()
+                } else {
+                    "IDLE".into()
+                }),
+                arm_mode: Said::Null,
+                mode: Default::default(),
+                handback: Said::Null,
+                robot: Some(RobotReport {
+                    stop_confirmed,
+                    stop_request: Said::Value(stop_id.into()),
+                    sent,
+                    ..Default::default()
+                }),
+            }
+        };
+
+        let fence = RearmFence {
+            rearmed_at: t0,
+            last_sent_before_rearm: Some(Sent {
+                boot: Some("remote-boot-1".into()),
+                mono_ns: 1_000,
+            }),
+            last_stop_confirmed_before_rearm: Some(true),
+        };
+
+        // Remote-host stale frame (received before rearm) is ignored.
+        let pre_rearm = ArrivedRobotState {
+            msg: make_msg(
+                GateState::Estopped,
+                "same-stop",
+                true,
+                Some(Sent {
+                    boot: Some("remote-boot-1".into()),
+                    mono_ns: 1_000,
+                }),
+            ),
+            at: t0,
+            received: t0,
+        };
+        assert!(!is_post_rearm_estop_fresh(&fence, &pre_rearm));
+        assert!(!is_post_rearm_non_estop_fresh(&fence, &pre_rearm));
+
+        // Remote-host frame arriving after rearm with stale mono_ns and unchanged stop_confirmed is ignored.
+        let late_stale = ArrivedRobotState {
+            msg: make_msg(
+                GateState::Estopped,
+                "other-stop",
+                true,
+                Some(Sent {
+                    boot: Some("remote-boot-1".into()),
+                    mono_ns: 900,
+                }),
+            ),
+            at: t0 + Duration::from_millis(20),
+            received: t0 + Duration::from_millis(20),
+        };
+        assert!(!is_post_rearm_estop_fresh(&fence, &late_stale));
+        assert!(!is_post_rearm_non_estop_fresh(&fence, &late_stale));
+
+        // Remote-host fresh frame with IDENTICAL stop_request id MUST re-latch (fixes Item A).
+        let fresh_same_id = ArrivedRobotState {
+            msg: make_msg(
+                GateState::Estopped,
+                "same-stop",
+                true,
+                Some(Sent {
+                    boot: Some("remote-boot-1".into()),
+                    mono_ns: 1_100,
+                }),
+            ),
+            at: t0 + Duration::from_millis(20),
+            received: t0 + Duration::from_millis(20),
+        };
+        assert!(is_post_rearm_estop_fresh(&fence, &fresh_same_id));
+
+        // stop_confirmed flip triggers freshness even with same mono_ns.
+        let flipped_confirm = ArrivedRobotState {
+            msg: make_msg(
+                GateState::Estopped,
+                "same-stop",
+                false,
+                Some(Sent {
+                    boot: Some("remote-boot-1".into()),
+                    mono_ns: 1_000,
+                }),
+            ),
+            at: t0 + Duration::from_millis(10),
+            received: t0 + Duration::from_millis(10),
+        };
+        assert!(is_post_rearm_estop_fresh(&fence, &flipped_confirm));
+        assert!(!is_post_rearm_non_estop_fresh(&fence, &flipped_confirm));
+
+        // None -> Some(true) counts as a confirmation flip too.
+        let none_fence = RearmFence {
+            rearmed_at: t0,
+            last_sent_before_rearm: Some(Sent {
+                boot: Some("remote-boot-1".into()),
+                mono_ns: 1_000,
+            }),
+            last_stop_confirmed_before_rearm: None,
+        };
+        let became_confirmed = ArrivedRobotState {
+            msg: make_msg(
+                GateState::Estopped,
+                "same-stop",
+                true,
+                Some(Sent {
+                    boot: Some("remote-boot-1".into()),
+                    mono_ns: 1_000,
+                }),
+            ),
+            at: t0 + Duration::from_millis(10),
+            received: t0 + Duration::from_millis(10),
+        };
+        assert!(is_post_rearm_estop_fresh(&none_fence, &became_confirmed));
+
+        // Robot-only ESTOPPED (gate_state=IDLE, robot_state="ESTOPPED") is treated as estopped.
+        let mut robot_only_stale = make_msg(
+            GateState::Idle,
+            "same-stop",
+            true,
+            Some(Sent {
+                boot: Some("remote-boot-1".into()),
+                mono_ns: 1_000,
+            }),
+        );
+        robot_only_stale.robot_state = Some("ESTOPPED".into());
+        robot_only_stale.robot.as_mut().unwrap().status_age = StatusAge::Ms(500);
+        assert!(is_robot_state_estopped(&robot_only_stale));
+        assert!(!is_post_rearm_estop_fresh(
+            &fence,
+            &ArrivedRobotState {
+                msg: robot_only_stale,
+                at: t0 + Duration::from_millis(10),
+                received: t0 + Duration::from_millis(10),
+            }
+        ));
+        let mut robot_only_fresh = make_msg(
+            GateState::Idle,
+            "same-stop",
+            true,
+            Some(Sent {
+                boot: Some("remote-boot-1".into()),
+                mono_ns: 1_200,
+            }),
+        );
+        robot_only_fresh.robot_state = Some("ESTOPPED".into());
+        robot_only_fresh.robot.as_mut().unwrap().status_age = StatusAge::Ms(5);
+        assert!(is_post_rearm_estop_fresh(
+            &fence,
+            &ArrivedRobotState {
+                msg: robot_only_fresh,
+                at: t0 + Duration::from_millis(20),
+                received: t0 + Duration::from_millis(20),
+            }
+        ));
+
+        // Queue overflow preserves unhandled ESTOPPED frames, and drain_pre_rearm stops at
+        // an in-RPC non-ESTOPPED marker so a following ESTOPPED frame stays queued.
+        let mut inbox = RobotStateInbox::default();
+        inbox.push(ArrivedRobotState {
+            msg: make_msg(GateState::Estopped, "sticky", true, None),
+            at: t0,
+            received: t0,
+        });
+        for i in 1..=MAX_ROBOT_STATE_QUEUE {
+            inbox.push(ArrivedRobotState {
+                msg: make_msg(GateState::Idle, "idle", false, None),
+                at: t0 + Duration::from_millis(i as u64),
+                received: t0 + Duration::from_millis(i as u64),
+            });
+        }
+        assert!(inbox.queue.iter().any(|s| is_robot_state_estopped(&s.msg)));
+
+        let mut rpc_inbox = RobotStateInbox::default();
+        rpc_inbox.push(ArrivedRobotState {
+            msg: make_msg(GateState::Estopped, "pre", true, None),
+            at: t0,
+            received: t0,
+        });
+        rpc_inbox.push(ArrivedRobotState {
+            msg: make_msg(GateState::Idle, "pre", false, None),
+            at: t0 + Duration::from_millis(2),
+            received: t0 + Duration::from_millis(2),
+        });
+        rpc_inbox.push(ArrivedRobotState {
+            msg: make_msg(GateState::Estopped, "post", true, None),
+            at: t0 + Duration::from_millis(4),
+            received: t0 + Duration::from_millis(4),
+        });
+        let pre = rpc_inbox.drain_pre_rearm(t0 + Duration::from_millis(1), t0 + Duration::from_millis(10));
+        let rem = rpc_inbox.drain_all();
+        assert_eq!(pre.len(), 1);
+        assert_eq!(rem.len(), 2);
+        assert!(is_robot_state_estopped(&rem[1].msg));
+
+        // Undated frame checks received > rearmed_at (or stop_confirmed flip for E-STOP).
+        let undated_pre = ArrivedRobotState {
+            msg: make_msg(GateState::Estopped, "same-stop", true, None),
+            at: t0,
+            received: t0,
+        };
+        let undated_post = ArrivedRobotState {
+            msg: make_msg(GateState::Estopped, "same-stop", true, None),
+            at: t0 + Duration::from_millis(5),
+            received: t0 + Duration::from_millis(5),
+        };
+        assert!(!is_post_rearm_estop_fresh(&fence, &undated_pre));
+        assert!(is_post_rearm_estop_fresh(&fence, &undated_post));
+        assert!(!is_post_rearm_non_estop_fresh(&fence, &undated_pre));
+        assert!(is_post_rearm_non_estop_fresh(&fence, &undated_post));
+
+        // Same-host boot (Linux): uses exact creation timestamp `at > rearmed_at`.
+        if let Some(here) = host_boot_id() {
+            let local_sent = Some(Sent {
+                boot: Some(here.to_string()),
+                mono_ns: monotonic_ns().unwrap_or(0),
+            });
+            let local_pre = ArrivedRobotState {
+                msg: make_msg(GateState::Estopped, "same-stop", true, local_sent.clone()),
+                at: t0,
+                received: t0 + Duration::from_millis(50),
+            };
+            let local_post = ArrivedRobotState {
+                msg: make_msg(GateState::Estopped, "same-stop", true, local_sent),
+                at: t0 + Duration::from_millis(1),
+                received: t0 + Duration::from_millis(50),
+            };
+            assert!(!is_post_rearm_estop_fresh(&fence, &local_pre));
+            assert!(is_post_rearm_estop_fresh(&fence, &local_post));
+            assert!(!is_post_rearm_non_estop_fresh(&fence, &local_pre));
+            assert!(is_post_rearm_non_estop_fresh(&fence, &local_post));
+        }
     }
 }
