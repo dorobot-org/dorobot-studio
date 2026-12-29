@@ -1,7 +1,7 @@
 //! Desktop REST client for guided collection tasks.
 
 use serde::{Deserialize, Serialize};
-use std::{io::Read, time::Duration};
+use std::{fs::File, io::Read, path::Path, time::Duration};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1281,6 +1281,61 @@ impl CloudTaskClient {
             req = req.set("X-Idempotency-Key", idem);
         }
         self.decode_statuses(req.send_bytes(&body), &[200, 201])
+    }
+
+    /// Stream a single-episode tar archive directly from disk without buffering it in memory.
+    pub fn upload_episode_file(
+        &self,
+        dataset_id: &str,
+        archive_path: &Path,
+        filename: &str,
+        idempotency_key: &str,
+    ) -> Result<UploadEpisodeReceipt, CloudTaskError> {
+        let file = File::open(archive_path)
+            .map_err(|e| CloudTaskError::ValidationFailed(format!("open archive failed: {e}")))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| CloudTaskError::ValidationFailed(format!("stat archive failed: {e}")))?
+            .len();
+        let mut url = self.base_url.clone();
+        url.set_path("/api/v1/datasets");
+        {
+            let mut segs = url.path_segments_mut().expect("HTTP origin");
+            segs.push(dataset_id);
+            segs.push("episodes");
+        }
+        let boundary = format!("dorobot-{}", uuid::Uuid::new_v4().simple());
+        let safe_name = filename.replace('"', "_");
+        let preamble = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"archive\"; filename=\"{safe_name}\"\r\n\
+             Content-Type: application/x-tar\r\n\r\n"
+        )
+        .into_bytes();
+        let epilogue = format!("\r\n--{boundary}--\r\n").into_bytes();
+        let total_len = (preamble.len() as u64)
+            .checked_add(file_len)
+            .and_then(|n| n.checked_add(epilogue.len() as u64))
+            .ok_or_else(|| CloudTaskError::ValidationFailed("archive size overflow".into()))?;
+        let reader = std::io::Cursor::new(preamble)
+            .chain(file)
+            .chain(std::io::Cursor::new(epilogue));
+
+        let mut req = self
+            .agent
+            .post(url.as_str())
+            .timeout(Duration::from_secs(60))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .set("Content-Length", &total_len.to_string());
+        let idem = idempotency_key.trim();
+        if !idem.is_empty() && idem.bytes().all(|b| b.is_ascii_graphic()) {
+            req = req.set("X-Idempotency-Key", idem);
+        }
+        self.decode_statuses(req.send(reader), &[200, 201])
     }
 
     pub fn acquire_dataset_lease(
