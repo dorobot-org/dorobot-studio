@@ -784,6 +784,10 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
     }
 
     fn rearm_disarmed(&mut self, reason: &str) -> Result<(), ArpError> {
+        if self.transport.vendor_heartbeat_failed() {
+            let _ = self.emergency_stop();
+            return Err(ArpError::HeartbeatLost);
+        }
         if self.state != ArpState::Estopped {
             return Ok(());
         }

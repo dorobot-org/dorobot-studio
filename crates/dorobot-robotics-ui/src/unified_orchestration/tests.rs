@@ -4239,6 +4239,8 @@ struct MockExternalArpHooks {
     fail_heartbeat: Arc<AtomicBool>,
     fail_estop_vendor: Arc<AtomicBool>,
     publish_idle_then_estop_on_rearm: Arc<AtomicBool>,
+    publish_pre_idle_pre_estop_post_idle_on_rearm: Arc<AtomicBool>,
+    publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm: Arc<AtomicBool>,
     svc_rx_counter: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>,
     mono_ns: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -4250,6 +4252,8 @@ impl Default for MockExternalArpHooks {
             fail_heartbeat: Arc::new(AtomicBool::new(false)),
             fail_estop_vendor: Arc::new(AtomicBool::new(false)),
             publish_idle_then_estop_on_rearm: Arc::new(AtomicBool::new(false)),
+            publish_pre_idle_pre_estop_post_idle_on_rearm: Arc::new(AtomicBool::new(false)),
+            publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm: Arc::new(AtomicBool::new(false)),
             svc_rx_counter: Arc::new(Mutex::new(None)),
             mono_ns: Arc::new(std::sync::atomic::AtomicU64::new(1_000_000)),
         }
@@ -4510,7 +4514,32 @@ fn spawn_mock_external_arp_zenoh_with_hooks(
                         }
                         "rearm" => {
                             let n = epoch_t.fetch_add(1, Ordering::SeqCst) + 1;
-                            if hooks_t.publish_idle_then_estop_on_rearm.load(Ordering::Acquire) {
+                            if hooks_t.publish_pre_idle_pre_estop_post_idle_on_rearm.load(Ordering::Acquire) {
+                                let rx = hooks_t.svc_rx_counter.lock().unwrap().clone();
+                                let before = rx.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
+                                for (gs, rs, sid, conf) in [
+                                    ("IDLE", "IDLE", "pre-idle", false),
+                                    ("ESTOPPED", "ESTOPPED", "pre-estop", true),
+                                    ("IDLE", "IDLE", "post-idle", false),
+                                ] {
+                                    let ns = hooks_t.mono_ns.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
+                                    publish_robot_state_custom(&z_t, robot_id, gs, rs, "mock-ext-boot", ns, sid, conf, 5);
+                                }
+                                wait_rx_counter(&rx, before + 3);
+                            } else if hooks_t.publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm.load(Ordering::Acquire) {
+                                let rx = hooks_t.svc_rx_counter.lock().unwrap().clone();
+                                let before = rx.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
+                                for (gs, rs, sid, conf) in [
+                                    ("IDLE", "IDLE", "pre-idle", false),
+                                    ("ESTOPPED", "ESTOPPED", "pre-estop", true),
+                                    ("IDLE", "IDLE", "post-idle", false),
+                                    ("ESTOPPED", "ESTOPPED", "post-estop", true),
+                                ] {
+                                    let ns = hooks_t.mono_ns.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
+                                    publish_robot_state_custom(&z_t, robot_id, gs, rs, "mock-ext-boot", ns, sid, conf, 5);
+                                }
+                                wait_rx_counter(&rx, before + 4);
+                            } else if hooks_t.publish_idle_then_estop_on_rearm.load(Ordering::Acquire) {
                                 let rx = hooks_t.svc_rx_counter.lock().unwrap().clone();
                                 let before = rx.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
                                 let ns_idle = hooks_t.mono_ns.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
@@ -4832,7 +4861,7 @@ fn red_green_issue145_loopback_to_external_arp_transition_cancels_sequence_and_s
 #[test]
 fn red_green_issue145_a1_post_rearm_gateway_self_latch_same_stop_id_relatches() {
     let _estop_guard = crate::HostEstopTestGuard::acquire();
-    let (ws_url, zenoh_ep, _ops, _vv, stop, ws_thread, z_sess, hooks) =
+    let (ws_url, zenoh_ep, ops, _vv, stop, ws_thread, z_sess, hooks) =
         spawn_mock_external_arp_zenoh_with_hooks("g1-a1");
 
     let mut svc = UnifiedOrchService::new();
@@ -4901,13 +4930,20 @@ fn red_green_issue145_a1_post_rearm_gateway_self_latch_same_stop_id_relatches() 
         s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
     });
 
-    // In-RPC transition IDLE -> ESTOPPED during WS rearm must NOT be swallowed by drain_pre_rearm.
+    // In-RPC transition IDLE -> ESTOPPED during WS rearm must NOT be swallowed by drain_pre_rearm
+    // and must abort RearmAndReset with E_ESTOP_LATCHED without incrementing home_seq.
+    let ops_before_a1_rpc = ops.lock().unwrap().len();
+    let home_seq_before_a1 = svc.shared_snapshot().read().unwrap().home_seq;
     hooks.publish_idle_then_estop_on_rearm.store(true, Ordering::Release);
     svc.dispatch(UnifiedOrchIntent::RearmAndReset);
     let post_rpc_state = wait_for(&mut svc, Duration::from_secs(4), "a1 in-rpc estop latched", |s| {
-        s.arp_state == ArpState::Estopped && s.last_error_code.is_none()
+        ops.lock().unwrap()[ops_before_a1_rpc..].iter().any(|o| o == "rearm")
+            && s.arp_state == ArpState::Estopped
+            && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+            && s.status.contains("re-latched")
     });
     assert_eq!(post_rpc_state.arp_state, ArpState::Estopped);
+    assert_eq!(post_rpc_state.home_seq, home_seq_before_a1);
     hooks.publish_idle_then_estop_on_rearm.store(false, Ordering::Release);
 
     svc.shutdown();
@@ -4981,6 +5017,304 @@ fn red_green_issue145_a2_robot_still_estopped_after_rearm_same_stop_id_relatches
         5,
     );
     wait_for(&mut svc, Duration::from_secs(4), "a2 relatched on robot-only estopped", |s| {
+        s.arp_state == ArpState::Estopped
+    });
+
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_issue150_heartbeat_failure_racing_with_rearm_never_noops_or_skips_unconfirmed() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-150-race");
+
+    let mut svc = UnifiedOrchService::new();
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-150-race".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-150-race".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "150-race connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // Fail vendor heartbeat AND vendor estop, then immediately dispatch RearmAndReset before ticks
+    // observe the transition: must NEVER no-op to Connected or skip E_STOP_UNCONFIRMED.
+    hooks.fail_estop_vendor.store(true, Ordering::Release);
+    hooks.fail_heartbeat.store(true, Ordering::Release);
+    let ops_before = ops.lock().unwrap().len();
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(60));
+        svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+        let snap = svc.shared_snapshot().read().unwrap().clone();
+        if snap.arp_state == ArpState::Estopped {
+            break;
+        }
+    }
+    let race_snap = wait_for(&mut svc, Duration::from_secs(4), "150-race unconfirmed estop", |s| {
+        s.arp_state == ArpState::Estopped && !s.stop_confirmed
+    });
+    assert_eq!(race_snap.last_error_code.as_deref(), Some("E_STOP_UNCONFIRMED"));
+    assert!(
+        !ops.lock().unwrap()[ops_before..].iter().any(|o| o == "rearm"),
+        "racing RearmAndReset must not send gateway rearm during unconfirmed heartbeat-loss stop"
+    );
+    hooks.fail_estop_vendor.store(false, Ordering::Release);
+    hooks.fail_heartbeat.store(false, Ordering::Release);
+
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_issue150_in_rpc_pre_idle_pre_estop_post_idle_does_not_false_latch() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-150-m");
+
+    let mut svc = UnifiedOrchService::new();
+    *hooks.svc_rx_counter.lock().unwrap() = Some(svc.robot_state_rx_counter());
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-150-m".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-150-m".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "150-m connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "150-m estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+
+    // [IDLE(pre), ESTOPPED(pre), IDLE(post)] in RPC window must NOT falsely latch Connected.
+    hooks
+        .publish_pre_idle_pre_estop_post_idle_on_rearm
+        .store(true, Ordering::Release);
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    wait_for(&mut svc, Duration::from_secs(4), "150-m rearmed clean", |s| {
+        s.arp_state == ArpState::Connected && s.last_error_code.is_none()
+    });
+    thread::sleep(Duration::from_millis(200));
+    svc.poll();
+    assert_eq!(svc.shared_snapshot().read().unwrap().arp_state, ArpState::Connected);
+    hooks
+        .publish_pre_idle_pre_estop_post_idle_on_rearm
+        .store(false, Ordering::Release);
+
+    // [IDLE(pre), ESTOPPED(pre), IDLE(post), ESTOPPED(post)] MUST latch Estopped and abort rearm
+    // with E_ESTOP_LATCHED without publishing success status or incrementing home_seq.
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "150-m estop 2", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    let ops_before_post = ops.lock().unwrap().len();
+    let home_seq_before = svc.shared_snapshot().read().unwrap().home_seq;
+    hooks
+        .publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm
+        .store(true, Ordering::Release);
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    let post = wait_for(&mut svc, Duration::from_secs(4), "150-m trailing estop latches", |s| {
+        ops.lock().unwrap()[ops_before_post..].iter().any(|o| o == "rearm")
+            && s.arp_state == ArpState::Estopped
+            && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+            && s.status.contains("re-latched")
+    });
+    assert_eq!(post.arp_state, ArpState::Estopped);
+    assert_eq!(post.home_seq, home_seq_before);
+    hooks
+        .publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm
+        .store(false, Ordering::Release);
+
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_issue150_post_reply_late_estop_remote_fail_closed_and_retry_recovers() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, _ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-150-r");
+
+    let mut svc = UnifiedOrchService::new();
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-150-r".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-150-r".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "150-r connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    let stop_snap = wait_for(&mut svc, Duration::from_secs(4), "150-r estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    let stop_id = stop_snap.last_stop_id.clone().unwrap();
+
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    wait_for(&mut svc, Duration::from_secs(4), "150-r rearmed", |s| {
+        s.arp_state == ArpState::Connected
+    });
+
+    // Late remote ESTOPPED arriving after WS reply conservatively re-latches fail-closed.
+    let ns_late = hooks.mono_ns.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
+    publish_robot_state_estop(&z_sess, "g1-150-r", "mock-ext-boot", ns_late, &stop_id, true);
+    let relatched = wait_for(&mut svc, Duration::from_secs(4), "150-r remote fail closed", |s| {
+        s.arp_state == ArpState::Estopped
+    });
+    assert!(relatched.stop_confirmed, "stop_confirmed must remain true so retry recovers");
+
+    // Retrying RearmAndReset recovers cleanly to Connected.
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    wait_for(&mut svc, Duration::from_secs(4), "150-r retry recovered", |s| {
+        s.arp_state == ArpState::Connected
+    });
+
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_issue150_robot_only_silent_driver_estop_consistent_fail_closed() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, _ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-150-ro");
+
+    let mut svc = UnifiedOrchService::new();
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-150-ro".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-150-ro".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "150-ro connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // Remote silent-driver robot-only ESTOPPED latches fail-closed.
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "150-ro estop 1", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    wait_for(&mut svc, Duration::from_secs(4), "150-ro rearmed 1", |s| {
+        s.arp_state == ArpState::Connected
+    });
+    let ns_ro = hooks.mono_ns.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
+    publish_robot_state_custom(
+        &z_sess,
+        "g1-150-ro",
+        "IDLE",
+        "ESTOPPED",
+        "mock-ext-boot",
+        ns_ro,
+        "ro-silent-remote",
+        true,
+        5_000,
+    );
+    wait_for(&mut svc, Duration::from_secs(4), "150-ro remote silent latched", |s| {
+        s.arp_state == ArpState::Estopped
+    });
+
+    // Same-host Linux silent-driver robot-only ESTOPPED also latches fail-closed consistently.
+    if let Some(here) = dorobot_studio_core::robot_state::host_boot_id() {
+        svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+        wait_for(&mut svc, Duration::from_secs(4), "150-ro rearmed 2", |s| {
+            s.arp_state == ArpState::Connected
+        });
+        thread::sleep(Duration::from_millis(20));
+        let now_ns = dorobot_studio_core::guided_session::monotonic_ns().unwrap();
+        publish_robot_state_custom(
+            &z_sess,
+            "g1-150-ro",
+            "IDLE",
+            "ESTOPPED",
+            here,
+            now_ns,
+            "ro-silent-local",
+            true,
+            5_000,
+        );
+        wait_for(&mut svc, Duration::from_secs(4), "150-ro same-host silent latched", |s| {
+            s.arp_state == ArpState::Estopped
+        });
+    }
+
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_issue150_same_host_integration_late_pre_rearm_ignored_and_post_rearm_latches() {
+    let Some(here) = dorobot_studio_core::robot_state::host_boot_id() else {
+        // Non-Linux platforms lack /proc/sys/kernel/random/boot_id; covered on Linux CI & WSL2.
+        return;
+    };
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, _ops, _vv, stop, ws_thread, z_sess, _hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-150-local");
+
+    let mut svc = UnifiedOrchService::new();
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-150-local".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-150-local".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "150-local connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    let stop_snap = wait_for(&mut svc, Duration::from_secs(4), "150-local estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    let stop_id = stop_snap.last_stop_id.clone().unwrap();
+
+    // Capture pre-rearm CLOCK_MONOTONIC before RearmAndReset; publish AFTER WS reply returns.
+    let pre_ns = dorobot_studio_core::guided_session::monotonic_ns().unwrap();
+    thread::sleep(Duration::from_millis(15));
+
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    wait_for(&mut svc, Duration::from_secs(4), "150-local rearmed", |s| {
+        s.arp_state == ArpState::Connected
+    });
+
+    publish_robot_state_estop(&z_sess, "g1-150-local", here, pre_ns, &stop_id, true);
+    thread::sleep(Duration::from_millis(200));
+    svc.poll();
+    assert_eq!(
+        svc.shared_snapshot().read().unwrap().arp_state,
+        ArpState::Connected,
+        "same-host late pre-rearm ESTOPPED arriving after WS reply must be ignored"
+    );
+
+    // Post-rearm frame with the SAME sticky stop_id MUST latch immediately.
+    let post_ns = dorobot_studio_core::guided_session::monotonic_ns().unwrap();
+    publish_robot_state_estop(&z_sess, "g1-150-local", here, post_ns, &stop_id, true);
+    wait_for(&mut svc, Duration::from_secs(4), "150-local post-rearm latched", |s| {
         s.arp_state == ArpState::Estopped
     });
 
