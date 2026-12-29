@@ -29,3 +29,30 @@ impl StudioPlugin for TrainingLabPlugin {
         }
     }
 }
+
+/// Top-level Scenes plugin (`Lab::Scene`) reusing `dorobot_robotics_ui` with zero extra crates.
+pub struct SceneLabPlugin;
+impl StudioPlugin for SceneLabPlugin {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: "dorobot.scene_lab",
+            title: "Scenes",
+            api_version: API_VERSION,
+            panels: &[PanelDescriptor {
+                id: "robotics_scene_lab",
+                title: "Scenes",
+                legacy_screen: None,
+            }],
+        }
+    }
+    fn register(&self, vm: &mut ScriptVm) {
+        dorobot_robotics_ui::register(vm);
+    }
+    fn on_shutdown(&self) {}
+    fn create(&self, panel: &str, vm: &mut ScriptVm) -> Result<Box<dyn PluginPanel>, String> {
+        match panel {
+            "robotics_scene_lab" => Ok(Box::new(RoboticsPanel::create(vm, Lab::Scene))),
+            _ => Err(format!("Unknown scene lab panel: {panel}")),
+        }
+    }
+}

@@ -88,6 +88,8 @@ pub(crate) struct MockPluginRuntime {
     pub closed_loop_intents: Vec<ClosedLoopIntent>,
     pub real_capture: RealCaptureController,
     pub local_cloud_demo: Option<LocalCloudDemoServer>,
+    pub has_detached_remote_job: bool,
+    pub detached_remote_job_node_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -239,6 +241,74 @@ impl PluginRuntimeHandle {
             #[cfg(test)]
             Self::Mock(m) => m.lock().unwrap_or_else(|e| e.into_inner()).closed_loop.clone(),
         }
+    }
+
+    pub(crate) fn has_detached_remote_job(&self) -> bool {
+        match self {
+            Self::Live(rt) => rt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .closed_loop
+                .has_detached_remote_job(),
+            #[cfg(test)]
+            Self::Mock(m) => m.lock().unwrap_or_else(|e| e.into_inner()).has_detached_remote_job,
+        }
+    }
+
+    pub(crate) fn has_detached_remote_job_for_node(&self, node_id: &str) -> bool {
+        match self {
+            Self::Live(rt) => rt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .closed_loop
+                .has_detached_remote_job_for_node(node_id),
+            #[cfg(test)]
+            Self::Mock(m) => {
+                let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                g.detached_remote_job_node_id.as_deref() == Some(node_id)
+                    || (g.detached_remote_job_node_id.is_none() && g.has_detached_remote_job)
+            }
+        }
+    }
+
+    /// Unified host E-STOP rearm gate: never clears the global host latch while real-capture
+    /// has a pending/unconfirmed stop or backend `stop_confirmed` is false. When orchestration
+    /// has an active session, holds the host latch until `RearmWithHostEpoch` succeeds.
+    /// Returns `Ok(true)` if cleared immediately (no active orch session), `Ok(false)` if
+    /// queued for backend acknowledgment.
+    pub(crate) fn request_authorized_host_rearm(&self) -> Result<bool, String> {
+        let expected_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
+        if self.with_real_capture(|rc| rc.has_pending_or_unconfirmed_stop()) {
+            return Err(
+                "Cannot clear host E-STOP before stop is confirmed (E_STOP_UNCONFIRMED)".into(),
+            );
+        }
+        let orch = self.orch_snapshot();
+        if !orch.stop_confirmed {
+            return Err(
+                "Cannot clear host E-STOP before backend confirms E-STOP (E_STOP_UNCONFIRMED)"
+                    .into(),
+            );
+        }
+        let orch_active = orch.sim_loopback_active
+            || orch.dsim_connected
+            || orch.arp_state != dorobot_studio_core::arp_backend::ArpState::Disconnected;
+        let host_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+        if orch_active {
+            if host_latched {
+                self.dispatch_orch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch });
+            } else {
+                self.dispatch_orch(UnifiedOrchIntent::RearmAndReset);
+            }
+            return Ok(false);
+        }
+        if host_latched
+            && !dorobot_studio_core::whole_body::clear_host_estop_if_epoch(expected_epoch)
+        {
+            return Err("Host E-STOP epoch changed concurrently (E_ESTOP_LATCHED)".into());
+        }
+        self.with_real_capture(|rc| rc.clear_estop_if_active());
+        Ok(true)
     }
 
     pub(crate) fn dispatch_orch(&self, intent: UnifiedOrchIntent) {

@@ -2,11 +2,17 @@
 //! No simulation, dataset IO, model loading or background learner belongs here.
 use super::*;
 
-fn known_adapter(profile: &str) -> bool {
-    // Existing adapters remain available. This iteration's G1 acceptance scope
-    // does not revoke earlier adapters; worker readiness remains authoritative.
+fn is_qualified_profile(profile: &str) -> bool {
+    let exact = profile.trim();
+    if exact.is_empty() || exact.starts_with("imported:") {
+        return false;
+    }
+    if crate::unified_orchestration::dynamic_profile_spec(exact).is_some() {
+        return true;
+    }
+    // Existing workbench adapter aliases remain available; worker readiness remains authoritative.
     matches!(
-        profile,
+        exact,
         "g1u1-fixed-dex1-3cam"
             | "g1-23dof-rev-1-0-dex1-3cam-candidate-v1"
             | "dual-ur3-2f85-3cam"
@@ -14,7 +20,15 @@ fn known_adapter(profile: &str) -> bool {
             | "zealot-g1-stand23"
             | "zealot-g1-walk23"
             | "zealot-g1-walk23-straight"
+            | "so101_follower"
+            | "so101"
+            | "so100"
+            | "adora_nano"
     )
+}
+
+fn known_adapter(profile: &str) -> bool {
+    is_qualified_profile(profile)
 }
 
 fn latest_dataset_check<'a>(
@@ -57,6 +71,44 @@ fn released_input(s: &RoboticsSnapshot, dataset: &DatasetRecord) -> bool {
 
 impl RoboticsPanel {
     pub(super) fn build_training_workflow(&self, cx: &mut Cx, parent: &WidgetRef) {
+        if self.section == Section::Models {
+            let row = cx.with_vm(|vm| {
+                let value = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:Fit flow:Down spacing:6}
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            let items = [
+                ("exec_target_btn_local", "本地仿真", "Local Sim"),
+                ("exec_target_btn_remote_sim", "外部 DSIM·Isaac", "Remote DSIM/Isaac"),
+                ("exec_target_btn_real_vla", "实机 ARP+VLA", "Real ARP+VLA"),
+                ("exec_target_btn_nexus", "Nexus 仿真推理", "Nexus Sim Rollout"),
+            ];
+            for (r_idx, chunk) in items.chunks(2).enumerate() {
+                let sub = cx.with_vm(|vm| {
+                    let value = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}}
+                    });
+                    WidgetRef::script_from_value(vm, value)
+                });
+                for (id, zh, en) in chunk {
+                    let btn = cx.with_vm(|vm| {
+                        let value = script_eval!(vm, {
+                            use mod.prelude.widgets.* use mod.widgets.*
+                            mod.widgets.robotics.Action{width:Fill height:30 min_height:30 padding:Inset{left:8 right:8 top:0 bottom:0}}
+                        });
+                        WidgetRef::script_from_value(vm, value)
+                    });
+                    btn.set_text(cx, self.tr(zh, en));
+                    Self::append(cx, &sub, id, btn);
+                }
+                Self::append(cx, &row, &format!("exec_target_r{r_idx}"), sub);
+            }
+            Self::append(cx, parent, "exec_target_row", row);
+            self.sync_exec_target_buttons(cx);
+        }
         if self.lab != Lab::Training {
             return;
         }
@@ -65,6 +117,63 @@ impl RoboticsPanel {
             WidgetRef::script_from_value(vm, value)
         });
         Self::append(cx, parent, "robotics_training_workflow", widget);
+    }
+
+    pub(super) fn sync_exec_target_buttons(&self, cx: &mut Cx) {
+        if self.section != Section::Models {
+            return;
+        }
+        let active = self.exec_target_index.min(3);
+        for (idx, path) in [
+            ids!(exec_target_btn_local) as &[LiveId],
+            ids!(exec_target_btn_remote_sim),
+            ids!(exec_target_btn_real_vla),
+            ids!(exec_target_btn_nexus),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let btn = self.root.widget(cx, path);
+            if !btn.is_empty() {
+                style::set_toggle_active(cx, &btn, idx == active);
+            }
+        }
+    }
+
+    pub(super) fn current_execution_target(&self) -> PolicyExecutionTarget {
+        match crate::policy_rollout::target_from_picker_index(self.exec_target_index) {
+            "remote_sim_protocol" => PolicyExecutionTarget::RemoteSimProtocol {
+                protocol: RemoteSimProtocolKind::DsimTcp,
+                control_endpoint: self.last_dsim_endpoint.clone(),
+                data_endpoint: None,
+            },
+            "arp_live_robot" => PolicyExecutionTarget::ArpLiveRobot {
+                robot_id: self.selected(Kind::Device).map(|r| r.id).unwrap_or_default(),
+                arp_ws_url: String::new(),
+                zenoh_endpoint: String::new(),
+                vla_server_url: String::new(),
+                c3_signoff_sha256: String::new(),
+            },
+            "nexus_rollout" => {
+                let ckpt = self
+                    .sim_vr_ui
+                    .nexus_rollout_ckpt_input
+                    .as_ref()
+                    .map(|w| w.text().trim().to_string())
+                    .unwrap_or_default();
+                let steps = self
+                    .sim_vr_ui
+                    .nexus_rollout_steps_input
+                    .as_ref()
+                    .and_then(|w| w.text().trim().parse::<u64>().ok())
+                    .unwrap_or(300);
+                PolicyExecutionTarget::NexusRollout {
+                    checkpoint: PathBuf::from(ckpt),
+                    rollout_steps: steps,
+                }
+            }
+            _ => PolicyExecutionTarget::LocalWorkbenchSim,
+        }
     }
 
     pub(super) fn training_workflow_reason(
@@ -141,6 +250,12 @@ impl RoboticsPanel {
             ));
         }
         if operation == Collect {
+            if let Some(t) = task {
+                let eff = self.effective_task_state(s, t);
+                if let Err(err) = crate::task_lifecycle::can_start_capture(eff) {
+                    return Some(err);
+                }
+            }
             if !self
                 .parse::<u64>("episodes")
                 .ok()
@@ -407,10 +522,51 @@ impl RoboticsPanel {
                 self.tr("当前前置条件", "Current prerequisite")
             ));
         }
+        if self.section == Section::Models {
+            let target = self.current_execution_target();
+            let proto_label =
+                crate::policy_rollout::describe_remote_sim_protocol(RemoteSimProtocolKind::DsimTcp);
+            let target_line = if let Some(model) = model_ref
+                .as_ref()
+                .and_then(|r| s.resources.models.get(&r.key()))
+            {
+                match crate::policy_rollout::validate_model_for_target(model, &target) {
+                    Ok(plan) => format!(
+                        "{} ({proto_label}): {}",
+                        self.tr("执行目标", "Execution target"),
+                        plan.evidence_grade.as_str()
+                    ),
+                    Err(err) => {
+                        let gate = if self.exec_target_index == 2 {
+                            " [WAIT_DEVICE]"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "{} ({proto_label}){gate}: {err}",
+                            self.tr("执行目标受阻", "Execution target blocked")
+                        )
+                    }
+                }
+            } else {
+                let gate = if self.exec_target_index == 2 {
+                    " · WAIT_DEVICE"
+                } else {
+                    ""
+                };
+                format!(
+                    "{}: {} ({proto_label}){gate}",
+                    self.tr("执行目标", "Execution target"),
+                    crate::policy_rollout::target_from_picker_index(self.exec_target_index)
+                )
+            };
+            lines.push(target_line);
+        }
         lines.join("\n")
     }
 
     pub(super) fn sync_training_workflow(&self, cx: &mut Cx, s: &RoboticsSnapshot) {
+        self.sync_exec_target_buttons(cx);
         if self.lab != Lab::Training {
             return;
         }
@@ -446,12 +602,21 @@ impl RoboticsPanel {
             )
             .into()
         };
-        self.root
-            .label(cx, ids!(robotics_training_workflow))
-            .set_text(cx, &summary);
+        let hide_empty_legacy = matches!(
+            self.section,
+            Section::Capture | Section::Train | Section::Orchestration
+        ) && task.is_none();
+        let wf = self.root.widget(cx, ids!(robotics_training_workflow));
+        wf.set_visible(cx, !hide_empty_legacy);
+        if !hide_empty_legacy {
+            self.root
+                .label(cx, ids!(robotics_training_workflow))
+                .set_text(cx, &summary);
+        }
         self.root
             .label(cx, ids!(robotics_training_workflow_details))
             .set_text(cx, &self.training_workflow_text(s));
+        self.sync_exec_target_buttons(cx);
     }
 }
 

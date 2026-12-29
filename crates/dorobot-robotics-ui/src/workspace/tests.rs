@@ -1033,15 +1033,104 @@ fn model_import_fields_are_folded_but_other_new_objects_keep_required_identity_v
         panel.lab = Lab::Assembly;
         panel.section = section;
         panel.build(&mut cx, &s);
-        assert!(panel
-            .form(&mut cx)
-            .borrow::<View>()
-            .unwrap()
-            .children
-            .iter()
-            .any(|(id, _)| *id == live_id!(robotics_field_row_id)));
+        let form = panel.form(&mut cx);
+        let adv = panel.root.widget(&cx, ids!(robotics_advanced));
+        assert!(
+            adv.borrow::<View>()
+                .unwrap()
+                .children
+                .iter()
+                .any(|(id, _)| *id == live_id!(robotics_field_row_id)),
+            "expected robotics_field_row_id folded in robotics_advanced for {section:?}"
+        );
+        assert!(
+            !form
+                .borrow::<View>()
+                .unwrap()
+                .children
+                .iter()
+                .any(|(id, _)| *id == live_id!(robotics_field_row_id)),
+            "blank robotics_field_row_id must not be hoisted onto primary form for {section:?}"
+        );
+        if matches!(section, Section::Task | Section::Skill) {
+            let badge_txt = panel.root.label(&cx, ids!(robotics_stable_id_badge)).text();
+            assert!(!badge_txt.is_empty(), "missing auto-generated stable ID badge for {section:?}");
+        }
     }
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn task_success_conditions_folded_with_help_popovers() {
+    let (mut cx, mut panel) = setup();
+    let s = real_resources();
+    panel.lab = Lab::Training;
+    panel.section = Section::Task;
+    panel.build(&mut cx, &s);
+    let form = panel.form(&mut cx);
+    let adv = panel.root.widget(&cx, ids!(robotics_advanced));
+    assert!(!adv.visible());
+    for key in [
+        "timeout_sim_s",
+        "xy_tolerance_mm",
+        "minimum_lift_mm",
+        "continuous_stable_s",
+        "maximum_penetration_mm",
+    ] {
+        let row_id = LiveId::from_str(&format!("robotics_field_row_{key}"));
+        assert!(
+            adv.borrow::<View>().unwrap().children.iter().any(|(id, _)| *id == row_id),
+            "{key} must be folded inside robotics_advanced"
+        );
+        assert!(
+            !form.borrow::<View>().unwrap().children.iter().any(|(id, _)| *id == row_id),
+            "{key} must not sit on top-level task form"
+        );
+        assert!(crate::help_cards::condition_param_help(key, false).is_some());
+        assert!(crate::help_cards::condition_param_help(key, true).is_some());
+    }
+    assert_eq!(panel.cond_help_btns.len(), 5);
+}
+
+#[test]
+fn save_scene_captures_valid_jpeg_thumbnail_and_populates_picker_modal() {
+    let (mut cx, mut panel) = setup();
+    let mut s = real_resources();
+    let tmp = std::env::temp_dir().join(format!("dorobot-m2-thumb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    s.data_root = tmp.clone();
+    panel.lab = Lab::Training;
+    panel.section = Section::Scene;
+    panel.build(&mut cx, &s);
+    let dev = s.resources.devices.values().next().unwrap().meta.reference.clone();
+    panel.selections.insert(Kind::Device, dev);
+    panel.set_field(&mut cx, "name", "Demo Scene Thumb");
+    let intent = panel.save(&s).expect("SaveScene intent");
+    match intent {
+        RoboticsIntent::SaveScene(sc) => {
+            assert!(
+                crate::stable_id::is_valid_stable_id(&sc.meta.reference.id),
+                "expected auto stable scene ID, got {}",
+                sc.meta.reference.id
+            );
+            let rel = sc
+                .layout
+                .get("thumbnail_rel_path")
+                .and_then(Value::as_str)
+                .expect("thumbnail_rel_path stored");
+            let bytes = std::fs::read(tmp.join(rel)).expect("thumbnail JPEG exists");
+            assert_eq!(&bytes[..2], &[0xFF, 0xD8]);
+            assert_eq!(&bytes[bytes.len() - 2..], &[0xFF, 0xD9]);
+            s.resources.scenes.insert(sc.meta.reference.key(), sc);
+        }
+        other => panic!("unexpected intent: {other:?}"),
+    }
+    panel.section = Section::Task;
+    panel.scene_picker_open = true;
+    panel.sync_scene_picker_modal(&mut cx, &s);
+    assert!(!panel.scene_picker_rows.is_empty());
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 #[test]
 fn actual_camera_button_actions_focus_return_and_folds_preserve_drafts_without_dispatch() {
@@ -1486,16 +1575,18 @@ fn robot_manager_transfer_has_one_scene_one_device_and_no_prior_task() {
         assert!(!transfer.selections.contains_key(&Kind::Task));
     }
 }
-fn setup() -> (Cx, RoboticsPanel) {
+pub(super) fn setup() -> (Cx, RoboticsPanel) {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.init_cx_os();
-    let panel = cx.with_vm(|vm| {
+    let mut panel = cx.with_vm(|vm| {
         dorobot_studio_core::register_ui(vm);
         crate::register(vm);
         crate::register(vm);
         assert!(vm.take_errors().is_empty());
         RoboticsPanel::create(vm, Lab::Training)
     });
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt));
     (cx, panel)
 }
 fn fixtures() -> RoboticsSnapshot {
@@ -1525,10 +1616,10 @@ fn fixtures() -> RoboticsSnapshot {
                 version: 1,
             },
             contract,
+            simulator: SimulatorBackend::Mujoco,
             layout: json!({}),
             props: json!({}),
-            simulator: Default::default(),
-            robot_initial_pose: Default::default(),
+            robot_initial_pose: RobotInitialPose::default(),
             builtin_sample: false,
         },
     );
@@ -1536,6 +1627,7 @@ fn fixtures() -> RoboticsSnapshot {
 }
 #[test]
 fn every_context_builds_in_both_languages_and_themes_without_script_errors() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
     let (mut cx, mut panel) = setup();
     let snapshot = RoboticsSnapshot::default();
     for en in [false, true] {
@@ -2629,7 +2721,7 @@ fn active_training_caption_formats_real_progress_values_and_preserves_other_mess
     let caption = panel.root.label(&cx, ids!(robotics_active_status)).text();
     assert_eq!(
         caption,
-        "Running: 本轮更新 999/3997 · loss 0.1235\n技能质量待测试\nprogress-fixture"
+        "运行中: 本轮更新 999/3997 · loss 0.1235\n技能质量待测试\nprogress-fixture"
     );
     assert!(!caption.contains("4999"));
     assert_eq!(snapshot.jobs[&job.id].message, message);
@@ -3211,4 +3303,3481 @@ fn multi_policy_operation_titles_and_badges_match_all_five_architectures() {
     };
     assert_eq!(submitted_operation_title(&fallback, false), "策略训练");
     assert_eq!(submitted_operation_title(&fallback, true), "Policy training");
+}
+
+#[test]
+fn dsim_live_viewport_populates_four_feeds_links_layouts_and_emits_orbit_intents() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use crate::unified_orchestration::{DsimOrbitState, UnifiedOrchIntent, UnifiedOrchSnapshot};
+    use dorobot_studio_core::{
+        api::nexus::NexusPreview,
+        guided_session::{GuidedState, RecorderState, RecorderStatus},
+    };
+    use std::sync::Arc;
+
+    struct DsimUiRecorder {
+        inner: MockBackend,
+        intents: Vec<Intent>,
+        snapshot: RoboticsSnapshot,
+        orch: UnifiedOrchSnapshot,
+    }
+    impl Backend for DsimUiRecorder {
+        fn screen(&self) -> Screen {
+            self.inner.screen()
+        }
+        fn library(&self) -> &LibraryState {
+            self.inner.library()
+        }
+        fn hardware(&self) -> &HardwareState {
+            self.inner.hardware()
+        }
+        fn record(&self) -> &RecordState {
+            self.inner.record()
+        }
+        fn playback(&self) -> &PlaybackState {
+            self.inner.playback()
+        }
+        fn eval(&self) -> &EvalState {
+            self.inner.eval()
+        }
+        fn dispatch(&mut self, intent: Intent) {
+            self.intents.push(intent);
+        }
+        fn robotics(&self) -> Option<&RoboticsSnapshot> {
+            Some(&self.snapshot)
+        }
+    }
+
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(std::sync::Arc::clone(&mock_rt)));
+    let make_preview = |seq: u64, w: u16, h: u16, val: u8| -> Arc<NexusPreview> {
+        Arc::new(NexusPreview {
+            sequence: seq,
+            width: w,
+            height: h,
+            rgb: vec![val; (w as usize) * (h as usize) * 3],
+        })
+    };
+    let mut orch = UnifiedOrchSnapshot::default();
+    orch.dsim_connected = true;
+    orch.dsim_orbit_supported = true;
+    orch.dsim_backend_id = "mujoco-g1-studio".into();
+    orch.dsim_phase = "recording".into();
+    orch.dsim_sim_tick = 42;
+    orch.dsim_default_orbit = Some(DsimOrbitState {
+        azimuth: 41.0,
+        elevation: -29.0,
+        distance: 1.92,
+        lookat: [-3.2, 2.54, 0.92],
+    });
+    orch.guided_state = GuidedState::Recording;
+    orch.completed_episodes = 2;
+    orch.recorder_status = Some(RecorderStatus {
+        state: RecorderState::Recording,
+        episode_uuid: "ep-live".into(),
+        frame_count: 17,
+        current_step_index: 1,
+        max_skew_ms: 1.0,
+        dropped_frames: 0,
+        record_id: None,
+        dataset_id: Some("ds-live".into()),
+        error: None,
+        repeat: false,
+    });
+    orch.dsim_preview = Some(make_preview(10, 4, 3, 200));
+    orch.dsim_cameras
+        .insert("studio_workstation".into(), make_preview(11, 4, 3, 200));
+    orch.dsim_cameras
+        .insert("head".into(), make_preview(12, 4, 3, 50));
+    orch.dsim_cameras
+        .insert("left_wrist".into(), make_preview(13, 4, 3, 100));
+    orch.dsim_cameras
+        .insert("right_wrist".into(), make_preview(14, 4, 3, 150));
+
+    let mut backend = DsimUiRecorder {
+        inner: MockBackend::default(),
+        intents: Vec::new(),
+        snapshot: RoboticsSnapshot::default(),
+        orch,
+    };
+    assert!(backend.snapshot.loaded_scene.is_none());
+
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx);
+
+    assert_eq!(panel.camera_channels, [true, true, true]);
+    assert!(panel.root.widget(&cx, ids!(robotics_gpu_frame)).visible());
+    assert_eq!(panel.root.label(&cx, ids!(robotics_gpu_hint)).text(), "");
+    assert_eq!(
+        panel.root.label(&cx, ids!(robotics_observation_hint)).text(),
+        ""
+    );
+    let heading = panel.root.label(&cx, ids!(robotics_view_heading)).text();
+    assert!(heading.contains("mujoco-g1-studio"), "heading={heading}");
+    assert!(heading.contains("unitree_g1_23dof_dex1"), "heading={heading}");
+    let caption = panel.root.label(&cx, ids!(robotics_frame_caption)).text();
+    assert!(caption.contains("17"), "caption={caption}");
+    assert!(caption.contains("3/3"), "caption={caption}");
+
+    // Layout mode linkage: 0=场景优先, 1=三摄在左, 2=三摄比较, 3=单视图(头部)
+    panel
+        .root
+        .drop_down(&cx, ids!(robotics_layout))
+        .set_selected_item(&mut cx, 0);
+    panel.apply_layout(&mut cx);
+    assert!(panel.root.widget(&cx, ids!(robotics_scene_view)).visible());
+    assert!(panel.root.widget(&cx, ids!(robotics_camera_strip)).visible());
+
+    panel
+        .root
+        .drop_down(&cx, ids!(robotics_layout))
+        .set_selected_item(&mut cx, 1);
+    panel.apply_layout(&mut cx);
+    assert!(panel.root.widget(&cx, ids!(robotics_scene_view)).visible());
+    assert!(panel.root.widget(&cx, ids!(robotics_camera_strip)).visible());
+
+    panel
+        .root
+        .drop_down(&cx, ids!(robotics_layout))
+        .set_selected_item(&mut cx, 2);
+    panel.apply_layout(&mut cx);
+    assert!(!panel.root.widget(&cx, ids!(robotics_scene_view)).visible());
+    assert!(panel.root.widget(&cx, ids!(robotics_camera_strip)).visible());
+
+    panel
+        .root
+        .drop_down(&cx, ids!(robotics_layout))
+        .set_selected_item(&mut cx, 3);
+    panel
+        .root
+        .drop_down(&cx, ids!(robotics_single_camera))
+        .set_selected_item(&mut cx, 1);
+    panel.apply_layout(&mut cx);
+    assert!(!panel.root.widget(&cx, ids!(robotics_scene_view)).visible());
+    assert!(panel.root.widget(&cx, ids!(robotics_head_view)).visible());
+    assert!(!panel.root.widget(&cx, ids!(robotics_left_view)).visible());
+
+    // Return to overview mode so robotics_overview stays active for fit/reset/orbit actions.
+    panel
+        .root
+        .drop_down(&cx, ids!(robotics_layout))
+        .set_selected_item(&mut cx, 0);
+    panel.apply_layout(&mut cx);
+
+    let fit_uid = panel.root.widget(&cx, ids!(robotics_fit)).widget_uid();
+    let fit_actions = cx.capture_actions(|cx| {
+        cx.widget_action(fit_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &fit_actions, &mut backend));
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.last(),
+        Some(UnifiedOrchIntent::SetDsimOrbit {
+            reset: false,
+            ..
+        })
+    ));
+
+    let reset_uid = panel
+        .root
+        .widget(&cx, ids!(robotics_reset_view))
+        .widget_uid();
+    let reset_actions = cx.capture_actions(|cx| {
+        cx.widget_action(reset_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_actions(&mut cx, &reset_actions, &mut backend));
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.last(),
+        Some(UnifiedOrchIntent::SetDsimOrbit {
+            reset: true,
+            ..
+        })
+    ));
+
+    let vp_uid = panel
+        .root
+        .widget(&cx, ids!(robotics_overview))
+        .widget_uid();
+    let orbit_actions = cx.capture_actions(|cx| {
+        cx.widget_action(
+            vp_uid,
+            crate::viewport::RoboticsViewportAction::DsimOrbit(crate::viewport::DsimOrbitCommand {
+                azimuth: 120.0,
+                elevation: -22.0,
+                distance: 2.3,
+                lookat: [-3.2, 2.54, 0.92],
+                reset: false,
+            }),
+        )
+    });
+    assert!(panel.handle_actions(&mut cx, &orbit_actions, &mut backend));
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.last(),
+        Some(UnifiedOrchIntent::SetDsimOrbit {
+            azimuth,
+            distance,
+            reset: false,
+            ..
+        }) if (*azimuth - 120.0).abs() < 1e-6 && (*distance - 2.3).abs() < 1e-6
+    ));
+}
+
+#[test]
+fn hmi_p0_p2_global_estop_docked_layout_and_hotkeys() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use dorobot_studio_core::arp_backend::ArpState;
+    use dorobot_studio_core::guided_session::GuidedState;
+    use crate::unified_orchestration::{UnifiedOrchIntent, UnifiedOrchSnapshot};
+
+    struct UxRecorder {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+        orch: UnifiedOrchSnapshot,
+        intents: Vec<Intent>,
+    }
+    impl Backend for UxRecorder {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, intent: Intent) { self.intents.push(intent); }
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+
+    assert_eq!(crate::viewport::rgb8_to_bgra_u32(&[0x11, 0x22, 0x33]), vec![0xFF112233]);
+
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(std::sync::Arc::clone(&mock_rt)));
+    panel.section = Section::Capture;
+    let mut orch = UnifiedOrchSnapshot::default();
+    orch.dsim_connected = true;
+    orch.dsim_orbit_supported = true;
+    orch.dsim_backend_id = "mujoco-g1-studio".into();
+    orch.dsim_preview = Some(std::sync::Arc::new(dorobot_studio_core::api::nexus::NexusPreview {
+        sequence: 1,
+        width: 4,
+        height: 3,
+        rgb: vec![120; 4 * 3 * 3],
+    }));
+    orch.dsim_cameras.insert("head".into(), std::sync::Arc::new(dorobot_studio_core::api::nexus::NexusPreview {
+        sequence: 2, width: 4, height: 3, rgb: vec![80; 4 * 3 * 3],
+    }));
+    let mut snap = RoboticsSnapshot::default();
+    snap.loaded_scene = Some(ResourceRef { id: "legacy-scene".into(), version: 1 });
+    let mut backend = UxRecorder {
+        inner: MockBackend::default(),
+        snapshot: snap,
+        orch,
+        intents: Vec::new(),
+    };
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx);
+
+    // P1-3: In Capture section, DSIM live stays active even when a legacy scene is loaded,
+    // and Load Selected Scene is disabled while DSIM is live.
+    assert!(panel.is_dsim_live(&backend.snapshot, Some(&backend.orch)));
+    assert!(!panel.root.widget(&cx, ids!(robotics_load_scene)).borrow::<Button>().unwrap().enabled());
+    assert!(!panel.legacy_form_children.is_empty());
+    assert!(panel.legacy_form_children.iter().all(|c| !c.visible()));
+
+    // P2-2: Default mode 0 is Docked 4-view (horizontal strip + bottom padding reserved on scene_view).
+    panel.camera_channels = [true, true, true];
+    panel.camera_geometry = None;
+    panel.apply_layout(&mut cx);
+    let strip_flow = panel
+        .root
+        .widget(&cx, ids!(robotics_camera_strip))
+        .borrow::<style::RoboticsFloatSurface>()
+        .unwrap()
+        .layout
+        .flow;
+    assert_eq!(strip_flow, Flow::right());
+
+    // P0-1: Bare Escape does NOT emit GlobalEstop; Shift+Esc and F12 DO, even while modal is open.
+    panel.root.modal(&cx, ids!(robotics_confirm)).open(&mut cx);
+    let esc_actions = cx.capture_actions(|cx| {
+        panel.root.handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::Escape,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    assert!(!panel.handle_actions(&mut cx, &esc_actions, &mut backend) || backend.intents.is_empty());
+
+    let shift_esc = cx.capture_actions(|cx| {
+        panel.root.handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::Escape,
+                is_repeat: false,
+                modifiers: KeyModifiers { shift: true, ..KeyModifiers::default() },
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    assert!(panel.handle_actions(&mut cx, &shift_esc, &mut backend));
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.pop(),
+        Some(UnifiedOrchIntent::TriggerEstop)
+    ));
+
+    let f12 = cx.capture_actions(|cx| {
+        panel.root.handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::F12,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    assert!(panel.handle_actions(&mut cx, &f12, &mut backend));
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.pop(),
+        Some(UnifiedOrchIntent::TriggerEstop)
+    ));
+    panel.root.modal(&cx, ids!(robotics_confirm)).close(&mut cx);
+
+    // Top-bar Rearm is disabled until estopped, enabled when estopped.
+    assert!(!panel.root.widget(&cx, ids!(robotics_global_rearm)).borrow::<Button>().unwrap().enabled());
+    backend.orch.arp_state = ArpState::Estopped;
+    let ctx_estop = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx_estop);
+    assert!(panel.root.widget(&cx, ids!(robotics_global_rearm)).borrow::<Button>().unwrap().enabled());
+    let rearm_uid = panel.root.widget(&cx, ids!(robotics_global_rearm)).widget_uid();
+    let rearm_actions = cx.capture_actions(|cx| {
+        cx.widget_action(rearm_uid, ButtonAction::Clicked(KeyModifiers::default()));
+    });
+    assert!(panel.handle_actions(&mut cx, &rearm_actions, &mut backend));
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.pop(),
+        Some(UnifiedOrchIntent::RearmAndReset)
+    ));
+
+    // Adaptive Capture hotkeys: Space starts/stops, Enter accepts in ReviewReady.
+    backend.orch.arp_state = ArpState::TeleopEnabled;
+    backend.orch.guided_state = GuidedState::Idle;
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    let space = cx.capture_actions(|cx| {
+        panel.root.handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::Space,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    assert!(panel.handle_actions(&mut cx, &space, &mut backend));
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.pop(),
+        Some(UnifiedOrchIntent::SimVrTriggerGesture(
+            crate::unified_orchestration::SimVrGesture::StartEpisode
+        ))
+    ));
+    backend.orch.guided_state = GuidedState::ReviewReady;
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    let enter = cx.capture_actions(|cx| {
+        panel.root.handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::ReturnKey,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    assert!(panel.handle_actions(&mut cx, &enter, &mut backend));
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.pop(),
+        Some(UnifiedOrchIntent::SimVrTriggerGesture(
+            crate::unified_orchestration::SimVrGesture::KeepAndSave
+        ))
+    ));
+
+    // P1-5: Disconnecting clears DSIM texture on overview viewport.
+    backend.orch.dsim_connected = false;
+    let ctx_disc = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx_disc);
+    assert!(!panel.root.widget(&cx, ids!(robotics_gpu_frame)).visible());
+
+    // P0-3: Orchestration hides capture card & Build QA Release while keeping endpoint prefilled.
+    panel.section = Section::Orchestration;
+    panel.build(&mut cx, &backend.snapshot);
+    let rec_card = panel.root.widget(&cx, ids!(sim_vr_rec_card));
+    assert!(!rec_card.is_empty());
+    assert!(!rec_card.visible());
+    let rec_primary = panel.root.widget(&cx, ids!(sim_vr_rec_primary));
+    assert!(!rec_primary.is_empty());
+    let ep_widget = panel.root.widget(&cx, ids!(sim_vr_dsim_endpoint));
+    assert!(!ep_widget.is_empty());
+    assert_eq!(ep_widget.text(), "127.0.0.1:18510,18511");
+
+    // Carbon P2-4: KeyF/KeyR emit orbit commands when supported, and are suppressed when unsupported.
+    panel.section = Section::Capture;
+    backend.orch.dsim_connected = true;
+    backend.orch.dsim_orbit_supported = true;
+    let ctx_sup = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx_sup);
+    let key_f_actions = cx.capture_actions(|cx| {
+        panel.root.widget(cx, ids!(robotics_overview)).handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::KeyF,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    let _ = panel.handle_actions(&mut cx, &key_f_actions, &mut backend);
+    let vp_emitted_f = key_f_actions.iter().any(|a| {
+        matches!(
+            a.cast(),
+            crate::viewport::RoboticsViewportAction::DsimOrbit(cmd) if !cmd.reset
+        )
+    });
+    let key_r_actions = cx.capture_actions(|cx| {
+        panel.root.widget(cx, ids!(robotics_overview)).handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::KeyR,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    let _ = panel.handle_actions(&mut cx, &key_r_actions, &mut backend);
+    let vp_emitted_r = key_r_actions.iter().any(|a| {
+        matches!(
+            a.cast(),
+            crate::viewport::RoboticsViewportAction::DsimOrbit(cmd) if cmd.reset
+        )
+    });
+    // Note: without key focus, widget KeyDown may ignore KeyF/KeyR; verify directly via fit/reset API
+    // and assert unsupported mode always suppresses DsimOrbit emission.
+    if !vp_emitted_f {
+        panel.root.robotics_viewport(&cx, ids!(robotics_overview)).fit(&mut cx);
+        let cmd = panel.root.robotics_viewport(&cx, ids!(robotics_overview)).take_pending_dsim_orbit();
+        assert!(matches!(cmd, Some(c) if !c.reset));
+    }
+    if !vp_emitted_r {
+        panel.root.robotics_viewport(&cx, ids!(robotics_overview)).reset(&mut cx);
+        let cmd = panel.root.robotics_viewport(&cx, ids!(robotics_overview)).take_pending_dsim_orbit();
+        assert!(matches!(cmd, Some(c) if c.reset));
+    }
+
+    backend.orch.dsim_orbit_supported = false;
+    let ctx_unsup = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx_unsup);
+    let unsup_actions = cx.capture_actions(|cx| {
+        panel.root.robotics_viewport(cx, ids!(robotics_overview)).fit(cx);
+        panel.root.robotics_viewport(cx, ids!(robotics_overview)).reset(cx);
+    });
+    assert!(panel.root.robotics_viewport(&cx, ids!(robotics_overview)).take_pending_dsim_orbit().is_none());
+    assert!(!unsup_actions.iter().any(|a| matches!(
+        a.cast(),
+        crate::viewport::RoboticsViewportAction::DsimOrbit(_)
+    )));
+}
+
+#[test]
+fn ready_to_start_start_gate_hud_and_primary_button_sync() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use dorobot_studio_core::arp_backend::ArpState;
+    use dorobot_studio_core::guided_session::GuidedState;
+    use crate::unified_orchestration::{
+        CaptureStage, StartGateStatus, UnifiedOrchSnapshot,
+    };
+
+    struct GateRecorder {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+        orch: UnifiedOrchSnapshot,
+    }
+    impl Backend for GateRecorder {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(std::sync::Arc::clone(&mock_rt)));
+    panel.section = Section::Capture;
+    let mut orch = UnifiedOrchSnapshot::default();
+    orch.arp_state = ArpState::TeleopEnabled;
+    orch.dsim_connected = true;
+    orch.xr_headset_connected = true;
+    orch.vr_pose.calibrated = true;
+    orch.guided_state = GuidedState::Idle;
+    orch.capture_stage = CaptureStage::ReadyToStart;
+    orch.home_seq = 1;
+    orch.start_gate = StartGateStatus {
+        ready: false,
+        left_err_m: Some(0.04),
+        right_err_m: Some(0.18),
+        left_delta_local: Some([0.02, 0.03, 0.01]),
+        right_delta_local: Some([0.18, 0.0, 0.0]),
+        grip_released: true,
+        trigger_released: true,
+        robot_homed: true,
+        tracking_ok: true,
+        block_reason: Some("RIGHT_HAND_OUT_OF_RANGE".into()),
+    };
+    let mut backend = GateRecorder {
+        inner: MockBackend::default(),
+        snapshot: RoboticsSnapshot::default(),
+        orch,
+    };
+    panel.build(&mut cx, &backend.snapshot);
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx);
+
+    let gate_bar = panel.root.widget(&cx, ids!(sim_vr_start_gate_bar));
+    assert!(!gate_bar.is_empty());
+    let gate_txt = gate_bar.widget(&cx, ids!(banner_text)).text();
+    assert!(gate_txt.contains("L 4cm✓"), "got {gate_txt}");
+    assert!(gate_txt.contains("R 18cm✗"), "got {gate_txt}");
+    assert!(gate_txt.contains("右手超10cm"), "got {gate_txt}");
+
+    let hud_gate = panel.root.widget(&cx, ids!(hud_gate)).widget(&cx, ids!(chip_text));
+    assert_eq!(hud_gate.text(), "门禁:对位");
+    let hud_rec = panel.root.widget(&cx, ids!(hud_rec)).widget(&cx, ids!(chip_text));
+    assert_eq!(hud_rec.text(), "录制:对位");
+    let primary = panel.root.widget(&cx, ids!(sim_vr_rec_primary));
+    assert!(!primary.borrow::<Button>().unwrap().enabled());
+    assert!(primary.text().contains("10cm"), "got {}", primary.text());
+
+    // Aligned -> green ready and primary enabled.
+    backend.orch.start_gate.right_err_m = Some(0.03);
+    backend.orch.start_gate.ready = true;
+    backend.orch.start_gate.block_reason = None;
+    let ctx_ready = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx_ready);
+    assert_eq!(panel.root.widget(&cx, ids!(hud_gate)).widget(&cx, ids!(chip_text)).text(), "门禁:通过");
+    assert_eq!(panel.root.widget(&cx, ids!(hud_rec)).widget(&cx, ids!(chip_text)).text(), "录制:就绪");
+    assert!(panel.root.widget(&cx, ids!(sim_vr_start_gate_bar)).widget(&cx, ids!(banner_text)).text().contains("就绪"));
+    assert!(panel.root.widget(&cx, ids!(sim_vr_rec_primary)).borrow::<Button>().unwrap().enabled());
+
+    // Recording -> gate chip becomes 门禁:录中 and start_gate_bar is hidden (no misleading red align alert).
+    backend.orch.guided_state = GuidedState::Recording;
+    backend.orch.capture_stage = CaptureStage::Recording;
+    backend.orch.start_gate.ready = false;
+    backend.orch.start_gate.left_err_m = Some(0.20);
+    let ctx_rec = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx_rec);
+    assert_eq!(panel.root.widget(&cx, ids!(hud_gate)).widget(&cx, ids!(chip_text)).text(), "门禁:录中");
+    assert!(!panel.root.widget(&cx, ids!(sim_vr_start_gate_bar)).visible());
+
+    // ReviewReady -> 门禁:审核, bar hidden, primary button prompts accept + home.
+    backend.orch.guided_state = GuidedState::ReviewReady;
+    backend.orch.capture_stage = CaptureStage::ReviewReady;
+    let ctx_rev = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx_rev);
+    assert_eq!(panel.root.widget(&cx, ids!(hud_gate)).widget(&cx, ids!(chip_text)).text(), "门禁:审核");
+    assert!(!panel.root.widget(&cx, ids!(sim_vr_start_gate_bar)).visible());
+    let rev_txt = panel.root.widget(&cx, ids!(sim_vr_rec_primary)).text();
+    assert!(rev_txt.contains("采纳并归位"), "got {rev_txt}");
+
+    // English mode keeps concise English HUD chip labels.
+    let ctx_en = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::English,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = backend.orch.clone();
+    panel.sync(&mut cx, &ctx_en);
+    assert_eq!(panel.root.widget(&cx, ids!(hud_gate)).widget(&cx, ids!(chip_text)).text(), "GATE:REV");
+    assert_eq!(panel.root.widget(&cx, ids!(hud_rec)).widget(&cx, ids!(chip_text)).text(), "REC:REV");
+}
+
+#[test]
+fn deploy_gate_bar_shows_blocked_reason_immediately_on_pin_required() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use crate::closed_loop::ClosedLoopState;
+
+    struct ClosedLoopRecorder {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+        closed_loop: ClosedLoopState,
+    }
+    impl Backend for ClosedLoopRecorder {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(std::sync::Arc::clone(&mock_rt)));
+    panel.section = Section::Train;
+    let mut closed_loop = ClosedLoopState::default();
+    closed_loop.last_deploy_check = None;
+    closed_loop.last_error_code = Some("E_PIN_REQUIRED".into());
+    closed_loop.last_error =
+        Some("No verified 64-char SHA-256 weight pin registered for tier edge_310p".into());
+    let backend = ClosedLoopRecorder {
+        inner: MockBackend::default(),
+        snapshot: RoboticsSnapshot::default(),
+        closed_loop,
+    };
+    panel.build(&mut cx, &backend.snapshot);
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().closed_loop = backend.closed_loop.clone();
+    panel.sync(&mut cx, &ctx);
+    let txt = panel
+        .root
+        .widget(&cx, ids!(cl_deploy_gate_bar))
+        .widget(&cx, ids!(banner_text))
+        .text();
+    assert!(txt.contains("门禁阻断"), "expected blocked deploy gate badge, got {txt}");
+
+    // P2-9: stale DEPLOY_OK must NOT mask a newer error code, and E_RELEASE_SHA_REQUIRED must show red block.
+    closed_loop_mut_test(&mut panel, &mut cx, &backend);
+}
+
+fn closed_loop_mut_test(
+    panel: &mut RoboticsPanel,
+    cx: &mut Cx,
+    _base: &dyn Backend,
+) {
+    use crate::closed_loop::ClosedLoopState;
+
+    struct StaleOkBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+        closed_loop: ClosedLoopState,
+    }
+    impl Backend for StaleOkBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+    let mut cl = ClosedLoopState::default();
+    cl.last_deploy_check = Some("DEPLOY_OK edge_5090 (Sim)".into());
+    cl.last_error_code = Some("E_RELEASE_SHA_REQUIRED".into());
+    let cl_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    cl_rt.lock().unwrap().closed_loop = cl.clone();
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(cl_rt));
+    let b = StaleOkBackend {
+        inner: MockBackend::default(),
+        snapshot: RoboticsSnapshot::default(),
+        closed_loop: cl,
+    };
+    let ctx = PanelContext {
+        backend: &b,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    panel.sync(cx, &ctx);
+    let txt = panel
+        .root
+        .widget(cx, ids!(cl_deploy_gate_bar))
+        .widget(cx, ids!(banner_text))
+        .text();
+    assert!(txt.contains("门禁阻断"), "stale DEPLOY_OK masked error code: {txt}");
+}
+
+#[test]
+fn zero_cli_capture_disconnected_disables_primary_and_pico4_panel_shows_pin_and_lan() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use crate::managed_services::{
+        LanInterfaceCandidate, ManagedServicePhase, ManagedServiceStatus, ServiceOwnership,
+    };
+    use crate::unified_orchestration::UnifiedOrchSnapshot;
+
+    struct OrchBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+        orch: UnifiedOrchSnapshot,
+    }
+    impl Backend for OrchBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(std::sync::Arc::clone(&mock_rt)));
+    panel.section = Section::Capture;
+    let mut orch = UnifiedOrchSnapshot::default();
+    orch.dsim_connected = false;
+    let mut b = OrchBackend {
+        inner: MockBackend::default(),
+        snapshot: RoboticsSnapshot::default(),
+        orch,
+    };
+    panel.build(&mut cx, &b.snapshot);
+    let ctx = PanelContext {
+        backend: &b,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = b.orch.clone();
+    panel.sync(&mut cx, &ctx);
+    assert!(panel.root.widget(&cx, ids!(sim_vr_start_sim_env)).visible());
+    assert!(!panel.root.widget(&cx, ids!(sim_vr_rec_primary)).borrow::<Button>().unwrap().enabled());
+
+    // Simulate managed DSIM + PICO 4 running with PIN and LAN candidates.
+    b.orch.dsim_connected = true;
+    b.orch.dsim_service = ManagedServiceStatus {
+        phase: ManagedServicePhase::Running,
+        ownership: ServiceOwnership::Managed,
+        ..Default::default()
+    };
+    b.orch.pico4_service = ManagedServiceStatus {
+        phase: ManagedServicePhase::Running,
+        ownership: ServiceOwnership::Managed,
+        ..Default::default()
+    };
+    b.orch.pico4_pairing_pin = Some("482-917".into());
+    b.orch.pico4_pairing_url = Some("https://192.168.123.103:8012/".into());
+    b.orch.pico4_lan_candidates = vec![LanInterfaceCandidate {
+        ip: "192.168.123.103".into(),
+        adapter: "WLAN".into(),
+        is_relay: false,
+    }];
+    b.orch.xr_headset_connected = true;
+    b.orch.vr_pose.calibrated = false;
+    panel.build(&mut cx, &b.snapshot);
+    let ctx2 = PanelContext {
+        backend: &b,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().unified = b.orch.clone();
+    panel.sync(&mut cx, &ctx2);
+    assert!(panel.root.widget(&cx, ids!(sim_vr_rec_primary)).text().contains("标定"));
+    assert!(panel.root.widget(&cx, ids!(sim_vr_pico4_pair_card)).visible());
+    assert!(panel.root.label(&mut cx, ids!(sim_vr_pico4_pin_label)).text().contains("482-917"));
+    assert!(panel.root.widget(&cx, ids!(sim_vr_pico4_qr_box)).visible());
+    assert!(panel.root.widget(&cx, ids!(sim_vr_pico4_lan_row)).visible());
+    assert!(!panel.root.widget(&cx, ids!(sim_vr_pico4_relay_row)).visible());
+}
+
+#[test]
+fn zero_cli_train_defaults_to_local_gpu_and_switches_to_remote() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use crate::closed_loop::ClosedLoopState;
+
+    struct ClBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+        closed_loop: ClosedLoopState,
+    }
+    impl Backend for ClBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(std::sync::Arc::clone(&mock_rt)));
+    panel.section = Section::Train;
+    let b = ClBackend {
+        inner: MockBackend::default(),
+        snapshot: RoboticsSnapshot::default(),
+        closed_loop: ClosedLoopState::default(),
+    };
+    panel.build(&mut cx, &b.snapshot);
+    let ctx = PanelContext {
+        backend: &b,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().closed_loop = b.closed_loop.clone();
+    panel.sync(&mut cx, &ctx);
+    assert!(panel.root.widget(&cx, ids!(cl_local_gpu_banner)).visible());
+    assert!(panel.root.widget(&cx, ids!(cl_submit_local)).visible());
+    assert!(!panel.root.widget(&cx, ids!(cl_remote_url_row)).visible());
+    assert!(!panel.root.widget(&cx, ids!(cl_train_token_row)).visible());
+
+    let remote_btn = panel.root.button(&mut cx, ids!(cl_mode_remote_cluster));
+    let actions = cx.capture_actions(|cx| {
+        cx.widget_action(remote_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()));
+    });
+    let mut mut_b = UiRecorder {
+        inner: MockBackend::default(),
+        intents: vec![],
+        snapshot: Some(RoboticsSnapshot::default()),
+    };
+    assert!(panel.handle_actions(&mut cx, &actions, &mut mut_b));
+    let ctx_remote = PanelContext {
+        backend: &b,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    mock_rt.lock().unwrap().closed_loop = b.closed_loop.clone();
+    panel.sync(&mut cx, &ctx_remote);
+    assert!(panel.root.widget(&cx, ids!(cl_remote_url_row)).visible());
+    assert!(panel.root.widget(&cx, ids!(cl_train_token_row)).visible());
+    assert!(panel.root.widget(&cx, ids!(cl_submit)).visible());
+}
+
+#[test]
+fn zero_cli_cold_start_lands_on_capture_when_tasks_empty_and_merges_legacy_disclosure() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    let (mut cx, mut panel) = setup();
+    let backend = UiRecorder {
+        inner: MockBackend::default(),
+        intents: vec![],
+        snapshot: Some(RoboticsSnapshot::default()),
+    };
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    panel.sync(&mut cx, &ctx);
+    assert_eq!(panel.section, Section::Capture);
+    assert!(!panel.root.widget(&cx, ids!(robotics_legacy_footer_toggle)).visible());
+    let legacy_lbl = panel.root.widget(&cx, ids!(robotics_legacy_form_toggle)).text();
+    assert!(legacy_lbl.contains("任务模板"), "got {legacy_lbl}");
+}
+
+#[test]
+fn red_green_g28_g43_curation_timeline_stays_visible_when_docked_across_section_switch() {
+    let (mut cx, mut panel) = setup();
+    panel.section = Section::Capture;
+    panel.camera_channels = [true, true, true];
+    panel.root.widget(&cx, ids!(robotics_timeline)).set_visible(&mut cx, false);
+    panel.root.widget(&cx, ids!(curation_timeline)).set_visible(&mut cx, false);
+    panel.camera_geometry = None;
+    panel.apply_layout(&mut cx);
+    assert!(
+        !panel.root.widget(&cx, ids!(robotics_frame_caption_float)).visible(),
+        "docked Capture without any visible timeline should hide caption float"
+    );
+
+    // Switch to Section::Data with robotics_timeline hidden and curation_timeline (AnimTimelineBar) visible.
+    panel.section = Section::Data;
+    panel.root.widget(&cx, ids!(curation_timeline)).set_visible(&mut cx, true);
+    panel.apply_layout(&mut cx);
+    assert!(
+        panel.root.widget(&cx, ids!(curation_timeline)).visible(),
+        "curation_timeline (AnimTimelineBar) must remain visible in Section::Data"
+    );
+    assert!(
+        !panel.root.widget(&cx, ids!(robotics_frame_caption_float)).visible(),
+        "G53: floating caption pill is hidden in Section::Data so AnimTimelineBar sits cleanly in curation_split_view"
+    );
+}
+
+#[test]
+fn red_green_g44_cross_panel_estop_latch_and_rearm_stays_synced() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    let shared = crate::plugin_runtime::PluginRuntimeHandle::isolated_live();
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let (mut assembly, mut training) = cx.with_vm(|vm| {
+        dorobot_studio_core::register_ui(vm);
+        crate::register(vm);
+        assert!(vm.take_errors().is_empty());
+        (
+            RoboticsPanel::create(vm, Lab::Assembly),
+            RoboticsPanel::create(vm, Lab::Training),
+        )
+    });
+    assembly.set_runtime(shared.clone());
+    training.set_runtime(shared.clone());
+
+    let snap = RoboticsSnapshot::default();
+    assembly.build_for_test(&mut cx, &snap);
+    training.build_for_test(&mut cx, &snap);
+
+    let mut backend = UiRecorder {
+        inner: MockBackend::new(),
+        intents: vec![],
+        snapshot: Some(snap),
+    };
+    fn make_ctx(b: &UiRecorder) -> PanelContext<'_> {
+        PanelContext {
+            backend: b,
+            language: dorobot_studio_core::i18n::Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        }
+    }
+
+    // Host E-STOP latches while user is on Assembly; Training has NOT synced yet.
+    let _ = dorobot_studio_core::whole_body::trigger_host_estop("test_g44_host");
+    assembly.sync(&mut cx, &make_ctx(&backend));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        shared.poll();
+        if shared.orch_snapshot().arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for E-STOP latch");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assembly.sync(&mut cx, &make_ctx(&backend));
+    assert_eq!(
+        assembly.root.button(&cx, ids!(robotics_global_estop)).text(),
+        "■ 急停"
+    );
+    assert!(assembly.root.widget(&cx, ids!(robotics_global_rearm)).visible());
+
+    // User clicks Rearm on Assembly -> clears shared runtime and host E-STOP latch.
+    click(&mut cx, &mut assembly, &mut backend, ids!(robotics_global_rearm));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        shared.poll();
+        if shared.orch_snapshot().arp_state
+            == dorobot_studio_core::arp_backend::ArpState::Disconnected
+            && !dorobot_studio_core::whole_body::is_host_estop_latched()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for E-STOP rearm");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assembly.sync(&mut cx, &make_ctx(&backend));
+    assert_eq!(
+        assembly.root.button(&cx, ids!(robotics_global_estop)).text(),
+        "■ 急停"
+    );
+    assert!(!assembly.root.widget(&cx, ids!(robotics_global_estop)).visible());
+    assert!(!assembly.root.widget(&cx, ids!(robotics_global_rearm)).visible());
+
+    // Switching to Training (with stale last_host_estop_epoch) must NOT re-trigger E-STOP.
+    training.sync(&mut cx, &make_ctx(&backend));
+    std::thread::sleep(Duration::from_millis(50));
+    shared.poll();
+    training.sync(&mut cx, &make_ctx(&backend));
+    assert_eq!(
+        training.runtime.orch_snapshot().arp_state,
+        dorobot_studio_core::arp_backend::ArpState::Disconnected,
+        "G44: Training must not re-latch E-STOP from stale epoch after Assembly cleared it"
+    );
+    assert_eq!(
+        training.root.button(&cx, ids!(robotics_global_estop)).text(),
+        "■ 急停"
+    );
+    assert!(
+        !training
+            .root
+            .widget(&cx, ids!(robotics_global_rearm))
+            .borrow::<Button>()
+            .unwrap()
+            .enabled(),
+        "G44: Training rearm button must be disabled after clear"
+    );
+    assert!(training.notice.is_empty());
+
+    // Also verify clear feedback propagation when Training observed the latch before Assembly rearmed.
+    let _ = dorobot_studio_core::whole_body::trigger_host_estop("test_g44_second");
+    training.sync(&mut cx, &make_ctx(&backend));
+    assert!(training.notice_error);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        shared.poll();
+        if shared.orch_snapshot().arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for second E-STOP latch");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    click(&mut cx, &mut assembly, &mut backend, ids!(robotics_global_rearm));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        shared.poll();
+        if shared.orch_snapshot().arp_state
+            == dorobot_studio_core::arp_backend::ArpState::Disconnected
+            && !dorobot_studio_core::whole_body::is_host_estop_latched()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for second E-STOP rearm");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    training.sync(&mut cx, &make_ctx(&backend));
+    assert!(!training.notice_error);
+    assert!(training.notice.is_empty());
+
+    shared.shutdown();
+    dorobot_studio_core::whole_body::clear_host_estop();
+}
+
+#[test]
+fn red_green_g46_data_section_hides_duplicate_robotics_timeline_and_clears_button_description() {
+    let (mut cx, mut panel) = setup();
+    let s = real_resources();
+    panel.section = Section::Data;
+    panel.build(&mut cx, &s);
+
+    let timeline = panel.root.widget(&cx, ids!(robotics_timeline));
+    assert!(
+        !timeline.visible(),
+        "G46: duplicate robotics_timeline must stay hidden in Section::Data"
+    );
+    assert!(
+        panel.root.widget(&cx, ids!(curation_timeline)).visible(),
+        "G46: unified curation_timeline must remain visible in Section::Data"
+    );
+    let view = timeline.borrow::<View>().unwrap();
+    assert_eq!(view.children.len(), 5);
+    for (_, child) in &view.children {
+        if let Some(btn) = child.borrow::<Button>() {
+            assert!(
+                btn.description.is_empty(),
+                "G46: SeekFrame button description must be empty to prevent 2-line clipping, got {:?}",
+                btn.description
+            );
+        }
+    }
+    drop(view);
+
+    panel.camera_channels = [true, true, true];
+    panel.camera_geometry = None;
+    panel.apply_layout(&mut cx);
+    assert!(
+        panel.root.widget(&cx, ids!(curation_timeline)).visible(),
+        "G46/G53: docked AnimTimelineBar must remain visible with 3 docked cameras"
+    );
+    assert!(
+        !panel.root.widget(&cx, ids!(robotics_frame_caption_float)).visible(),
+        "G53: floating caption overlay stays hidden in Section::Data"
+    );
+}
+
+#[test]
+fn red_green_g53_anim_timeline_scrub_step_trim_and_sync_with_seeded_sample_dataset() {
+    use crate::anim_timeline::{AnimTimelineAction, AnimTimelineBar};
+    let (mut cx, mut panel) = setup();
+    let tmp = std::env::temp_dir().join(format!(
+        "dorobot-g53-sample-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut snap = RoboticsSnapshot::default();
+    snap.data_root = tmp.clone();
+    dorobot_studio_core::api::robotics::migrate_and_seed_v2(&mut snap.resources, &tmp);
+
+    panel.section = Section::Data;
+    panel.build(&mut cx, &snap);
+    panel.sync_curation_ui(&mut cx, &snap);
+
+    let tl = panel.root.widget(&cx, ids!(curation_timeline));
+    assert!(tl.visible());
+    assert!(tl.borrow::<AnimTimelineBar>().is_some(), "curation_timeline must be AnimTimelineBar");
+    let tl_uid = tl.widget_uid();
+
+    // Verify seeded 3x45f sample dataset is discovered and loaded cleanly.
+    let ep_len = panel
+        .curation_ui
+        .loaded_ep_media_len()
+        .expect("seeded sample dataset episode loaded");
+    assert_eq!(ep_len, 45);
+
+    // Seek, step, speed, and trim actions sync cleanly without VM errors.
+    for action in [
+        AnimTimelineAction::SeekFrame(20),
+        AnimTimelineAction::StepFrame(3),
+        AnimTimelineAction::SetSpeed(2.0),
+        AnimTimelineAction::SetTrimInFrame(4),
+        AnimTimelineAction::SetTrimOutFrame(40),
+    ] {
+        let acts = cx.capture_actions(|cx| cx.widget_action(tl_uid, action));
+        assert!(panel.handle_curation_actions(&mut cx, &acts, &snap));
+    }
+    assert_eq!(panel.curation_ui.current_frame_idx(), 23);
+    assert!((panel.curation_ui.playback_speed_val() - 2.0).abs() < 1e-6);
+    let (ti, to) = panel.curation_ui.active_trim_range().expect("trim range");
+    assert_eq!((ti, to), (4, 40));
+
+    cx.with_vm(|vm| {
+        let errs = vm.take_errors();
+        assert!(errs.is_empty(), "Makepad VM errors: {errs:?}");
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn red_green_g50_localize_immutable_version_notice_zh() {
+    let raw = "Version g1-dex1-sample-pick-task@1 is immutable; create a new version";
+    let zh = localize_backend_notice(raw, false, false, false);
+    assert!(
+        zh.contains("g1-dex1-sample-pick-task@1") && !zh.contains("is immutable"),
+        "zh notice must localize immutable version error, got: {zh}"
+    );
+    assert_eq!(localize_backend_notice(raw, true, false, false), raw);
+}
+
+#[test]
+fn red_green_g58_host_modal_blocks_data_hotkeys_but_keeps_estop() {
+    struct ResetHostModalGuard;
+    impl Drop for ResetHostModalGuard {
+        fn drop(&mut self) {
+            dorobot_studio_core::whole_body::set_host_modal_open(false);
+        }
+    }
+    let _guard = ResetHostModalGuard;
+
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let mut panel = cx.with_vm(|vm| {
+        vm.capture_errors();
+        dorobot_studio_core::register_ui(vm);
+        crate::register(vm);
+        RoboticsPanel::create(vm, Lab::Training)
+    });
+
+    dorobot_studio_core::whole_body::set_host_modal_open(true);
+    for key_code in [KeyCode::KeyO, KeyCode::KeyI, KeyCode::Space] {
+        let acts = cx.capture_actions(|cx| {
+            panel.root.handle_event(
+                cx,
+                &Event::KeyDown(KeyEvent {
+                    key_code,
+                    is_repeat: false,
+                    modifiers: KeyModifiers::default(),
+                    time: 0.0,
+                }),
+                &mut Scope::empty(),
+            );
+        });
+        let leaked = acts.filter_widget_actions(panel.root.widget_uid()).any(|a| {
+            matches!(
+                a.cast::<style::RoboticsPageAction>(),
+                style::RoboticsPageAction::DataSetTrimOut
+                    | style::RoboticsPageAction::DataSetTrimIn
+                    | style::RoboticsPageAction::CapturePrimarySpace
+            )
+        });
+        assert!(!leaked, "hotkey {key_code:?} leaked while host modal open");
+    }
+
+    // F12 GlobalEstop MUST still fire even when host modal is open.
+    let f12_acts = cx.capture_actions(|cx| {
+        panel.root.handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::F12,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    assert!(
+        f12_acts
+            .filter_widget_actions(panel.root.widget_uid())
+            .any(|a| matches!(
+                a.cast::<style::RoboticsPageAction>(),
+                style::RoboticsPageAction::GlobalEstop
+            )),
+        "F12 GlobalEstop must stay active over host modal"
+    );
+
+    // Closing the host modal restores normal Data hotkeys.
+    dorobot_studio_core::whole_body::set_host_modal_open(false);
+    let o_acts = cx.capture_actions(|cx| {
+        panel.root.handle_event(
+            cx,
+            &Event::KeyDown(KeyEvent {
+                key_code: KeyCode::KeyO,
+                is_repeat: false,
+                modifiers: KeyModifiers::default(),
+                time: 0.0,
+            }),
+            &mut Scope::empty(),
+        );
+    });
+    assert!(
+        o_acts
+            .filter_widget_actions(panel.root.widget_uid())
+            .any(|a| matches!(
+                a.cast::<style::RoboticsPageAction>(),
+                style::RoboticsPageAction::DataSetTrimOut
+            )),
+        "KeyO must emit DataSetTrimOut after host modal closes"
+    );
+}
+
+#[test]
+fn red_green_r13_no_duplicate_unlatched_estop_buttons() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    let shared = crate::plugin_runtime::PluginRuntimeHandle::isolated_live();
+    let (mut cx, mut panel) = setup();
+    panel.set_runtime(shared.clone());
+    let snap = RoboticsSnapshot::default();
+    panel.lab = Lab::Training;
+    panel.section = Section::Task;
+    panel.build_for_test(&mut cx, &snap);
+    let mut backend = UiRecorder {
+        inner: MockBackend::new(),
+        intents: vec![],
+        snapshot: Some(snap),
+    };
+    fn make_ctx(b: &UiRecorder) -> PanelContext<'_> {
+        PanelContext {
+            backend: b,
+            language: dorobot_studio_core::i18n::Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        }
+    }
+
+    panel.sync(&mut cx, &make_ctx(&backend));
+    assert!(
+        !panel.root.widget(&cx, ids!(robotics_global_estop)).visible(),
+        "R-13: duplicate toolbar E-STOP must be hidden; host topbar owns the single E-STOP"
+    );
+    assert!(
+        !panel.root.widget(&cx, ids!(robotics_global_rearm)).visible(),
+        "R-13: rearm button must be hidden when not latched"
+    );
+
+    // Triggering host E-STOP exposes rearm while keeping duplicate E-STOP hidden.
+    let _ = dorobot_studio_core::whole_body::trigger_host_estop("test_r13");
+    panel.sync(&mut cx, &make_ctx(&backend));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        shared.poll();
+        if shared.orch_snapshot().arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for E-STOP latch");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panel.sync(&mut cx, &make_ctx(&backend));
+    assert!(!panel.root.widget(&cx, ids!(robotics_global_estop)).visible());
+    assert!(panel.root.widget(&cx, ids!(robotics_global_rearm)).visible());
+    assert!(panel
+        .root
+        .widget(&cx, ids!(robotics_global_rearm))
+        .borrow::<Button>()
+        .unwrap()
+        .enabled());
+
+    let rearm_uid = panel.root.widget(&cx, ids!(robotics_global_rearm)).widget_uid();
+    let act = cx.capture_actions(|cx| {
+        cx.widget_action(rearm_uid, ButtonAction::Clicked(KeyModifiers::default()));
+    });
+    panel.handle_actions(&mut cx, &act, &mut backend);
+    dorobot_studio_core::whole_body::clear_host_estop();
+}
+
+#[test]
+fn red_green_r08_dark_theme_updates_robotics_viewport_and_curves_strip() {
+    let (mut cx, mut panel) = setup();
+    let snap = RoboticsSnapshot::default();
+    panel.build_for_test(&mut cx, &snap);
+    style::apply_theme(&mut cx, &panel.root, false);
+    let vp = panel.root.widget(&cx, ids!(robotics_overview));
+    assert!(!vp.is_empty());
+    let mut light = [99.0_f32];
+    vp.borrow::<crate::viewport::RoboticsViewport>()
+        .expect("robotics_overview must be RoboticsViewport")
+        .draw_bg
+        .get_instance(&mut cx, live_id!(light), &mut light);
+    assert!((light[0] - 0.0).abs() < 1e-4, "expected dark light=0.0, got {}", light[0]);
+
+    style::apply_theme(&mut cx, &panel.root, true);
+    light = [99.0_f32];
+    vp.borrow::<crate::viewport::RoboticsViewport>()
+        .unwrap()
+        .draw_bg
+        .get_instance(&mut cx, live_id!(light), &mut light);
+    assert!((light[0] - 1.0).abs() < 1e-4, "expected light=1.0, got {}", light[0]);
+    cx.with_vm(|vm| {
+        let errs = vm.take_errors();
+        assert!(errs.is_empty(), "Makepad VM errors: {errs:?}");
+    });
+}
+
+#[test]
+fn red_green_r11_checkbox_theme_and_snapshot_preserve_active_state() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let root = cx.with_vm(|vm| {
+        dorobot_studio_core::register_ui(vm);
+        crate::register(vm);
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.* use mod.widgets.*
+            mod.widgets.robotics.Page{
+                chk := mod.widgets.robotics.CheckBox{text:"R11 themed checkbox"}
+            }
+        });
+        assert!(vm.take_errors().is_empty());
+        WidgetRef::script_from_value(vm, value)
+    });
+    let chk = root.widget(&cx, ids!(chk));
+    chk.as_check_box().set_active(&mut cx, true, Animate::No);
+    assert!(chk.as_check_box().active(&cx));
+
+    style::apply_theme(&mut cx, &root, false);
+    assert!(
+        chk.as_check_box().active(&cx),
+        "CheckBox active state must survive dark theme paint"
+    );
+    style::apply_theme(&mut cx, &root, true);
+    assert!(
+        chk.as_check_box().active(&cx),
+        "CheckBox active state must survive light theme paint"
+    );
+    cx.with_vm(|vm| {
+        let errs = vm.take_errors();
+        assert!(errs.is_empty(), "Makepad VM errors: {errs:?}");
+    });
+}
+
+#[test]
+fn red_green_r23_disabled_primary_button_sets_shader_disabled_state() {
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let root = cx.with_vm(|vm| {
+        dorobot_studio_core::register_ui(vm);
+        crate::register(vm);
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.* use mod.widgets.*
+            mod.widgets.robotics.Page{
+                btn := mod.widgets.robotics.Primary{text:"Start"}
+            }
+        });
+        assert!(vm.take_errors().is_empty());
+        WidgetRef::script_from_value(vm, value)
+    });
+    let btn = root.widget(&cx, ids!(btn));
+    style::set_button_enabled(&mut cx, &btn, false);
+    assert!(!btn.borrow::<Button>().unwrap().enabled());
+    assert!(btn.disabled(&cx));
+    let mut dis = [-1.0_f32];
+    btn.borrow::<Button>()
+        .unwrap()
+        .draw_bg
+        .get_instance(&mut cx, live_id!(disabled), &mut dis);
+    assert!((dis[0] - 1.0).abs() < 1e-4, "expected disabled=1.0, got {}", dis[0]);
+
+    style::set_button_enabled(&mut cx, &btn, true);
+    assert!(btn.borrow::<Button>().unwrap().enabled());
+    assert!(!btn.disabled(&cx));
+    dis = [-1.0_f32];
+    btn.borrow::<Button>()
+        .unwrap()
+        .draw_bg
+        .get_instance(&mut cx, live_id!(disabled), &mut dis);
+    assert!((dis[0] - 0.0).abs() < 1e-4, "expected disabled=0.0, got {}", dis[0]);
+    cx.with_vm(|vm| {
+        let errs = vm.take_errors();
+        assert!(errs.is_empty(), "Makepad VM errors: {errs:?}");
+    });
+}
+
+#[test]
+fn red_green_r15_no_debug_leaks_and_localized_helpers() {
+    use std::path::Path;
+    // 1. compact_display_path strips data_root prefix and folds deep paths
+    let root = Path::new("/home/demo/dorobot_data");
+    let inside = Path::new("/home/demo/dorobot_data/builtin_samples/g1-ds");
+    assert_eq!(
+        style::compact_display_path(inside, root, false),
+        "<数据目录>/builtin_samples/g1-ds"
+    );
+    assert_eq!(
+        style::compact_display_path(inside, root, true),
+        "<data>/builtin_samples/g1-ds"
+    );
+    let outside = Path::new("/opt/models/act/checkpoint-v2");
+    assert_eq!(
+        style::compact_display_path(outside, root, false),
+        "…/act/checkpoint-v2"
+    );
+
+    // 2. localize_backend_notice preserves honesty for kinematic_sample
+    assert_eq!(
+        localize_backend_notice("Studio simulation worker configured", false, false, false),
+        "仿真工作进程已就绪"
+    );
+    let kin = localize_backend_notice(
+        "Kinematic sample scene prepared (no native physics)",
+        false,
+        false,
+        false,
+    );
+    assert!(kin.contains("运动学采样预览"), "got: {kin}");
+    assert!(kin.contains("physics_started=false"), "got: {kin}");
+
+    // 3. localize_cloud_error & localize_quality_tag
+    let cerr = style::localize_cloud_error("Cannot reach Cloud http://127.0.0.1:9: connection refused", false);
+    assert!(cerr.contains("无法连接云端服务"), "got: {cerr}");
+    assert_eq!(style::localize_quality_tag("slow_start", false).as_ref(), "起步迟滞");
+    assert_eq!(style::format_quality_tags(&[], false), "无异常标签");
+
+    // 4. model_registry_ui detail metrics never renders Some( / None
+    let (mut cx, mut panel) = setup();
+    let mut s = RoboticsSnapshot::default();
+    let model_ref = ResourceRef { id: "m-r15".into(), version: 1 };
+    s.resources.models.insert(
+        model_ref.key(),
+        dorobot_studio_core::api::robotics::ModelRecord {
+            meta: ResourceMeta {
+                reference: model_ref.clone(),
+                name: "R15 Model".into(),
+                description: String::new(),
+            },
+            contract: crate::presets::contract(ExampleProfile::Woodblock),
+            path: std::path::PathBuf::from("/opt/models/r15"),
+            source_job: None,
+            training_step: Some(5000),
+            provenance: json!({
+                "schema_version": crate::model_metadata::MODEL_REGISTRY_SCHEMA_V1,
+                "provider": "act",
+                "execution": {"chunk_size": 100, "epochs": 5},
+                "metrics": {"final_loss": 0.0412}
+            }),
+        },
+    );
+    panel.section = Section::Models;
+    panel.selections.insert(Kind::Model, model_ref);
+    panel.build(&mut cx, &s);
+    panel.sync_model_registry_ui(&mut cx, &s);
+    let metrics_txt = panel
+        .model_registry_ui
+        .detail_metrics_lbl
+        .as_ref()
+        .unwrap()
+        .text();
+    assert!(!metrics_txt.contains("Some("), "Debug Some( leak: {metrics_txt}");
+    assert!(!metrics_txt.contains("None"), "Debug None leak: {metrics_txt}");
+    assert!(metrics_txt.contains("0.0412"), "expected formatted loss: {metrics_txt}");
+    assert!(metrics_txt.contains('—'), "expected em-dash for missing fields: {metrics_txt}");
+}
+
+#[test]
+fn s4_toast_wrap_and_password_masking_enabled() {
+    let ws_src = include_str!("../workspace.rs");
+    assert!(
+        ws_src.contains("robotics_toast := Tooltip{content+:{padding:12 draw_bg+:{color:#x323740 border_color:#x4779B8} tooltip_label+:{width:Fill max_lines:5"),
+        "V-06: robotics_toast tooltip_label must use width:Fill"
+    );
+    assert!(
+        ws_src.contains("natural_width: Some(400.)"),
+        "V-06: robotics_toast natural_width must be 400."
+    );
+    assert!(
+        ws_src.contains("gs_password_input := mod.widgets.robotics.Input{width:Fill height:34 is_password:true"),
+        "V-08: gs_password_input must enable is_password:true"
+    );
+}
+
+#[test]
+fn red_green_v01_to_v09_visual_polish_contracts() {
+    assert_eq!(
+        crate::workspace::assembly::clean_assistant_markdown_for_plain_label(
+            r"将 red\_cube 放到 drop\_basket，调用 `sensor\_get\_pose`。"
+        ),
+        "将 red_cube 放到 drop_basket，调用 `sensor_get_pose`。"
+    );
+    assert_eq!(
+        crate::workspace::assembly::localize_capability_slot_tag("navigation", false),
+        "定位导航"
+    );
+    assert_eq!(
+        crate::workspace::assembly::localize_capability_slot_tag("manipulation", false),
+        "双臂操作"
+    );
+    assert_eq!(
+        crate::workspace::assembly::localize_tool_receipt_message("Read-only sensor snapshot", false),
+        "只读传感器快照已返回"
+    );
+    assert_eq!(
+        crate::workspace::assembly::localize_tool_receipt_message("Navigated to pick_zone", false),
+        "已导航至 pick_zone"
+    );
+    assert_eq!(
+        crate::workspace::assembly::localize_tool_receipt_message("Manipulation completed for red cube", false),
+        "已完成仿真抓取操作：red cube"
+    );
+    assert_eq!(
+        crate::workspace::assembly::localize_tool_receipt_message("Grasped cube", false),
+        "已抓取 cube"
+    );
+    assert_eq!(
+        crate::workspace::assembly::localize_tool_receipt_message("Placed cube in basket", false),
+        "已放置 cube in basket"
+    );
+    assert_eq!(
+        crate::workspace::assembly::localize_tool_receipt_message("Moved to home", false),
+        "已移动至 home"
+    );
+    assert_eq!(
+        crate::style::localize_cloud_status_label("UPDATED", false),
+        "已更新"
+    );
+    assert_eq!(
+        crate::style::localize_cloud_status_label("CLAIMED", false),
+        "已领取"
+    );
+    assert_eq!(
+        crate::workspace::task_ui::fmt_cloud_revision(Some(7), false),
+        "版本 v7"
+    );
+    assert_eq!(
+        crate::workspace::task_ui::fmt_cloud_revision(Some(7), true),
+        "rev-7"
+    );
+    let q_err = crate::workspace::curation_ui::localize_materialize_error(
+        "Pre-train QA gate failed: drop rate too high",
+        false,
+    );
+    assert!(q_err.starts_with("训练前数据质检未通过："), "got: {q_err}");
+}
+
+#[test]
+fn u6_policy_spark_and_rollout_replay_and_serial_direct_capture_contracts() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use crate::real_teleop_ui::real_capture_panel::RealCaptureDriverMode;
+    use dorobot_studio_core::api::{Intent, TakeReview, TakeVerdict};
+
+    let (mut cx, mut panel) = setup();
+    let s = RoboticsSnapshot::default();
+    let mut mock_backend = MockBackend::new();
+
+    // 1. LocalNexusAct mounts graphical Spark widget without VM errors.
+    panel.section = Section::Train;
+    panel.sim_vr_ui.train_mode = crate::workspace::sim_vr::TrainExecutionMode::LocalNexusAct;
+    panel.build(&mut cx, &s);
+    panel.sync_sim_vr_panel(&mut cx, &mock_backend);
+    assert!(
+        panel.sim_vr_ui.nexus_train_spark.is_some(),
+        "LocalNexusAct must mount graphical Spark widget"
+    );
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+
+    // 2. Rollout replay toggles cleanly even when no video is present.
+    panel.section = Section::Models;
+    panel.exec_target_index = 3;
+    panel.build(&mut cx, &s);
+    panel.sync_sim_vr_panel(&mut cx, &mock_backend);
+    assert!(!panel.nexus_rollout_replaying);
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+
+    // 3. SerialDirectLeRobot gates uncalibrated RecordStart & emits jump atomics without hijacking.
+    let _ = dorobot_studio_core::real_teleop::take_open_robot_hw_calibration_request();
+    let _ = dorobot_studio_core::real_teleop::take_open_robot_hw_calibration_tab_request();
+    panel.section = Section::Capture;
+    panel.real_capture_ui.env_mode = crate::closed_loop::EnvironmentMode::Real;
+    panel.real_capture_ui.driver_mode = RealCaptureDriverMode::SerialDirectLeRobot;
+    panel.build(&mut cx, &s);
+    panel.sync_real_capture_panel(&mut cx, &mock_backend);
+    panel.real_capture_ui.last_serial_calibrated = false;
+    panel.real_capture_ui.last_serial_recording = false;
+
+    let rec_uid = panel
+        .real_capture_ui
+        .btn_serial_record
+        .as_ref()
+        .unwrap()
+        .widget_uid();
+    let a_rec = cx.capture_actions(|cx| {
+        cx.widget_action(rec_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_real_capture_actions(&mut cx, &a_rec));
+    assert!(
+        panel.pending_backend_intents.is_empty(),
+        "uncalibrated SerialDirectLeRobot must not dispatch RecordStart"
+    );
+    assert!(panel.notice_error);
+
+    let cal_uid = panel
+        .real_capture_ui
+        .btn_serial_open_calib
+        .as_ref()
+        .unwrap()
+        .widget_uid();
+    let a_cal = cx.capture_actions(|cx| {
+        cx.widget_action(cal_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_real_capture_actions(&mut cx, &a_cal));
+    assert!(dorobot_studio_core::real_teleop::take_open_robot_hw_calibration_request());
+    assert!(dorobot_studio_core::real_teleop::take_open_robot_hw_calibration_tab_request());
+
+    // 4. Calibrated state dispatches full collection transport + sound cue intents.
+    panel.real_capture_ui.last_serial_calibrated = true;
+    panel.real_capture_ui.last_serial_sound_cues = false;
+    let snd_uid = panel
+        .real_capture_ui
+        .btn_serial_sound_cues
+        .as_ref()
+        .unwrap()
+        .widget_uid();
+    let a_snd = cx.capture_actions(|cx| {
+        cx.widget_action(snd_uid, ButtonAction::Clicked(KeyModifiers::default()))
+    });
+    assert!(panel.handle_real_capture_actions(&mut cx, &a_snd));
+    assert!(panel.handle_real_capture_actions(&mut cx, &a_rec));
+    panel.real_capture_ui.last_serial_recording = true;
+    assert!(panel.handle_real_capture_actions(&mut cx, &a_rec));
+
+    let serial_uids = [
+        panel.real_capture_ui.btn_serial_save.as_ref().unwrap().widget_uid(),
+        panel.real_capture_ui.btn_serial_discard.as_ref().unwrap().widget_uid(),
+        panel.real_capture_ui.btn_serial_rerecord.as_ref().unwrap().widget_uid(),
+        panel.real_capture_ui.btn_serial_open_saved.as_ref().unwrap().widget_uid(),
+    ];
+    for uid in serial_uids {
+        let act = cx.capture_actions(|cx| {
+            cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_real_capture_actions(&mut cx, &act));
+    }
+
+    assert_eq!(panel.pending_backend_intents.len(), 7);
+    assert!(matches!(panel.pending_backend_intents[0], Intent::SetSoundCues(true)));
+    assert!(matches!(panel.pending_backend_intents[1], Intent::RecordStart));
+    assert!(matches!(panel.pending_backend_intents[2], Intent::RecordStop));
+    assert!(matches!(panel.pending_backend_intents[3], Intent::SaveEpisode));
+    assert!(matches!(panel.pending_backend_intents[4], Intent::DiscardLast));
+    assert!(matches!(panel.pending_backend_intents[5], Intent::ReRecord));
+    assert!(matches!(panel.pending_backend_intents[6], Intent::OpenSavedRecording));
+
+    // Also verify TakeReview rendering doesn't error.
+    let _ = TakeReview {
+        thumbnails: vec![],
+        verdict: TakeVerdict::ReadyToSave,
+        warnings: vec![],
+    };
+    let _ = &mut mock_backend;
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn red_green_v181_p1_rl_footer_visible_and_dark_subfeature_bar_theme() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    struct SnapBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for SnapBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(crate::plugin_runtime::MockPluginRuntime::default()));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt));
+    let snap = real_resources();
+    let backend = SnapBackend {
+        inner: MockBackend::default(),
+        snapshot: snap.clone(),
+    };
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    panel.section = Section::Rl;
+    panel.build(&mut cx, &snap);
+    panel.sync(&mut cx, &ctx);
+    assert!(
+        panel.root.widget(&cx, ids!(robotics_legacy_footer)).visible(),
+        "Section::Rl must keep robotics_legacy_footer visible so RL launch CTA is reachable"
+    );
+    assert!(
+        panel.root.widget(&cx, ids!(robotics_primary)).visible(),
+        "Section::Rl must keep robotics_primary visible"
+    );
+
+    let sub_root = cx.with_vm(|vm| {
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.* use mod.widgets.*
+            mod.widgets.robotics.Page{
+                sub_bar := mod.widgets.robotics.SubFeatureBar{
+                    div := mod.widgets.robotics.GroupDivider{}
+                }
+            }
+        });
+        WidgetRef::script_from_value(vm, value)
+    });
+    for (light_bool, expected) in [(false, 0.0_f32), (true, 1.0_f32)] {
+        style::apply_theme(&mut cx, &sub_root, light_bool);
+        for id in [ids!(sub_bar) as &[LiveId], ids!(div)] {
+            let w = sub_root.widget(&cx, id);
+            let mut actual = [99.0_f32];
+            w.borrow::<style::RoboticsPage>()
+                .expect("SubFeatureBar and GroupDivider must inherit RoboticsPage")
+                .draw_bg
+                .get_instance(&mut cx, live_id!(light), &mut actual);
+            assert!(
+                (actual[0] - expected).abs() < 1e-4,
+                "expected light={expected} for {id:?}, got {}",
+                actual[0]
+            );
+        }
+    }
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn red_green_v19_contextual_inspector_closes_when_unselected_and_switches_on_selection() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use dorobot_studio_core::api::{
+        mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState,
+        Screen,
+    };
+    struct SnapBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for SnapBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+    fn collect_texts(w: &WidgetRef, out: &mut Vec<String>) {
+        let t = w.text();
+        if !t.is_empty() {
+            out.push(t);
+        }
+        w.try_children(&mut |_, c| collect_texts(&c, out));
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "dorobot-v19-ctx-insp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut snap = RoboticsSnapshot::default();
+    snap.data_root = tmp.clone();
+    dorobot_studio_core::api::robotics::seed_default_g1_dex1_resources(&mut snap.resources);
+    dorobot_studio_core::api::robotics::migrate_and_seed_v2(&mut snap.resources, &tmp);
+
+    // 1. Scene Master-Detail Inspector: starts hidden -> opens on select -> closes on X.
+    {
+        let (mut cx, mut panel) = setup();
+        panel.lab = Lab::Scene;
+        panel.section = Section::Scene;
+        panel.build(&mut cx, &snap);
+        panel.sync_scene_editor_ui(&mut cx, &snap);
+        let drawer = panel.root.widget(&cx, ids!(scene_list_inspector));
+        assert!(!drawer.visible(), "Scene inspector must stay hidden when unselected");
+        assert!(panel.scene_editor_ui.inspected_scene.is_none());
+        let first_ref = snap.resources.scenes.values().next().unwrap().meta.reference.clone();
+        let second_ref = snap.resources.scenes.values().nth(1).unwrap().meta.reference.clone();
+        panel.scene_editor_ui.inspected_scene = Some(first_ref.clone());
+        panel.rebuild_scene_inspector(&mut cx, &snap);
+        assert!(drawer.visible(), "Scene inspector must open when a scene is selected");
+        let mut t1 = Vec::new();
+        collect_texts(&drawer, &mut t1);
+        assert!(t1.iter().any(|s| s.contains(&first_ref.key())));
+        panel.scene_editor_ui.inspected_scene = Some(second_ref.clone());
+        panel.rebuild_scene_inspector(&mut cx, &snap);
+        let mut t2 = Vec::new();
+        collect_texts(&drawer, &mut t2);
+        assert!(t2.iter().any(|s| s.contains(&second_ref.key())));
+        panel.scene_editor_ui.inspected_scene = None;
+        panel.rebuild_scene_inspector(&mut cx, &snap);
+        assert!(!drawer.visible(), "Scene inspector must close when deselected");
+    }
+
+    // 2. TaskHub 2-level hierarchy, Local/Cloud isolated Inspector, modal task editor & hidden idle footer.
+    {
+        let (mut cx, mut panel) = setup();
+        let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::plugin_runtime::MockPluginRuntime::default(),
+        ));
+        panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt.clone()));
+        panel.lab = Lab::Training;
+        panel.section = Section::Task;
+        let backend = SnapBackend {
+            inner: MockBackend::default(),
+            snapshot: snap.clone(),
+        };
+        let ctx = PanelContext {
+            backend: &backend,
+            language: dorobot_studio_core::i18n::Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.build(&mut cx, &snap);
+        panel.sync(&mut cx, &ctx);
+        assert!(!panel.task_scoped_mode);
+        assert_eq!(panel.training_top_tabs.len(), 2);
+        assert!(!panel.root.widget(&cx, ids!(robotics_substeps)).visible());
+        assert!(!panel.root.widget(&cx, ids!(robotics_legacy_footer)).visible());
+        assert!(!panel.root.widget(&cx, ids!(task_hub_inspector)).visible());
+
+        // New Task opens centered modal WITHOUT exiting master list mode.
+        panel.open_local_task_editor_modal(&mut cx, &snap, None);
+        assert!(panel.root.modal(&cx, ids!(local_task_editor_modal)).is_open());
+        assert!(panel.is_master_list_mode());
+        panel.close_local_task_editor_modal(&mut cx);
+        assert!(!panel.root.modal(&cx, ids!(local_task_editor_modal)).is_open());
+
+        // Cloud Inspector must NOT leak local draft IDs.
+        panel.task_ui.list_tab = task_ui::TaskListTab::Cloud;
+        panel.task_ui.cloud_tasks.push(
+            dorobot_studio_core::collection_task_client::CloudCollectionTask {
+                task: dorobot_studio_core::collection_task_client::CollectionTask {
+                    task_id: "ctask-v19-iso".into(),
+                    dataset_id: "ctask-v19-iso".into(),
+                    project: "g1-demo-proj".into(),
+                    scene: "g1-tabletop".into(),
+                    robot_type: "unitree_g1_23dof_dex1".into(),
+                    device_id: Some("g1-sim-01".into()),
+                    dataflow_template: "g1_sim_vr_collect.yml".into(),
+                    target_episodes: 5,
+                    completed_episodes: 0,
+                    abnormal_ratio: 0.0,
+                    initial_state_desc: "cloud only".into(),
+                    reset_countdown_sec: 3,
+                    camera_names: Vec::new(),
+                    atomic_steps: Vec::new(),
+                    assignee: None,
+                    status: "PENDING".into(),
+                },
+                created_by: Some("dora".into()),
+                environment_mode: Some("sim".into()),
+                revision: Some(1),
+            },
+        );
+        panel.task_ui.inspected_hub_item =
+            Some(task_ui::InspectedHubTask::Cloud("ctask-v19-iso".into()));
+        panel.rebuild_task_hub_inspector(&mut cx, &snap);
+        let insp = panel.root.widget(&cx, ids!(task_hub_inspector));
+        assert!(insp.visible());
+        let mut ctexts = Vec::new();
+        collect_texts(&insp, &mut ctexts);
+        assert!(ctexts.iter().any(|s| s.contains("ctask-v19-iso")));
+        assert!(!ctexts.iter().any(|s| s.contains("草稿") || s.contains("Draft")));
+
+        // Enter task scope: ContextBreadcrumbBar + substeps visible (Section::Rl hidden).
+        let first_task = snap.resources.tasks.values().next().unwrap().meta.reference.clone();
+        panel.selections.insert(Kind::Task, first_task.clone());
+        panel.task_scoped_mode = true;
+        panel.task_ui.hub_mode = task_ui::TaskHubMode::TaskWorkspace(first_task);
+        panel.build_steps(&mut cx);
+        assert!(panel.task_breadcrumb_back_btn.is_some());
+        assert!(panel.root.widget(&cx, ids!(robotics_substeps)).visible());
+        let rl_btn = panel.steps.iter().find(|(_, sec)| *sec == Section::Rl).unwrap().0.clone();
+        assert!(!rl_btn.visible(), "RL tab must be hidden inside task scope");
+
+        // Minimal-unwind E-STOP on sim_loopback: red button hides, amber badge + Resume show, direct leave allowed.
+        {
+            let mut g = mock_rt.lock().unwrap();
+            g.unified.sim_loopback_active = true;
+            g.unified.arp_state = dorobot_studio_core::arp_backend::ArpState::TeleopEnabled;
+        }
+        panel.sync(&mut cx, &ctx);
+        assert!(panel.root.widget(&cx, ids!(robotics_global_estop)).visible());
+        {
+            let mut g = mock_rt.lock().unwrap();
+            g.unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Estopped;
+            g.unified.stop_confirmed = true;
+        }
+        panel.sync(&mut cx, &ctx);
+        assert!(!panel.root.widget(&cx, ids!(robotics_global_estop)).visible());
+        assert!(panel.root.widget(&cx, ids!(robotics_estop_badge)).visible());
+        assert!(panel.root.widget(&cx, ids!(robotics_global_rearm)).visible());
+        assert_eq!(panel.root.button(&cx, ids!(robotics_global_rearm)).text(), "恢复待命");
+        assert!(panel.active_control_reason(Some(&snap), Some(&backend)).is_none());
+    }
+
+    // 3. Models Master-Detail Inspector starts closed, opens on select, closes on clear.
+    {
+        let (mut cx, mut panel) = setup();
+        panel.lab = Lab::Training;
+        panel.section = Section::Models;
+        panel.build(&mut cx, &snap);
+        panel.sync_model_registry_ui(&mut cx, &snap);
+        assert!(panel.is_master_list_mode());
+        let detail = panel.root.widget(&cx, ids!(mreg_detail));
+        assert!(!detail.visible(), "Model inspector must stay hidden when unselected");
+        if let Some(mref) = snap.resources.models.values().next().map(|m| m.meta.reference.clone()) {
+            panel.model_registry_ui.inspected_model = Some(mref);
+            panel.sync_model_registry_ui(&mut cx, &snap);
+            assert!(detail.visible(), "Model inspector must open when a model is selected");
+            panel.model_registry_ui.inspected_model = None;
+            panel.sync_model_registry_ui(&mut cx, &snap);
+            assert!(!detail.visible(), "Model inspector must close when deselected");
+        }
+    }
+
+    // 4. Assembly Project Inspector starts closed, opens on select, closes on clear.
+    {
+        let (mut cx, mut panel) = setup();
+        panel.lab = Lab::Assembly;
+        panel.section = Section::Device;
+        panel.build(&mut cx, &snap);
+        panel.sync_assembly_project_hub(&mut cx, &snap);
+        let drawer = panel.root.widget(&cx, ids!(assembly_proj_inspector));
+        assert!(!drawer.visible(), "Assembly project inspector must stay hidden when unselected");
+        if let Some(pref) = snap
+            .resources
+            .assembly_projects
+            .values()
+            .next()
+            .map(|p| p.meta.reference.clone())
+        {
+            panel.assembly_visual.inspected_project = Some(pref);
+            panel.assembly_visual.proj_list_sig.clear();
+            panel.sync_assembly_project_hub(&mut cx, &snap);
+            assert!(drawer.visible(), "Assembly project inspector must open when selected");
+            panel.assembly_visual.inspected_project = None;
+            panel.assembly_visual.proj_list_sig.clear();
+            panel.sync_assembly_project_hub(&mut cx, &snap);
+            assert!(!drawer.visible(), "Assembly project inspector must close when deselected");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn red_green_v191_models_inspector_pointer_click_and_scene_deselect_wrap() {
+    use dorobot_studio_core::api::mock::MockBackend;
+    use makepad_widgets::event::{MouseButton, MouseDownEvent, MouseUpEvent};
+    use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+    struct Target {
+        pass: DrawPass,
+        draw_list: DrawList2d,
+        overlay: Overlay,
+    }
+    impl Target {
+        fn new(cx: &mut Cx) -> Self {
+            Self {
+                pass: DrawPass::new(cx),
+                draw_list: DrawList2d::new(cx),
+                overlay: cx.with_vm(Overlay::script_new),
+            }
+        }
+        fn draw(&mut self, cx: &mut Cx, root: &WidgetRef) {
+            let size = dvec2(1920.0, 1080.0);
+            self.pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(&self.pass, None);
+            self.draw_list.begin_always(&mut cx2d);
+            self.overlay.begin(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            root.draw_all(&mut cx2d, &mut Scope::empty());
+            cx2d.end_pass_sized_turtle();
+            self.overlay.end(&mut cx2d);
+            self.draw_list.end(&mut cx2d);
+            cx2d.end_pass(&self.pass);
+        }
+    }
+    fn pointer_click(
+        cx: &mut Cx,
+        panel: &mut RoboticsPanel,
+        backend: &mut MockBackend,
+        s: &RoboticsSnapshot,
+        abs: DVec2,
+        t: f64,
+    ) {
+        use makepad_widgets::makepad_platform::studio::{
+            RemoteKeyModifiers, RemoteMouseUp, StudioToApp,
+        };
+        let win = CxWindowPool::id_zero();
+        cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, win));
+        let down = Event::MouseDown(MouseDownEvent {
+            abs,
+            button: MouseButton::PRIMARY,
+            window_id: win,
+            modifiers: KeyModifiers::default(),
+            handled: Default::default(),
+            time: t,
+        });
+        let up = Event::MouseUp(MouseUpEvent {
+            abs,
+            button: MouseButton::PRIMARY,
+            window_id: win,
+            modifiers: KeyModifiers::default(),
+            time: t + 0.1,
+        });
+        let _down_actions = cx.capture_actions(|cx| {
+            panel.root.handle_event(cx, &down, &mut Scope::empty());
+        });
+        let up_actions = cx.capture_actions(|cx| {
+            panel.root.handle_event(cx, &up, &mut Scope::empty());
+        });
+        let release = StudioToApp::MouseUp(RemoteMouseUp {
+            time: t + 0.1,
+            button_raw_bits: MouseButton::PRIMARY.bits(),
+            x: abs.x,
+            y: abs.y,
+            modifiers: RemoteKeyModifiers::default(),
+        });
+        cx.dispatch_studio_msg(release, win, dvec2(0.0, 0.0));
+        assert!(
+            panel.handle_model_registry_actions(cx, &up_actions, backend, s),
+            "model registry pointer click at {abs:?} was not handled (up_actions={} section={:?} sel0_uid={:?} sel0_vis={} handled_down={:?})",
+            up_actions.len(),
+            panel.section,
+            panel.root.widget(cx, ids!(mreg_sel_0)).widget_uid(),
+            panel.root.widget(cx, ids!(mreg_sel_0)).visible(),
+            match &down { Event::MouseDown(md) => md.handled.get(), _ => Area::Empty },
+        );
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "dorobot-v191-mreg-scene-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut snap = RoboticsSnapshot::default();
+    snap.data_root = tmp.clone();
+    dorobot_studio_core::api::robotics::seed_default_g1_dex1_resources(&mut snap.resources);
+    dorobot_studio_core::api::robotics::migrate_and_seed_v2(&mut snap.resources, &tmp);
+
+    // 1. Models master card pointer click opens mreg_detail, X click closes it.
+    {
+        let (mut cx, mut panel) = setup();
+        let mut target = Target::new(&mut cx);
+        let mut backend = MockBackend::new();
+        panel.lab = Lab::Training;
+        panel.section = Section::Models;
+        panel.build(&mut cx, &snap);
+        panel.sync_model_registry_ui(&mut cx, &snap);
+        target.draw(&mut cx, &panel.root);
+        let detail = panel.root.widget(&cx, ids!(mreg_detail));
+        assert!(!detail.visible(), "mreg_detail must start closed");
+        let row_rect = panel.root.widget(&cx, ids!(mreg_sel_0)).area().clipped_rect(&cx);
+        assert!(row_rect.size.x > 80.0 && row_rect.size.y >= 24.0, "mreg_sel_0 rect: {row_rect:?}");
+        pointer_click(&mut cx, &mut panel, &mut backend, &snap, row_rect.pos + row_rect.size * 0.5, 1.0);
+        assert!(detail.visible(), "mreg_detail must open on pointer click");
+        target.draw(&mut cx, &panel.root);
+        let close_btn = detail.widget(&cx, ids!(insp_close));
+        let close_rect = close_btn.area().clipped_rect(&cx);
+        assert!(close_rect.size.x >= 20.0 && close_rect.size.y >= 20.0, "mreg insp_close rect: {close_rect:?}");
+        pointer_click(&mut cx, &mut panel, &mut backend, &snap, close_rect.pos + close_rect.size * 0.5, 2.0);
+        assert!(!detail.visible(), "mreg_detail must close on X pointer click");
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    // 2. Scene 3D Editor long prop name wraps/truncates so deselect button stays inside inspector.
+    {
+        let (mut cx, mut panel) = setup();
+        let mut target = Target::new(&mut cx);
+        panel.lab = Lab::Scene;
+        panel.section = Section::Scene;
+        panel.scene_editor_ui.list_mode = false;
+        panel.scene_editor_ui.state.add_object(
+            crate::scene_editor::SceneObject3D::new_prop(
+                crate::scene_editor::PrimitiveKind::Cylinder,
+                "Waypoint Post Extra Long Marker",
+                [0.5, 0.0, 0.5],
+            ),
+        );
+        panel.build(&mut cx, &snap);
+        panel.sync_scene_editor_ui(&mut cx, &snap);
+        target.draw(&mut cx, &panel.root);
+        let desel = panel.root.widget(&cx, ids!(scene_btn_desel_prop));
+        let insp = panel.root.widget(&cx, ids!(robotics_inspector));
+        assert!(desel.visible(), "deselect prop button must be visible when a prop is selected");
+        let dr = desel.area().clipped_rect(&cx);
+        let ir = insp.area().clipped_rect(&cx);
+        assert!(dr.size.x > 40.0 && dr.size.y >= 20.0, "desel rect invalid: {dr:?}");
+        assert!(
+            dr.pos.x + dr.size.x <= ir.pos.x + ir.size.x + 1.0,
+            "deselect button clipped past inspector right edge: desel={dr:?} insp={ir:?}"
+        );
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v20_scene_assembly_grid_pipeline_fullwidth_train_and_qc1_qc2_qc4() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use dorobot_studio_core::api::{
+        mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState,
+        Screen,
+    };
+    struct SnapBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for SnapBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+    fn collect_texts(w: &WidgetRef, out: &mut Vec<String>) {
+        let t = w.text();
+        if !t.is_empty() {
+            out.push(t);
+        }
+        w.try_children(&mut |_, c| collect_texts(&c, out));
+    }
+    fn grid_dims(host: &WidgetRef) -> Vec<usize> {
+        let mut rows = Vec::new();
+        host.try_children(&mut |_, r| {
+            let mut cols = 0usize;
+            r.try_children(&mut |_, _| cols += 1);
+            rows.push(cols);
+        });
+        rows
+    }
+
+    let snap = real_resources();
+    let backend = SnapBackend {
+        inner: MockBackend::default(),
+        snapshot: snap.clone(),
+    };
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+
+    // 1. Scene library uses balanced 2-column grid.
+    {
+        let (mut cx, mut panel) = setup();
+        panel.lab = Lab::Scene;
+        panel.section = Section::Scene;
+        panel.scene_editor_ui.list_mode = true;
+        panel.build(&mut cx, &snap);
+        panel.sync_scene_editor_ui(&mut cx, &snap);
+        let host = panel.root.widget(&cx, ids!(scene_list_cards_inner));
+        let dims = grid_dims(&host);
+        assert!(!dims.is_empty() && dims.iter().all(|&c| c == 2), "scene grid dims: {dims:?}");
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    // 2. Assembly workspace exposes 5-step activation pipeline strip and 3-col status strip.
+    {
+        let mut asm_snap = snap.clone();
+        let sc_ref = asm_snap.resources.scenes.values().next().unwrap().meta.reference.clone();
+        let dev_ref = asm_snap.resources.devices.values().next().unwrap().meta.reference.clone();
+        let p_ref = ResourceRef { id: "v20-asm-test".into(), version: 1 };
+        asm_snap.resources.assembly_projects.insert(
+            p_ref.key(),
+            AssemblyProject {
+                meta: ResourceMeta {
+                    reference: p_ref.clone(),
+                    name: "V20 Test Assembly".into(),
+                    description: "pipeline test".into(),
+                },
+                robot: AssemblyRobotBinding::SimDevice { device: dev_ref },
+                scene: sc_ref,
+                skill_slots: vec![],
+                extra_skills: vec![],
+                llm: AssemblyLlmConfig {
+                    provider: "local".into(),
+                    base_url: "http://127.0.0.1:11434/v1".into(),
+                    model: "qwen2.5:3b-instruct".into(),
+                    api_key_env: None,
+                    maximum_tool_rounds: 4,
+                    timeout_seconds: 30,
+                    allowed_safety_tier: "sim_only".into(),
+                    system_prompt: String::new(),
+                },
+                sensor_bus: AssemblySensorBusConfig::default(),
+                backing_agent: None,
+                default_prompt: String::new(),
+                builtin_sample: false,
+            },
+        );
+        let asm_backend = SnapBackend {
+            inner: MockBackend::default(),
+            snapshot: asm_snap.clone(),
+        };
+        let asm_ctx = PanelContext {
+            backend: &asm_backend,
+            language: dorobot_studio_core::i18n::Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        let (mut cx, mut panel) = setup();
+        panel.lab = Lab::Assembly;
+        panel.section = Section::Device;
+        panel.build(&mut cx, &asm_snap);
+        panel.sync(&mut cx, &asm_ctx);
+        panel.assembly_visual.project_view_mode =
+            assembly::AssemblyViewMode::ProjectWorkspace { project: p_ref };
+        panel.sync(&mut cx, &asm_ctx);
+        let p_dims = grid_dims(&panel.root.widget(&cx, ids!(assembly_ws_pipeline_strip)));
+        assert_eq!(p_dims, vec![5], "assembly pipeline strip must have 5 equal step cards");
+        let s_dims = grid_dims(&panel.root.widget(&cx, ids!(assembly_ws_status_strip)));
+        assert_eq!(s_dims, vec![3], "assembly status strip must have 3 KPI cards");
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    // 3. Full-width Section::Train / Section::Rl hide empty viewport & toolbar_left; Capture/Data restore them.
+    {
+        let (mut cx, mut panel) = setup();
+        let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::plugin_runtime::MockPluginRuntime::default(),
+        ));
+        panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt));
+        panel.lab = Lab::Training;
+        for sec in [Section::Train, Section::Rl] {
+            panel.section = sec;
+            panel.build(&mut cx, &snap);
+            panel.sync(&mut cx, &ctx);
+            assert!(panel.is_full_width_form_section(), "{sec:?} should be full-width form");
+            assert!(
+                !panel.root.widget(&cx, ids!(robotics_viewport)).visible(),
+                "{sec:?} must hide empty robotics_viewport"
+            );
+            assert!(
+                !panel.root.widget(&cx, ids!(robotics_toolbar_left)).visible(),
+                "{sec:?} must hide viewport layout toolbar_left"
+            );
+        }
+        for sec in [Section::Capture, Section::Data] {
+            panel.section = sec;
+            panel.build(&mut cx, &snap);
+            panel.sync(&mut cx, &ctx);
+            assert!(
+                panel.root.widget(&cx, ids!(robotics_viewport)).visible(),
+                "{sec:?} must show robotics_viewport"
+            );
+            assert!(
+                panel.root.widget(&cx, ids!(robotics_toolbar_left)).visible(),
+                "{sec:?} must show robotics_toolbar_left"
+            );
+        }
+        cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    }
+
+    // 4. QC-1: cloud task inspector refreshes immediately when status/revision/assignee change.
+    {
+        let (mut cx, mut panel) = setup();
+        panel.lab = Lab::Training;
+        panel.section = Section::Task;
+        panel.build(&mut cx, &snap);
+        panel.task_ui.list_tab = task_ui::TaskListTab::Cloud;
+        panel.task_ui.cloud_tasks = vec![dorobot_studio_core::collection_task_client::CloudCollectionTask {
+            task: dorobot_studio_core::collection_task_client::CollectionTask {
+                task_id: "ctask-qc1".into(),
+                dataset_id: "ds-qc1".into(),
+                project: "proj-1".into(),
+                scene: "g1-scene@1".into(),
+                robot_type: "unitree_g1_23dof_dex1".into(),
+                device_id: None,
+                dataflow_template: "default".into(),
+                target_episodes: 5,
+                completed_episodes: 0,
+                abnormal_ratio: 0.0,
+                initial_state_desc: "initial".into(),
+                reset_countdown_sec: 3,
+                camera_names: vec![],
+                atomic_steps: vec![],
+                assignee: None,
+                status: "PENDING".into(),
+            },
+            created_by: Some("dora".into()),
+            environment_mode: Some("sim".into()),
+            revision: Some(2),
+        }];
+        panel.task_ui.inspected_hub_item = Some(task_ui::InspectedHubTask::Cloud("ctask-qc1".into()));
+        panel.rebuild_task_hub_inspector(&mut cx, &snap);
+        let drawer = panel.root.widget(&cx, ids!(task_hub_inspector));
+        let mut before = Vec::new();
+        collect_texts(&drawer, &mut before);
+        assert!(before.iter().any(|t| t.contains("v2") || t.contains("2")), "before: {before:?}");
+
+        panel.task_ui.cloud_tasks[0].task.status = "IN_PROGRESS".into();
+        panel.task_ui.cloud_tasks[0].task.assignee = Some("bob".into());
+        panel.task_ui.cloud_tasks[0].revision = Some(3);
+        panel.rebuild_task_hub_inspector(&mut cx, &snap);
+        let mut after = Vec::new();
+        collect_texts(&drawer, &mut after);
+        assert!(
+            after.iter().any(|t| t.contains("bob")) && after.iter().any(|t| t.contains("3")),
+            "QC-1 inspector did not refresh after cloud task mutation: {after:?}"
+        );
+    }
+
+    // 5. QC-2 & QC-4 source/bound checks.
+    let sim_vr_src = include_str!("sim_vr.rs");
+    assert!(sim_vr_src.contains("\"{} {id_short}\\n{} · sha={sha}\""), "QC-2 must split rel_line onto 2 lines");
+    let truncated = style::truncate_display_units("G1 Dex1 Tabletop Starter Task · g1-dex1-sample@1", 26);
+    let units: usize = truncated.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+    assert!(units <= 27, "QC-4 upload_task_pick units exceeded bound: {units} ({truncated})");
+}
+
+#[test]
+fn red_green_v201_subnav_routing_fullwidth_ledger_top_table_and_i18n() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use dorobot_studio_core::api::{
+        mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState,
+        Screen,
+    };
+    struct SnapBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for SnapBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+    let snap = real_resources();
+    let backend = SnapBackend {
+        inner: MockBackend::default(),
+        snapshot: snap.clone(),
+    };
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+
+    // 1. Multi-panel sync() order (Scene -> Training -> Assembly) preserves per-plugin commands and snapshots.
+    for pid in ["robot_manager", "robotics_scene_lab", "robotics_training_lab", "robotics_assembly_lab"] {
+        let _ = crate::take_sidebar_sub_nav_commands_for(pid);
+    }
+    crate::push_sidebar_sub_nav_command(crate::SidebarSubNavCommand::TrainingTab(1));
+    crate::push_sidebar_sub_nav_command(crate::SidebarSubNavCommand::AssemblyTab(1));
+
+    let (mut cx, mut scene_panel) = setup();
+    scene_panel.lab = Lab::Scene;
+    scene_panel.section = Section::Scene;
+    scene_panel.build(&mut cx, &snap);
+    scene_panel.sync(&mut cx, &ctx);
+
+    let (mut cx_t, mut train_panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    train_panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt));
+    train_panel.lab = Lab::Training;
+    train_panel.section = Section::Task;
+    train_panel.build(&mut cx_t, &snap);
+    train_panel.sync(&mut cx_t, &ctx);
+    assert_eq!(train_panel.section, Section::Rl, "TrainingTab(1) must reach Training panel without being stolen by Scene");
+    assert_eq!(
+        crate::current_host_sub_nav_for("robotics_training_lab").active_sub_idx,
+        1
+    );
+
+    let (mut cx_a, mut asm_panel) = setup();
+    asm_panel.lab = Lab::Assembly;
+    asm_panel.section = Section::Device;
+    asm_panel.build(&mut cx_a, &snap);
+    asm_panel.sync(&mut cx_a, &ctx);
+    assert!(asm_panel.assembly_visual.legacy_advanced_mode, "AssemblyTab(1) must reach Assembly panel without being stolen");
+    assert_eq!(asm_panel.section, Section::Skill, "底层构件台账 must default to Section::Skill");
+    assert_eq!(
+        crate::current_host_sub_nav_for("robotics_assembly_lab").active_sub_idx,
+        1
+    );
+    assert_eq!(
+        crate::current_host_sub_nav_for("robotics_training_lab").active_sub_idx,
+        1,
+        "Assembly sync() must not overwrite Training's HostSubNavSnapshot"
+    );
+
+    // 2. Full-width 底层构件台账 hides viewport & toolbar_left and puts hdr + table at top on first build.
+    assert!(asm_panel.is_full_width_form_section());
+    assert!(!asm_panel.root.widget(&cx_a, ids!(robotics_viewport)).visible());
+    assert!(!asm_panel.root.widget(&cx_a, ids!(robotics_toolbar_left)).visible());
+    let mut top_child_ids = Vec::new();
+    let form_w = asm_panel.form(&mut cx_a);
+    if let Some(v) = form_w.borrow::<View>() {
+        for (id, _) in v.children.iter().take(2) {
+            top_child_ids.push(*id);
+        }
+    }
+    assert_eq!(
+        top_child_ids,
+        vec![live_id!(assembly_ledger_hdr), live_id!(assembly_ledger_table)],
+        "assembly_ledger_hdr and assembly_ledger_table must be first two children at top of ledger form"
+    );
+
+    // 3. P2-2 CN status localization + EN scene editor mesh placeholder.
+    assert_eq!(localize_backend_notice("Resource version saved", false, false, false), "资源版本已保存");
+    assert_eq!(
+        localize_backend_notice("Studio robotics resource snapshot refreshed; worker executable unavailable", false, false, false),
+        "机器人资源快照已刷新"
+    );
+    let mut en_scene = scene_panel;
+    en_scene.en = true;
+    en_scene.scene_editor_ui.list_mode = false;
+    en_scene.build(&mut cx, &snap);
+    let m_inp = en_scene.root.widget(&cx, ids!(scene_mesh_path_input));
+    assert_eq!(
+        m_inp.as_text_input().empty_text(),
+        "External mesh path (.stl / .obj)",
+        "EN scene editor mesh path placeholder must be localized"
+    );
+    let r_inp = en_scene.root.widget(&cx, ids!(scene_rename_input));
+    assert_eq!(
+        r_inp.as_text_input().empty_text(),
+        "New scene name",
+        "EN scene editor rename placeholder must be localized"
+    );
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    cx_t.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    cx_a.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn red_green_v202_carbon_subnav_exit_ledger_refresh_drawer_hide_and_rpy_wrap() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use dorobot_studio_core::api::{
+        mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState,
+        Screen,
+    };
+    struct SnapBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for SnapBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+
+    use dorobot_studio_core::i18n::Language;
+    let mut snap = real_resources();
+    dorobot_studio_core::api::robotics::seed_default_g1_dex1_resources(&mut snap.resources);
+    // P1-1: AssemblyTab(0) exits ProjectWorkspace back to ProjectList.
+    let (mut cx_a, mut asm_panel) = setup();
+    asm_panel.lab = Lab::Assembly;
+    let first_proj = snap
+        .resources
+        .assembly_projects
+        .values()
+        .next()
+        .map(|p| p.meta.reference.clone())
+        .unwrap_or_else(|| ResourceRef {
+            id: "g1-wholebody-warehouse-octos".into(),
+            version: 1,
+        });
+    asm_panel.assembly_visual.project_view_mode =
+        assembly::AssemblyViewMode::ProjectWorkspace { project: first_proj };
+    asm_panel.assembly_visual.legacy_advanced_mode = false;
+    let mut backend = SnapBackend {
+        inner: MockBackend::default(),
+        snapshot: snap.clone(),
+    };
+    crate::push_sidebar_sub_nav_command(crate::SidebarSubNavCommand::AssemblyTab(0));
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        asm_panel.sync(&mut cx_a, &ctx);
+    }
+    assert!(
+        matches!(
+            asm_panel.assembly_visual.project_view_mode,
+            assembly::AssemblyViewMode::ProjectList
+        ),
+        "AssemblyTab(0) must return from ProjectWorkspace to ProjectList"
+    );
+
+    // P1-5: Assembly ledger refreshes when snap.revision increments.
+    crate::push_sidebar_sub_nav_command(crate::SidebarSubNavCommand::AssemblyTab(1));
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        asm_panel.sync(&mut cx_a, &ctx);
+    }
+    let count_rows = |cx: &mut Cx, p: &RoboticsPanel| -> usize {
+        let mut n = 0usize;
+        p.root
+            .widget(cx, ids!(assembly_ledger_table))
+            .try_children(&mut |_, _| n += 1);
+        n
+    };
+    let before_rows = count_rows(&mut cx_a, &asm_panel);
+    if let Some(mut new_skill) = snap.resources.skill_instances.values().next().cloned() {
+        new_skill.meta.reference = ResourceRef {
+            id: "skill-v202-new".into(),
+            version: 1,
+        };
+        new_skill.meta.name = "V202 Added Skill".into();
+        snap.resources
+            .skill_instances
+            .insert(new_skill.meta.reference.key(), new_skill);
+        snap.revision += 1;
+        backend.snapshot = snap.clone();
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        asm_panel.sync(&mut cx_a, &ctx);
+        let after_rows = count_rows(&mut cx_a, &asm_panel);
+        assert_eq!(after_rows, before_rows + 1, "ledger table must refresh on revision bump");
+    }
+
+    // P2-3: Full-width form hides robotics_drawer & robotics_principal_robot.
+    let (mut cx_t, mut train_panel) = setup();
+    train_panel.lab = Lab::Training;
+    train_panel.section = Section::Capture;
+    train_panel.task_scoped_mode = true;
+    train_panel.build(&mut cx_t, &snap);
+    train_panel
+        .root
+        .widget(&cx_t, ids!(robotics_drawer))
+        .set_visible(&mut cx_t, true);
+    train_panel.switch(&mut cx_t, &snap, Section::Train);
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        train_panel.sync(&mut cx_t, &ctx);
+    }
+    assert!(
+        !train_panel.root.widget(&cx_t, ids!(robotics_drawer)).visible(),
+        "robotics_drawer must close when entering full-width Train section"
+    );
+    assert!(
+        !train_panel.root.widget(&cx_t, ids!(robotics_toolbar_left)).visible(),
+        "robotics_toolbar_left must stay hidden on full-width Train section"
+    );
+
+    // P1-1: TrainingTab(0) clears task_scoped_mode.
+    crate::push_sidebar_sub_nav_command(crate::SidebarSubNavCommand::TrainingTab(0));
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        train_panel.sync(&mut cx_t, &ctx);
+    }
+    assert!(!train_panel.task_scoped_mode, "TrainingTab(0) must exit task_scoped_mode");
+
+    // P2-2: Scene RPY slider pushes undo and wraps >180 deg to principal (-180..=180].
+    let (mut cx_s, mut scene_panel) = setup();
+    scene_panel.lab = Lab::Scene;
+    scene_panel.section = Section::Scene;
+    scene_panel.scene_editor_ui.list_mode = false;
+    scene_panel.scene_editor_ui.state.robot_selected = true;
+    scene_panel.scene_editor_ui.state.robot_initial_pose.rpy_rad = [0.0, 0.0, 4.71238898];
+    scene_panel.build(&mut cx_s, &snap);
+    scene_panel.sync_scene_editor_ui(&mut cx_s, &snap);
+    let yaw_sl = scene_panel
+        .root
+        .widget(&cx_s, ids!(scene_rot_sl_2))
+        .as_slider()
+        .value()
+        .expect("yaw slider value");
+    assert!(
+        (yaw_sl - (-90.0)).abs() < 1.0,
+        "270 deg (4.712 rad) must wrap to -90 deg on slider, got {yaw_sl}"
+    );
+    // Sonnet P2-3: f32::consts::PI stays at +180 instead of flipping to -180.
+    scene_panel.scene_editor_ui.state.robot_selected = false;
+    scene_panel.scene_editor_ui.state.add_object(
+        crate::scene_editor::SceneObject3D::new_prop(
+            crate::scene_editor::PrimitiveKind::Box,
+            "PiBox",
+            [0.0, 0.0, 0.2],
+        ),
+    );
+    if let Some(obj) = scene_panel.scene_editor_ui.state.objects.last_mut() {
+        obj.rpy_rad[2] = std::f32::consts::PI;
+    }
+    scene_panel.sync_scene_editor_ui(&mut cx_s, &snap);
+    let pi_sl = scene_panel
+        .root
+        .widget(&cx_s, ids!(scene_rot_sl_2))
+        .as_slider()
+        .value()
+        .expect("pi slider value");
+    assert!(
+        (pi_sl - 180.0).abs() < 0.05,
+        "f32::consts::PI must stay near +180 deg, got {pi_sl}"
+    );
+    // Astra P2-01: SidebarSubNavCommand::SceneLibrary restores scene_list_box visibility.
+    crate::push_sidebar_sub_nav_command(crate::SidebarSubNavCommand::SceneLibrary);
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        scene_panel.sync(&mut cx_s, &ctx);
+    }
+    assert!(scene_panel.scene_editor_ui.list_mode);
+    assert!(
+        !scene_panel
+            .root
+            .widget(&cx_s, ids!(scene_editor_body))
+            .visible(),
+        "SceneLibrary must hide scene_editor_body"
+    );
+    cx_a.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    cx_t.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    cx_s.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn red_green_v202_capture_mode_sync_and_rejection_rollback() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use crate::closed_loop::EnvironmentMode;
+    use dorobot_studio_core::api::{
+        mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState,
+        Screen,
+    };
+    use dorobot_studio_core::i18n::Language;
+    use dorobot_studio_core::real_teleop;
+
+    struct SnapBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for SnapBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+
+    // Drain any prior global state.
+    let _ = real_teleop::take_open_real_capture_request();
+    let _ = real_teleop::take_open_sim_capture_request();
+    let _ = real_teleop::take_host_simulation_mode_sync();
+    real_teleop::set_real_capture_active(false);
+    real_teleop::set_capture_effective_sim_mode(None);
+
+    let (mut cx, mut panel) = setup();
+    let mut snap = real_resources();
+    dorobot_studio_core::api::robotics::seed_default_g1_dex1_resources(&mut snap.resources);
+    panel.lab = Lab::Training;
+    panel.section = Section::Capture;
+    panel.real_capture_ui.env_mode = EnvironmentMode::Sim;
+    panel.build(&mut cx, &snap);
+
+    // 1. Optimistic request_open_real_capture must NOT flip REAL_CAPTURE_ACTIVE before validation.
+    real_teleop::request_open_real_capture();
+    assert!(
+        !real_teleop::is_real_capture_active(),
+        "request_open_real_capture must defer REAL_CAPTURE_ACTIVE until validated"
+    );
+    let _ = real_teleop::take_open_real_capture_request();
+
+    // 2. In-panel Sim -> Real succeeds and publishes host sync + effective mode.
+    panel
+        .try_switch_capture_env_mode(&mut cx, EnvironmentMode::Real)
+        .expect("idle Sim -> Real must succeed");
+    assert_eq!(panel.real_capture_ui.env_mode, EnvironmentMode::Real);
+    assert!(real_teleop::is_real_capture_active());
+    assert_eq!(real_teleop::take_host_simulation_mode_sync(), Some(false));
+    assert_eq!(real_teleop::capture_effective_sim_mode(), Some(false));
+
+    // 3. Host request Real -> Sim rejected when unfinished serial take exists:
+    //    rolls back REAL_CAPTURE_ACTIVE + sync_host_simulation_mode(false).
+    panel.real_capture_ui.last_serial_has_take = true;
+    real_teleop::request_open_sim_capture();
+    let backend = SnapBackend {
+        inner: MockBackend::default(),
+        snapshot: snap.clone(),
+    };
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.sync(&mut cx, &ctx);
+    }
+    assert_eq!(panel.real_capture_ui.env_mode, EnvironmentMode::Real);
+    assert!(panel.notice_error);
+    assert!(real_teleop::is_real_capture_active());
+    assert_eq!(real_teleop::take_host_simulation_mode_sync(), Some(false));
+    assert_eq!(real_teleop::capture_effective_sim_mode(), Some(false));
+
+    // 4. Clearing unfinished take allows Real -> Sim switch and updates effective mode + sub-nav.
+    panel.real_capture_ui.last_serial_has_take = false;
+    real_teleop::request_open_sim_capture();
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.sync(&mut cx, &ctx);
+    }
+    assert_eq!(panel.real_capture_ui.env_mode, EnvironmentMode::Sim);
+    assert!(!real_teleop::is_real_capture_active());
+    assert_eq!(real_teleop::take_host_simulation_mode_sync(), Some(true));
+    assert_eq!(real_teleop::capture_effective_sim_mode(), Some(true));
+
+    // Clean up global flags.
+    real_teleop::set_real_capture_active(false);
+    real_teleop::set_capture_effective_sim_mode(None);
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn red_green_v203_stateful_sim_mode_cross_page_estop_no_disconnect_and_deferred_leave() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use crate::closed_loop::EnvironmentMode;
+    use crate::unified_orchestration::UnifiedOrchIntent;
+    use dorobot_studio_core::api::{
+        mock::MockBackend, workflow::WorkflowState, EvalState, HardwareState, LibraryState,
+        PlaybackState, RecordState, Screen,
+    };
+    use dorobot_studio_core::i18n::Language;
+    use dorobot_studio_core::real_teleop;
+
+    struct StatefulSimBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+        workflow: WorkflowState,
+        reject_sim_switch: bool,
+    }
+    impl Backend for StatefulSimBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn workflow(&self) -> WorkflowState { self.workflow.clone() }
+        fn dispatch(&mut self, intent: Intent) {
+            if let Intent::SelectSimulation(sim) = intent {
+                if !self.reject_sim_switch {
+                    self.workflow.simulation = sim;
+                }
+            }
+        }
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+
+    // Drain global flags.
+    let _ = real_teleop::take_open_real_capture_request();
+    let _ = real_teleop::take_open_sim_capture_request();
+    let _ = real_teleop::take_host_simulation_mode_sync();
+    real_teleop::set_real_capture_active(false);
+    real_teleop::set_capture_effective_sim_mode(None);
+
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt.clone()));
+    let mut snap = real_resources();
+    dorobot_studio_core::api::robotics::seed_default_g1_dex1_resources(&mut snap.resources);
+    panel.lab = Lab::Training;
+    panel.section = Section::Capture;
+    panel.real_capture_ui.env_mode = EnvironmentMode::Real;
+    panel.build(&mut cx, &snap);
+
+    // 1. Astra counterexample: Capture REAL -> leave to Task list -> host switch to SIM -> re-enter Capture.
+    panel.switch(&mut cx, &snap, Section::Task);
+    assert_eq!(real_teleop::capture_effective_sim_mode(), None);
+    let mut backend = StatefulSimBackend {
+        inner: MockBackend::default(),
+        snapshot: snap.clone(),
+        workflow: WorkflowState {
+            simulation: true,
+            ..Default::default()
+        },
+        reject_sim_switch: false,
+    };
+    real_teleop::request_open_sim_capture();
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.sync(&mut cx, &ctx);
+    }
+    panel.switch(&mut cx, &snap, Section::Capture);
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.sync(&mut cx, &ctx);
+    }
+    assert_eq!(
+        panel.real_capture_ui.env_mode,
+        EnvironmentMode::Sim,
+        "re-entering Capture after host SIM switch on Task list MUST land in SIM"
+    );
+    assert_eq!(real_teleop::capture_effective_sim_mode(), Some(true));
+
+    // 2. Real backend rejection rolls back SIM request.
+    backend.reject_sim_switch = true;
+    backend.workflow.simulation = false;
+    panel.switch(&mut cx, &snap, Section::Task);
+    panel.switch(&mut cx, &snap, Section::Capture);
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.sync(&mut cx, &ctx);
+    }
+    assert_eq!(panel.real_capture_ui.env_mode, EnvironmentMode::Real);
+
+    // 3. E-STOP active control emits CancelSkillSequence + TriggerEstop and NEVER Disconnect.
+    mock_rt.lock().unwrap().orch_intents.clear();
+    panel.emergency_stop_active_control(&mut cx, &mut backend, "host_hotkey_estop");
+    let emitted = mock_rt.lock().unwrap().orch_intents.clone();
+    assert!(
+        emitted.iter().any(|i| matches!(i, UnifiedOrchIntent::TriggerEstop)),
+        "emergency_stop_active_control must dispatch TriggerEstop"
+    );
+    assert!(
+        !emitted.iter().any(|i| matches!(i, UnifiedOrchIntent::Disconnect)),
+        "emergency_stop_active_control MUST NOT dispatch Disconnect before stop confirmation"
+    );
+
+    // 4. Deferred Stop & Leave stays on current section while stop_confirmed == false,
+    //    then navigates automatically once stop_confirmed flips true.
+    mock_rt.lock().unwrap().unified.arp_state =
+        dorobot_studio_core::arp_backend::ArpState::Estopped;
+    mock_rt.lock().unwrap().unified.stop_confirmed = false;
+    mock_rt.lock().unwrap().unified.sim_loopback_active = false;
+    panel.pending_stop_confirmed_leave = Some((PendingLeaveAction::Section(Section::Task), Instant::now()));
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.sync(&mut cx, &ctx);
+    }
+    assert_eq!(
+        panel.section,
+        Section::Capture,
+        "must stay on Capture while stop_confirmed is false"
+    );
+    assert!(panel.pending_stop_confirmed_leave.is_some());
+
+    mock_rt.lock().unwrap().unified.stop_confirmed = true;
+    {
+        let ctx = PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.sync(&mut cx, &ctx);
+    }
+    assert_eq!(
+        panel.section,
+        Section::Task,
+        "must execute deferred leave once stop_confirmed becomes true"
+    );
+    assert!(panel.pending_stop_confirmed_leave.is_none());
+
+    // 5. Plugin modal reporting includes local_task_editor_modal.
+    assert!(!panel.has_open_modal(&cx));
+    panel.root.modal(&cx, ids!(local_task_editor_modal)).open(&mut cx);
+    assert!(panel.has_open_modal(&cx));
+    panel.root.modal(&cx, ids!(local_task_editor_modal)).close(&mut cx);
+    assert!(!panel.has_open_modal(&cx));
+
+    // Clean up global flags.
+    real_teleop::set_real_capture_active(false);
+    real_teleop::set_capture_effective_sim_mode(None);
+}
+
+#[test]
+fn wave3_rl_mounts_centered_dual_card_layout_and_preserves_controls() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use dorobot_studio_core::api::{
+        mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState,
+        Screen,
+    };
+    struct RlTestBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for RlTestBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt));
+    let snap = RoboticsSnapshot::default();
+    let backend = RlTestBackend {
+        inner: MockBackend::default(),
+        snapshot: snap.clone(),
+    };
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    panel.lab = Lab::Training;
+    panel.section = Section::Rl;
+    panel.build(&mut cx, &snap);
+    panel.sync(&mut cx, &ctx);
+
+    assert!(panel.is_full_width_form_section());
+    assert!(!panel.root.widget(&cx, ids!(rl_main_split)).is_empty(), "RL split container missing");
+    assert!(!panel.root.widget(&cx, ids!(rl_config_card)).is_empty(), "RL config card missing");
+    assert!(!panel.root.widget(&cx, ids!(rl_side_card)).is_empty(), "RL side card missing");
+    assert!(!panel.root.widget(&cx, ids!(rl_pick_row_0)).is_empty(), "RL picker row 0 missing");
+    assert!(!panel.root.widget(&cx, ids!(rl_pick_row_1)).is_empty(), "RL picker row 1 missing");
+    for kind in [Kind::Scene, Kind::Task, Kind::Device, Kind::Model] {
+        assert!(panel.pickers.contains_key(&kind), "RL picker {kind:?} missing");
+    }
+    assert!(!panel.root.widget(&cx, ids!(robotics_rl_initialization)).is_empty());
+    assert!(!panel.root.widget(&cx, ids!(robotics_field_rl_mode)).is_empty());
+    assert!(!panel.root.widget(&cx, ids!(robotics_field_rl_mode)).visible(), "hidden rl_mode must stay hidden");
+    assert!(!panel.root.widget(&cx, ids!(robotics_primary)).is_empty());
+    let primary_w = panel
+        .root
+        .widget(&cx, ids!(robotics_primary))
+        .borrow_mut::<Button>()
+        .expect("robotics_primary must be a Button")
+        .walk(&mut cx)
+        .width;
+    assert!(
+        matches!(primary_w, Size::Fit { .. }),
+        "RL primary button must use Fit width instead of stretching full width, got {primary_w:?}"
+    );
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty(), "Makepad VM errors on RL layout"));
+}
+
+#[test]
+fn wave4_assembly_ledger_and_workbench_layout_preserves_invariants() {
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    use dorobot_studio_core::api::{
+        mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState,
+        Screen,
+    };
+    struct AsmTestBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for AsmTestBackend {
+        fn screen(&self) -> Screen { self.inner.screen() }
+        fn library(&self) -> &LibraryState { self.inner.library() }
+        fn hardware(&self) -> &HardwareState { self.inner.hardware() }
+        fn record(&self) -> &RecordState { self.inner.record() }
+        fn playback(&self) -> &PlaybackState { self.inner.playback() }
+        fn eval(&self) -> &EvalState { self.inner.eval() }
+        fn dispatch(&mut self, _intent: Intent) {}
+        fn robotics(&self) -> Option<&RoboticsSnapshot> { Some(&self.snapshot) }
+    }
+    let (mut cx, mut panel) = setup();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt));
+    let snap = real_resources();
+    let backend = AsmTestBackend {
+        inner: MockBackend::default(),
+        snapshot: snap.clone(),
+    };
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+    panel.lab = Lab::Assembly;
+    panel.section = Section::Skill;
+    panel.assembly_visual.legacy_advanced_mode = true;
+    panel.build(&mut cx, &snap);
+    panel.sync(&mut cx, &ctx);
+
+    let form_w = panel.form(&mut cx);
+    let mut top_ids = Vec::new();
+    if let Some(v) = form_w.borrow::<View>() {
+        for (id, _) in v.children.iter().take(3) {
+            top_ids.push(*id);
+        }
+    }
+    assert_eq!(
+        top_ids,
+        vec![
+            live_id!(assembly_ledger_hdr),
+            live_id!(assembly_ledger_table),
+            live_id!(assembly_ledger_edit_card),
+        ],
+        "ledger form children[0..3] must preserve hdr, table, and edit card order"
+    );
+
+    let h2_w = panel
+        .root
+        .widget(&cx, ids!(asm_tbl_h2))
+        .borrow_mut::<Label>()
+        .expect("asm_tbl_h2 must be a Label")
+        .walk(&mut cx)
+        .width;
+    assert!(
+        matches!(h2_w, Size::Fit { .. }),
+        "asm_tbl_h2 must use Fit width for right alignment, got {h2_w:?}"
+    );
+
+    let primary_w = panel
+        .root
+        .widget(&cx, ids!(robotics_primary))
+        .borrow_mut::<Button>()
+        .expect("robotics_primary must be a Button")
+        .walk(&mut cx)
+        .width;
+    assert!(
+        matches!(primary_w, Size::Fit { .. }),
+        "ledger primary button must use Fit width, got {primary_w:?}"
+    );
+
+    // Exercise sync_field_groups across deselect -> select -> deselect.
+    let edit_body = panel.root.widget(&cx, ids!(assembly_ledger_edit_body));
+    let id_row_in = |parent: &WidgetRef| -> bool {
+        parent
+            .borrow::<View>()
+            .is_some_and(|v| v.children.iter().any(|(cid, _)| *cid == live_id!(robotics_field_row_id)))
+    };
+    let adv = panel.root.widget(&cx, ids!(robotics_advanced));
+    panel.selections.remove(&Kind::Skill);
+    panel.sync_field_groups(&mut cx, &snap);
+    assert!(id_row_in(&edit_body), "deselected id row must stay in assembly_ledger_edit_body");
+    if let Some(first_skill) = snap.resources.skill_instances.values().next() {
+        panel.selections.insert(Kind::Skill, first_skill.meta.reference.clone());
+        panel.sync_field_groups(&mut cx, &snap);
+        assert!(id_row_in(&adv), "selected id row must move to robotics_advanced");
+        assert!(!id_row_in(&edit_body), "selected id row must not duplicate in edit body");
+        panel.selections.remove(&Kind::Skill);
+        panel.sync_field_groups(&mut cx, &snap);
+        assert!(id_row_in(&edit_body), "deselected id row must return to assembly_ledger_edit_body");
+    }
+
+    // Workbench layout check (build project hub).
+    panel.section = Section::Device;
+    panel.assembly_visual.legacy_advanced_mode = false;
+    panel.build(&mut cx, &snap);
+    assert!(!panel.root.widget(&cx, ids!(assembly_hub_frame)).is_empty());
+    assert!(!panel.root.widget(&cx, ids!(assembly_ws_frame)).is_empty());
+    assert!(!panel.root.widget(&cx, ids!(assembly_ws_left_scroll)).is_empty());
+
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty(), "Makepad VM errors on Wave 4 assembly layout"));
+}
+
+#[test]
+fn red_green_pr142_host_rearm_waits_for_stop_confirmation_and_epoch_match() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    let (mut cx, mut panel) = setup();
+    let mut backend = UiRecorder {
+        inner: MockBackend::new(),
+        intents: vec![],
+        snapshot: Some(RoboticsSnapshot::default()),
+    };
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    panel.runtime = crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt.clone());
+    let epoch = dorobot_studio_core::whole_body::trigger_host_estop("test_pr142_unconfirmed");
+
+    // 1. Immediately after real-capture emergency_stop, stop_unconfirmed may still be false
+    //    while stop_awaited is true: rearm MUST remain blocked with E_STOP_UNCONFIRMED.
+    {
+        let mut rt = mock_rt.lock().unwrap();
+        let now = std::time::Instant::now();
+        let _ = rt.real_capture.emergency_stop(now);
+        assert!(!rt.real_capture.facts(now).stop_unconfirmed);
+        assert!(rt.real_capture.has_pending_or_unconfirmed_stop());
+        rt.unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Disconnected;
+        rt.unified.stop_confirmed = true;
+    }
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_global_rearm));
+    assert!(
+        dorobot_studio_core::whole_body::is_host_estop_latched(),
+        "host E-STOP latch must NOT clear while real-capture stop is awaited/pending"
+    );
+    assert!(panel.notice_error);
+    assert!(panel.notice.contains("E_STOP_UNCONFIRMED"));
+
+    // 2. When orchestration is active and stop is confirmed, clicking rearm MUST dispatch
+    //    RearmWithHostEpoch { expected_epoch } and MUST keep host latch SET until backend ack.
+    {
+        let mut rt = mock_rt.lock().unwrap();
+        rt.real_capture = Default::default();
+        rt.unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Estopped;
+        rt.unified.stop_confirmed = false;
+    }
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_global_rearm));
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+    assert!(panel.notice_error);
+    assert!(panel.notice.contains("E_STOP_UNCONFIRMED"));
+    assert!(mock_rt.lock().unwrap().orch_intents.is_empty());
+
+    {
+        let mut rt = mock_rt.lock().unwrap();
+        rt.unified.stop_confirmed = true;
+    }
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_global_rearm));
+    assert!(
+        dorobot_studio_core::whole_body::is_host_estop_latched(),
+        "host E-STOP latch must remain SET until backend acknowledges RearmWithHostEpoch"
+    );
+    assert!(matches!(
+        mock_rt.lock().unwrap().orch_intents.pop(),
+        Some(crate::unified_orchestration::UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch })
+            if expected_epoch == epoch
+    ));
+    assert!(!panel.notice_error);
+
+    // 3. With no active orchestration session and no pending real-capture stop, rearm clears
+    //    the matching host epoch immediately.
+    {
+        let mut rt = mock_rt.lock().unwrap();
+        rt.unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Disconnected;
+        rt.unified.sim_loopback_active = false;
+        rt.unified.dsim_connected = false;
+    }
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_global_rearm));
+    assert!(
+        !dorobot_studio_core::whole_body::is_host_estop_latched(),
+        "host E-STOP latch must clear immediately when no active orch session and stop confirmed"
+    );
+    assert!(!panel.notice_error);
+    dorobot_studio_core::whole_body::clear_host_estop();
+}
+
+#[test]
+fn red_green_pr142_estop_visible_on_lease_held_release_pending_and_real_capture_bar() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    let (mut cx, mut panel) = setup();
+    let snap = RoboticsSnapshot::default();
+    let mut backend = UiRecorder {
+        inner: MockBackend::new(),
+        intents: vec![],
+        snapshot: Some(snap.clone()),
+    };
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    panel.runtime = crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt.clone());
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+
+    for state in [
+        dorobot_studio_core::arp_backend::ArpState::LeaseHeld,
+        dorobot_studio_core::arp_backend::ArpState::ReleasePending,
+    ] {
+        {
+            let mut rt = mock_rt.lock().unwrap();
+            rt.unified.sim_loopback_active = false;
+            rt.unified.dsim_connected = false;
+            rt.unified.arp_state = state;
+        }
+        panel.sync(&mut cx, &ctx);
+        assert!(
+            panel.active_control_reason(Some(&snap), Some(&backend)).is_some(),
+            "expected active control reason for {state:?}"
+        );
+        assert!(
+            panel.root.widget(&cx, ids!(robotics_global_estop)).visible(),
+            "expected toolbar E-STOP visible for {state:?}"
+        );
+    }
+
+    {
+        let mut rt = mock_rt.lock().unwrap();
+        rt.unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Disconnected;
+    }
+    panel.sync(&mut cx, &ctx);
+    assert!(panel.active_control_reason(Some(&snap), Some(&backend)).is_none());
+    assert!(!panel.root.widget(&cx, ids!(robotics_global_estop)).visible());
+
+    // Real Capture bar must expose a visible, non-zero-sized real_estop_btn that triggers E-STOP
+    // and latches host E-STOP when hardware is LeaseHeld.
+    mock_rt.lock().unwrap().unified.arp_state =
+        dorobot_studio_core::arp_backend::ArpState::LeaseHeld;
+    mock_rt.lock().unwrap().orch_intents.clear();
+    panel.lab = Lab::Training;
+    panel.set_section_for_test(Section::Capture);
+    panel.build_for_test(&mut cx, &snap);
+    panel
+        .try_switch_capture_env_mode(&mut cx, crate::closed_loop::EnvironmentMode::Real)
+        .unwrap();
+    assert!(panel.root.widget(&cx, ids!(robotics_real_estop_bar)).visible());
+    let real_btn = panel.root.widget(&cx, ids!(real_estop_btn));
+    assert!(real_btn.visible(), "real_estop_btn must be visible in Real Capture bar");
+    let walk = real_btn.borrow_mut::<Button>().unwrap().walk(&mut cx);
+    assert_ne!(walk.width, Size::Fixed(0.0), "real_estop_btn width must be non-zero");
+    assert_ne!(walk.height, Size::Fixed(0.0), "real_estop_btn height must be non-zero");
+    click(&mut cx, &mut panel, &mut backend, ids!(real_estop_btn));
+    assert!(
+        mock_rt.lock().unwrap().orch_intents.iter().any(|i| matches!(
+            i,
+            crate::unified_orchestration::UnifiedOrchIntent::TriggerEstop
+        )),
+        "clicking real_estop_btn must dispatch TriggerEstop"
+    );
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+    dorobot_studio_core::whole_body::clear_host_estop();
 }

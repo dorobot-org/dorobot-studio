@@ -1712,6 +1712,11 @@ pub enum UnifiedOrchIntent {
     CancelSkillSequence,
     TriggerEstop,
     RearmAndReset,
+    /// Operator-authorized rearm that holds the host E-STOP latch until backend rearm
+    /// succeeds, then atomically clears only `expected_epoch`.
+    RearmWithHostEpoch {
+        expected_epoch: u64,
+    },
     SendDsimControl(String),
     SetDsimOrbit {
         azimuth: f64,

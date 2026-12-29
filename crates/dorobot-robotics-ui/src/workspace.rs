@@ -1,6 +1,10 @@
 mod assembly;
 #[cfg(test)]
 pub(crate) use assembly::format_sequence_receipt_line;
+mod curation_ui;
+mod scene_editor_ui;
+mod sim_vr;
+mod task_ui;
 
 use crate::presets::ExampleProfile;
 use crate::style;
@@ -20,10 +24,121 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lab {
     Training,
+    Scene,
     Assembly,
 }
+
+pub(crate) fn localize_backend_notice(
+    raw: &str,
+    en: bool,
+    dsim_live: bool,
+    suppress_missing_task: bool,
+) -> String {
+    if dsim_live && raw.contains("Simulation worker unavailable") {
+        return String::new();
+    }
+    if suppress_missing_task
+        && (raw.contains("请选择已保存的任务版本") || raw.contains("Select a saved task version"))
+    {
+        return String::new();
+    }
+    if !en {
+        if raw.contains("Simulation worker unavailable") {
+            return "本地仿真进程未启动（已使用 DSIM 实时通道时可忽略）".to_owned();
+        }
+        if raw == "Studio simulation worker configured" {
+            return "仿真工作进程已就绪".to_owned();
+        }
+        if raw == "Resource version saved" {
+            return "资源版本已保存".to_owned();
+        }
+        if raw.starts_with("Studio robotics resource snapshot refreshed") {
+            return "机器人资源快照已刷新".to_owned();
+        }
+        if raw == "Control request sent; waiting for runtime observation" {
+            return "控制请求已发送，等待运行时观测".to_owned();
+        }
+        if raw == "Loading Studio robotics resources" {
+            return "正在加载机器人资源…".to_owned();
+        }
+        if raw == "Studio robotics service stopped" {
+            return "机器人业务服务已停止".to_owned();
+        }
+        if raw.contains("Kinematic sample scene prepared (no native physics)") {
+            return "已加载运动学采样预览场景（未启动原生刚体物理 · physics_started=false）".to_owned();
+        }
+        if let Some(rest) = raw.strip_prefix("Version ") {
+            if let Some(key) = rest.strip_suffix(" is immutable; create a new version") {
+                return format!("版本 {key} 不可直接覆盖，请将版本号递增后派生新版本");
+            }
+        }
+    }
+    raw.to_owned()
+}
+
+pub(crate) fn localize_job_operation(op: JobOperation, en: bool) -> &'static str {
+    match op {
+        JobOperation::LoadScene => if en { "Load scene" } else { "加载场景" },
+        JobOperation::LoadModel => if en { "Load model" } else { "加载模型" },
+        JobOperation::UnloadModel => if en { "Unload model" } else { "卸载模型" },
+        JobOperation::LoadSkill => if en { "Load skill" } else { "加载技能" },
+        JobOperation::UnloadSkill => if en { "Unload skill" } else { "卸载技能" },
+        JobOperation::Collect => if en { "Capture" } else { "数据采集" },
+        JobOperation::ValidateDataset => if en { "Validate dataset" } else { "校验数据集" },
+        JobOperation::CleanDataset => if en { "Clean dataset" } else { "清理数据集" },
+        JobOperation::PublishDataset => if en { "Publish dataset" } else { "发布数据集" },
+        JobOperation::TrainRl => if en { "RL training" } else { "强化学习训练" },
+        JobOperation::TrainAct => if en { "Policy training" } else { "策略训练" },
+        JobOperation::TestModel => if en { "Test model" } else { "测试模型" },
+        JobOperation::RunModel => if en { "Run model" } else { "运行模型" },
+        JobOperation::InvokeSkill => if en { "Invoke skill" } else { "调用技能" },
+        JobOperation::TestAgent => if en { "Agent test" } else { "智能体测试" },
+        JobOperation::ValidateAgent => if en { "Validate agent" } else { "校验智能体" },
+        JobOperation::ValidateOrchestration => if en { "Validate sequence" } else { "校验编排" },
+        JobOperation::RunOrchestration => if en { "Run sequence" } else { "执行编排" },
+        JobOperation::NativeOperation => if en { "Native operation" } else { "原生操作" },
+    }
+}
+
+pub(crate) fn localize_job_phase(phase: JobPhase, en: bool) -> &'static str {
+    match phase {
+        JobPhase::Queued => if en { "Queued" } else { "排队中" },
+        JobPhase::Starting => if en { "Starting" } else { "启动中" },
+        JobPhase::Running => if en { "Running" } else { "运行中" },
+        JobPhase::Cancelling => if en { "Cancelling" } else { "取消中" },
+        JobPhase::Completed => if en { "Completed" } else { "已完成" },
+        JobPhase::Failed => if en { "Failed" } else { "已失败" },
+        JobPhase::Cancelled => if en { "Cancelled" } else { "已取消" },
+        JobPhase::Unavailable => if en { "Unavailable" } else { "不可用" },
+    }
+}
+
+pub(crate) fn localize_training_phase(
+    phase: &crate::closed_loop::TrainingJobPhase,
+    en: bool,
+) -> String {
+    use crate::closed_loop::TrainingJobPhase;
+    match phase {
+        TrainingJobPhase::Idle => if en { "Idle".into() } else { "空闲".into() },
+        TrainingJobPhase::Queued => if en { "Queued".into() } else { "排队中".into() },
+        TrainingJobPhase::Preparing => if en { "Preparing".into() } else { "准备中".into() },
+        TrainingJobPhase::Running { epoch, total_epochs, loss } => if en {
+            format!("Running {epoch}/{total_epochs} (loss {loss:.4})")
+        } else {
+            format!("训练中 {epoch}/{total_epochs}（损失 {loss:.4}）")
+        },
+        TrainingJobPhase::Evaluating => if en { "Evaluating".into() } else { "评估中".into() },
+        TrainingJobPhase::Succeeded { .. } => if en { "Succeeded".into() } else { "已完成".into() },
+        TrainingJobPhase::Failed { reason } => if en {
+            format!("Failed: {reason}")
+        } else {
+            format!("失败：{reason}")
+        },
+        TrainingJobPhase::Cancelled => if en { "Cancelled".into() } else { "已取消".into() },
+    }
+}
 #[derive(Clone)]
-struct ReturnRoute {
+pub(crate) struct ReturnRoute {
     lab: Lab,
     section: Section,
     selections: BTreeMap<Kind, ResourceRef>,
@@ -49,8 +164,20 @@ pub fn select_robot_scene(lab: Lab, scene: ResourceRef, device: ResourceRef) {
         })
     });
 }
+/// Direct entry from Robot Manager cold-start CTA into Zero-CLI G1 Sim Capture.
+pub fn open_training_capture() {
+    EDITOR_TRANSFER.with(|slot| {
+        *slot.borrow_mut() = Some(EditorTransfer {
+            lab: Lab::Training,
+            section: Section::Capture,
+            selections: BTreeMap::new(),
+            return_route: None,
+            local_return: None,
+        })
+    });
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Section {
+pub(crate) enum Section {
     Rl,
     Capture,
     Data,
@@ -84,7 +211,7 @@ impl Section {
             (Self::Scene, true) => "Scene instances",
             (Self::Skill, false) => "机器人能力",
             (Self::Skill, true) => "Robot skills",
-            (Self::Agent, false) => "Agent 测试",
+            (Self::Agent, false) => "智能体",
             (Self::Agent, true) => "Agent test",
             (Self::Orchestration, false) => "编排",
             (Self::Orchestration, true) => "Orchestration",
@@ -104,7 +231,7 @@ impl Section {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
+pub(crate) enum Kind {
     Scene,
     Task,
     Device,
@@ -211,6 +338,7 @@ enum Command {
     PrepareTaskInitialState,
     CalibratePhysics,
     ExportEdgeOnnx,
+    RegisterWalkSkill,
     Template(&'static str),
     DevicePreset(ExampleProfile),
     Example(ExampleProfile),
@@ -270,12 +398,12 @@ fn submitted_operation_title(request: &JobRequest, en: bool) -> String {
         JobOperation::TrainRl => ("RL训练", "RL training"),
         JobOperation::RunModel => ("运行模型", "Run model"),
         JobOperation::TestModel => ("测试模型", "Test model"),
-        JobOperation::LoadSkill => ("加载能力", "Load skill"),
-        JobOperation::UnloadSkill => ("卸载能力", "Unload skill"),
-        JobOperation::InvokeSkill => ("调用能力", "Invoke skill"),
-        JobOperation::TestAgent => ("Agent测试", "Agent test"),
+        JobOperation::LoadSkill => ("加载技能", "Load skill"),
+        JobOperation::UnloadSkill => ("卸载技能", "Unload skill"),
+        JobOperation::InvokeSkill => ("调用技能", "Invoke skill"),
+        JobOperation::TestAgent => ("智能体测试", "Agent test"),
         JobOperation::RunOrchestration => ("执行编排", "Run sequence"),
-        _ => return format!("{:?}", request.operation),
+        other => return localize_job_operation(other, en).into(),
     };
     if en { english } else { zh }.into()
 }
@@ -608,11 +736,11 @@ fn document(key: &'static str, zh: &'static str, en: &'static str, value: Value)
 }
 
 pub struct RoboticsPanel {
-    root: WidgetRef,
-    lab: Lab,
-    section: Section,
-    en: bool,
-    selections: BTreeMap<Kind, ResourceRef>,
+    pub(crate) root: WidgetRef,
+    pub(crate) lab: Lab,
+    pub(crate) section: Section,
+    pub(crate) en: bool,
+    pub(crate) selections: BTreeMap<Kind, ResourceRef>,
     pickers: BTreeMap<Kind, Picker>,
     fields: BTreeMap<String, WidgetRef>,
     drafts: BTreeMap<Section, BTreeMap<String, String>>,
@@ -629,9 +757,9 @@ pub struct RoboticsPanel {
     navigation: Option<String>,
     theme: Option<(bool, u64)>,
     frame_key: Option<crate::cameras::FrameKey>,
-    notice: String,
+    pub(crate) notice: String,
     built: bool,
-    notice_error: bool,
+    pub(crate) notice_error: bool,
     cameras: Option<crate::cameras::CameraFrames>,
     camera_channels: [bool; 3],
     camera_identity: Option<(u64, u64)>,
@@ -662,10 +790,18 @@ pub struct RoboticsPanel {
     selected_episode: Option<Value>,
     data_generation: u64,
     steps: Vec<(WidgetRef, Section)>,
+    training_top_tabs: Vec<(WidgetRef, u8)>,
+    task_breadcrumb_back_btn: Option<WidgetRef>,
+    pub(super) task_scoped_mode: bool,
+    pub(super) local_task_modal_open: bool,
+    local_task_modal_opened: bool,
+    local_task_modal_editing_ref: Option<ResourceRef>,
+    local_task_modal_scene_refs: Vec<ResourceRef>,
+    assembly_primary_tabs: Vec<(WidgetRef, u8)>,
     folds: BTreeMap<Section, [bool; 3]>,
     fold_widgets: Vec<(WidgetRef, WidgetRef)>,
     camera_return: usize,
-    camera_geometry: Option<(u64, u64, u64, usize, usize, [bool; 3])>,
+    camera_geometry: Option<(u64, u64, u64, usize, usize, [bool; 3], Section, bool)>,
     workflow_native: bool,
     workflow_selections: BTreeMap<bool, BTreeMap<Kind, ResourceRef>>,
     task_selections: BTreeMap<String, BTreeMap<Kind, ResourceRef>>,
@@ -680,29 +816,113 @@ pub struct RoboticsPanel {
     layout_section: Option<Section>,
     recent_submissions: BTreeMap<Section, TrackedSubmission>,
     notice_epoch: u64,
+    pub(crate) sim_vr_ui: sim_vr::SimVrUi,
+    curation_ui: curation_ui::CurationUi,
+    scene_editor_ui: scene_editor_ui::SceneEditorUi,
+    pub(crate) task_ui: task_ui::TaskUi,
+    pub(crate) real_capture_ui: crate::real_teleop_ui::real_capture_panel::RealCaptureUi,
+    pub(crate) model_registry_ui: crate::model_registry_ui::ModelRegistryUi,
+    assembly_visual: assembly::AssemblyVisualState,
+    last_ledger_sig: String,
+    dsim_camera_seqs: [u64; 3],
+    prev_estopped: bool,
+    help_open: bool,
+    help_topic: crate::help_cards::HelpTopic,
+    legacy_footer_open: bool,
+    legacy_form_open: bool,
+    debug_vr_open: bool,
+    pico4_diag_open: bool,
+    cloud_record_open: bool,
+    last_dsim_endpoint: String,
+    legacy_footer_toggle: Option<WidgetRef>,
+    legacy_form_toggle: Option<WidgetRef>,
+    legacy_form_children: Vec<WidgetRef>,
+    inspector_width: Option<f64>,
+    dsim_live_cached: bool,
+    draft_stable_id: BTreeMap<Section, String>,
+    scene_picker_open: bool,
+    scene_picker_modal_opened: bool,
+    scene_picker_search: String,
+    scene_picker_rows: Vec<(WidgetRef, ResourceRef)>,
+    cond_help_btns: Vec<(WidgetRef, String)>,
+    param_help_override: Option<(String, String)>,
+    global_settings_open: bool,
+    global_settings_modal_opened: bool,
+    cloud_subform_modal_opened: bool,
+    pub(crate) exec_target_index: usize,
+    pub(crate) arp_rollout_supervisor: crate::policy_rollout::ArpLiveRolloutSupervisor,
+    pub(crate) cloud_session: crate::cloud_settings::CloudSessionManager,
+    pub(crate) assembly_env_mode: crate::closed_loop::EnvironmentMode,
+    pub(crate) assembly_enable_readonly_sensors: bool,
+    pub(crate) last_host_estop_epoch: u64,
+    pub(crate) last_host_estop_clear_epoch: u64,
+    pub(crate) runtime: crate::plugin_runtime::PluginRuntimeHandle,
+    pub(crate) nexus_view: dorobot_studio_core::ui::nexus::NexusView,
+    pub(crate) pending_nexus_intents: Vec<dorobot_studio_core::api::nexus::NexusIntent>,
+    pub(crate) pending_backend_intents: Vec<dorobot_studio_core::api::Intent>,
+    pub(crate) nexus_rollout_replaying: bool,
+    pub(crate) nexus_rollout_video: Option<std::path::PathBuf>,
+    pub(crate) nexus_rollout_playback_start: Option<std::time::Instant>,
+    pub(crate) nexus_rollout_playback_frame: u64,
+    pub(crate) nexus_rollout_video_err: Option<String>,
+    pending_leave_section: Option<Section>,
+    pending_leave_assembly_list: bool,
+    pending_leave_assembly_tab: Option<u8>,
+    pending_stop_confirmed_leave: Option<(PendingLeaveAction, std::time::Instant)>,
+    pub(crate) capture_mode_needs_reconcile: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingLeaveAction {
+    Section(Section),
+    AssemblyList,
+    AssemblyTab(u8),
 }
 impl RoboticsPanel {
     fn template(vm: &mut ScriptVm) -> ScriptValue {
         script_eval!(vm,{
             use mod.prelude.widgets.* use mod.widgets.*
             mod.widgets.robotics.Page{flow:Down spacing:0
-                robotics_steps := View{width:Fill height:Fit flow:Right{wrap:true} spacing:2}
+                robotics_steps := mod.widgets.robotics.PillRail{width:Fill height:Fit flow:Right{wrap:true} spacing:3}
+                robotics_substeps := mod.widgets.robotics.SubFeatureBar{width:Fill height:Fit visible:false flow:Right{wrap:true} spacing:4 padding:Inset{left:6 right:6 top:3 bottom:3}}
                 robotics_toolbar := View{width:Fill height:Fit min_height:32 flow:Right spacing:4 align:Align{y:0.5}
                     robotics_sections := mod.widgets.robotics.Pick{visible:false width:0 height:0}
                     robotics_toolbar_left := View{width:Fill height:30 flow:Right spacing:4 align:Align{y:0.5}
                         robotics_resources := mod.widgets.robotics.Action{text:"资源"}
-                        robotics_layout := mod.widgets.robotics.Pick{width:Fit labels:["场景优先","三摄在左","三摄比较","单视图"]}
-                        robotics_single_camera := mod.widgets.robotics.Pick{width:Fit visible:false labels:["总览","头部","左腕","右腕"]}
+                    robotics_layout := mod.widgets.robotics.Pick{width:Fit labels:["停靠四视图","三摄在左","三摄比较","单视图","右侧浮条"]}
+                    robotics_single_camera := mod.widgets.robotics.Pick{width:Fit visible:false labels:["总览","头部","左腕","右腕"]}
                     }
                     robotics_toolbar_right := View{width:Fit height:30 flow:Right spacing:4 align:Align{x:1.0 y:0.5}
                         robotics_module_menu := mod.widgets.robotics.Action{width:Fit text:"更多操作"}
-                        robotics_language := mod.widgets.robotics.Action{text:"EN"}
-                        robotics_appearance := mod.widgets.robotics.Action{text:"日 / 夜"}
+                        robotics_language := mod.widgets.robotics.Action{text:"EN" visible:false width:0 height:0}
+                        robotics_appearance := mod.widgets.robotics.Action{text:"日 / 夜" visible:false width:0 height:0}
                         robotics_refresh := mod.widgets.robotics.Action{text:"刷新"}
+                        robotics_help_btn := mod.widgets.robotics.Action{width:Fit text:"帮助 F1"}
+                        View{width:8 height:1}
+                        robotics_global_estop := mod.widgets.robotics.Danger{width:Fit height:28 min_width:96 visible:false text:"■ 急停"}
+                        robotics_estop_badge := mod.widgets.robotics.StatusChip{visible:false}
+                        robotics_help_estop := mod.widgets.robotics.HelpBtn{width:0 height:0 visible:false}
+                        View{width:8 height:1}
+                        robotics_global_rearm := mod.widgets.robotics.Action{width:Fit height:28 visible:false text:"恢复待命" enabled:false}
+                    }
+                }
+                robotics_real_estop_bar := mod.widgets.robotics.Card{width:Fill height:Fit visible:false flow:Down padding:Inset{left:8 right:8 top:3 bottom:3} spacing:2
+                    View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}
+                        real_estop_btn := mod.widgets.robotics.Danger{width:Fit height:28 min_width:96 visible:true text:"■ 急停"}
+                        real_safety_line := mod.widgets.robotics.Body{width:Fill max_lines:2 text:""}
+                    }
+                    real_release_stop_line := mod.widgets.robotics.Caption{width:Fill visible:false max_lines:2 text:""}
+                    real_control_status := mod.widgets.robotics.Caption{width:Fill max_lines:2 text:""}
+                    real_recover_hint := mod.widgets.robotics.RecoverHint{
+                        real_recover_hint_text := mod.widgets.robotics.Body{width:Fill max_lines:2 text:""}
                     }
                 }
                 robotics_principal_robot := mod.widgets.robotics.Caption{width:Fill max_lines:2 text:""}
                 View{width:Fill height:Fill flow:Right spacing:0
+                    robotics_master_list := mod.widgets.robotics.Page{
+                        width:Fill height:Fill visible:false flow:Down padding:14 spacing:10
+                        robotics_master_list_body := View{width:Fill height:Fill flow:Down spacing:8}
+                    }
                     robotics_drawer := mod.widgets.robotics.Page{width:224 height:Fill visible:false padding:8 spacing:8
                         robotics_resource_title := mod.widgets.robotics.Title{text:"资源"}
                         robotics_search := mod.widgets.robotics.Input{empty_text:"搜索 / Search"}
@@ -714,87 +934,232 @@ impl RoboticsPanel {
                     robotics_viewport := mod.widgets.robotics.Page{width:Fill height:Fill flow:Overlay padding:0
                         robotics_scene_view := View{width:Fill height:Fill flow:Overlay
                             robotics_overview := mod.widgets.robotics.Viewport{}
+                            nexus_stage_view := mod.widgets.NexusStage{visible:false}
+                            scene_editor_viewport := mod.widgets.RobotView{
+                                width:Fill height:Fill visible:false
+                                keyboard_controls:false
+                                keep_grid_with_external:true
+                                sky_horizon:#xE1E3E6 sky_zenith:#xE7E9EC ground_color:#xD0D3D8 ground2_color:#xC4C8CE grid_color:#x8A919B
+                            }
+                            curation_split_view := View{width:Fill height:Fill flow:Down visible:false spacing:0
+                                curation_robot_viewport := mod.widgets.RobotView{
+                                    width:Fill height:Fill
+                                    keyboard_controls:false
+                                    keep_grid_with_external:false
+                                    sky_horizon:#xE1E3E6 sky_zenith:#xE7E9EC ground_color:#xD0D3D8 ground2_color:#xC4C8CE grid_color:#x8A919B
+                                }
+                                mod.widgets.web.Hairline{}
+                                curation_curves_strip := View{width:Fill height:132 flow:Overlay show_bg:true draw_bg+:{color:#xF6F8FB}
+                                    curation_curves_image := Image{width:Fill height:Fill fit:ImageFit.Stretch}
+                                }
+                                mod.widgets.web.Hairline{}
+                                curation_timeline := mod.widgets.AnimTimelineBar{width:Fill height:92 visible:false}
+                            }
                             View{width:Fill height:Fill align:Align{x:0.5 y:0.5} padding:16
                                 robotics_observation_hint := mod.widgets.robotics.Caption{width:Fill max_lines:6 text:""}
                             }
                         }
                         robotics_camera_layer := View{width:Fill height:Fill flow:Overlay align:Align{x:1.0 y:0.0} padding:Inset{left:8 right:8 top:76 bottom:52}
-                            robotics_camera_strip := mod.widgets.robotics.FloatSurface{width:144 height:Fit flow:Down spacing:4 padding:4
-                                robotics_head_view := View{width:136 height:122 flow:Down spacing:0
-                                    robotics_head_title := mod.widgets.robotics.Caption{height:20 max_lines:1 text:"头部 RGB"}
-                                    View{width:Fill height:Fill flow:Overlay
-                                        robotics_head := Image{width:Fill height:Fill fit:ImageFit.Smallest}
-                                        robotics_head_focus := mod.widgets.robotics.CameraFocus{text:"头部"}
+                            robotics_camera_dock := View{width:Fit height:Fit flow:Down spacing:4 align:Align{x:0.5 y:0.0}
+                                robotics_camera_strip := mod.widgets.robotics.FloatSurface{width:144 height:Fit flow:Down spacing:4 padding:4
+                                    robotics_head_view := View{width:136 height:122 flow:Down spacing:0
+                                        robotics_head_title := mod.widgets.robotics.Caption{height:20 max_lines:1 text:"头部 RGB"}
+                                        View{width:Fill height:Fill flow:Overlay
+                                            robotics_head := Image{width:Fill height:Fill fit:ImageFit.Smallest}
+                                            robotics_head_focus := mod.widgets.robotics.CameraFocus{text:"头部"}
+                                        }
+                                    }
+                                    robotics_wrist_views := View{width:Fit height:Fit flow:Down spacing:4
+                                    robotics_left_view := View{width:136 height:122 flow:Down spacing:0
+                                        robotics_left_title := mod.widgets.robotics.Caption{height:20 max_lines:1 text:"左腕 RGB"}
+                                        View{width:Fill height:Fill flow:Overlay
+                                            robotics_left := Image{width:Fill height:Fill fit:ImageFit.Smallest}
+                                            robotics_left_focus := mod.widgets.robotics.CameraFocus{text:"左腕"}
+                                        }
+                                    }
+                                    robotics_right_view := View{width:136 height:122 flow:Down spacing:0
+                                        robotics_right_title := mod.widgets.robotics.Caption{height:20 max_lines:1 text:"右腕 RGB"}
+                                        View{width:Fill height:Fill flow:Overlay
+                                            robotics_right := Image{width:Fill height:Fill fit:ImageFit.Smallest}
+                                            robotics_right_focus := mod.widgets.robotics.CameraFocus{text:"右腕"}
+                                        }
+                                    }
                                     }
                                 }
-                                robotics_wrist_views := View{width:Fit height:Fit flow:Down spacing:4
-                                robotics_left_view := View{width:136 height:122 flow:Down spacing:0
-                                    robotics_left_title := mod.widgets.robotics.Caption{height:20 max_lines:1 text:"左腕 RGB"}
-                                    View{width:Fill height:Fill flow:Overlay
-                                        robotics_left := Image{width:Fill height:Fill fit:ImageFit.Smallest}
-                                        robotics_left_focus := mod.widgets.robotics.CameraFocus{text:"左腕"}
-                                    }
-                                }
-                                robotics_right_view := View{width:136 height:122 flow:Down spacing:0
-                                    robotics_right_title := mod.widgets.robotics.Caption{height:20 max_lines:1 text:"右腕 RGB"}
-                                    View{width:Fill height:Fill flow:Overlay
-                                        robotics_right := Image{width:Fill height:Fill fit:ImageFit.Smallest}
-                                        robotics_right_focus := mod.widgets.robotics.CameraFocus{text:"右腕"}
-                                    }
-                                }
+                                robotics_dock_status_wrap := mod.widgets.robotics.FloatSurface{width:Fit height:Fit padding:Inset{left:10 right:10 top:3 bottom:3} visible:false
+                                    robotics_dock_status := mod.widgets.robotics.Caption{width:Fill max_lines:1 text_overflow:Ellipsis text:""}
                                 }
                             }
                         }
                         View{width:Fill height:Fill flow:Overlay padding:8 align:Align{x:0.0 y:0.0}
-                            robotics_scene_tools := mod.widgets.robotics.FloatSurface{width:300 height:Fit flow:Down
-                                View{width:Fill height:Fit flow:Right{wrap:true} spacing:4
-                                    robotics_camera_back := mod.widgets.robotics.Action{text:"返回场景" visible:false}
-                                    robotics_fit := mod.widgets.robotics.Action{text:"聚焦 F"}
-                                    robotics_reset_view := mod.widgets.robotics.Action{text:"重置视角 R"}
-                                    robotics_load_scene := mod.widgets.robotics.Action{text:"加载所选场景" enabled:false}
+                            View{width:Fit height:Fit flow:Down spacing:6
+                                robotics_scene_tools := mod.widgets.robotics.FloatSurface{width:300 height:Fit flow:Down
+                                    View{width:Fill height:Fit flow:Right{wrap:true} spacing:4
+                                        robotics_camera_back := mod.widgets.robotics.Action{text:"返回场景" visible:false}
+                                        robotics_fit := mod.widgets.robotics.Action{text:"聚焦 F"}
+                                        robotics_reset_view := mod.widgets.robotics.Action{text:"重置视角 R"}
+                                        robotics_load_scene := mod.widgets.robotics.Action{text:"加载所选场景" enabled:false}
+                                    }
+                                    robotics_view_heading := mod.widgets.robotics.Caption{width:300 max_lines:2 text:"未加载场景"}
                                 }
-                                robotics_view_heading := mod.widgets.robotics.Caption{width:300 max_lines:2 text:"未加载场景"}
+                                robotics_workflow_panel := mod.widgets.robotics.FloatSurface{visible:false width:280 height:Fit flow:Down
+                                    robotics_workflow_toggle := mod.widgets.robotics.Disclosure{width:Fill text:"顺序步骤"}
+                                    robotics_workflow_body := View{width:Fill height:Fit flow:Down spacing:4
+                                        robotics_workflow_summary := mod.widgets.robotics.Caption{max_lines:7 text:""}
+                                        robotics_agent_trace_receipts := mod.widgets.robotics.Caption{visible:false max_lines:12 text:""}
+                                        robotics_assembly_cancel_btn := mod.widgets.robotics.Action{visible:false width:Fill text:"取消运行"}
+                                        robotics_sequence_nodes := View{width:Fill height:Fit flow:Down spacing:4}
+                                    }
+                                }
                             }
                         }
-                        View{width:Fill height:Fill flow:Overlay padding:8 align:Align{x:0.0 y:1.0}
-                            mod.widgets.robotics.FloatSurface{width:Fit height:Fit flow:Down
+                        robotics_frame_caption_layer := View{width:Fill height:Fill flow:Overlay padding:8 align:Align{x:0.0 y:1.0}
+                            robotics_frame_caption_float := mod.widgets.robotics.FloatSurface{width:Fit height:Fit flow:Down
                                 robotics_frame_caption := mod.widgets.robotics.Caption{width:280 max_lines:2 text:"无观测 · 未运行"}
-                                robotics_timeline := View{width:Fit height:30 flow:Right spacing:4 visible:false}
+                                robotics_timeline := View{width:Fit height:Fit min_height:36 flow:Right spacing:4 visible:false}
                             }
                         }
-                        View{width:Fill height:Fill flow:Overlay padding:Inset{left:8 right:8 top:112 bottom:88} align:Align{x:0.0 y:0.0}
-                            robotics_workflow_panel := mod.widgets.robotics.FloatSurface{visible:false width:280 height:Fit flow:Down
-                                robotics_workflow_toggle := mod.widgets.robotics.Disclosure{width:Fill text:"顺序步骤"}
-                                robotics_workflow_body := View{width:Fill height:Fit flow:Down spacing:4
-                                    robotics_workflow_summary := mod.widgets.robotics.Caption{max_lines:7 text:""}
-                                    robotics_sequence_nodes := View{width:Fill height:Fit flow:Down spacing:4}
+                        View{width:Fill height:Fill flow:Overlay padding:Inset{top:44 right:12 left:12 bottom:12} align:Align{x:1.0 y:0.0}
+                            robotics_help_popover := mod.widgets.robotics.FloatSurface{visible:false width:388 height:Fit flow:Down spacing:6 padding:14
+                                View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}
+                                    robotics_help_title := mod.widgets.robotics.Title{width:Fill text:"操作速查"}
+                                    robotics_help_close := mod.widgets.robotics.HelpBtn{text:"✕"}
                                 }
+                                View{width:Fill height:Fit flow:Right{wrap:true} spacing:4 align:Align{y:0.5}
+                                    robotics_help_tab_0 := mod.widgets.robotics.Action{width:Fit height:24 min_height:24 padding:Inset{left:6 right:6 top:0 bottom:0} text:"配对"}
+                                    robotics_help_tab_1 := mod.widgets.robotics.Action{width:Fit height:24 min_height:24 padding:Inset{left:6 right:6 top:0 bottom:0} text:"手柄"}
+                                    robotics_help_tab_2 := mod.widgets.robotics.Action{width:Fit height:24 min_height:24 padding:Inset{left:6 right:6 top:0 bottom:0} text:"10cm门禁"}
+                                    robotics_help_tab_3 := mod.widgets.robotics.Action{width:Fit height:24 min_height:24 padding:Inset{left:6 right:6 top:0 bottom:0} text:"录制"}
+                                    robotics_help_tab_4 := mod.widgets.robotics.Action{width:Fit height:24 min_height:24 padding:Inset{left:6 right:6 top:0 bottom:0} text:"锁定发布版"}
+                                    robotics_help_tab_5 := mod.widgets.robotics.Action{width:Fit height:24 min_height:24 padding:Inset{left:6 right:6 top:0 bottom:0} text:"C3签核"}
+                                    robotics_help_tab_6 := mod.widgets.robotics.Action{width:Fit height:24 min_height:24 padding:Inset{left:6 right:6 top:0 bottom:0} text:"急停"}
+                                }
+                                robotics_help_body := mod.widgets.robotics.Body{width:352 max_lines:24 text:""}
                             }
                         }
                     }
-                    robotics_inspector := mod.widgets.robotics.Page{width:320 height:Fill padding:8 spacing:8
+                    robotics_inspector := mod.widgets.robotics.Page{width:360 height:Fill padding:Inset{left:10 right:12 top:6 bottom:6} spacing:6
                         robotics_section_heading := mod.widgets.robotics.Title{text:"训练"}
                         robotics_form_scroll := ScrollYView{width:Fill height:Fill flow:Down
-                            robotics_form := View{width:Fill height:Fit flow:Down spacing:8}
+                            robotics_form := View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{left:0 right:8 top:0 bottom:18}}
                         }
-                        robotics_primary := mod.widgets.robotics.Primary{width:Fill text:"保存"}
-                        robotics_notice := mod.widgets.robotics.Notice{max_lines:3 text:""}
-                        robotics_active := mod.widgets.robotics.Pick{width:Fill labels:["无活动作业"]}
-                        robotics_active_status := mod.widgets.robotics.Caption{max_lines:3 text:"空闲"}
-                        robotics_stop := mod.widgets.robotics.Action{width:Fill text:"停止 / 取消活动作业" enabled:false}
+                        robotics_notice := mod.widgets.robotics.Notice{max_lines:3 text_overflow:Ellipsis text:""}
+                        robotics_legacy_footer_toggle := mod.widgets.robotics.Disclosure{visible:false width:Fill text:"▸ 旧版资源作业 / Legacy Resource Workflow"}
+                        robotics_legacy_footer := View{width:Fill height:Fit flow:Down spacing:6
+                            robotics_primary_row := View{width:Fill height:Fit flow:Right align:Align{x:1.0 y:0.5}
+                                robotics_primary := mod.widgets.robotics.Primary{width:Fill text:"保存"}
+                            }
+                            robotics_active := mod.widgets.robotics.Pick{width:Fill labels:["无活动作业"]}
+                            robotics_active_status := mod.widgets.robotics.Caption{max_lines:2 text:"空闲"}
+                            robotics_stop := mod.widgets.robotics.Action{width:Fill text:"停止 / 取消活动作业" enabled:false}
+                        }
                     }
                 }
                 View{width:0 height:0 flow:Overlay
-                    robotics_toast := Tooltip{content+:{padding:12 draw_bg+:{color:#x323740 border_color:#x4779B8} tooltip_label+:{width:288 max_lines:4 draw_text+:{color:#xECEFF4 text_style:mod.widgets.robotics.Text{font_size:12.0}}}}}
+                    robotics_toast := Tooltip{content+:{padding:12 draw_bg+:{color:#x323740 border_color:#x4779B8} tooltip_label+:{width:Fill max_lines:5 draw_text+:{color:#xECEFF4 text_style:mod.widgets.robotics.Text{font_size:10.5}}}}}
                     robotics_menu_host := OverlayLayers{robotics_actions_menu := mod.widgets.robotics.Menu{}}
                     robotics_confirm := Modal{fade_ms:100
-                        content+:{width:420 height:Fit flow:Down padding:20 spacing:16 show_bg:true
-                            draw_bg+:{color:uniform(#xF0F1F3) border_color:uniform(#xAAB0B8) pixel:fn(){let sdf=Sdf2d.viewport(self.pos*self.rect_size) sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,3.) sdf.fill_keep(self.color) sdf.stroke(self.border_color,1.) return sdf.result}}
+                        content+:{width:440 height:Fit flow:Down padding:20 spacing:16 show_bg:true
+                            draw_bg+:{color:uniform(#xF0F1F3) border_color:uniform(#xAAB0B8) pixel:fn(){let sdf=Sdf2d.viewport(self.pos*self.rect_size) sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,8.) sdf.fill_keep(self.color) sdf.stroke(self.border_color,1.) return sdf.result}}
                             robotics_confirm_title := mod.widgets.robotics.Section{text:"确认操作"}
                             robotics_confirm_message := mod.widgets.robotics.Body{width:Fill max_lines:14}
-                            View{width:Fill height:30 flow:Right spacing:8
+                            View{width:Fill height:32 flow:Right spacing:8
                                 robotics_confirm_cancel := mod.widgets.robotics.Action{width:Fill text:"取消"}
                                 robotics_confirm_accept := mod.widgets.robotics.Primary{width:Fill text:"确认"}
+                            }
+                        }
+                    }
+                    scene_picker_modal := Modal{fade_ms:100
+                        content+:{width:640 height:Fit max_height:560 flow:Down padding:16 spacing:10 show_bg:true
+                            draw_bg+:{color:uniform(#xF0F1F3) border_color:uniform(#xAAB0B8) pixel:fn(){let sdf=Sdf2d.viewport(self.pos*self.rect_size) sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,8.) sdf.fill_keep(self.color) sdf.stroke(self.border_color,1.) return sdf.result}}
+                            View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
+                                scene_picker_title := mod.widgets.robotics.Title{width:Fill text:"选择标准场景"}
+                                scene_picker_close := mod.widgets.robotics.HelpBtn{text:"✕"}
+                            }
+                            scene_picker_search := mod.widgets.robotics.Input{width:Fill height:30 empty_text:"按场景名 / 唯一 ID / 机器人搜索..."}
+                            ScrollYView{width:Fill height:380 flow:Down
+                                scene_picker_grid := View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{right:6}}
+                            }
+                        }
+                    }
+                    local_task_editor_modal := Modal{fade_ms:100
+                        content+:{width:560 height:Fit max_height:600 flow:Down padding:20 spacing:12 show_bg:true
+                            draw_bg+:{color:uniform(#xFFFFFF) border_color:uniform(#xD3DBE6) pixel:fn(){let sdf=Sdf2d.viewport(self.pos*self.rect_size) sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,8.) sdf.fill_keep(self.color) sdf.stroke(self.border_color,1.) return sdf.result}}
+                            View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
+                                local_task_modal_title := mod.widgets.robotics.Title{width:Fill text:"新建 / 编辑本地任务"}
+                                local_task_modal_close := mod.widgets.robotics.HelpBtn{text:"✕"}
+                            }
+                            mod.widgets.web.Hairline{}
+                            local_task_modal_id_lbl := mod.widgets.robotics.Caption{width:Fill max_lines:1 text:""}
+                            mod.widgets.robotics.FieldLabel{text:"任务名称 / Task Name"}
+                            local_task_modal_name := mod.widgets.robotics.Input{width:Fill height:34 empty_text:"例如：G1 桌面木块抓取"}
+                            mod.widgets.robotics.FieldLabel{text:"绑定标准场景 / Bound Scene"}
+                            local_task_modal_scene_pick := mod.widgets.robotics.Pick{width:Fill}
+                            mod.widgets.robotics.FieldLabel{text:"任务说明 / Description"}
+                            local_task_modal_desc := mod.widgets.robotics.Input{width:Fill height:34 empty_text:"简述任务目标、初始摆放与成功标准"}
+                            mod.widgets.robotics.FieldLabel{text:"目标回合数 / Target Episodes"}
+                            local_task_modal_episodes_input := mod.widgets.robotics.Input{width:160 height:34 empty_text:"20"}
+                            local_task_modal_err := mod.widgets.robotics.Notice{width:Fill max_lines:3 text:""}
+                            View{width:Fill height:32 flow:Right spacing:8 align:Align{x:1.0 y:0.5}
+                                local_task_modal_cancel := mod.widgets.robotics.Action{width:Fit text:"取消"}
+                                local_task_modal_derive := mod.widgets.robotics.Action{width:Fit visible:false text:"派生新草稿版本"}
+                                local_task_modal_save := mod.widgets.robotics.Primary{width:Fit text:"保存任务版本"}
+                            }
+                        }
+                    }
+                    cloud_subform_modal := Modal{fade_ms:100
+                        content+:{width:540 height:Fit max_height:560 flow:Down padding:20 spacing:12 show_bg:true
+                            draw_bg+:{color:uniform(#xF0F1F3) border_color:uniform(#xAAB0B8) pixel:fn(){let sdf=Sdf2d.viewport(self.pos*self.rect_size) sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,8.) sdf.fill_keep(self.color) sdf.stroke(self.border_color,1.) return sdf.result}}
+                            View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
+                                cloud_subform_title := mod.widgets.robotics.Title{width:Fill text:"云端操作"}
+                                cloud_subform_close := mod.widgets.robotics.HelpBtn{text:"✕"}
+                            }
+                            mod.widgets.web.Hairline{}
+                            ScrollYView{width:Fill height:Fit max_height:440 flow:Down
+                                cloud_subform_host := View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{right:6}}
+                            }
+                        }
+                    }
+                    global_settings_modal := Modal{fade_ms:100
+                        content+:{width:560 height:Fit flow:Down padding:20 spacing:10 show_bg:true
+                            draw_bg+:{color:uniform(#xF0F1F3) border_color:uniform(#xAAB0B8) pixel:fn(){let sdf=Sdf2d.viewport(self.pos*self.rect_size) sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,8.) sdf.fill_keep(self.color) sdf.stroke(self.border_color,1.) return sdf.result}}
+                            View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
+                                gs_modal_title := mod.widgets.robotics.Title{width:Fill text:"全局设置 · 云端与账号"}
+                                gs_close := mod.widgets.robotics.HelpBtn{text:"✕"}
+                            }
+                            mod.widgets.web.Hairline{}
+                            gs_status_banner := mod.widgets.robotics.StatusBanner{width:Fill height:Fit padding:Inset{left:8 right:8 top:4 bottom:4} visible:false}
+                            View{width:Fill height:Fit flow:Right{wrap:true} spacing:6 align:Align{y:0.5}
+                                gs_preset_local := mod.widgets.robotics.Action{width:Fit text:"本机测试"}
+                                gs_preset_lan := mod.widgets.robotics.Action{width:Fit text:"局域网"}
+                                gs_preset_https := mod.widgets.robotics.Action{width:Fit text:"公网 HTTPS"}
+                            }
+                            View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}
+                                gs_url_lbl := mod.widgets.robotics.FieldLabel{width:124 max_lines:1 text:"Cloud URL"}
+                                gs_cloud_url_input := mod.widgets.robotics.Input{width:Fill height:34 empty_text:"https://cloud.example.com"}
+                            }
+                            View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}
+                                gs_local_server_switch := mod.widgets.robotics.Action{width:Fit text:"⚡ 本机测试 Cloud: 关"}
+                                gs_btn_test_connection := mod.widgets.robotics.Action{width:Fit text:"测试连接"}
+                            }
+                            View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}
+                                gs_account_lbl := mod.widgets.robotics.FieldLabel{width:124 max_lines:1 text:"切换账号"}
+                                gs_account_pick := mod.widgets.robotics.Pick{width:Fill labels:["选择演示账号…","dora（发布者）","bob（协作者）"]}
+                            }
+                            gs_privacy_caption := mod.widgets.robotics.Caption{width:Fill max_lines:2 text:"账号密码仅用于换取会话令牌，自定义密码绝不落盘。"}
+                            View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}
+                                gs_user_lbl := mod.widgets.robotics.FieldLabel{width:124 max_lines:1 text:"用户名"}
+                                gs_username_input := mod.widgets.robotics.Input{width:Fill height:34 empty_text:"dora"}
+                            }
+                            View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}
+                                gs_pass_lbl := mod.widgets.robotics.FieldLabel{width:124 max_lines:1 text:"密码"}
+                                gs_password_input := mod.widgets.robotics.Input{width:Fill height:34 is_password:true empty_text:"密码（仅内存）"}
+                            }
+                            gs_preset_hint_lbl := mod.widgets.robotics.Caption{width:Fill max_lines:2 text:"默认演示账号：dora / dora123"}
+                            View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}
+                                gs_btn_login := mod.widgets.robotics.Primary{width:Fill text:"登录"}
+                                gs_btn_logout := mod.widgets.robotics.Action{width:Fit text:"退出登录"}
+                                gs_btn_reset_session := mod.widgets.robotics.Action{width:Fit text:"重置会话"}
                             }
                         }
                     }
@@ -807,10 +1172,10 @@ impl RoboticsPanel {
         Self {
             root: WidgetRef::script_from_value(vm, value),
             lab,
-            section: if lab == Lab::Training {
-                Section::Task
-            } else {
-                Section::Device
+            section: match lab {
+                Lab::Training => Section::Task,
+                Lab::Scene => Section::Scene,
+                Lab::Assembly => Section::Device,
             },
             en: false,
             selections: BTreeMap::new(),
@@ -863,6 +1228,14 @@ impl RoboticsPanel {
             selected_episode: None,
             data_generation: 0,
             steps: Vec::new(),
+            training_top_tabs: Vec::new(),
+            task_breadcrumb_back_btn: None,
+            task_scoped_mode: false,
+            local_task_modal_open: false,
+            local_task_modal_opened: false,
+            local_task_modal_editing_ref: None,
+            local_task_modal_scene_refs: Vec::new(),
+            assembly_primary_tabs: Vec::new(),
             folds: BTreeMap::new(),
             fold_widgets: Vec::new(),
             camera_return: 0,
@@ -881,9 +1254,67 @@ impl RoboticsPanel {
             layout_section: None,
             recent_submissions: BTreeMap::new(),
             notice_epoch: 0,
+            sim_vr_ui: sim_vr::SimVrUi::default(),
+            curation_ui: curation_ui::CurationUi::default(),
+            scene_editor_ui: scene_editor_ui::SceneEditorUi::default(),
+            task_ui: task_ui::TaskUi::default(),
+            real_capture_ui: crate::real_teleop_ui::real_capture_panel::RealCaptureUi::default(),
+            model_registry_ui: crate::model_registry_ui::ModelRegistryUi::default(),
+            assembly_visual: assembly::AssemblyVisualState::default(),
+            last_ledger_sig: String::new(),
+            dsim_camera_seqs: [0; 3],
+            prev_estopped: false,
+            help_open: false,
+            help_topic: crate::help_cards::HelpTopic::Pico4Pair,
+            legacy_footer_open: false,
+            legacy_form_open: false,
+            debug_vr_open: false,
+            pico4_diag_open: false,
+            cloud_record_open: false,
+            last_dsim_endpoint: "127.0.0.1:18510,18511".into(),
+            legacy_footer_toggle: None,
+            legacy_form_toggle: None,
+            legacy_form_children: Vec::new(),
+            inspector_width: None,
+            dsim_live_cached: false,
+            draft_stable_id: BTreeMap::new(),
+            scene_picker_open: false,
+            scene_picker_modal_opened: false,
+            scene_picker_search: String::new(),
+            scene_picker_rows: Vec::new(),
+            cond_help_btns: Vec::new(),
+            param_help_override: None,
+            global_settings_open: false,
+            global_settings_modal_opened: false,
+            cloud_subform_modal_opened: false,
+            exec_target_index: 0,
+            arp_rollout_supervisor: crate::policy_rollout::ArpLiveRolloutSupervisor::default(),
+            cloud_session: crate::cloud_settings::CloudSessionManager::load_default(),
+            assembly_env_mode: crate::closed_loop::EnvironmentMode::Sim,
+            assembly_enable_readonly_sensors: true,
+            last_host_estop_epoch: dorobot_studio_core::whole_body::host_estop_epoch(),
+            last_host_estop_clear_epoch: dorobot_studio_core::whole_body::host_estop_clear_epoch(),
+            runtime: crate::plugin_runtime::PluginRuntimeHandle::shared_live(),
+            nexus_view: dorobot_studio_core::ui::nexus::NexusView::default(),
+            pending_nexus_intents: Vec::new(),
+            pending_backend_intents: Vec::new(),
+            nexus_rollout_replaying: false,
+            nexus_rollout_video: None,
+            nexus_rollout_playback_start: None,
+            nexus_rollout_playback_frame: 0,
+            nexus_rollout_video_err: None,
+            pending_leave_section: None,
+            pending_leave_assembly_list: false,
+            pending_leave_assembly_tab: None,
+            pending_stop_confirmed_leave: None,
+            capture_mode_needs_reconcile: false,
         }
     }
-    fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+    #[cfg(test)]
+    pub(crate) fn set_runtime(&mut self, runtime: crate::plugin_runtime::PluginRuntimeHandle) {
+        self.runtime = runtime;
+    }
+    pub(crate) fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
         if self.en {
             en
         } else {
@@ -891,17 +1322,17 @@ impl RoboticsPanel {
         }
     }
     fn sections(&self) -> &'static [Section] {
-        if self.lab == Lab::Training {
-            &[
+        match self.lab {
+            Lab::Scene => &[Section::Scene],
+            Lab::Training => &[
                 Section::Task,
                 Section::Capture,
                 Section::Data,
                 Section::Train,
                 Section::Models,
                 Section::Rl,
-            ]
-        } else {
-            &[
+            ],
+            Lab::Assembly => &[
                 Section::Device,
                 Section::Scene,
                 Section::Task,
@@ -909,17 +1340,17 @@ impl RoboticsPanel {
                 Section::Agent,
                 Section::Orchestration,
                 Section::Models,
-            ]
+            ],
         }
     }
-    fn selected(&self, kind: Kind) -> Option<ResourceRef> {
+    pub(crate) fn selected(&self, kind: Kind) -> Option<ResourceRef> {
         self.selections.get(&kind).cloned()
     }
     fn model_section(&self) -> bool {
         self.section == Section::Models
             || (self.lab == Lab::Assembly && self.section == Section::Skill)
     }
-    fn column(&self, cx: &mut Cx) -> WidgetRef {
+    pub(crate) fn column(&self, cx: &mut Cx) -> WidgetRef {
         cx.with_vm(|vm| {
             let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* View{width:Fill height:Fit flow:Down spacing:6}});
             WidgetRef::script_from_value(vm,value)
@@ -931,6 +1362,8 @@ impl RoboticsPanel {
         self.notice_error = false;
         self.toast_until = None;
         self.last_toast.clear();
+        self.root.label(cx, ids!(robotics_notice)).set_text(cx, "");
+        self.root.widget(cx, ids!(robotics_notice)).set_visible(cx, false);
         self.root.tooltip(cx, ids!(robotics_toast)).hide(cx);
     }
     fn submit_job(&mut self, backend: &mut dyn Backend, s: &RoboticsSnapshot, request: JobRequest) {
@@ -1051,10 +1484,16 @@ impl RoboticsPanel {
         }
         let existing = self.selected_record(s).is_some();
         let form = self.root.widget(cx, ids!(robotics_form));
+        let edit_card = self.root.widget(cx, ids!(assembly_ledger_edit_body));
+        let base_parent = if !edit_card.is_empty() {
+            &edit_card
+        } else {
+            &form
+        };
         let advanced = self.root.widget(cx, ids!(robotics_advanced));
         for key in ["id", "name", "description"] {
             let id = LiveId::from_str(&format!("robotics_field_row_{key}"));
-            let target = if existing { &advanced } else { &form };
+            let target = if existing { &advanced } else { base_parent };
             if target
                 .borrow::<View>()
                 .is_some_and(|view| view.children.iter().any(|(child, _)| *child == id))
@@ -1065,7 +1504,10 @@ impl RoboticsPanel {
             if row.is_empty() {
                 continue;
             }
-            for parent in [&form, &advanced] {
+            for parent in [&form, &edit_card, &advanced] {
+                if parent.is_empty() {
+                    continue;
+                }
                 if let Some(mut view) = parent.borrow_mut::<View>() {
                     view.children.retain(|(child, _)| *child != id);
                 }
@@ -1117,8 +1559,12 @@ impl RoboticsPanel {
             {
                 let help = self.root.widget(cx, &[id]);
                 if !help.is_empty() {
-                    if let Some(mut view) = form.borrow_mut::<View>() {
-                        view.children.retain(|(child, _)| *child != id);
+                    for parent in [&form, &edit_card] {
+                        if !parent.is_empty() {
+                            if let Some(mut view) = parent.borrow_mut::<View>() {
+                                view.children.retain(|(child, _)| *child != id);
+                            }
+                        }
                     }
                     Self::append(cx, &details, "robotics_assembly_sequence_help", help);
                 }
@@ -1153,8 +1599,11 @@ impl RoboticsPanel {
             .max_by_key(|job| job.generation)
     }
     fn sync_business_panel(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+        let job = self.business_job(s);
+        let hide_empty_dsim = self.dsim_live_cached && job.is_none() && self.sequence_nodes.is_empty();
         let visible = self.lab == Lab::Assembly
-            && matches!(self.section, Section::Agent | Section::Orchestration);
+            && matches!(self.section, Section::Agent | Section::Orchestration)
+            && !hide_empty_dsim;
         self.root
             .widget(cx, ids!(robotics_workflow_panel))
             .set_visible(cx, visible);
@@ -1164,7 +1613,6 @@ impl RoboticsPanel {
         self.root
             .widget(cx, ids!(robotics_workflow_body))
             .set_visible(cx, self.workflow_panel_open);
-        let job = self.business_job(s);
         self.root
             .button(cx, ids!(robotics_workflow_toggle))
             .set_text(
@@ -1226,6 +1674,18 @@ impl RoboticsPanel {
         self.root
             .label(cx, ids!(robotics_assembly_report))
             .set_text(cx, &summary);
+        let trace_text = if self.section == Section::Agent {
+            job.map(|j| assembly::format_agent_trace_receipts(j, self.en))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let trace_lbl = self.root.label(cx, ids!(robotics_agent_trace_receipts));
+        trace_lbl.set_text(cx, &trace_text);
+        trace_lbl.set_visible(cx, !trace_text.is_empty());
+        let cancel_btn = self.root.button(cx, ids!(robotics_assembly_cancel_btn));
+        cancel_btn.set_text(cx, self.tr("取消运行", "Cancel run"));
+        cancel_btn.set_visible(cx, job.is_some_and(|j| !j.phase.terminal()));
         if self.section != Section::Orchestration {
             self.root
                 .widget(cx, ids!(robotics_sequence_nodes))
@@ -1292,7 +1752,7 @@ impl RoboticsPanel {
         self.theme = None;
     }
     fn apply_toolbar(&mut self, cx: &mut Cx, width: f64) {
-        let narrow = width > 0. && width < 640.;
+        let narrow = width > 0. && width < 740.;
         if self.toolbar_narrow == Some(narrow) {
             return;
         }
@@ -1307,7 +1767,111 @@ impl RoboticsPanel {
             script_apply_eval!(cx,right,{width:mod.prelude.widgets.Fit});
         }
     }
+    fn assembly_primary_tab_index(&self) -> u8 {
+        if self.assembly_visual.legacy_advanced_mode {
+            2
+        } else if matches!(
+            self.assembly_visual.project_view_mode,
+            assembly::AssemblyViewMode::ProjectWorkspace { .. }
+        ) {
+            1
+        } else {
+            0
+        }
+    }
+    fn assembly_ledger_content_sig(s: &RoboticsSnapshot, section: Section) -> String {
+        let mut out = format!("{section:?}:");
+        match section {
+            Section::Skill => {
+                for (k, v) in &s.resources.skill_instances {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(&v.meta.name);
+                    out.push(';');
+                }
+            }
+            Section::Orchestration => {
+                for (k, v) in &s.resources.orchestrations {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(&v.meta.name);
+                    out.push(';');
+                }
+            }
+            _ => {
+                for (k, v) in &s.resources.agents {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(&v.meta.name);
+                    out.push(';');
+                }
+            }
+        }
+        out
+    }
+    fn apply_assembly_primary_tab(&mut self, cx: &mut Cx, s: &RoboticsSnapshot, tab: u8) {
+        self.assembly_visual.invalidate_activation();
+        match tab {
+            0 => {
+                self.assembly_visual.legacy_advanced_mode = false;
+                self.section = Section::Device;
+                self.assembly_visual.project_view_mode = assembly::AssemblyViewMode::ProjectList;
+                self.assembly_visual.proj_list_sig.clear();
+                self.build(cx, s);
+            }
+            1 => {
+                let target = self
+                    .assembly_visual
+                    .editing_project_ref()
+                    .filter(|r| s.resources.assembly_projects.contains_key(&r.key()))
+                    .or_else(|| {
+                        s.resources
+                            .assembly_projects
+                            .get("g1-wholebody-warehouse-octos@1")
+                            .map(|p| p.meta.reference.clone())
+                    })
+                    .or_else(|| {
+                        s.resources
+                            .assembly_projects
+                            .values()
+                            .next()
+                            .map(|p| p.meta.reference.clone())
+                    });
+                if let Some(project) = target {
+                    self.assembly_visual.legacy_advanced_mode = false;
+                    self.section = Section::Device;
+                    self.assembly_visual.project_view_mode =
+                        assembly::AssemblyViewMode::ProjectWorkspace { project };
+                    self.build(cx, s);
+                } else {
+                    self.notice = self
+                        .tr(
+                            "请先新建或选择一个装配项目。",
+                            "Create or select an assembly project first.",
+                        )
+                        .into();
+                    self.notice_error = false;
+                    self.restore_control_selection(cx);
+                }
+            }
+            _ => {
+                self.assembly_visual.legacy_advanced_mode = true;
+                if self.section == Section::Device {
+                    self.section = Section::Skill;
+                }
+                self.build(cx, s);
+            }
+        }
+    }
     fn restore_control_selection(&self, cx: &mut Cx) {
+        if self.lab == Lab::Assembly {
+            let active_tab = self.assembly_primary_tab_index();
+            for (button, idx) in &self.assembly_primary_tabs {
+                let mut button = button.clone();
+                let on = if *idx == active_tab { 1. } else { 0. };
+                script_apply_eval!(cx,button,{draw_bg+:{on:#(on)} draw_text+:{on:#(on)}});
+            }
+        }
         for (button, section) in &self.steps {
             let mut button = button.clone();
             let on = if *section == self.section { 1. } else { 0. };
@@ -1353,6 +1917,11 @@ impl RoboticsPanel {
                 | "props"
                 | "preconditions"
                 | "observables"
+                | "timeout_sim_s"
+                | "xy_tolerance_mm"
+                | "minimum_lift_mm"
+                | "continuous_stable_s"
+                | "maximum_penetration_mm"
                 | "recipe"
                 | "episode_selection"
                 | "tools"
@@ -1369,6 +1938,333 @@ impl RoboticsPanel {
         ) || (key == "path" && section != Section::Data)
             || (key == "steps" && section == Section::Orchestration)
     }
+    fn id_prefix_for_section(section: Section) -> Option<crate::stable_id::ResourceIdPrefix> {
+        use crate::stable_id::ResourceIdPrefix;
+        match section {
+            Section::Device => Some(ResourceIdPrefix::Robot),
+            Section::Scene => Some(ResourceIdPrefix::Scene),
+            Section::Task => Some(ResourceIdPrefix::Task),
+            Section::Data => Some(ResourceIdPrefix::Dataset),
+            Section::Models => Some(ResourceIdPrefix::Model),
+            Section::Skill => Some(ResourceIdPrefix::Skill),
+            _ => None,
+        }
+    }
+    fn active_or_minted_stable_id(&mut self, name_hint: &str) -> Option<String> {
+        let prefix = Self::id_prefix_for_section(self.section)?;
+        if let Some(sel) = self.selected(self.section.resource()) {
+            return Some(sel.id.clone());
+        }
+        let id = self
+            .draft_stable_id
+            .entry(self.section)
+            .or_insert_with(|| crate::stable_id::generate_stable_id(prefix, name_hint))
+            .clone();
+        Some(id)
+    }
+    pub(crate) fn refresh_stable_id_badge(&mut self, cx: &mut Cx) {
+        let badge = self.root.widget(cx, ids!(robotics_stable_id_badge));
+        if badge.is_empty() {
+            return;
+        }
+        if let Some(stable_id) = self.active_or_minted_stable_id("") {
+            let ver_tag = self
+                .selected(self.section.resource())
+                .map(|r| format!("{stable_id}@{}", r.version))
+                .unwrap_or_else(|| format!("{stable_id} {}", self.tr("(草稿)", "(Draft)")));
+            let badge_txt = if self.en {
+                format!("ID: {ver_tag}")
+            } else {
+                format!("唯一 ID: {ver_tag}")
+            };
+            badge.as_label().set_text(cx, &badge_txt);
+        }
+    }
+    /// Wave 3 (T02–T07): Reorganize already-built `Section::Rl` form widgets into a
+    /// `1280px` centered `7:5` dual-card layout without changing any `LiveId`, field,
+    /// picker, command wiring, or hidden `robotics_field_rl_mode` state.
+    fn arrange_rl_dual_cards(&self, cx: &mut Cx, parent: &WidgetRef) {
+        let mut items: Vec<(LiveId, WidgetRef)> = if let Some(mut view) = parent.borrow_mut::<View>() {
+            view.children.drain(..).collect()
+        } else {
+            return;
+        };
+        let mut take_id = |target: LiveId| -> Option<WidgetRef> {
+            let pos = items.iter().position(|(id, _)| *id == target)?;
+            Some(items.remove(pos).1)
+        };
+        let make_row = |cx: &mut Cx, spacing: f64| -> WidgetRef {
+            cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:Fit flow:Right spacing:#(spacing) align:Align{y:0.0}}
+                });
+                WidgetRef::script_from_value(vm, v)
+            })
+        };
+        let make_col = |cx: &mut Cx, spacing: f64| -> WidgetRef {
+            cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:Fit flow:Down spacing:#(spacing)}
+                });
+                WidgetRef::script_from_value(vm, v)
+            })
+        };
+
+        let light = style::theme_key(cx, &self.root).0;
+        let (outer, inner) = crate::web_kit::make_centered_frame(cx, 1280.0, 24.0);
+        let split = make_row(cx, 20.0);
+        let left_card = cx.with_vm(|vm| {
+            let v = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                mod.widgets.robotics.Card{
+                    width:Fill{weight:7.0} height:Fit flow:Down
+                    padding:Inset{left:20.0 right:20.0 top:20.0 bottom:20.0} spacing:12.0
+                }
+            });
+            WidgetRef::script_from_value(vm, v)
+        });
+        let right_card = cx.with_vm(|vm| {
+            let v = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                mod.widgets.robotics.Card{
+                    width:Fill{weight:5.0} height:Fit flow:Down
+                    padding:Inset{left:20.0 right:20.0 top:20.0 bottom:20.0} spacing:12.0
+                }
+            });
+            WidgetRef::script_from_value(vm, v)
+        });
+
+        // 2×2 picker grid (Scene + Task, Device + Model).
+        for (row_idx, pair) in [(Kind::Scene, Kind::Task), (Kind::Device, Kind::Model)].iter().enumerate() {
+            let row = make_row(cx, 12.0);
+            for kind in [pair.0, pair.1] {
+                let cell = make_col(cx, 4.0);
+                let lbl_id = LiveId::from_str(&format!("robotics_pick_label_{kind:?}"));
+                let pick_id = LiveId::from_str(&format!("robotics_pick_{kind:?}"));
+                if let Some(w) = take_id(lbl_id) {
+                    Self::append(cx, &cell, &format!("robotics_pick_label_{kind:?}"), w);
+                }
+                if let Some(w) = take_id(pick_id) {
+                    Self::append(cx, &cell, &format!("robotics_pick_{kind:?}"), w);
+                }
+                Self::append(cx, &row, &format!("rl_pick_cell_{kind:?}"), cell);
+            }
+            Self::append(cx, &left_card, &format!("rl_pick_row_{row_idx}"), row);
+        }
+
+        // Task conditions wrapped in a subtle strip.
+        if let Some(cond) = take_id(live_id!(robotics_task_conditions)) {
+            let strip = style::make_web_subcard(cx, light);
+            Self::append(cx, &strip, "robotics_task_conditions", cond);
+            Self::append(cx, &left_card, "rl_conditions_card", strip);
+        }
+
+        // Iterations & schedule horizon side-by-side.
+        let param_row = make_row(cx, 12.0);
+        for (name, id) in [
+            ("robotics_field_row_iterations", live_id!(robotics_field_row_iterations)),
+            ("robotics_field_row_schedule_horizon", live_id!(robotics_field_row_schedule_horizon)),
+        ] {
+            if let Some(w) = take_id(id) {
+                Self::append(cx, &param_row, name, w);
+            }
+        }
+        Self::append(cx, &left_card, "rl_param_row", param_row);
+
+        // Initialization mode (keeps hidden `robotics_field_rl_mode` intact inside row).
+        if let Some(w) = take_id(live_id!(robotics_field_row_rl_mode)) {
+            Self::append(cx, &left_card, "robotics_field_row_rl_mode", w);
+        }
+        if let Some(w) = take_id(live_id!(robotics_reset_before_test)) {
+            Self::append(cx, &left_card, "robotics_reset_before_test", w);
+        }
+        if let Some(seeds) = take_id(live_id!(robotics_field_row_seeds)) {
+            if let Some(mut field_w) = self.fields.get("seeds").cloned() {
+                script_apply_eval!(cx, field_w, { height: 108 });
+            }
+            Self::append(cx, &left_card, "robotics_field_row_seeds", seeds);
+        }
+        if let Some(w) = take_id(live_id!(robotics_field_row_device)) {
+            Self::append(cx, &left_card, "robotics_field_row_device", w);
+        }
+
+        // Right card: native device status strip + non-primary commands + fold groups.
+        if let Some(status) = take_id(live_id!(robotics_native_device_status)) {
+            let strip = style::make_web_subcard(cx, light);
+            Self::append(cx, &strip, "robotics_native_device_status", status);
+            Self::append(cx, &right_card, "rl_device_status_card", strip);
+        }
+        let mut right_items = Vec::new();
+        let mut fold_ids = Vec::new();
+        for name in [
+            "robotics_advanced_toggle",
+            "robotics_advanced",
+            "robotics_more_toggle",
+            "robotics_more",
+            "robotics_details_group_toggle",
+            "robotics_details_group",
+        ] {
+            if let Some(w) = take_id(LiveId::from_str(name)) {
+                fold_ids.push((name, w));
+            }
+        }
+        let leftover = std::mem::take(&mut items);
+        for (id, w) in leftover {
+            let s = format!("{id}");
+            if s.starts_with("robotics_command_") || s == "robotics_return" {
+                right_items.push((id, w));
+            } else {
+                // Keep any other RL field (e.g. command doc) safely in left card.
+                style::append_web_child(cx, &left_card, id, w);
+            }
+        }
+        for (id, w) in right_items {
+            style::append_web_child(cx, &right_card, id, w);
+        }
+        for (name, w) in fold_ids {
+            Self::append(cx, &right_card, name, w);
+        }
+
+        Self::append(cx, &split, "rl_config_card", left_card);
+        Self::append(cx, &split, "rl_side_card", right_card);
+        Self::append(cx, &inner, "rl_main_split", split);
+        style::append_web_child(cx, parent, live_id!(rl_centered_frame), outer);
+    }
+
+    /// Wave 4 (A04/A05): Wrap ledger edit controls (`children[2..]`) in a centered
+    /// `1280px` embedded `Card` while preserving `assembly_ledger_hdr` (`[0]`) and
+    /// `assembly_ledger_table` (`[1]`) as the first two direct children of `robotics_form`.
+    fn arrange_assembly_ledger_edit_card(&self, cx: &mut Cx, parent: &WidgetRef) {
+        let mut items: Vec<(LiveId, WidgetRef)> = if let Some(mut view) = parent.borrow_mut::<View>() {
+            if view.children.len() <= 2
+                || view.children[0].0 != live_id!(assembly_ledger_hdr)
+                || view.children[1].0 != live_id!(assembly_ledger_table)
+            {
+                return;
+            }
+            view.children.drain(2..).collect()
+        } else {
+            return;
+        };
+        let light = style::theme_key(cx, &self.root).0;
+        let edit_card = cx.with_vm(|vm| {
+            let v = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                mod.widgets.robotics.Card{
+                    width:Fill{max:1280.0} height:Fit flow:Down
+                    padding:Inset{left:20.0 right:20.0 top:18.0 bottom:18.0} spacing:0.0
+                }
+            });
+            WidgetRef::script_from_value(vm, v)
+        });
+        let edit_body = cx.with_vm(|vm| {
+            let v = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                View{width:Fill height:Fit flow:Down spacing:10.0}
+            });
+            WidgetRef::script_from_value(vm, v)
+        });
+        let make_row = |cx: &mut Cx, spacing: f64| -> WidgetRef {
+            cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:Fit flow:Right spacing:#(spacing) align:Align{y:0.0}}
+                });
+                WidgetRef::script_from_value(vm, v)
+            })
+        };
+        let make_col = |cx: &mut Cx, spacing: f64| -> WidgetRef {
+            cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:Fit flow:Down spacing:#(spacing)}
+                });
+                WidgetRef::script_from_value(vm, v)
+            })
+        };
+        if let Some(pos) = items.iter().position(|(id, _)| *id == live_id!(robotics_stable_id_row)) {
+            let (id, w) = items.remove(pos);
+            style::append_web_child(cx, &edit_body, id, w);
+            let hl = crate::web_kit::make_web_hairline(cx, light);
+            Self::append(cx, &edit_body, "assembly_ledger_edit_hl", hl);
+        }
+        let mut picker_pairs: Vec<(LiveId, WidgetRef, Option<(LiveId, WidgetRef)>)> = Vec::new();
+        let mut remaining: Vec<(LiveId, WidgetRef)> = Vec::new();
+        for (id, w) in items {
+            let id_str = format!("{id}");
+            if let Some(suffix) = id_str.strip_prefix("robotics_pick_label_") {
+                let pick_id = LiveId::from_str(&format!("robotics_pick_{suffix}"));
+                picker_pairs.push((id, w, Some((pick_id, WidgetRef::empty()))));
+            } else if id_str.starts_with("robotics_pick_") {
+                if let Some(slot) = picker_pairs
+                    .iter_mut()
+                    .find(|(_, _, p)| p.as_ref().is_some_and(|(pid, pw)| *pid == id && pw.is_empty()))
+                {
+                    slot.2 = Some((id, w));
+                } else {
+                    remaining.push((id, w));
+                }
+            } else {
+                remaining.push((id, w));
+            }
+        }
+        if !picker_pairs.is_empty() {
+            for (row_idx, chunk) in picker_pairs.chunks(2).enumerate() {
+                let row = make_row(cx, 12.0);
+                for (cell_idx, (lbl_id, lbl_w, pick_opt)) in chunk.iter().enumerate() {
+                    let cell = make_col(cx, 4.0);
+                    style::append_web_child(cx, &cell, *lbl_id, lbl_w.clone());
+                    if let Some((pid, pw)) = pick_opt {
+                        if !pw.is_empty() {
+                            style::append_web_child(cx, &cell, *pid, pw.clone());
+                        }
+                    }
+                    Self::append(cx, &row, &format!("ledger_pick_cell_{row_idx}_{cell_idx}"), cell);
+                }
+                Self::append(cx, &edit_body, &format!("ledger_pick_row_{row_idx}"), row);
+            }
+        }
+        for (id, w) in remaining {
+            style::append_web_child(cx, &edit_body, id, w);
+        }
+        Self::append(cx, &edit_card, "assembly_ledger_edit_body", edit_body);
+        Self::append(cx, parent, "assembly_ledger_edit_card", edit_card);
+    }
+
+    fn sync_primary_footer_layout(&self, cx: &mut Cx) {
+        let compact_primary = self.section == Section::Rl
+            || (self.lab == Lab::Assembly && self.assembly_visual.legacy_advanced_mode);
+        let mut primary = self.root.widget(cx, ids!(robotics_primary));
+        let mut footer = self.root.widget(cx, ids!(robotics_legacy_footer));
+        let mut notice = self.root.widget(cx, ids!(robotics_notice));
+        let is_fit = matches!(
+            primary.borrow_mut::<Button>().map(|mut b| b.walk(cx).width),
+            Some(Size::Fit { .. })
+        );
+        if !primary.is_empty() && !footer.is_empty() && (compact_primary != is_fit) {
+            let w = if compact_primary {
+                Size::fit()
+            } else {
+                Size::fill()
+            };
+            if compact_primary {
+                script_apply_eval!(cx, primary, { width: #(w) min_width: 148 height: 34 min_height: 34 padding: mod.turtle.Inset{left: 18 right: 18 top: 0 bottom: 0} });
+                script_apply_eval!(cx, footer, { padding: mod.turtle.Inset{left: 24 right: 24 top: 4 bottom: 4} });
+                if !notice.is_empty() {
+                    script_apply_eval!(cx, notice, { padding: mod.turtle.Inset{left: 24 right: 24 top: 0 bottom: 0} });
+                }
+            } else {
+                script_apply_eval!(cx, primary, { width: #(w) min_width: 32 height: 32 min_height: 32 padding: mod.turtle.Inset{left: 12 right: 12 top: 0 bottom: 0} });
+                script_apply_eval!(cx, footer, { padding: mod.turtle.Inset{left: 0 right: 0 top: 0 bottom: 0} });
+                if !notice.is_empty() {
+                    script_apply_eval!(cx, notice, { padding: mod.turtle.Inset{left: 0 right: 0 top: 0 bottom: 0} });
+                }
+            }
+        }
+    }
+
     fn mount_fold(
         &mut self,
         cx: &mut Cx,
@@ -1393,36 +2289,194 @@ impl RoboticsPanel {
         self.fold_widgets.push((button, content));
     }
     fn build_steps(&mut self, cx: &mut Cx) {
-        let parent = self.root.widget(cx, ids!(robotics_steps));
-        if let Some(mut view) = parent.borrow_mut::<View>() {
-            view.children.clear();
-        }
+        let primary_parent = self.root.widget(cx, ids!(robotics_steps));
+        style::clear_web_children(cx, &primary_parent);
+        let sub_parent = self.root.widget(cx, ids!(robotics_substeps));
+        style::clear_web_children(cx, &sub_parent);
         self.steps.clear();
+        self.training_top_tabs.clear();
+        self.task_breadcrumb_back_btn = None;
+        self.assembly_primary_tabs.clear();
+        let is_assembly = self.lab == Lab::Assembly;
+        let is_training = self.lab == Lab::Training;
+        let show_substeps = (is_assembly && self.assembly_visual.legacy_advanced_mode)
+            || (is_training && self.task_scoped_mode);
+        sub_parent.set_visible(cx, show_substeps);
+        let compact_training_rail = is_training && !self.task_scoped_mode;
+        {
+            let mut steps_w = primary_parent.clone();
+            if compact_training_rail {
+                script_apply_eval!(cx, steps_w, { width: mod.prelude.widgets.Fit });
+            } else {
+                script_apply_eval!(cx, steps_w, { width: mod.prelude.widgets.Fill });
+            }
+        }
+        if is_training {
+            if !self.task_scoped_mode {
+                let active_top = if self.section == Section::Rl { 1u8 } else { 0u8 };
+                for (idx, (zh, en)) in [("任务列表", "Tasks"), ("强化学习", "RL")]
+                    .iter()
+                    .enumerate()
+                {
+                    let tab_idx = idx as u8;
+                    let widget = cx.with_vm(|vm| {
+                        let value = script_eval!(vm, {
+                            use mod.prelude.widgets.* use mod.widgets.*
+                            mod.widgets.robotics.PluginPrimaryTab{width:Fit height:32 min_height:32 padding:Inset{left:12 right:12 top:0 bottom:0}}
+                        });
+                        WidgetRef::script_from_value(vm, value)
+                    });
+                    widget.set_text(cx, self.tr(zh, en));
+                    let on = if tab_idx == active_top { 1. } else { 0. };
+                    let mut styled = widget.clone();
+                    script_apply_eval!(cx, styled, {draw_bg+:{on:#(on)} draw_text+:{on:#(on)}});
+                    Self::append(
+                        cx,
+                        &primary_parent,
+                        &format!("robotics_training_tab_{tab_idx}"),
+                        widget.clone(),
+                    );
+                    self.training_top_tabs.push((widget, tab_idx));
+                }
+            } else {
+                let light = style::theme_key(cx, &self.root).0;
+                let bar = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        mod.widgets.robotics.ContextBreadcrumbBar{}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                let back = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        mod.widgets.robotics.Action{width:Fit height:28 min_height:28 padding:Inset{left:10 right:10 top:0 bottom:0}}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                back.set_text(cx, self.tr("← 返回任务列表", "← Back to Tasks"));
+                Self::append(cx, &bar, "task_breadcrumb_back", back.clone());
+                self.task_breadcrumb_back_btn = Some(back);
+                let div = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        mod.widgets.robotics.GroupDivider{}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                Self::append(cx, &bar, "task_breadcrumb_div", div);
+                let task_label = self
+                    .selected(Kind::Task)
+                    .map(|r| {
+                        format!(
+                            "{} {}",
+                            self.tr("当前任务：", "Current Task: "),
+                            r.key()
+                        )
+                    })
+                    .unwrap_or_else(|| self.tr("当前任务：未选择", "Current Task: None").into());
+                let title = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        mod.widgets.robotics.Title{width:Fit max_lines:1 text:""}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                title.set_text(cx, &task_label);
+                Self::append(cx, &bar, "task_breadcrumb_title", title);
+                if let Some(tref) = self.selected(Kind::Task) {
+                    let chip = cx.with_vm(|vm| {
+                        let v = script_eval!(vm, {
+                            use mod.prelude.widgets.* use mod.widgets.*
+                            mod.widgets.robotics.StatusChip{}
+                        });
+                        WidgetRef::script_from_value(vm, v)
+                    });
+                    let mode_tag = if tref.id.contains("_real") || tref.id.contains("-real") {
+                        self.tr("实机", "Real")
+                    } else {
+                        self.tr("仿真", "Sim")
+                    };
+                    style::set_chip_tone(
+                        cx,
+                        &chip,
+                        &format!("{mode_tag} · v{}", tref.version),
+                        light,
+                        0,
+                    );
+                    Self::append(cx, &bar, "task_breadcrumb_chip", chip);
+                }
+                Self::append(cx, &primary_parent, "task_breadcrumb_bar", bar);
+            }
+        }
+        if is_assembly {
+            let active_tab = self.assembly_primary_tab_index();
+            for (idx, (zh, en)) in [
+                ("装配项目", "Projects"),
+                ("全身工作台与 Octos", "Octos Workspace"),
+                ("高级资源表单", "Advanced Forms"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let tab_idx = idx as u8;
+                let widget = cx.with_vm(|vm| {
+                    let value = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        mod.widgets.robotics.PluginPrimaryTab{width:Fit height:30 min_height:30 padding:Inset{left:12 right:12 top:0 bottom:0}}
+                    });
+                    WidgetRef::script_from_value(vm, value)
+                });
+                widget.set_text(cx, self.tr(zh, en));
+                let on = if tab_idx == active_tab { 1. } else { 0. };
+                let mut styled = widget.clone();
+                script_apply_eval!(cx,styled,{draw_bg+:{on:#(on)} draw_text+:{on:#(on)}});
+                Self::append(
+                    cx,
+                    &primary_parent,
+                    &format!("robotics_assembly_tab_{tab_idx}"),
+                    widget.clone(),
+                );
+                self.assembly_primary_tabs.push((widget, tab_idx));
+            }
+        }
+        let step_parent = if is_assembly || is_training {
+            &sub_parent
+        } else {
+            &primary_parent
+        };
         for (index, section) in self.sections().iter().copied().enumerate() {
-            let widget=cx.with_vm(|vm| {
-                let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.WorkspaceTab{width:Fit padding:Inset{left:6 right:6 top:0 bottom:0}}});
-                WidgetRef::script_from_value(vm,value)
+            let widget = cx.with_vm(|vm| {
+                let value = if is_assembly {
+                    script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.WorkspaceTab{width:Fit height:26 min_height:26 padding:Inset{left:8 right:8 top:0 bottom:0}}})
+                } else {
+                    script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.WorkspaceTab{width:Fit padding:Inset{left:6 right:6 top:0 bottom:0}}})
+                };
+                WidgetRef::script_from_value(vm, value)
             });
             let label = match section {
                 Section::Task => self.tr("任务", "Task setup"),
                 Section::Capture => self.tr("采集", "Capture"),
                 Section::Train => self.tr("策略训练", "Policy"),
-                Section::Rl => "RL",
+                Section::Rl => self.tr("强化学习", "RL"),
                 Section::Data => self.tr("数据", "Data"),
                 Section::Models => self.tr("模型 / 测试", "Models / test"),
                 Section::Device => self.tr("本体", "Body"),
                 Section::Scene => self.tr("场景", "Scene"),
-                Section::Skill => self.tr("能力", "Skills"),
-                Section::Agent => "Agent",
+                Section::Skill => self.tr("技能", "Skills"),
+                Section::Agent => self.tr("智能体", "Agent"),
                 Section::Orchestration => self.tr("编排", "Sequence"),
             };
             widget.set_text(cx, label);
+            if is_training && self.task_scoped_mode && section == Section::Rl {
+                widget.set_visible(cx, false);
+            }
             let on = if section == self.section { 1. } else { 0. };
             let mut styled = widget.clone();
             script_apply_eval!(cx,styled,{draw_bg+:{on:#(on)} draw_text+:{on:#(on)}});
             Self::append(
                 cx,
-                &parent,
+                step_parent,
                 &format!("robotics_step_{index}"),
                 widget.clone(),
             );
@@ -1430,12 +2484,13 @@ impl RoboticsPanel {
         }
     }
     fn job_title(&self, s: &RoboticsSnapshot, job: &JobRecord) -> String {
+        let op_lbl = localize_job_operation(job.request.operation, self.en);
         job.request
             .task
             .as_ref()
             .and_then(|r| s.resources.tasks.get(&r.key()))
-            .map(|t| format!("{} · {:?}", t.meta.name, job.request.operation))
-            .unwrap_or_else(|| format!("{:?}", job.request.operation))
+            .map(|t| format!("{} · {op_lbl}", t.meta.name))
+            .unwrap_or_else(|| op_lbl.to_string())
     }
     fn restore_workflow(&mut self, native: bool) {
         if self.lab != Lab::Training || native == self.workflow_native {
@@ -1601,14 +2656,22 @@ impl RoboticsPanel {
     fn form(&self, cx: &mut Cx) -> WidgetRef {
         self.root.widget(cx, ids!(robotics_form))
     }
-    fn append(cx: &mut Cx, parent: &WidgetRef, id: &str, child: WidgetRef) {
+    pub(crate) fn append(cx: &mut Cx, parent: &WidgetRef, id: &str, child: WidgetRef) {
+        let live_id = LiveId::from_str(id);
         if let Some(mut view) = parent.borrow_mut::<View>() {
-            view.children.push((LiveId::from_str(id), child));
+            view.children.push((live_id, child));
+        } else if let Some(mut page) = parent.borrow_mut::<style::RoboticsPage>() {
+            page.push_child(live_id, child);
+        } else {
+            debug_assert!(
+                false,
+                "RoboticsPanel::append called on unsupported container for child {id}"
+            );
         }
         cx.widget_tree_mark_dirty(parent.widget_uid());
         parent.redraw(cx);
     }
-    fn label(cx: &mut Cx, parent: &WidgetRef, id: &str, text: &str, caption: bool) -> WidgetRef {
+    pub(crate) fn label(cx: &mut Cx, parent: &WidgetRef, id: &str, text: &str, caption: bool) -> WidgetRef {
         let widget = cx.with_vm(|vm| {
             let value = if caption {
                 script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Caption{width:Fill max_lines:12}})
@@ -1635,7 +2698,7 @@ impl RoboticsPanel {
             self.drafts.insert(self.section, draft);
         }
     }
-    fn set_field(&self, cx: &mut Cx, key: &str, value: impl ToString) {
+    pub(crate) fn set_field(&self, cx: &mut Cx, key: &str, value: impl ToString) {
         if let Some(widget) = self.fields.get(key) {
             widget.set_text(cx, &value.to_string());
         }
@@ -1666,7 +2729,7 @@ impl RoboticsPanel {
     fn fields_for(&self) -> Vec<Field> {
         let identity = || {
             vec![
-                field("id", "稳定 ID", "Stable ID", ""),
+                field("id", "唯一 ID", "ID", ""),
                 field("name", "名称", "Name", ""),
                 field("description", "说明", "Description", ""),
             ]
@@ -1790,7 +2853,7 @@ impl RoboticsPanel {
                     "Release ID (blank resolves a unique version)",
                     "",
                 ),
-                field("id", "导入数据稳定 ID", "Imported dataset ID", ""),
+                field("id", "导入数据唯一 ID", "Imported dataset ID", ""),
                 field("path", "数据目录", "Dataset directory", ""),
                 document(
                     "episode_selection",
@@ -1806,10 +2869,10 @@ impl RoboticsPanel {
                     "Additional optimizer updates",
                     1000,
                 ),
-                field("batch_size", "有效批量", "Effective batch size", 4),
+                field("batch_size", "总批大小", "Effective batch size", 4),
                 field(
                     "microbatch_size",
-                    "微批量（梯度累积；≤有效批量）",
+                    "微批量（梯度累积；≤总批大小）",
                     "Microbatch (gradient accumulation; ≤ effective batch)",
                     1,
                 ),
@@ -1881,7 +2944,7 @@ impl RoboticsPanel {
                 ),
                 field("episodes", "批量测试回合数", "Batch test episodes", 1),
                 field("path", "导入模型路径", "Import model path", ""),
-                field("id", "导入模型稳定 ID", "Imported model ID", ""),
+                field("id", "导入模型唯一 ID", "Imported model ID", ""),
             ],
             Section::Agent => {
                 let mut v = identity();
@@ -2206,6 +3269,12 @@ impl RoboticsPanel {
                     "Run model",
                     false,
                 ),
+                (
+                    Command::RegisterWalkSkill,
+                    "一键封装为行走 Skill",
+                    "Register as Walk Skill",
+                    false,
+                ),
                 (Command::EditTask, "编辑任务", "Edit task", false),
             ],
             Section::Models => vec![
@@ -2401,12 +3470,50 @@ impl RoboticsPanel {
         if let Some(mut view) = parent.borrow_mut::<View>() {
             view.children.clear();
         }
+        let master_body = self.root.widget(cx, ids!(robotics_master_list_body));
+        if let Some(mut view) = master_body.borrow_mut::<View>() {
+            view.children.clear();
+        }
         let timeline = self.root.widget(cx, ids!(robotics_timeline));
-        timeline.set_visible(cx, self.section == Section::Data);
+        timeline.set_visible(cx, false);
         if let Some(mut view) = timeline.borrow_mut::<View>() {
             view.children.clear();
         }
+        let curation_timeline = self.root.widget(cx, ids!(curation_timeline));
+        curation_timeline.set_visible(cx, self.section == Section::Data);
         self.fold_widgets.clear();
+        self.cond_help_btns.clear();
+        self.assembly_build_ledger_top(cx, &parent, s);
+        if let Some(stable_id) = self.active_or_minted_stable_id("") {
+            let id_row = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            let ver_tag = self
+                .selected(self.section.resource())
+                .map(|r| format!("{stable_id}@{}", r.version))
+                .unwrap_or_else(|| format!("{stable_id} {}", self.tr("(草稿)", "(Draft)")));
+            let badge_txt = if self.en {
+                format!("ID: {ver_tag}")
+            } else {
+                format!("唯一 ID: {ver_tag}")
+            };
+            let badge = Self::label(cx, &id_row, "robotics_stable_id_badge", &badge_txt, true);
+            let _ = badge;
+            let copy_btn = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    mod.widgets.robotics.Action{width:Fit height:24 min_height:24 padding:Inset{left:8 right:8 top:0 bottom:0} text:"复制 ID"}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            copy_btn.set_text(cx, self.tr("复制 ID", "Copy ID"));
+            Self::append(cx, &id_row, "robotics_btn_copy_id", copy_btn);
+            Self::append(cx, &parent, "robotics_stable_id_row", id_row);
+        }
         let advanced = self.column(cx);
         let details_parent = self.column(cx);
         let more = self.column(cx);
@@ -2419,6 +3526,36 @@ impl RoboticsPanel {
         };
         self.build_steps(cx);
         self.build_training_workflow(cx, &parent);
+        self.build_model_registry_ui(cx, &parent);
+        self.build_sim_vr_panel(cx, &parent);
+        self.build_task_ui(cx, &parent);
+        self.build_curation_ui(cx, &parent, &curation_timeline);
+        self.build_scene_editor_ui(cx, &parent);
+        self.apply_master_list_visibility(cx);
+        let collapse_legacy_form = matches!(
+            self.section,
+            Section::Capture | Section::Train | Section::Orchestration
+        );
+        let legacy_start = if collapse_legacy_form {
+            let toggle = cx.with_vm(|vm| {
+                let value = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    mod.widgets.robotics.Disclosure{width:Fill}
+                });
+                WidgetRef::script_from_value(vm, value)
+            });
+            Self::append(cx, &parent, "robotics_legacy_form_toggle", toggle.clone());
+            self.legacy_form_toggle = Some(toggle);
+            parent
+                .borrow::<View>()
+                .map(|v| v.children.len())
+                .unwrap_or(0)
+        } else {
+            self.legacy_form_toggle = None;
+            self.legacy_form_children.clear();
+            0
+        };
+        self.legacy_footer_toggle = Some(self.root.widget(cx, ids!(robotics_legacy_footer_toggle)));
         let mut workflow_details = Self::label(
             cx,
             &details_parent,
@@ -2507,6 +3644,25 @@ impl RoboticsPanel {
                 &format!("robotics_pick_{kind:?}"),
                 widget.clone(),
             );
+            if self.section == Section::Task && kind == Kind::Scene {
+                let pick_row = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                let pick_btn = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        mod.widgets.robotics.Action{width:Fill height:30 text:"选择场景…"}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                pick_btn.set_text(cx, self.tr("选择场景… (缩略图浏览)", "Pick Scene… (Visual)"));
+                Self::append(cx, &pick_row, "task_btn_pick_scene", pick_btn);
+                Self::append(cx, &parent, "task_scene_picker_row", pick_row);
+            }
             self.pickers.insert(
                 kind,
                 Picker {
@@ -2528,7 +3684,7 @@ impl RoboticsPanel {
             );
             let diagnostic = self.column(cx);
             Self::append(cx, &parent, "robotics_model_diagnostic", diagnostic.clone());
-            let fixed=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* CheckBox{width:Fill height:30 draw_text+:{text_style:mod.widgets.robotics.Text{font_size:12.0}}}});WidgetRef::script_from_value(vm,value)});
+            let fixed=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.CheckBox{width:Fill height:30}});WidgetRef::script_from_value(vm,value)});
             fixed.as_check_box().set_text(self.tr(
                 "固定初态诊断（不代表泛化）",
                 "Fixed-initial-state diagnostic (no generalization claim)",
@@ -2594,7 +3750,7 @@ impl RoboticsPanel {
                 },
             );
             Self::append(cx, &parent, "robotics_policy_provider", provider_pick);
-            let resume=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* CheckBox{width:Fill height:30 draw_text+:{text_style:mod.widgets.robotics.Text{font_size:12.0}}}});WidgetRef::script_from_value(vm,value)});
+            let resume=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.CheckBox{width:Fill height:30}});WidgetRef::script_from_value(vm,value)});
             resume
                 .as_check_box()
                 .set_text(self.tr("从所选模型完整续训", "Fully resume from the selected model"));
@@ -2717,16 +3873,14 @@ impl RoboticsPanel {
                 continue;
             }
             let row = self.column(cx);
-            // New IDs are required by the existing resource contract. Keep the
-            // blank required field in the main form until its draft has a value.
+            // Track B.1: auto-generate immutable stable IDs and keep blank `"id"`
+            // folded inside `advanced`/`more` (never hoisted onto primary forms).
             let target = if (self.section == Section::Data
                 && matches!(f.key, "id" | "path" | "title" | "release_id"))
                 || (self.section == Section::Models && matches!(f.key, "id" | "path"))
             {
                 &more
-            } else if Self::advanced_field(self.section, f.key)
-                && !(f.key == "id" && f.initial.trim().is_empty())
-            {
+            } else if Self::advanced_field(self.section, f.key) {
                 &advanced
             } else {
                 &parent
@@ -2737,15 +3891,60 @@ impl RoboticsPanel {
                 &format!("robotics_field_row_{}", f.key),
                 row.clone(),
             );
-            Self::label(
-                cx,
-                &row,
-                &format!("robotics_label_{}", f.key),
-                if self.en { f.en } else { f.zh },
-                false,
-            );
+            if let Some(_help) = crate::help_cards::condition_param_help(f.key, self.en) {
+                let hdr_row = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        View{width:Fill height:Fit flow:Right spacing:4 align:Align{y:0.5}}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                let lbl = Self::label(
+                    cx,
+                    &hdr_row,
+                    &format!("robotics_label_{}", f.key),
+                    if self.en { f.en } else { f.zh },
+                    false,
+                );
+                let _ = lbl;
+                let help_id = match f.key {
+                    "timeout_sim_s" => "robotics_help_cond_timeout",
+                    "xy_tolerance_mm" => "robotics_help_cond_xy",
+                    "minimum_lift_mm" => "robotics_help_cond_lift",
+                    "continuous_stable_s" => "robotics_help_cond_stable",
+                    _ => "robotics_help_cond_penetration",
+                };
+                let help_btn = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        mod.widgets.robotics.HelpBtn{}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                Self::append(cx, &hdr_row, help_id, help_btn.clone());
+                self.cond_help_btns.push((help_btn, f.key.to_string()));
+                Self::append(cx, &row, &format!("robotics_label_row_{}", f.key), hdr_row);
+            } else {
+                Self::label(
+                    cx,
+                    &row,
+                    &format!("robotics_label_{}", f.key),
+                    if self.en { f.en } else { f.zh },
+                    false,
+                );
+            }
             let widget=cx.with_vm(|vm|{let value=if f.multiline{script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Input{width:Fill height:96 is_multiline:true}})}else{script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Input{width:Fill}})};WidgetRef::script_from_value(vm,value)});
-            widget.set_text(cx, &f.initial);
+            if f.key == "id" {
+                let effective_id = if !f.initial.trim().is_empty() {
+                    f.initial.clone()
+                } else {
+                    self.active_or_minted_stable_id("").unwrap_or_default()
+                };
+                widget.set_text(cx, &effective_id);
+                widget.as_text_input().set_is_read_only(cx, true);
+            } else {
+                widget.set_text(cx, &f.initial);
+            }
             if f.key == "rl_mode" {
                 widget.set_visible(cx, false);
                 let mode=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Pick{width:Fill}});WidgetRef::script_from_value(vm,value)});
@@ -2780,7 +3979,7 @@ impl RoboticsPanel {
             self.fields.insert(f.key.into(), widget);
         }
         if self.lab == Lab::Training && matches!(self.section, Section::Models | Section::Rl) {
-            let widget=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* CheckBox{width:Fill height:30 draw_text+:{text_style:mod.widgets.robotics.Text{font_size:12.0}}}});WidgetRef::script_from_value(vm,value)});
+            let widget=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.CheckBox{width:Fill height:30}});WidgetRef::script_from_value(vm,value)});
             widget.as_check_box().set_text(self.tr(
                 "测试每回合显式初始化场景",
                 "Initialize scene for each test episode",
@@ -2818,7 +4017,7 @@ impl RoboticsPanel {
                 self.root.widget(cx, ids!(robotics_primary))
             } else {
                 cx.with_vm(|vm| {
-                    let value = if matches!(command,Command::SeekFrame(_)) {script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Action{width:Fit}})}else{script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Action{width:Fill}})};
+                    let value = if matches!(command,Command::SeekFrame(_)) {script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Action{width:Fit height:30 min_height:30}})}else{script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* mod.widgets.robotics.Action{width:Fill}})};
                     WidgetRef::script_from_value(vm, value)
                 })
             };
@@ -2832,9 +4031,6 @@ impl RoboticsPanel {
                         _ => self.tr("定位", "Go"),
                     },
                 );
-                if let Some(mut button) = widget.borrow_mut::<Button>() {
-                    button.description = self.tr(zh, en).into();
-                }
             }
             if !primary {
                 let command_parent = if matches!(&command, Command::SeekFrame(_)) {
@@ -2944,6 +4140,27 @@ impl RoboticsPanel {
             self.tr("详情与历史", "Details and history"),
             details_parent,
         );
+        if self.section == Section::Rl {
+            self.arrange_rl_dual_cards(cx, &parent);
+        }
+        if collapse_legacy_form {
+            self.legacy_form_children = parent
+                .borrow::<View>()
+                .map(|v| {
+                    v.children
+                        .iter()
+                        .skip(legacy_start)
+                        .map(|(_, child)| child.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if self.lab == Lab::Assembly && self.assembly_visual.legacy_advanced_mode {
+            self.arrange_assembly_ledger_edit_card(cx, &parent);
+        }
+        if collapse_legacy_form {
+            self.apply_legacy_form_visibility(cx);
+        }
         if self.section == Section::Rl && !self.drafts.contains_key(&Section::Rl) {
             self.configure_rl_task(cx, s);
         }
@@ -2954,11 +4171,45 @@ impl RoboticsPanel {
         self.theme = None;
         self.update_pickers(cx, s);
         self.localize(cx);
+        self.sync_primary_footer_layout(cx);
         self.root
             .view(cx, ids!(robotics_form_scroll))
             .set_scroll_pos(cx, dvec2(0., 0.));
         self.update_module_menu(cx);
         self.row_signature.clear();
+    }
+    fn apply_legacy_form_visibility(&self, cx: &mut Cx) {
+        let Some(toggle) = &self.legacy_form_toggle else {
+            return;
+        };
+        let open = self.legacy_form_open || self.selected(Kind::Task).is_some();
+        toggle.set_text(
+            cx,
+            &format!(
+                "{} {}",
+                if open { "▾" } else { "▸" },
+                self.tr("任务模板与批量参数", "Task Templates & Batch Params")
+            ),
+        );
+        if !open {
+            for child in &self.legacy_form_children {
+                child.set_visible(cx, false);
+            }
+            return;
+        }
+        let fold_state = self.folds.get(&self.section).copied().unwrap_or([false; 3]);
+        for child in &self.legacy_form_children {
+            let uid = child.widget_uid();
+            if let Some(idx) = self
+                .fold_widgets
+                .iter()
+                .position(|(_, content)| content.widget_uid() == uid)
+            {
+                child.set_visible(cx, fold_state.get(idx).copied().unwrap_or(false));
+            } else {
+                child.set_visible(cx, true);
+            }
+        }
     }
     fn update_module_menu(&mut self, cx: &mut Cx) {
         let choices = if self.section == Section::Skill {
@@ -3060,6 +4311,19 @@ impl RoboticsPanel {
         self.root
             .button(cx, ids!(robotics_load_scene))
             .set_text(cx, self.tr("加载所选场景", "Load selected scene"));
+        self.root
+            .button(cx, ids!(robotics_global_estop))
+            .set_text(cx, self.tr("■ 急停", "■ E-STOP"));
+        self.root
+            .button(cx, ids!(real_estop_btn))
+            .set_text(cx, self.tr("■ 急停", "■ E-STOP"));
+        self.root
+            .button(cx, ids!(robotics_global_rearm))
+            .set_text(cx, self.tr("恢复待命", "Resume"));
+        self.root
+            .button(cx, ids!(robotics_help_btn))
+            .set_text(cx, self.tr("帮助 F1", "Help F1"));
+        self.sync_help_popover(cx);
         for (path, zh, en) in [
             (ids!(robotics_resources) as &[LiveId], "资源", "Resources"),
             (ids!(robotics_appearance), "日 / 夜", "Day / night"),
@@ -3099,13 +4363,14 @@ impl RoboticsPanel {
             cx,
             if self.en {
                 vec![
-                    "Scene priority",
+                    "Docked 4-view",
                     "Three cameras left",
                     "Camera comparison",
                     "Single view",
+                    "Floating right",
                 ]
             } else {
-                vec!["场景优先", "三摄在左", "三摄比较", "单视图"]
+                vec!["停靠四视图", "三摄在左", "三摄比较", "单视图", "右侧浮条"]
             }
             .into_iter()
             .map(String::from)
@@ -3196,7 +4461,22 @@ impl RoboticsPanel {
             _ => {}
         }
         self.pending_selection = None;
+        let prev_section = self.section;
         self.section = section;
+        if self.lab == Lab::Training && section == Section::Capture && prev_section != Section::Capture {
+            self.capture_mode_needs_reconcile = true;
+        } else if self.lab == Lab::Training && prev_section == Section::Capture && section != Section::Capture {
+            let busy = self
+                .runtime
+                .with_real_capture(|rc| rc.is_busy_for_mode_switch())
+                || self.real_capture_ui.last_serial_recording
+                || self.real_capture_ui.last_serial_has_take;
+            if !busy {
+                dorobot_studio_core::real_teleop::set_real_capture_active(false);
+                dorobot_studio_core::real_teleop::set_capture_effective_sim_mode(None);
+            }
+        }
+        self.camera_geometry = None;
         self.clear_feedback(cx);
         let (mode, single) = if matches!(
             section,
@@ -3268,7 +4548,7 @@ impl RoboticsPanel {
                 .and_then(|v| serde_json::to_value(v).ok()),
         }
     }
-    fn inspect(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+    pub(crate) fn inspect(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
         if self.section == Section::Rl {
             self.configure_rl_task(cx, s);
             self.row_signature.clear();
@@ -3422,6 +4702,7 @@ impl RoboticsPanel {
                 );
             }
         }
+        self.refresh_stable_id_badge(cx);
         self.row_signature.clear();
     }
     fn resource_rows(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
@@ -3500,8 +4781,25 @@ impl RoboticsPanel {
         self.theme = None;
     }
     fn version_meta(&self, s: &RoboticsSnapshot, kind: Kind) -> Result<ResourceMeta, String> {
-        let id = self.input("id").trim().to_owned();
+        let raw_id = self.input("id").trim().to_owned();
         let name = self.input("name").trim().to_owned();
+        let id = if let Some(sel) = self.selected(kind) {
+            if !raw_id.is_empty() && raw_id != sel.id {
+                return Err(crate::stable_id::enforce_immutable_id(&sel.id, &raw_id).unwrap_err());
+            }
+            sel.id.clone()
+        } else if !raw_id.is_empty() {
+            raw_id
+        } else if let Some(prefix) = Self::id_prefix_for_section(self.section) {
+            crate::stable_id::generate_stable_id(prefix, &name)
+        } else {
+            return Err(self
+                .tr(
+                    "ID 仅允许英文字母、数字、_、-、.",
+                    "ID accepts ASCII letters, digits, _, - and .",
+                )
+                .into());
+        };
         if id.is_empty()
             || id
                 .chars()
@@ -3547,16 +4845,26 @@ impl RoboticsPanel {
                     .devices
                     .get(&device.key())
                     .ok_or("Missing device version")?;
-                Ok(RoboticsIntent::SaveScene(SceneDefinition {
+                let mut scene = SceneDefinition {
                     meta: self.version_meta(s, Kind::Scene)?,
                     principal_device: device,
                     contract: definition.contract.clone(),
+                    simulator: self.scene_editor_ui.selected_simulator,
                     layout: self.json("layout")?,
                     props: self.json("props")?,
-                    simulator: Default::default(),
-                    robot_initial_pose: Default::default(),
+                    robot_initial_pose: self.scene_editor_ui.state.robot_initial_pose,
                     builtin_sample: false,
-                }))
+                };
+                if let Ok((rel, _abs)) = crate::scene_thumbnail::save_scene_thumbnail(
+                    &s.data_root,
+                    &scene,
+                    Some(definition),
+                ) {
+                    if let Some(obj) = scene.layout.as_object_mut() {
+                        obj.insert("thumbnail_rel_path".into(), serde_json::json!(rel));
+                    }
+                }
+                Ok(RoboticsIntent::SaveScene(scene))
             }
             Section::Task => {
                 let scene = self.required(Kind::Scene)?;
@@ -3589,8 +4897,10 @@ impl RoboticsPanel {
                         )
                         .into());
                 }
+                let meta = self.version_meta(s, Kind::Task)?;
+                self.attach_task_spec_on_save(s, &scene, &mut configuration, &meta)?;
                 Ok(RoboticsIntent::SaveTask(TaskDefinition {
-                    meta: self.version_meta(s, Kind::Task)?,
+                    meta,
                     scene,
                     contract: definition.contract.clone(),
                     call_schema: self.json("call_schema")?,
@@ -3809,6 +5119,18 @@ impl RoboticsPanel {
                 .as_object_mut()
                 .unwrap()
                 .remove("reset_before_test");
+        }
+        if self.lab == Lab::Training
+            && self.section == Section::Models
+            && matches!(operation, JobOperation::RunModel | JobOperation::TestModel)
+            && self.exec_target_index != 0
+        {
+            parameters["execution_target_kind"] = json!(
+                crate::policy_rollout::target_from_picker_index(self.exec_target_index)
+            );
+            if let Ok(v) = serde_json::to_value(self.current_execution_target()) {
+                parameters["execution_target"] = v;
+            }
         }
         if native_rl
             && matches!(
@@ -4330,7 +5652,7 @@ impl RoboticsPanel {
         {
             return Some(
                 self.tr(
-                    "批量须满足 1 ≤ 微批量 ≤ 有效批量 ≤ 256，且均为整数。",
+                    "批量须满足 1 ≤ 微批量 ≤ 总批大小 ≤ 256，且均为整数。",
                     "Batches must be integers with 1 ≤ microbatch ≤ effective batch ≤ 256.",
                 )
                 .into(),
@@ -4410,7 +5732,7 @@ impl RoboticsPanel {
                 "{}: {}\n{}\n{}",
                 self.tr("所选来源", "Selected source"),
                 reference.key(),
-                model.path.display(),
+                style::compact_display_path(&model.path, &s.data_root, self.en),
                 if active {
                     self.tr("明确请求完整续训；后端验证完整状态、配方与发布集一致性，拒绝原因保留在作业报告。","Full continuation is explicitly requested. Backend checks complete state, recipe and release compatibility; rejection reasons remain in the job report.")
                 } else {
@@ -5017,13 +6339,13 @@ impl RoboticsPanel {
         if !enabled {
             if let Some(job) = s.skill_disable_blocker(&reference.id) {
                 return Some(format!(
-                    "{} {} ({:?})",
+                    "{} {} ({})",
                     self.tr(
                         "请先停止或取消此任务，等待结束后再禁用：",
                         "Stop or cancel this job and wait for it to finish before disabling:"
                     ),
                     job.id,
-                    job.phase
+                    localize_job_phase(job.phase, self.en)
                 ));
             }
         }
@@ -5438,6 +6760,27 @@ impl RoboticsPanel {
             .robotics()
             .ok_or("Studio robotics service unavailable")?
             .clone();
+        if self.runtime.orch_snapshot().arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+            && matches!(
+            command,
+            Command::Job(
+                JobOperation::RunOrchestration
+                    | JobOperation::InvokeSkill
+                    | JobOperation::TestAgent
+                    | JobOperation::RunModel
+                    | JobOperation::TestModel
+                    | JobOperation::Collect
+            ) | Command::Capture("start" | "resume")
+                | Command::Skill("invoke")
+                | Command::Native(_)
+        ) {
+            return Err(self
+                .tr(
+                    "统一急停 E-STOP 已锁存；请先在统一编排面板复位解除急停再执行。",
+                    "Unified E-STOP is latched; rearm and reset before executing.",
+                )
+                .into());
+        }
         if let Some(reason) = self.command_reason(&s, &command) {
             return Err(reason);
         }
@@ -5457,6 +6800,23 @@ impl RoboticsPanel {
         }
         let intent = match command {
             Command::Assembly(action) => return self.assembly_action(cx, &s, action),
+            Command::RegisterWalkSkill => {
+                let Some(model_ref) = self.selected(Kind::Model) else {
+                    return Err(self
+                        .tr(
+                            "请先选择已训练的 RL 行走模型。",
+                            "Select a trained RL locomotion model first.",
+                        )
+                        .into());
+                };
+                self.register_model_as_assembly_skill(
+                    backend,
+                    &s,
+                    &model_ref,
+                    self.selected(Kind::Task),
+                )?;
+                return Ok(());
+            }
             Command::SetExecutionHorizon(steps) => {
                 self.set_field(cx, "n_action_steps", steps);
                 self.notice=self.tr("执行步数已写入加载草稿；重新加载模型后由运行端确认生效。","Horizon updated in the load draft; reload the model for runtime confirmation.").into();
@@ -5605,26 +6965,9 @@ impl RoboticsPanel {
                 return Ok(());
             }
             Command::EditScene => {
-                if self.lab == Lab::Training {
-                    self.remember();
-                    let route = ReturnRoute {
-                        lab: self.lab,
-                        section: self.section,
-                        selections: self.selections.clone(),
-                        local_return: self.return_section,
-                    };
-                    self.navigate(
-                        Lab::Assembly,
-                        Section::Scene,
-                        self.selections.clone(),
-                        Some(route),
-                        None,
-                    );
-                } else {
-                    self.return_section = Some(self.section);
-                    self.switch(cx, &s, Section::Scene);
-                    self.inspect(cx, &s);
-                }
+                self.return_section = Some(self.section);
+                self.switch(cx, &s, Section::Scene);
+                self.inspect(cx, &s);
                 return Ok(());
             }
             Command::Return => {
@@ -5818,7 +7161,125 @@ impl RoboticsPanel {
             .into();
         Ok(())
     }
-    fn navigate(
+    pub(crate) fn register_model_as_assembly_skill(
+        &mut self,
+        backend: &mut dyn Backend,
+        s: &RoboticsSnapshot,
+        model_ref: &ResourceRef,
+        task_hint: Option<ResourceRef>,
+    ) -> Result<Option<ResourceRef>, String> {
+        let model = s
+            .resources
+            .models
+            .get(&model_ref.key())
+            .ok_or_else(|| self.tr("未找到所选模型版本", "Selected model version not found").to_string())?;
+        let task_ref = task_hint
+            .or_else(|| {
+                model
+                    .provenance
+                    .get("task_ref")
+                    .and_then(|v| v.as_str())
+                    .and_then(|k| {
+                        let (id, ver) = k.rsplit_once('@')?;
+                        Some(ResourceRef {
+                            id: id.to_string(),
+                            version: ver.parse::<u64>().ok()?,
+                        })
+                    })
+            })
+            .or_else(|| self.selected(Kind::Task));
+        let mut sels = BTreeMap::from([(Kind::Model, model_ref.clone())]);
+        let mut skill_def_opt = None;
+        let mut device_ref_opt = None;
+        if let Some(ref tr) = task_ref {
+            if let Some(task) = s.resources.tasks.get(&tr.key()) {
+                sels.insert(Kind::Task, tr.clone());
+                sels.insert(Kind::Scene, task.scene.clone());
+                if let Some(sc) = s.resources.scenes.get(&task.scene.key()) {
+                    sels.insert(Kind::Device, sc.principal_device.clone());
+                    device_ref_opt = Some(sc.principal_device.clone());
+                }
+                skill_def_opt = s
+                    .resources
+                    .skill_definitions
+                    .values()
+                    .find(|sd| sd.task == *tr && sd.contract == model.contract)
+                    .cloned();
+            }
+        }
+        let is_real_profile = model.contract.robot_profile.contains("_real");
+        let created_skill = if let (Some(sd), Some(dev_ref)) = (skill_def_opt, device_ref_opt) {
+            let inst_id = format!("skill-inst-{}", model_ref.id);
+            let next_ver = s
+                .resources
+                .skill_instances
+                .values()
+                .filter(|si| si.meta.reference.id == inst_id)
+                .map(|si| si.meta.reference.version)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let inst_ref = ResourceRef {
+                id: inst_id,
+                version: next_ver,
+            };
+            let args = if is_real_profile {
+                serde_json::json!({
+                    "source": "one_click_model_register",
+                    "readiness_gate": "WAIT_DEVICE",
+                    "reason": "Real Dex1 calibration and hardware StopProof require device validation",
+                })
+            } else {
+                serde_json::json!({
+                    "source": "one_click_model_register",
+                    "readiness_gate": "SIM_READY",
+                })
+            };
+            let instance = SkillInstance {
+                meta: ResourceMeta {
+                    reference: inst_ref.clone(),
+                    name: format!("{} Skill", model.meta.name),
+                    description: format!("Registered from model {}", model_ref.key()),
+                },
+                definition: sd.meta.reference.clone(),
+                device: dev_ref,
+                model: Some(model_ref.clone()),
+                enabled: !is_real_profile,
+                arguments: args,
+            };
+            backend.dispatch(Intent::Robotics(RoboticsIntent::SaveSkill(instance)));
+            sels.insert(Kind::Skill, inst_ref.clone());
+            Some(inst_ref)
+        } else {
+            None
+        };
+        self.navigate(Lab::Assembly, Section::Skill, sels, None, None);
+        self.notice = match (&created_skill, is_real_profile) {
+            (Some(sr), true) => format!(
+                "{} ({} · WAIT_DEVICE)",
+                self.tr(
+                    "已一键注册实机装配技能（待真机 Dex1 标定与 StopProof 复核）",
+                    "Registered real assembly skill (pending Dex1 calibration & StopProof)"
+                ),
+                sr.key()
+            ),
+            (Some(sr), false) => format!(
+                "{} ({})",
+                self.tr("已一键注册为装配技能并跳转", "Registered as assembly skill"),
+                sr.key()
+            ),
+            (None, _) => self
+                .tr(
+                    "已携带模型跳转至装配技能页（请先保存绑定任务以生成技能定义）",
+                    "Routed to Assembly Skill with model (save a task first to mint skill definition)",
+                )
+                .into(),
+        };
+        self.notice_error = false;
+        Ok(created_skill)
+    }
+
+    pub(crate) fn navigate(
         &mut self,
         lab: Lab,
         section: Section,
@@ -5836,10 +7297,10 @@ impl RoboticsPanel {
             })
         });
         self.navigation = Some(
-            if lab == Lab::Training {
-                "robotics_training_lab"
-            } else {
-                "robotics_assembly_lab"
+            match lab {
+                Lab::Training => "robotics_training_lab",
+                Lab::Scene => "robotics_scene_lab",
+                Lab::Assembly => "robotics_assembly_lab",
             }
             .into(),
         );
@@ -6170,8 +7631,8 @@ impl RoboticsPanel {
                         self.tr("调用", "Invocation"),
                         invocation
                             .map(|j| format!(
-                                "{:?} / {}",
-                                j.phase,
+                                "{} / {}",
+                                localize_job_phase(j.phase, self.en),
                                 match j.success {
                                     Some(true) => self.tr("成功", "Success"),
                                     Some(false) => self.tr("未达标", "Unmet"),
@@ -6217,8 +7678,8 @@ impl RoboticsPanel {
                 widget.set_text(
                     cx,
                     &format!(
-                        "{:?} · {} · {}{}",
-                        job.phase,
+                        "{} · {} · {}{}",
+                        localize_job_phase(job.phase, self.en),
                         self.job_title(s, job),
                         short_id(&job.id),
                         if s.resources
@@ -6226,7 +7687,7 @@ impl RoboticsPanel {
                             .iter()
                             .any(|r| s.resources.removed_skill_ids.contains(&r.id))
                         {
-                            self.tr(" · 能力已移除", " · Skill removed")
+                            self.tr(" · 技能已移除", " · Skill removed")
                         } else {
                             ""
                         }
@@ -6248,9 +7709,9 @@ impl RoboticsPanel {
             .and_then(|id| s.jobs.get(id))
             .map(|j| {
                 format!(
-                    "{}\n{:?} · {}\n{}\n{}",
+                    "{}\n{} · {}\n{}\n{}",
                     j.id,
-                    j.phase,
+                    localize_job_phase(j.phase, self.en),
                     j.message,
                     match j.success {
                         Some(true) => self.tr("观测判定：成功", "Observed outcome: success"),
@@ -6429,10 +7890,26 @@ impl RoboticsPanel {
         if let Some(loss) = progress["loss"].as_f64().filter(|value| value.is_finite()) {
             message.push_str(&format!(" · loss {loss:.4}"));
         }
+        if let Some(reward) = progress["reward"].as_f64().filter(|value| value.is_finite()) {
+            message.push_str(&format!(" · reward {reward:.3}"));
+        }
+        if let Some(elapsed) = progress["elapsed_s"].as_f64().filter(|value| value.is_finite()) {
+            message.push_str(&format!(" · {elapsed:.1}s"));
+        }
         message.push_str(self.tr("\n技能质量待测试", "\nSkill quality requires testing"));
         message
     }
+    #[cfg(test)]
     fn sync_active(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+        self.sync_active_with_unified(cx, s, None, None);
+    }
+    fn sync_active_with_unified(
+        &mut self,
+        cx: &mut Cx,
+        s: &RoboticsSnapshot,
+        orch: Option<&crate::unified_orchestration::UnifiedOrchSnapshot>,
+        cl: Option<&crate::closed_loop::ClosedLoopState>,
+    ) {
         let mut jobs: Vec<_> = s.jobs.values().filter(|j| !j.phase.terminal()).collect();
         jobs.sort_by_key(|j| j.generation);
         let ids: Vec<_> = jobs.iter().map(|j| j.id.clone()).collect();
@@ -6449,23 +7926,56 @@ impl RoboticsPanel {
                 .or_else(|| jobs.last())
                 .map(|job| job.id.clone());
         }
+        let current = self.active_id.as_ref().and_then(|id| s.jobs.get(id));
+        let cl_busy = cl.filter(|c| c.busy);
+        let orch_rec = orch.filter(|o| {
+            o.recorder_status
+                .as_ref()
+                .is_some_and(|r| r.state == dorobot_studio_core::guided_session::RecorderState::Recording)
+                || o.guided_state == dorobot_studio_core::guided_session::GuidedState::Recording
+        });
+        let orch_seq = orch.filter(|o| {
+            o.sequence_run.phase
+                == crate::unified_orchestration::SequenceRunPhase::Running
+        });
         if ids != self.active_ids {
             self.active_ids = ids;
             let labels = if jobs.is_empty() {
-                vec![self.tr("无活动作业", "No active jobs").into()]
+                if let Some(c) = cl_busy {
+                    vec![format!(
+                        "{} · {}",
+                        self.tr("远端训练", "Remote training"),
+                        c.remote_training.job_id.as_deref().unwrap_or("running")
+                    )]
+                } else if let Some(o) = orch_rec {
+                    let f = o.recorder_status.as_ref().map(|r| r.frame_count).unwrap_or(0);
+                    vec![format!("{} · {f}f", self.tr("录制中", "Recording"))]
+                } else if let Some(o) = orch_seq {
+                    vec![format!(
+                        "{} · {}/{}",
+                        self.tr("技能序列", "Skill sequence"),
+                        o.sequence_run.completed_steps,
+                        o.sequence_run.total_steps
+                    )]
+                } else {
+                    vec![self.tr("无活动作业", "No active jobs").into()]
+                }
             } else {
                 jobs.iter()
-                    .map(|j| format!("{:?} · {}", j.request.operation, j.id))
+                    .map(|j| format!("{} · {}", localize_job_operation(j.request.operation, self.en), j.id))
                     .collect()
             };
             self.root
                 .drop_down(cx, ids!(robotics_active))
                 .set_labels(cx, labels);
         }
-        let current = self.active_id.as_ref().and_then(|id| s.jobs.get(id));
+        let stop_enabled = current.is_some_and(|j| j.phase != JobPhase::Cancelling)
+            || cl_busy.is_some()
+            || orch_rec.is_some()
+            || orch_seq.is_some();
         self.root
             .button(cx, ids!(robotics_stop))
-            .set_enabled(cx, current.is_some_and(|j| j.phase != JobPhase::Cancelling));
+            .set_enabled(cx, stop_enabled);
         if let Some(index) = self
             .active_id
             .as_ref()
@@ -6475,15 +7985,37 @@ impl RoboticsPanel {
                 .drop_down(cx, ids!(robotics_active))
                 .set_selected_item(cx, index);
         }
-        let status = current
-            .map(|j| format!("{:?}: {}\n{}", j.phase, self.active_job_message(j), j.id))
-            .unwrap_or_else(|| {
-                self.tr(
-                    "空闲；选中的历史记录不改变取消目标。",
-                    "Idle. Selecting history does not change the cancel target.",
-                )
-                .into()
-            });
+        let status = if let Some(j) = current {
+            format!("{}: {}\n{}", localize_job_phase(j.phase, self.en), self.active_job_message(j), j.id)
+        } else if let Some(c) = cl_busy {
+            format!(
+                "{}: {} ({})",
+                self.tr("远端训练中", "Remote training"),
+                localize_training_phase(&c.remote_training.phase, self.en),
+                c.remote_training.job_id.as_deref().unwrap_or("—")
+            )
+        } else if let Some(o) = orch_rec {
+            let f = o.recorder_status.as_ref().map(|r| r.frame_count).unwrap_or(0);
+            format!(
+                "{} · {f} frames · {}",
+                self.tr("统一录制中", "Unified recording"),
+                o.profile_id
+            )
+        } else if let Some(o) = orch_seq {
+            format!(
+                "{} · {} ({}/{})",
+                self.tr("统一序列运行中", "Unified sequence running"),
+                o.sequence_run.name,
+                o.sequence_run.completed_steps,
+                o.sequence_run.total_steps
+            )
+        } else {
+            self.tr(
+                "空闲；选中的历史记录不改变取消目标。",
+                "Idle. Selecting history does not change the cancel target.",
+            )
+            .into()
+        };
         self.root
             .label(cx, ids!(robotics_active_status))
             .set_text(cx, &status);
@@ -6645,15 +8177,414 @@ impl RoboticsPanel {
             self.frame_key = Some(key);
         }
     }
-    fn sync_frames(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+    fn is_dsim_live(
+        &self,
+        s: &RoboticsSnapshot,
+        orch: Option<&crate::unified_orchestration::UnifiedOrchSnapshot>,
+    ) -> bool {
+        let frame = s
+            .latest_frame
+            .as_ref()
+            .filter(|frame| Self::camera_frame_matches_scene(s, frame));
+        orch.is_some_and(|o| {
+            o.dsim_connected && (o.dsim_preview.is_some() || !o.dsim_cameras.is_empty())
+        }) && (matches!(self.section, Section::Capture | Section::Orchestration)
+            || frame.is_none_or(asset_preview))
+    }
+    fn section_key(&self) -> &'static str {
+        match self.section {
+            Section::Rl => "rl",
+            Section::Capture => "capture",
+            Section::Data => "data",
+            Section::Train => "train",
+            Section::Models => "models",
+            Section::Task => "task",
+            Section::Device => "device",
+            Section::Scene => "scene",
+            Section::Skill => "skill",
+            Section::Agent => "agent",
+            Section::Orchestration => "orchestration",
+        }
+    }
+    pub(super) fn open_help_topic(&mut self, cx: &mut Cx, topic: crate::help_cards::HelpTopic) {
+        self.param_help_override = None;
+        if self.help_open && self.help_topic == topic {
+            self.help_open = false;
+        } else {
+            self.help_open = true;
+            self.help_topic = topic;
+        }
+        self.sync_help_popover(cx);
+        self.root.redraw(cx);
+    }
+    fn sync_scene_picker_modal(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+        let modal = self.root.modal(cx, ids!(scene_picker_modal));
+        if modal.is_empty() {
+            return;
+        }
+        if !self.scene_picker_open {
+            self.scene_picker_modal_opened = false;
+            if modal.is_open() {
+                modal.close(cx);
+            }
+            return;
+        }
+        if !modal.is_open() {
+            if self.scene_picker_modal_opened {
+                self.scene_picker_open = false;
+                self.scene_picker_modal_opened = false;
+                return;
+            }
+            modal.open(cx);
+            self.scene_picker_modal_opened = true;
+        }
+        self.root
+            .label(cx, ids!(scene_picker_title))
+            .set_text(cx, self.tr("选择标准场景（缩略图预览）", "Pick Standard Scene"));
+        let grid = self.root.widget(cx, ids!(scene_picker_grid));
+        if let Some(mut v) = grid.borrow_mut::<View>() {
+            v.children.clear();
+        }
+        self.scene_picker_rows.clear();
+        let q = self.scene_picker_search.trim().to_ascii_lowercase();
+        let mut idx = 0usize;
+        for scene in s.resources.scenes.values() {
+            let matches = crate::stable_id::matches_id_query(
+                &scene.meta.reference.id,
+                scene.meta.reference.version,
+                &scene.meta.name,
+                &q,
+            ) || scene.contract.robot_profile.to_ascii_lowercase().contains(&q);
+            if !matches {
+                continue;
+            }
+            let card = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    mod.widgets.robotics.Card{width:Fill height:Fit flow:Right padding:8 spacing:10 align:Align{y:0.5}}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            let thumb = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    Image{width:128 height:80 fit:ImageFit.Stretch}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            let device = s.resources.devices.get(&scene.principal_device.key());
+            let rel_path = scene
+                .layout
+                .get("thumbnail_rel_path")
+                .and_then(Value::as_str)
+                .map(|rel| s.data_root.join(rel));
+            let jpg = rel_path
+                .and_then(|p| std::fs::read(p).ok())
+                .or_else(|| crate::scene_thumbnail::render_scene_thumbnail_jpeg(scene, device).ok());
+            if let Some(bytes) = jpg {
+                let cache_name = format!("scene-thumb-{}.jpg", scene.meta.reference.key());
+                let _ = thumb
+                    .as_image()
+                    .load_image_from_data_async(cx, std::path::Path::new(&cache_name), std::sync::Arc::new(bytes));
+            }
+            Self::append(cx, &card, &format!("scene_pick_thumb_{idx}"), thumb);
+            let meta_col = self.column(cx);
+            Self::label(
+                cx,
+                &meta_col,
+                &format!("scene_pick_name_{idx}"),
+                &format!("{}  (v{})", scene.meta.name, scene.meta.reference.version),
+                false,
+            );
+            Self::label(
+                cx,
+                &meta_col,
+                &format!("scene_pick_id_{idx}"),
+                &format!(
+                    "{} · {}",
+                    scene.meta.reference.key(),
+                    scene.contract.robot_profile
+                ),
+                true,
+            );
+            let sel_btn = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    mod.widgets.robotics.Primary{width:Fit height:28 padding:Inset{left:12 right:12 top:0 bottom:0} text:"选用此场景"}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            sel_btn.set_text(cx, self.tr("选用此场景", "Select Scene"));
+            Self::append(cx, &card, &format!("scene_pick_meta_{idx}"), meta_col);
+            Self::append(cx, &card, &format!("scene_pick_btn_{idx}"), sel_btn.clone());
+            Self::append(cx, &grid, &format!("scene_pick_card_{idx}"), card);
+            self.scene_picker_rows.push((sel_btn, scene.meta.reference.clone()));
+            idx += 1;
+        }
+        cx.widget_tree_mark_dirty(grid.widget_uid());
+        let light = style::theme_key(cx, &self.root).0;
+        style::apply_theme(cx, &grid, light);
+        grid.redraw(cx);
+    }
+    fn sync_help_popover(&self, cx: &mut Cx) {
+        let pop = self.root.widget(cx, ids!(robotics_help_popover));
+        if pop.is_empty() {
+            return;
+        }
+        pop.set_visible(cx, self.help_open);
+        let tab_ids: [&[LiveId]; 7] = [
+            ids!(robotics_help_tab_0),
+            ids!(robotics_help_tab_1),
+            ids!(robotics_help_tab_2),
+            ids!(robotics_help_tab_3),
+            ids!(robotics_help_tab_4),
+            ids!(robotics_help_tab_5),
+            ids!(robotics_help_tab_6),
+        ];
+        for (i, &topic) in crate::help_cards::ALL_HELP_TOPICS.iter().enumerate() {
+            let mut btn = self.root.widget(cx, tab_ids[i]);
+            btn.set_text(cx, crate::help_cards::topic_tab_label(topic, self.en));
+            let on = if topic == self.help_topic && self.param_help_override.is_none() {
+                1.0f64
+            } else {
+                0.0
+            };
+            script_apply_eval!(cx, btn, {draw_bg+:{on:#(on)} draw_text+:{on:#(on)}});
+        }
+        if let Some((title, body)) = &self.param_help_override {
+            self.root.label(cx, ids!(robotics_help_title)).set_text(cx, title);
+            self.root.label(cx, ids!(robotics_help_body)).set_text(cx, body);
+            return;
+        }
+        let card = crate::help_cards::help_card(self.help_topic);
+        self.root
+            .label(cx, ids!(robotics_help_title))
+            .set_text(cx, if self.en { card.title_en } else { card.title_zh });
+        self.root
+            .label(cx, ids!(robotics_help_body))
+            .set_text(cx, &crate::help_cards::format_help_card_body(self.help_topic, self.en));
+    }
+    fn sync_frames(
+        &mut self,
+        cx: &mut Cx,
+        s: &RoboticsSnapshot,
+        orch: Option<&crate::unified_orchestration::UnifiedOrchSnapshot>,
+    ) {
         if self.section == Section::Data && self.selected_episode.is_some() {
             self.sync_recorded_frames(cx);
+            return;
+        }
+        if self.section == Section::Data && self.sync_curation_frames(cx) {
             return;
         }
         let frame = s
             .latest_frame
             .as_ref()
             .filter(|frame| Self::camera_frame_matches_scene(s, frame));
+        let dsim_live = self.is_dsim_live(s, orch);
+        if dsim_live {
+            if let Some(orch) = orch {
+                let overview = orch
+                    .dsim_cameras
+                    .get("studio_workstation")
+                    .or_else(|| orch.dsim_cameras.get("overview"))
+                    .or_else(|| orch.dsim_cameras.get("studio_overview"))
+                    .or(orch.dsim_preview.as_ref())
+                    .map(|p| p.as_ref());
+                let head = orch
+                    .dsim_cameras
+                    .get("head")
+                    .or_else(|| orch.dsim_cameras.get("head_camera"))
+                    .or_else(|| orch.dsim_cameras.get("head_rgb"))
+                    .map(|p| p.as_ref());
+                let left = orch
+                    .dsim_cameras
+                    .get("left_wrist")
+                    .or_else(|| orch.dsim_cameras.get("wrist_left"))
+                    .or_else(|| orch.dsim_cameras.get("left_wrist_rgb"))
+                    .map(|p| p.as_ref());
+                let right = orch
+                    .dsim_cameras
+                    .get("right_wrist")
+                    .or_else(|| orch.dsim_cameras.get("wrist_right"))
+                    .or_else(|| orch.dsim_cameras.get("right_wrist_rgb"))
+                    .map(|p| p.as_ref());
+                let channels = [head.is_some(), left.is_some(), right.is_some()];
+                self.cameras = None;
+                self.frame_key = None;
+                let dsim_cam_id = (u64::MAX, 1);
+                if self.camera_identity != Some(dsim_cam_id) {
+                    self.dsim_camera_seqs = [0; 3];
+                }
+                self.sync_camera_presentation(cx, dsim_cam_id, channels);
+                self.root
+                    .label(cx, ids!(robotics_observation_hint))
+                    .set_text(cx, "");
+                let light = style::theme_key(cx, &self.root).0;
+                if self.root.widget(cx, ids!(robotics_scene_view)).visible() {
+                    self.root
+                        .robotics_viewport(cx, ids!(robotics_overview))
+                        .sync_dsim_preview(
+                            cx,
+                            overview,
+                            orch.dsim_default_orbit,
+                            orch.dsim_active_orbit,
+                            orch.dsim_orbit_supported,
+                            light,
+                            self.en,
+                            &orch.dsim_backend_id,
+                        );
+                } else {
+                    self.root
+                        .robotics_viewport(cx, ids!(robotics_overview))
+                        .pause_dsim_preview(cx);
+                }
+                if self.root.widget(cx, ids!(robotics_camera_strip)).visible() {
+                    for (idx, (path, preview_opt)) in [
+                        (ids!(robotics_head), head),
+                        (ids!(robotics_left), left),
+                        (ids!(robotics_right), right),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if let Some(p) = preview_opt {
+                            let expected = (p.width as usize)
+                                .checked_mul(p.height as usize)
+                                .and_then(|px| px.checked_mul(3));
+                            if p.width > 0 && p.height > 0 && expected == Some(p.rgb.len()) {
+                                if self.dsim_camera_seqs[idx] != p.sequence {
+                                    let bgra = crate::viewport::rgb8_to_bgra_u32(&p.rgb);
+                                    let texture = Texture::new_with_format(
+                                        cx,
+                                        TextureFormat::VecBGRAu8_32 {
+                                            data: Some(bgra),
+                                            width: p.width as usize,
+                                            height: p.height as usize,
+                                            updated: TextureUpdated::Full,
+                                        },
+                                    );
+                                    self.root.image(cx, path).set_texture(cx, Some(texture));
+                                    self.dsim_camera_seqs[idx] = p.sequence;
+                                    self.root.redraw(cx);
+                                }
+                            }
+                        } else {
+                            self.dsim_camera_seqs[idx] = 0;
+                        }
+                    }
+                }
+                let backend = if orch.dsim_backend_id.trim().is_empty() {
+                    "dsim"
+                } else {
+                    orch.dsim_backend_id.trim()
+                };
+                let estop_tag = if orch.arp_state
+                    == dorobot_studio_core::arp_backend::ArpState::Estopped
+                {
+                    if self.en {
+                        " · E-STOP"
+                    } else {
+                        " · 急停锁存"
+                    }
+                } else {
+                    ""
+                };
+                let heading = if self.en {
+                    format!(
+                        "DSIM live · {backend} · {} · tick {}{estop_tag}",
+                        orch.profile_id, orch.dsim_sim_tick
+                    )
+                } else {
+                    format!(
+                        "DSIM 实时观测 · {backend} · {} · tick {}{estop_tag}",
+                        orch.profile_id, orch.dsim_sim_tick
+                    )
+                };
+                self.root
+                    .label(cx, ids!(robotics_view_heading))
+                    .set_text(cx, &heading);
+                let active_cams = channels.iter().filter(|v| **v).count();
+                let frames = orch
+                    .recorder_status
+                    .as_ref()
+                    .map(|r| r.frame_count)
+                    .unwrap_or(orch.dsim_frames);
+                let dropped = orch
+                    .recorder_status
+                    .as_ref()
+                    .map(|r| r.dropped_frames)
+                    .unwrap_or(0);
+                let drop_tag = if dropped > 0 {
+                    if self.en {
+                        format!(" · drop {dropped}")
+                    } else {
+                        format!(" · 丢帧 {dropped}")
+                    }
+                } else {
+                    String::new()
+                };
+                let res = overview
+                    .map(|p| format!("{}x{}", p.width, p.height))
+                    .unwrap_or_else(|| "-".into());
+                let caption = if self.en {
+                    let guided_en = match orch.guided_state {
+                        dorobot_studio_core::guided_session::GuidedState::Idle => "Idle",
+                        dorobot_studio_core::guided_session::GuidedState::Recording => "Recording",
+                        dorobot_studio_core::guided_session::GuidedState::Stopping => "Stopping",
+                        dorobot_studio_core::guided_session::GuidedState::ReviewReady => "Review Ready",
+                        dorobot_studio_core::guided_session::GuidedState::Uploading => "Saving",
+                        dorobot_studio_core::guided_session::GuidedState::Uploaded => "Saved",
+                        dorobot_studio_core::guided_session::GuidedState::Error => "Error",
+                    };
+                    format!(
+                        "{guided_en} · frames {frames}{drop_tag} · saved {} · cams {active_cams}/3 · {res} · ARP {} / DSIM {}",
+                        orch.completed_episodes,
+                        orch.arp_state_label(),
+                        orch.dsim_phase
+                    )
+                } else {
+                    let guided_zh = match orch.guided_state {
+                        dorobot_studio_core::guided_session::GuidedState::Idle => "空闲",
+                        dorobot_studio_core::guided_session::GuidedState::Recording => "录制中",
+                        dorobot_studio_core::guided_session::GuidedState::Stopping => "停止中",
+                        dorobot_studio_core::guided_session::GuidedState::ReviewReady => "待确认",
+                        dorobot_studio_core::guided_session::GuidedState::Uploading => "保存中",
+                        dorobot_studio_core::guided_session::GuidedState::Uploaded => "已保存",
+                        dorobot_studio_core::guided_session::GuidedState::Error => "错误",
+                    };
+                    let arp_zh = match orch.arp_state_label() {
+                        "TeleopEnabled" => "遥操就绪",
+                        "Estopped" => "急停",
+                        "LeaseHeld" => "已租用",
+                        "Connected" => "已连接",
+                        "Disconnected" => "未连接",
+                        other => other,
+                    };
+                    let dsim_zh = match orch.dsim_phase.as_str() {
+                        "ready" => "就绪",
+                        "paused" => "暂停",
+                        "recording" => "录制中",
+                        "review" => "审核",
+                        "estopped" => "急停",
+                        "stopped" => "已停止",
+                        "disconnected" => "未连",
+                        "starting" => "启动中",
+                        "reset_required" => "需复位",
+                        other => other,
+                    };
+                    format!(
+                        "{guided_zh} · 帧 {frames}{drop_tag} · 已存 {} · 相机 {active_cams}/3 · {res} · {arp_zh} / {dsim_zh}",
+                        orch.completed_episodes,
+                    )
+                };
+                self.root
+                    .label(cx, ids!(robotics_frame_caption))
+                    .set_text(cx, &caption);
+                return;
+            }
+        }
+        self.dsim_camera_seqs = [0; 3];
         let channels = Self::live_camera_channels(s);
         self.sync_camera_presentation(
             cx,
@@ -6885,6 +8816,7 @@ impl RoboticsPanel {
         }
         self.apply_layout(cx);
     }
+    #[cfg(test)]
     fn camera_strip_width_script(vm: &mut ScriptVm, size: Size) -> ScriptMod {
         match size {
             Size::Fixed(width) => script! {__script_source__{width:#(width)}},
@@ -6893,7 +8825,87 @@ impl RoboticsPanel {
             _ => script! {__script_source__{width:mod.prelude.widgets.Fill}},
         }
     }
+    pub(super) fn is_model_eval_stage_active(&self) -> bool {
+        self.model_registry_ui.eval_stage_open || self.arp_rollout_supervisor.active
+    }
+    pub(super) fn is_master_list_mode(&self) -> bool {
+        (self.section == Section::Scene && self.scene_editor_ui.list_mode)
+            || (self.lab == Lab::Training
+                && self.section == Section::Task
+                && matches!(
+                    self.task_ui.hub_mode,
+                    task_ui::TaskHubMode::TaskList | task_ui::TaskHubMode::TaskWorkspace(_)
+                ))
+            || (self.lab == Lab::Training
+                && self.section == Section::Models
+                && !self.is_model_eval_stage_active())
+            || (self.lab == Lab::Assembly
+                && self.section == Section::Device
+                && !self.assembly_visual.legacy_advanced_mode)
+    }
+    pub(super) fn is_full_width_form_section(&self) -> bool {
+        !self.is_master_list_mode()
+            && ((self.lab == Lab::Training && matches!(self.section, Section::Train | Section::Rl))
+                || (self.lab == Lab::Assembly && self.assembly_visual.legacy_advanced_mode))
+    }
+    pub(super) fn apply_master_list_visibility(&mut self, cx: &mut Cx) {
+        let master = self.is_master_list_mode();
+        let full_form = self.is_full_width_form_section();
+        let ml = self.root.widget(cx, ids!(robotics_master_list));
+        if !ml.is_empty() {
+            ml.set_visible(cx, master);
+        }
+        let vp = self.root.widget(cx, ids!(robotics_viewport));
+        if !vp.is_empty() {
+            vp.set_visible(cx, !master && !full_form);
+        }
+        let insp = self.root.widget(cx, ids!(robotics_inspector));
+        if !insp.is_empty() {
+            insp.set_visible(cx, !master);
+            if !master {
+                let target_w = if full_form {
+                    -1.0
+                } else {
+                    let root_w = self.root.area().clipped_rect(cx).size.x;
+                    if root_w >= 1360.0 {
+                        380.0
+                    } else if root_w >= 1120.0 {
+                        356.0
+                    } else {
+                        336.0
+                    }
+                };
+                if self.inspector_width != Some(target_w) {
+                    let mut inspector = insp.clone();
+                    if target_w < 0.0 {
+                        script_apply_eval!(cx, inspector, { width: mod.turtle.Fill });
+                    } else {
+                        script_apply_eval!(cx, inspector, { width: #(target_w) });
+                    }
+                    self.inspector_width = Some(target_w);
+                }
+            }
+        }
+        if master || full_form {
+            let dr = self.root.widget(cx, ids!(robotics_drawer));
+            if !dr.is_empty() {
+                dr.set_visible(cx, false);
+            }
+        }
+        let hide_toolbar_left = self.lab == Lab::Scene || master || full_form;
+        let toolbar_left = self.root.widget(cx, ids!(robotics_toolbar_left));
+        if !toolbar_left.is_empty() {
+            toolbar_left.set_visible(cx, !hide_toolbar_left);
+        }
+        if hide_toolbar_left {
+            let principal_lbl = self.root.widget(cx, ids!(robotics_principal_robot));
+            if !principal_lbl.is_empty() {
+                principal_lbl.set_visible(cx, false);
+            }
+        }
+    }
     fn apply_layout(&mut self, cx: &mut Cx) {
+        self.apply_master_list_visibility(cx);
         let mode = self
             .root
             .drop_down(cx, ids!(robotics_layout))
@@ -6924,9 +8936,13 @@ impl RoboticsPanel {
                 self.tr("返回场景", "Return to scene")
             },
         );
+        let show_strip = count > 0 && (mode != 3 || single_camera);
+        self.root
+            .widget(cx, ids!(robotics_camera_dock))
+            .set_visible(cx, show_strip);
         self.root
             .widget(cx, ids!(robotics_camera_strip))
-            .set_visible(cx, count > 0 && (mode != 3 || single_camera));
+            .set_visible(cx, show_strip);
         self.root
             .widget(cx, ids!(robotics_scene_view))
             .set_visible(cx, count == 0 || (!compare && !single_camera));
@@ -6958,6 +8974,7 @@ impl RoboticsPanel {
             .clipped_rect(cx)
             .size
             .y;
+        let timeline_visible = self.root.widget(cx, ids!(robotics_timeline)).visible();
         let signature = (
             width.to_bits(),
             height.to_bits(),
@@ -6965,6 +8982,8 @@ impl RoboticsPanel {
             mode,
             single,
             self.camera_channels,
+            self.section,
+            timeline_visible,
         );
         if self.camera_geometry == Some(signature) {
             return;
@@ -6978,13 +8997,27 @@ impl RoboticsPanel {
         };
         let available_width = (width - 24.).max(1.);
         let available_height = (height - top - bottom - 8.).max(1.);
-        let (card_width, card_height, horizontal) = camera_dimensions(
-            available_width,
-            available_height,
-            count,
-            compare,
-            single_camera,
-        );
+        let docked = mode == 0 && count > 0;
+        let (card_width, card_height, horizontal) = if docked {
+            let max_card_h = if height < 580.0 {
+                (height * 0.20).clamp(80., 108.)
+            } else {
+                (height * 0.24).clamp(96., 132.)
+            };
+            let n = count.max(1) as f64;
+            let max_card_w_by_w = ((available_width - (n - 1.) * 4. - 8.) / n).max(72.);
+            let max_card_w_by_h = ((max_card_h - 20.) / 0.75).max(72.);
+            let cw = max_card_w_by_w.min(max_card_w_by_h);
+            (cw, cw * 0.75 + 20., true)
+        } else {
+            camera_dimensions(
+                available_width,
+                available_height,
+                count,
+                compare,
+                single_camera,
+            )
+        };
         let n = count.max(1) as f64;
         let mut strip_width = if horizontal {
             n * card_width + (n - 1.) * 4. + 8.
@@ -7027,15 +9060,53 @@ impl RoboticsPanel {
         );
         script_apply_eval!(cx,wrists,{flow:#(wrist_flow)});
         let mut layer = self.root.widget(cx, ids!(robotics_camera_layer));
-        let x = if compare || single_camera {
+        let x = if compare || single_camera || docked {
             0.5
         } else if mode == 1 {
             0.0
         } else {
             1.0
         };
-        let y = if compare || single_camera { 0.5 } else { 0.0 };
-        script_apply_eval!(cx,layer,{align:mod.turtle.Align{x:#(x) y:#(y)} padding:mod.turtle.Inset{left:8 right:8 top:#(top) bottom:#(bottom)}});
+        let y = if compare || single_camera {
+            0.5
+        } else if docked {
+            1.0
+        } else {
+            0.0
+        };
+        let pad_bottom = if docked {
+            if height < 580.0 { 6. } else { 10. }
+        } else {
+            bottom
+        };
+        let dock_status_reserve = if docked { 28. } else { 0. };
+        let dock_reserve = if docked {
+            strip_height + dock_status_reserve + 18.
+        } else {
+            0.
+        };
+        script_apply_eval!(cx,layer,{align:mod.turtle.Align{x:#(x) y:#(y)} padding:mod.turtle.Inset{left:8 right:8 top:#(top) bottom:#(pad_bottom)}});
+        let mut scene_view = self.root.widget(cx, ids!(robotics_scene_view));
+        script_apply_eval!(cx,scene_view,{padding:mod.turtle.Inset{left:0 right:0 top:0 bottom:#(dock_reserve)}});
+        let mut caption_layer = self.root.widget(cx, ids!(robotics_frame_caption_layer));
+        let caption_bottom = if self.section == Section::Data {
+            (if docked { dock_reserve } else { 0. }) + 224. + 8.
+        } else {
+            8.
+        };
+        script_apply_eval!(cx,caption_layer,{padding:mod.turtle.Inset{left:8 right:8 top:8 bottom:#(caption_bottom)}});
+        let mut dock_status_wrap = self.root.widget(cx, ids!(robotics_dock_status_wrap));
+        dock_status_wrap.set_visible(cx, docked);
+        if docked {
+            let status_w = (strip_width + 180.).min((width - 24.).max(120.)).max(120.);
+            script_apply_eval!(cx,dock_status_wrap,{width:#(status_w)});
+        }
+        self.root
+            .widget(cx, ids!(robotics_frame_caption))
+            .set_visible(cx, !docked && self.section != Section::Data);
+        self.root
+            .widget(cx, ids!(robotics_frame_caption_float))
+            .set_visible(cx, self.section != Section::Data && (!docked || timeline_visible));
         for (index, path) in [
             ids!(robotics_head_view),
             ids!(robotics_left_view),
@@ -7076,13 +9147,214 @@ impl PluginPanel for RoboticsPanel {
         true
     }
     fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
+        self.runtime.poll();
+        let host_estop_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
+        if host_estop_epoch > self.last_host_estop_epoch {
+            self.last_host_estop_epoch = host_estop_epoch;
+            if dorobot_studio_core::whole_body::is_host_estop_latched() {
+                self.runtime.with_real_capture(|rc| {
+                    let now = Instant::now();
+                    let f = rc.facts(now);
+                    if f.connected.is_some() || f.teleop_enabled || f.enable_pending {
+                        let _ = rc.emergency_stop(now);
+                    }
+                });
+                self.runtime
+                    .dispatch_orch(crate::unified_orchestration::UnifiedOrchIntent::TriggerEstop);
+                let raw_reason = dorobot_studio_core::whole_body::host_estop_reason();
+                let reason_label = match raw_reason.as_str() {
+                    "host_hotkey_estop" => self.tr("快捷键", "hotkey"),
+                    "robot_manager_teleop" => self.tr("遥操测试", "teleop"),
+                    "robotics_workspace" => self.tr("工作区急停", "workspace"),
+                    other if !other.trim().is_empty() => other,
+                    _ => self.tr("急停请求", "E-STOP"),
+                };
+                self.notice = if self.en {
+                    format!(
+                        "Emergency stop triggered ({reason_label}): active control outputs halted."
+                    )
+                } else {
+                    format!("已触发急停 E-STOP（{reason_label}）：控制输出已中止。")
+                };
+                self.notice_error = true;
+            }
+        }
+        let host_estop_clear_epoch = dorobot_studio_core::whole_body::host_estop_clear_epoch();
+        if host_estop_clear_epoch > self.last_host_estop_clear_epoch {
+            self.last_host_estop_clear_epoch = host_estop_clear_epoch;
+            if !dorobot_studio_core::whole_body::is_host_estop_latched() {
+                self.runtime.with_real_capture(|rc| {
+                    if !rc.has_pending_or_unconfirmed_stop() {
+                        rc.clear_estop_if_active();
+                    }
+                });
+                self.clear_feedback(cx);
+            }
+        }
         let Some(s) = context.backend.robotics() else {
             self.root
                 .label(cx, ids!(robotics_notice))
                 .set_text(cx, "Studio robotics service unavailable / 业务服务不可用");
             return;
         };
+        if self.lab == Lab::Assembly && self.assembly_visual.legacy_advanced_mode {
+            let ledger_sig = Self::assembly_ledger_content_sig(s, self.section);
+            if self.last_ledger_sig != ledger_sig {
+                self.last_ledger_sig = ledger_sig;
+                if self.built {
+                    self.remember();
+                    self.build(cx, s);
+                }
+            }
+        }
+        let my_plugin_id = match self.lab {
+            Lab::Scene => "robotics_scene_lab",
+            Lab::Training => "robotics_training_lab",
+            Lab::Assembly => "robotics_assembly_lab",
+        };
+        let pending_subnav = crate::take_sidebar_sub_nav_commands_for(my_plugin_id);
+        if !pending_subnav.is_empty() {
+            let active_reason = self.active_control_reason(Some(s), Some(context.backend));
+            for cmd in pending_subnav {
+                match (self.lab, cmd) {
+                    (Lab::Scene, crate::SidebarSubNavCommand::SceneLibrary) => {
+                        self.scene_editor_ui.list_mode = true;
+                        self.scene_editor_ui.clear_scene_list_sig();
+                        self.inspector_width = None;
+                        self.build_scene_editor_sync_vis(cx);
+                    }
+                    (Lab::Training, crate::SidebarSubNavCommand::TrainingTab(idx)) => {
+                        let target = if idx == 1 { Section::Rl } else { Section::Task };
+                        let leaving_view = self.section != target
+                            || (idx == 0 && self.task_scoped_mode);
+                        if leaving_view {
+                            if let Some(reason) = active_reason.as_deref() {
+                                self.open_leave_section_guard(cx, Some(target), false, reason);
+                                break;
+                            }
+                        }
+                        self.task_scoped_mode = false;
+                        if idx == 0 {
+                            self.task_ui.hub_mode = task_ui::TaskHubMode::TaskList;
+                            self.task_ui.hub_local_sig.clear();
+                        }
+                        if self.section != target {
+                            self.switch(cx, s, target);
+                        } else {
+                            self.build(cx, s);
+                        }
+                        self.inspector_width = None;
+                        self.apply_layout(cx);
+                    }
+                    (Lab::Assembly, crate::SidebarSubNavCommand::AssemblyTab(idx)) => {
+                        let target_tab = if idx == 0 { 0u8 } else { 2u8 };
+                        if target_tab != self.assembly_primary_tab_index() {
+                            if let Some(reason) = active_reason.as_deref() {
+                                self.pending_leave_assembly_tab = Some(target_tab);
+                                self.open_leave_section_guard(cx, None, false, reason);
+                                break;
+                            }
+                        }
+                        self.remember();
+                        self.apply_assembly_primary_tab(cx, s, target_tab);
+                        self.inspector_width = None;
+                        self.apply_layout(cx);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut handled_mode_request = false;
+        if self.lab == Lab::Training
+            && dorobot_studio_core::real_teleop::take_open_real_capture_request()
+        {
+            handled_mode_request = true;
+            self.capture_mode_needs_reconcile = false;
+            self.switch(cx, s, Section::Capture);
+            if let Err(err) = self.try_switch_capture_env_mode(
+                cx,
+                crate::closed_loop::EnvironmentMode::Real,
+            ) {
+                let actual_sim =
+                    self.real_capture_ui.env_mode == crate::closed_loop::EnvironmentMode::Sim;
+                dorobot_studio_core::real_teleop::set_real_capture_active(!actual_sim);
+                dorobot_studio_core::real_teleop::sync_host_simulation_mode(actual_sim);
+                self.notice = err;
+                self.notice_error = true;
+            }
+        }
+        if self.lab == Lab::Training
+            && dorobot_studio_core::real_teleop::take_open_sim_capture_request()
+        {
+            handled_mode_request = true;
+            self.capture_mode_needs_reconcile = false;
+            if self.section == Section::Capture {
+                if let Err(err) = self.try_switch_capture_env_mode(
+                    cx,
+                    crate::closed_loop::EnvironmentMode::Sim,
+                ) {
+                    let actual_sim =
+                        self.real_capture_ui.env_mode == crate::closed_loop::EnvironmentMode::Sim;
+                    dorobot_studio_core::real_teleop::set_real_capture_active(!actual_sim);
+                    dorobot_studio_core::real_teleop::sync_host_simulation_mode(actual_sim);
+                    self.notice = err;
+                    self.notice_error = true;
+                }
+            } else {
+                let busy = self
+                    .runtime
+                    .with_real_capture(|rc| rc.is_busy_for_mode_switch())
+                    || self.real_capture_ui.last_serial_recording
+                    || self.real_capture_ui.last_serial_has_take;
+                if !busy {
+                    self.real_capture_ui.env_mode = crate::closed_loop::EnvironmentMode::Sim;
+                    dorobot_studio_core::real_teleop::set_real_capture_active(false);
+                    dorobot_studio_core::real_teleop::set_capture_effective_sim_mode(None);
+                }
+            }
+        }
+        if self.lab == Lab::Training
+            && self.section == Section::Capture
+            && self.capture_mode_needs_reconcile
+            && !handled_mode_request
+        {
+            self.capture_mode_needs_reconcile = false;
+            let host_sim = context.backend.workflow().simulation;
+            let target_mode = if host_sim {
+                crate::closed_loop::EnvironmentMode::Sim
+            } else {
+                crate::closed_loop::EnvironmentMode::Real
+            };
+            if self.real_capture_ui.env_mode != target_mode {
+                let _ = self.try_switch_capture_env_mode(cx, target_mode);
+            } else {
+                dorobot_studio_core::real_teleop::set_capture_effective_sim_mode(Some(host_sim));
+            }
+        }
+        if let Some((action, since)) = self.pending_stop_confirmed_leave {
+            if self.active_control_reason(Some(s), Some(context.backend)).is_none() {
+                self.pending_stop_confirmed_leave = None;
+                self.execute_pending_leave_action(cx, s, action);
+            } else if since.elapsed() >= std::time::Duration::from_secs(5) {
+                self.pending_stop_confirmed_leave = None;
+                self.notice = self
+                    .tr(
+                        "停机尚未确认，已保留当前页面。请确认机器人静止或按 F12 急停。",
+                        "Stop not yet confirmed; stayed on current page. Verify stillness or press F12 E-STOP.",
+                    )
+                    .into();
+                self.notice_error = true;
+            }
+        }
         let host_english = context.language == dorobot_studio_core::i18n::Language::English;
+        if !self.built
+            && self.lab == Lab::Training
+            && self.section == Section::Task
+            && self.selected(Kind::Task).is_none()
+            && s.resources.tasks.is_empty()
+        {
+            self.section = Section::Capture;
+        }
         if self.host_english != Some(host_english) {
             self.host_english = Some(host_english);
             if self.en != host_english {
@@ -7101,7 +9373,7 @@ impl PluginPanel for RoboticsPanel {
             .map(|device| {
                 format!(
                     "{}: {} · v{} · {}",
-                    self.tr("任务唯一机器人", "Task's single robot"),
+                    self.tr("绑定机器人", "Bound robot"),
                     device.meta.name,
                     device.meta.reference.version,
                     match device.contract.base_mode {
@@ -7143,6 +9415,58 @@ impl PluginPanel for RoboticsPanel {
                 self.inspect(cx, s);
             }
         }
+        if self.lab == Lab::Training {
+            let eff = if self.section == Section::Capture {
+                Some(self.real_capture_ui.env_mode == crate::closed_loop::EnvironmentMode::Sim)
+            } else {
+                None
+            };
+            dorobot_studio_core::real_teleop::set_capture_effective_sim_mode(eff);
+        }
+        let (sub_plugin_id, sub_leaf_zh, sub_leaf_en, sub_idx, sub_item) = match self.lab {
+            Lab::Scene => {
+                if self.scene_editor_ui.list_mode {
+                    ("robotics_scene_lab", "场景资产库", "Scene Library", 0u8, None)
+                } else {
+                    let item = self
+                        .selected(Kind::Scene)
+                        .and_then(|r| s.resources.scenes.get(&r.key()))
+                        .map(|sc| sc.meta.name.clone());
+                    ("robotics_scene_lab", "三维场景工作台", "3D Scene Workbench", 0u8, item)
+                }
+            }
+            Lab::Training => (
+                "robotics_training_lab",
+                self.section.title(false),
+                self.section.title(true),
+                if self.section == Section::Rl { 1u8 } else { 0u8 },
+                None,
+            ),
+            Lab::Assembly => {
+                if self.assembly_visual.legacy_advanced_mode {
+                    ("robotics_assembly_lab", "底层构件台账", "Component Ledger", 1u8, None)
+                } else if matches!(
+                    self.assembly_visual.project_view_mode,
+                    assembly::AssemblyViewMode::ProjectWorkspace { .. }
+                ) {
+                    let item = self
+                        .assembly_visual
+                        .editing_project_ref()
+                        .and_then(|r| s.resources.assembly_projects.get(&r.key()))
+                        .map(|p| p.meta.name.clone());
+                    ("robotics_assembly_lab", "全身装配工作台", "Assembly Workspace", 0u8, item)
+                } else {
+                    ("robotics_assembly_lab", "装配项目库", "Assembly Projects", 0u8, None)
+                }
+            }
+        };
+        crate::publish_host_sub_nav(crate::HostSubNavSnapshot {
+            plugin_id: sub_plugin_id,
+            leaf_zh: sub_leaf_zh.into(),
+            leaf_en: sub_leaf_en.into(),
+            active_sub_idx: sub_idx,
+            active_item_label: sub_item,
+        });
         if self.confirmation.is_some() {
             if !self.root.modal(cx, ids!(robotics_confirm)).is_open() {
                 if let Some((_, source)) = self.confirmation.take() {
@@ -7172,17 +9496,34 @@ impl PluginPanel for RoboticsPanel {
             self.pending_selection = None;
             self.inspect(cx, s);
         }
-        let width = if self.root.area().clipped_rect(cx).size.x >= 1152.0 {
-            360.0
+        let root_w = self.root.area().clipped_rect(cx).size.x;
+        let width = if self.is_full_width_form_section() {
+            -1.0
+        } else if self.section == Section::Capture {
+            if root_w >= 1360.0 {
+                420.0
+            } else if root_w >= 1120.0 {
+                380.0
+            } else {
+                344.0
+            }
+        } else if root_w >= 1360.0 {
+            380.0
+        } else if root_w >= 1120.0 {
+            356.0
         } else {
-            320.0
+            336.0
         };
-        let mut inspector = self.root.widget(cx, ids!(robotics_inspector));
-        if inspector
-            .borrow::<View>()
-            .is_some_and(|view| view.walk.width != Size::Fixed(width))
-        {
-            script_apply_eval!(cx,inspector,{width:#(width)});
+        if self.inspector_width != Some(width) {
+            let mut inspector = self.root.widget(cx, ids!(robotics_inspector));
+            if !inspector.is_empty() {
+                if width < 0.0 {
+                    script_apply_eval!(cx, inspector, { width: mod.turtle.Fill });
+                } else {
+                    script_apply_eval!(cx, inspector, { width: #(width) });
+                }
+                self.inspector_width = Some(width);
+            }
         }
         if !self.built {
             self.build(cx, s);
@@ -7199,17 +9540,232 @@ impl PluginPanel for RoboticsPanel {
         self.sync_rl_training_controls(cx);
         self.sync_training_workflow(cx, s);
         self.sync_tools(cx, s);
+        let orch_snap = self.runtime.orch_snapshot();
+        let cl_snap = self.runtime.closed_loop_snapshot();
+        let dsim_live = self.is_dsim_live(s, Some(&orch_snap));
+        self.dsim_live_cached = dsim_live;
+        let principal_empty = self
+            .root
+            .label(cx, ids!(robotics_principal_robot))
+            .text()
+            .trim()
+            .is_empty();
+        let principal_lbl = self.root.widget(cx, ids!(robotics_principal_robot));
+        if !principal_lbl.is_empty() {
+            principal_lbl.set_visible(
+                cx,
+                !dsim_live
+                    && !principal_empty
+                    && self.lab != Lab::Scene
+                    && !self.is_master_list_mode()
+                    && !self.is_full_width_form_section(),
+            );
+        }
+        let estopped = orch_snap.arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+            || orch_snap.dsim_phase == "estopped";
+        if self.prev_estopped && !estopped {
+            self.clear_feedback(cx);
+        }
+        if self.arp_rollout_supervisor.active {
+            if let Err(reason) = self.arp_rollout_supervisor.check_tick(estopped, true, false) {
+                self.notice = reason;
+                self.notice_error = true;
+            }
+        }
+        self.prev_estopped = estopped;
+        let active_ctrl = self.active_control_reason(Some(s), Some(context.backend));
+        let estop_btn_w = self.root.widget(cx, ids!(robotics_global_estop));
+        estop_btn_w.set_visible(cx, active_ctrl.is_some());
+        estop_btn_w
+            .as_button()
+            .set_text(cx, self.tr("■ 急停", "■ E-STOP"));
         self.root
-            .button(cx, ids!(robotics_load_scene))
-            .set_enabled(cx, self.job_reason(s, JobOperation::LoadScene).is_none());
+            .button(cx, ids!(real_estop_btn))
+            .set_text(cx, self.tr("■ 急停", "■ E-STOP"));
+        let has_hw_or_dsim = orch_snap.dsim_connected
+            || orch_snap.sim_loopback_active
+            || orch_snap.arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+            || self.runtime.with_real_capture(|rc| {
+                let f = rc.facts(Instant::now());
+                f.connected.is_some() || rc.has_pending_or_unconfirmed_stop()
+            });
+        let needs_rearm = estopped && (has_hw_or_dsim || dorobot_studio_core::whole_body::is_host_estop_latched());
+        let rc_stop_pending_or_unconfirmed = self
+            .runtime
+            .with_real_capture(|rc| rc.has_pending_or_unconfirmed_stop());
+        let rearm_confirmed = orch_snap.stop_confirmed && !rc_stop_pending_or_unconfirmed;
+        let light = style::theme_key(cx, &self.root).0;
+        let estop_badge = self.root.widget(cx, ids!(robotics_estop_badge));
+        if !estop_badge.is_empty() {
+            let show_badge = estopped || needs_rearm;
+            estop_badge.set_visible(cx, show_badge);
+            if show_badge {
+                style::set_chip_tone(
+                    cx,
+                    &estop_badge,
+                    self.tr("⏸ 已急停 · 现场数据已保留", "⏸ E-STOP · Data Preserved"),
+                    light,
+                    2,
+                );
+            }
+        }
+        let rearm_ref = self.root.widget(cx, ids!(robotics_global_rearm));
+        rearm_ref.set_visible(cx, needs_rearm);
+        rearm_ref
+            .as_button()
+            .set_text(cx, self.tr("恢复待命", "Resume"));
+        style::set_button_enabled(cx, &rearm_ref, needs_rearm && rearm_confirmed);
+        let hide_toolbar_left = self.lab == Lab::Scene
+            || self.is_master_list_mode()
+            || self.is_full_width_form_section();
+        let toolbar_left = self.root.widget(cx, ids!(robotics_toolbar_left));
+        if !toolbar_left.is_empty() {
+            toolbar_left.set_visible(cx, !hide_toolbar_left);
+        }
+        let toolbar = self.root.widget(cx, ids!(robotics_toolbar));
+        if !toolbar.is_empty() {
+            toolbar.set_visible(cx, !hide_toolbar_left || active_ctrl.is_some() || estopped || needs_rearm);
+        }
+        let root_h = self.root.area().clipped_rect(cx).size.y;
+        let compact_h = root_h > 0.0 && root_h < 700.0;
+        self.root
+            .widget(cx, ids!(robotics_section_heading))
+            .set_visible(cx, !compact_h);
+        let hide_training_footer = self.lab == Lab::Training
+            && self.section != Section::Rl
+            && !(matches!(self.section, Section::Capture | Section::Train) && self.legacy_form_open);
+        let hide_scene_footer = self.lab == Lab::Scene && self.scene_editor_ui.list_mode;
+        let collapse_legacy = matches!(
+            self.section,
+            Section::Capture | Section::Data | Section::Train
+        ) || (self.section == Section::Orchestration && self.selected(Kind::Task).is_none());
+        let footer_toggle = self.root.widget(cx, ids!(robotics_legacy_footer_toggle));
+        let show_footer_toggle =
+            self.lab != Lab::Training && !hide_scene_footer && !collapse_legacy && compact_h;
+        footer_toggle.set_visible(cx, show_footer_toggle);
+        let footer_visible = if hide_training_footer || hide_scene_footer {
+            false
+        } else if collapse_legacy {
+            self.legacy_form_open
+        } else if compact_h {
+            self.legacy_footer_open
+        } else {
+            true
+        };
+        if show_footer_toggle {
+            let arrow = if self.legacy_footer_open { "▾" } else { "▸" };
+            footer_toggle.as_button().set_text(
+                cx,
+                &format!(
+                    "{arrow} {}",
+                    self.tr("旧版资源作业", "Legacy Resource Workflow")
+                ),
+            );
+        }
+        self.root
+            .widget(cx, ids!(robotics_legacy_footer))
+            .set_visible(cx, footer_visible);
+        self.sync_primary_footer_layout(cx);
+        let show_legacy_job_controls = self.section != Section::Scene && !self.active_ids.is_empty();
+        for id in [
+            ids!(robotics_active),
+            ids!(robotics_active_status),
+            ids!(robotics_stop),
+        ] {
+            let w = self.root.widget(cx, id);
+            if !w.is_empty() {
+                w.set_visible(cx, show_legacy_job_controls);
+            }
+        }
+        let load_btn = self.root.button(cx, ids!(robotics_load_scene));
+        load_btn.set_enabled(cx, !dsim_live && self.job_reason(s, JobOperation::LoadScene).is_none());
+        load_btn.set_visible(cx, !dsim_live || self.selected(Kind::Scene).is_some());
+        if self.lab == Lab::Training
+            && dorobot_studio_core::real_teleop::take_open_training_local_act_request()
+        {
+            self.sim_vr_ui.train_mode = crate::workspace::sim_vr::TrainExecutionMode::LocalNexusAct;
+            self.sim_vr_ui.train_remote_mode = false;
+            self.switch(cx, s, Section::Train);
+            if let Some(ds) = context
+                .backend
+                .nexus()
+                .map(|n| n.settings.dataset.clone())
+                .filter(|d| !d.trim().is_empty())
+            {
+                if let Some(inp) = &self.sim_vr_ui.nexus_train_dataset_input {
+                    inp.set_text(cx, &ds);
+                }
+            }
+        }
+        let show_nexus_stage = (self.section == Section::Capture
+            && self.capture_env_mode() == crate::closed_loop::EnvironmentMode::Sim
+            && orch_snap.engine == crate::unified_orchestration::ExecutionEngineKind::NexusSim)
+            || (self.section == Section::Models && self.exec_target_index == 3);
+        let nexus_stage = self.root.widget(cx, ids!(nexus_stage_view));
+        if !nexus_stage.is_empty() {
+            nexus_stage.set_visible(cx, show_nexus_stage);
+            if show_nexus_stage {
+                self.root
+                    .widget(cx, ids!(robotics_overview))
+                    .set_visible(cx, false);
+                if let Some(nexus_state) = context.backend.nexus() {
+                    if nexus_state.busy
+                        && nexus_state.kind
+                            == Some(dorobot_studio_core::api::nexus::NexusKind::Rollout)
+                    {
+                        self.nexus_rollout_replaying = false;
+                        self.nexus_rollout_video = None;
+                        self.nexus_rollout_playback_start = None;
+                        self.nexus_rollout_playback_frame = 0;
+                    }
+                    let has_video = self.nexus_rollout_video.is_some();
+                    self.nexus_view
+                        .sync(cx, &nexus_stage, nexus_state, has_video);
+                    if let Some(start) = self.nexus_rollout_playback_start {
+                        let frame = (start.elapsed().as_secs_f64() * 20.) as u64;
+                        if frame >= nexus_state.snapshot.frames {
+                            self.nexus_rollout_playback_start = None;
+                            self.nexus_rollout_replaying = false;
+                        } else if frame != self.nexus_rollout_playback_frame {
+                            let camera = dorobot_studio_core::widgets::video_player::VideoPlayerWidgetRefExt::video_player(&nexus_stage, cx, ids!(camera));
+                            camera.set_frame_info(cx, frame, nexus_state.snapshot.frames);
+                            camera.show_frame_at_time(cx, frame as f64 / 20.);
+                            self.nexus_rollout_playback_frame = frame;
+                        }
+                    }
+                }
+            } else if !matches!(self.section, Section::Scene | Section::Data) {
+                self.root
+                    .widget(cx, ids!(robotics_overview))
+                    .set_visible(cx, true);
+            }
+        }
         self.assembly_sync(cx, s);
+        self.pump_assembly_activation_queue(cx, s);
+        self.sync_sim_vr_panel(cx, context.backend);
+        self.sync_task_ui(cx, s);
+        self.sync_global_settings_modal(cx);
+        self.sync_model_registry_ui(cx, s);
+        self.sync_curation_ui(cx, s);
+        self.sync_scene_editor_ui(cx, s);
+        self.sync_help_popover(cx);
         self.sync_field_groups(cx, s);
         self.sync_business_panel(cx, s);
         self.sync_scene_tree(cx);
         self.sync_episodes(cx, s);
-        self.sync_active(cx, s);
+        self.sync_active_with_unified(
+            cx,
+            s,
+            Some(&orch_snap),
+            Some(&cl_snap),
+        );
         self.sync_submission_feedback(cx, s);
-        self.sync_frames(cx, s);
+        self.sync_frames(cx, s, Some(&orch_snap));
+        let cap_txt = self.root.label(cx, ids!(robotics_frame_caption)).text();
+        let dock_line = cap_txt.replace('\n', " · ");
+        self.root
+            .label(cx, ids!(robotics_dock_status))
+            .set_text(cx, &dock_line);
         self.update_primary(cx, s);
         let primary_uid = self.root.widget(cx, ids!(robotics_primary)).widget_uid();
         let primary_command = self
@@ -7280,16 +9836,30 @@ impl PluginPanel for RoboticsPanel {
         self.root
             .label(cx, ids!(robotics_action_reasons))
             .set_text(cx, &format!("{}\n{}", self.notice, reasons.join("\n")));
-        let message = if !self.notice.is_empty() {
+        let raw_message = if !self.notice.is_empty() {
             self.notice.clone()
         } else if let Some(reason) = primary_reason {
             reason
         } else {
             s.status.lines().next().unwrap_or_default().to_owned()
         };
+        let message = localize_backend_notice(
+            &raw_message,
+            self.en,
+            dsim_live,
+            matches!(
+                self.section,
+                Section::Capture | Section::Train | Section::Orchestration
+            ) && self.selected(Kind::Task).is_none()
+                && self.notice.is_empty(),
+        );
         self.root
             .label(cx, ids!(robotics_notice))
             .set_text(cx, &message);
+        self.root
+            .widget(cx, ids!(robotics_notice))
+            .set_visible(cx, !message.is_empty());
+        self.apply_legacy_form_visibility(cx);
         let root = self.root.clone();
         let previous_theme = self.theme;
         style::theme(cx, &root, &mut self.theme, &[], &[]);
@@ -7317,12 +9887,12 @@ impl PluginPanel for RoboticsPanel {
                     cx,
                     tooltip::TooltipAnchor {
                         rect: Rect {
-                            pos: rect.pos + dvec2(8., rect.size.y - 8.),
+                            pos: rect.pos + dvec2(rect.size.x * 0.5, 10.),
                             size: dvec2(1., 1.),
                         },
-                        side: tooltip::TooltipPosition::Top,
+                        side: tooltip::TooltipPosition::Bottom,
                         gap: 8.,
-                        natural_width: Some(320.),
+                        natural_width: Some(400.),
                     },
                 );
             }
@@ -7337,9 +9907,109 @@ impl PluginPanel for RoboticsPanel {
         actions: &Actions,
         backend: &mut dyn Backend,
     ) -> bool {
+        let page_uid = self.root.widget_uid();
+        let page_actions: Vec<_> = actions
+            .filter_widget_actions(page_uid)
+            .filter_map(|a| {
+                let act = a.cast::<style::RoboticsPageAction>();
+                (!matches!(act, style::RoboticsPageAction::None)).then_some(act)
+            })
+            .collect();
+        let page_action = page_actions.last().cloned();
+        // Global E-STOP hotkey & top-bar danger button MUST bypass open modals and menus.
+        let estop_hit = page_actions
+            .iter()
+            .any(|a| matches!(a, style::RoboticsPageAction::GlobalEstop))
+            || self
+                .root
+                .button(cx, ids!(robotics_global_estop))
+                .pressed(actions)
+            || self
+                .root
+                .button(cx, ids!(robotics_global_estop))
+                .clicked(actions)
+            || self
+                .root
+                .button(cx, ids!(real_estop_btn))
+                .pressed(actions)
+            || self
+                .root
+                .button(cx, ids!(real_estop_btn))
+                .clicked(actions);
+        if estop_hit {
+            let s_opt = backend.robotics().cloned();
+            self.trigger_plugin_estop(cx, backend, s_opt.as_ref());
+            self.notice = self
+                .tr("已触发急停 E-STOP：控制输出已请求中止。", "E-STOP triggered: control outputs halted.")
+                .into();
+            self.notice_error = true;
+            return true;
+        }
+        if let Some(style::RoboticsPageAction::ConfirmRecoverPrompt(prompt)) = page_action.clone()
+        {
+            let drawn = self
+                .root
+                .widget(cx, ids!(real_recover_hint))
+                .borrow::<crate::real_teleop_ui::recover_hint::RecoverHint>()
+                .and_then(|h| h.drawn_prompt());
+            match self.runtime.with_real_capture(|rc| {
+                rc.confirm_recover_prompt(&prompt, drawn.as_deref(), Instant::now())
+            }) {
+                Ok(_) => {
+                    self.notice = self
+                        .tr(
+                            "已发送恢复确认急停，等待机器人确认",
+                            "Recovery confirmation stop sent",
+                        )
+                        .into();
+                    self.notice_error = false;
+                }
+                Err(err) => {
+                    self.notice = err;
+                    self.notice_error = true;
+                }
+            }
+            return true;
+        }
         let Some(s) = backend.robotics().cloned() else {
             return false;
         };
+        let flushed_task_intents = self.flush_pending_task_intents(backend);
+        if !self.pending_nexus_intents.is_empty() {
+            for n_intent in self.pending_nexus_intents.drain(..) {
+                backend.dispatch(dorobot_studio_core::api::Intent::Nexus(n_intent));
+            }
+        }
+        if !self.pending_backend_intents.is_empty() {
+            for b_intent in self.pending_backend_intents.drain(..) {
+                backend.dispatch(b_intent);
+            }
+        }
+        let drain_task_intents =
+            matches!(page_action, Some(style::RoboticsPageAction::DrainTaskIntents));
+        // Astra P1-03: always clear pending confirm/leave targets when modal is dismissed via Esc or backdrop.
+        if self.root.modal(cx, ids!(robotics_confirm)).dismissed(actions) {
+            self.root
+                .widget(cx, ids!(robotics_confirm_accept))
+                .set_visible(cx, true);
+            self.root
+                .button(cx, ids!(robotics_confirm_cancel))
+                .set_text(cx, self.tr("取消", "Cancel"));
+            self.root
+                .button(cx, ids!(robotics_confirm_accept))
+                .set_text(cx, self.tr("确认", "Confirm"));
+            self.task_ui.pending_delete = None;
+            if self.sim_vr_ui.pending_decommission.take().is_some() {
+                self.reset_decommission_purge_toggle(cx);
+            }
+            self.pending_leave_section = None;
+            self.pending_leave_assembly_list = false;
+            self.pending_leave_assembly_tab = None;
+            self.pending_stop_confirmed_leave = None;
+            if let Some((_, source)) = self.confirmation.take() {
+                source.set_key_focus(cx);
+            }
+        }
         if self.root.modal(cx, ids!(robotics_confirm)).is_open() {
             if self
                 .root
@@ -7347,6 +10017,23 @@ impl PluginPanel for RoboticsPanel {
                 .clicked(actions)
             {
                 self.root.modal(cx, ids!(robotics_confirm)).close(cx);
+                self.root
+                    .widget(cx, ids!(robotics_confirm_accept))
+                    .set_visible(cx, true);
+                self.root
+                    .button(cx, ids!(robotics_confirm_cancel))
+                    .set_text(cx, self.tr("取消", "Cancel"));
+                self.root
+                    .button(cx, ids!(robotics_confirm_accept))
+                    .set_text(cx, self.tr("确认", "Confirm"));
+                self.task_ui.pending_delete = None;
+                if self.sim_vr_ui.pending_decommission.take().is_some() {
+                    self.reset_decommission_purge_toggle(cx);
+                }
+                self.pending_leave_section = None;
+                self.pending_leave_assembly_list = false;
+                self.pending_leave_assembly_tab = None;
+                self.pending_stop_confirmed_leave = None;
                 if let Some((_, source)) = self.confirmation.take() {
                     source.set_key_focus(cx);
                 }
@@ -7358,6 +10045,67 @@ impl PluginPanel for RoboticsPanel {
                 .clicked(actions)
             {
                 self.root.modal(cx, ids!(robotics_confirm)).close(cx);
+                self.root
+                    .widget(cx, ids!(robotics_confirm_accept))
+                    .set_visible(cx, true);
+                self.root
+                    .button(cx, ids!(robotics_confirm_cancel))
+                    .set_text(cx, self.tr("取消", "Cancel"));
+                self.root
+                    .button(cx, ids!(robotics_confirm_accept))
+                    .set_text(cx, self.tr("确认", "Confirm"));
+                let leave_action = if let Some(tab) = self.pending_leave_assembly_tab.take() {
+                    self.pending_leave_assembly_list = false;
+                    self.pending_leave_section = None;
+                    Some(PendingLeaveAction::AssemblyTab(tab))
+                } else if self.pending_leave_assembly_list {
+                    self.pending_leave_assembly_list = false;
+                    self.pending_leave_section = None;
+                    Some(PendingLeaveAction::AssemblyList)
+                } else {
+                    self.pending_leave_section
+                        .take()
+                        .map(PendingLeaveAction::Section)
+                };
+                if let Some(action) = leave_action {
+                    self.stop_active_control_for_leave(cx, backend);
+                    if self
+                        .active_control_reason(backend.robotics(), Some(backend))
+                        .is_none()
+                    {
+                        self.pending_stop_confirmed_leave = None;
+                        self.execute_pending_leave_action(cx, &s, action);
+                    } else {
+                        self.pending_stop_confirmed_leave = Some((action, Instant::now()));
+                        self.notice = self
+                            .tr(
+                                "已发送停机指令，等待停机确认后自动离开...",
+                                "Stop requested; waiting for stop confirmation before leaving...",
+                            )
+                            .into();
+                        self.notice_error = false;
+                    }
+                    return true;
+                }
+                if let Some(pending) = self.task_ui.pending_delete.take() {
+                    self.execute_pending_task_delete(cx, backend, pending);
+                    return true;
+                }
+                if let Some((data_root, node_id, cancel_confirmed, purge_work_history)) =
+                    self.sim_vr_ui.pending_decommission.take()
+                {
+                    self.reset_decommission_purge_toggle(cx);
+                    self.runtime.dispatch_closed_loop(
+                        crate::closed_loop::ClosedLoopIntent::DecommissionComputeNode {
+                            data_root,
+                            node_id,
+                            cancel_confirmed,
+                            purge_work_history,
+                        },
+                    );
+                    self.root.redraw(cx);
+                    return true;
+                }
                 if let Some((command, source)) = self.confirmation.take() {
                     if let Err(error) = self.run_command(cx, backend, command) {
                         self.notice = error;
@@ -7366,6 +10114,310 @@ impl PluginPanel for RoboticsPanel {
                     source.set_key_focus(cx);
                 }
                 return true;
+            }
+            return true;
+        }
+        if self
+            .root
+            .button(cx, ids!(robotics_global_rearm))
+            .clicked(actions)
+        {
+            self.request_host_rearm(cx);
+            return true;
+        }
+        if matches!(page_action, Some(style::RoboticsPageAction::ToggleHelp))
+            || self.root.button(cx, ids!(robotics_help_btn)).clicked(actions)
+        {
+            let topic = crate::help_cards::default_topic_for_section_key(self.section_key());
+            self.open_help_topic(cx, topic);
+            return true;
+        }
+        if self.root.button(cx, ids!(robotics_help_estop)).clicked(actions) {
+            self.open_help_topic(cx, crate::help_cards::HelpTopic::EstopAndRearm);
+            return true;
+        }
+        if self.root.button(cx, ids!(robotics_help_close)).clicked(actions) {
+            self.help_open = false;
+            self.param_help_override = None;
+            self.sync_help_popover(cx);
+            self.root.redraw(cx);
+            return true;
+        }
+        if self.handle_global_settings_actions(cx, actions) {
+            return true;
+        }
+        if self.root.button(cx, ids!(robotics_btn_copy_id)).clicked(actions) {
+            if let Some(id) = self.active_or_minted_stable_id("") {
+                cx.copy_to_clipboard(&id);
+                self.notice = format!(
+                    "{}: {id}",
+                    self.tr("已复制唯一 ID", "Copied ID")
+                );
+                self.notice_error = false;
+                self.root.redraw(cx);
+            }
+            return true;
+        }
+        if self.root.button(cx, ids!(task_btn_pick_scene)).clicked(actions) {
+            self.scene_picker_open = true;
+            self.scene_picker_modal_opened = false;
+            self.sync_scene_picker_modal(cx, &s);
+            self.root.redraw(cx);
+            return true;
+        }
+        if self.root.button(cx, ids!(cloud_subform_close)).clicked(actions)
+            || self.root.modal(cx, ids!(cloud_subform_modal)).dismissed(actions)
+        {
+            self.close_cloud_subform_modal(cx);
+            cx.set_key_focus(Area::Empty);
+            self.root.redraw(cx);
+            return true;
+        }
+        if self.root.button(cx, ids!(scene_picker_close)).clicked(actions)
+            || self.root.modal(cx, ids!(scene_picker_modal)).dismissed(actions)
+        {
+            self.scene_picker_open = false;
+            self.scene_picker_modal_opened = false;
+            self.sync_scene_picker_modal(cx, &s);
+            cx.set_key_focus(Area::Empty);
+            self.root.redraw(cx);
+            return true;
+        }
+        if let Some(q) = self
+            .root
+            .text_input(cx, ids!(scene_picker_search))
+            .changed(actions)
+        {
+            self.scene_picker_search = q;
+            self.sync_scene_picker_modal(cx, &s);
+            return true;
+        }
+        if let Some((_, scene_ref)) = self
+            .scene_picker_rows
+            .iter()
+            .find(|(btn, _)| btn.as_button().clicked(actions))
+            .cloned()
+        {
+            self.selections.insert(Kind::Scene, scene_ref);
+            self.scene_picker_open = false;
+            self.scene_picker_modal_opened = false;
+            self.sync_scene_picker_modal(cx, &s);
+            cx.set_key_focus(Area::Empty);
+            self.update_pickers(cx, &s);
+            self.root.redraw(cx);
+            return true;
+        }
+        if let Some((_, key)) = self
+            .cond_help_btns
+            .iter()
+            .find(|(btn, _)| btn.as_button().clicked(actions))
+            .cloned()
+        {
+            if let Some((title, body)) = crate::help_cards::condition_param_help(&key, self.en) {
+                self.help_open = true;
+                self.param_help_override = Some((title.to_string(), body.to_string()));
+                self.sync_help_popover(cx);
+                self.root.redraw(cx);
+                return true;
+            }
+        }
+        for (i, &tab_path) in [
+            ids!(robotics_help_tab_0),
+            ids!(robotics_help_tab_1),
+            ids!(robotics_help_tab_2),
+            ids!(robotics_help_tab_3),
+            ids!(robotics_help_tab_4),
+            ids!(robotics_help_tab_5),
+            ids!(robotics_help_tab_6),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if self.root.button(cx, tab_path).clicked(actions) {
+                self.help_open = true;
+                self.param_help_override = None;
+                self.help_topic = crate::help_cards::ALL_HELP_TOPICS[i];
+                self.sync_help_popover(cx);
+                self.root.redraw(cx);
+                return true;
+            }
+        }
+        if let Some(ref act) = page_action {
+            match act {
+                style::RoboticsPageAction::SceneEditorKey(sk) => {
+                    if self.handle_scene_editor_key(cx, sk.clone()) {
+                        return true;
+                    }
+                }
+                style::RoboticsPageAction::SceneEditorPointer {
+                    kind,
+                    abs,
+                    secondary,
+                    shift,
+                } => {
+                    if self.handle_scene_editor_pointer(cx, *kind, *abs, *secondary, *shift) {
+                        return true;
+                    }
+                }
+                _ => {
+                    if self.handle_curation_page_action(cx, act.clone()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if self.handle_scene_editor_actions(cx, actions, backend, &s) {
+            return true;
+        }
+        if self
+            .root
+            .button(cx, ids!(robotics_legacy_footer_toggle))
+            .clicked(actions)
+        {
+            self.legacy_footer_open = !self.legacy_footer_open;
+            let arrow = if self.legacy_footer_open { "▾" } else { "▸" };
+            self.root
+                .button(cx, ids!(robotics_legacy_footer_toggle))
+                .set_text(
+                    cx,
+                    &format!(
+                        "{arrow} {}",
+                        self.tr("旧版资源作业", "Legacy Resource Workflow")
+                    ),
+                );
+            self.root
+                .widget(cx, ids!(robotics_legacy_footer))
+                .set_visible(cx, self.legacy_footer_open);
+            self.root.redraw(cx);
+            return true;
+        }
+        if self
+            .legacy_form_toggle
+            .as_ref()
+            .is_some_and(|w| w.as_button().clicked(actions))
+        {
+            self.legacy_form_open = !self.legacy_form_open;
+            self.apply_legacy_form_visibility(cx);
+            self.root.redraw(cx);
+            return true;
+        }
+        if self.section == Section::Capture {
+            if let Some(act) = page_action {
+                if self.real_capture_ui.env_mode
+                    == crate::closed_loop::EnvironmentMode::Real
+                    && self.real_capture_ui.driver_mode
+                        == crate::real_teleop_ui::real_capture_panel::RealCaptureDriverMode::SerialDirectLeRobot
+                {
+                    match act {
+                        style::RoboticsPageAction::CapturePrimarySpace => {
+                            if self.real_capture_ui.last_serial_recording {
+                                self.pending_backend_intents.push(Intent::RecordStop);
+                            } else if self.real_capture_ui.last_serial_calibrated {
+                                self.pending_backend_intents.push(Intent::RecordStart);
+                            }
+                            return true;
+                        }
+                        style::RoboticsPageAction::CaptureAcceptNext => {
+                            self.pending_backend_intents.push(Intent::SaveEpisode);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                let snap = self.runtime.orch_snapshot();
+                if self.real_capture_ui.env_mode
+                    == crate::closed_loop::EnvironmentMode::Sim
+                    && snap.engine
+                        == crate::unified_orchestration::ExecutionEngineKind::NexusSim
+                {
+                    if let Some(nx) = backend.nexus() {
+                        match act {
+                            style::RoboticsPageAction::CapturePrimarySpace => {
+                                if nx.allows(&dorobot_studio_core::api::nexus::NexusIntent::Finish) {
+                                    self.pending_nexus_intents.push(
+                                        dorobot_studio_core::api::nexus::NexusIntent::Finish,
+                                    );
+                                    return true;
+                                } else if nx
+                                    .allows(&dorobot_studio_core::api::nexus::NexusIntent::Record)
+                                {
+                                    self.pending_nexus_intents.push(
+                                        dorobot_studio_core::api::nexus::NexusIntent::Record,
+                                    );
+                                    return true;
+                                }
+                            }
+                            style::RoboticsPageAction::CaptureAcceptNext => {
+                                if nx.allows(&dorobot_studio_core::api::nexus::NexusIntent::Save) {
+                                    self.pending_nexus_intents.push(
+                                        dorobot_studio_core::api::nexus::NexusIntent::Save,
+                                    );
+                                    return true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                {
+                    use crate::unified_orchestration::{SimVrGesture, UnifiedOrchIntent};
+                    use dorobot_studio_core::guided_session::GuidedState;
+                    let estopped = snap.arp_state
+                        == dorobot_studio_core::arp_backend::ArpState::Estopped
+                        || snap.dsim_phase == "estopped";
+                    match act {
+                        style::RoboticsPageAction::CapturePrimarySpace if !estopped => {
+                            let gesture = if snap.guided_state == GuidedState::Recording {
+                                Some(SimVrGesture::StopEpisode)
+                            } else if matches!(
+                                snap.guided_state,
+                                GuidedState::Idle | GuidedState::Uploaded
+                            ) {
+                                Some(SimVrGesture::StartEpisode)
+                            } else {
+                                None
+                            };
+                            if let Some(g) = gesture {
+                                self.runtime
+                                    .dispatch_orch(UnifiedOrchIntent::SimVrTriggerGesture(g));
+                                return true;
+                            }
+                        }
+                        style::RoboticsPageAction::CaptureMarkStep
+                            if !estopped && snap.guided_state == GuidedState::Recording =>
+                        {
+                            self.runtime.dispatch_orch(
+                                UnifiedOrchIntent::SimVrTriggerGesture(SimVrGesture::MarkStep),
+                            );
+                            return true;
+                        }
+                        style::RoboticsPageAction::CaptureAcceptNext
+                            if !estopped && snap.guided_state == GuidedState::ReviewReady =>
+                        {
+                            self.runtime.dispatch_orch(
+                                UnifiedOrchIntent::SimVrTriggerGesture(SimVrGesture::KeepAndSave),
+                            );
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if self
+            .root
+            .button(cx, ids!(robotics_assembly_cancel_btn))
+            .clicked(actions)
+        {
+            if let Some(job) = self.business_job(&s).filter(|j| !j.phase.terminal()) {
+                backend.dispatch(Intent::Robotics(RoboticsIntent::StopJob(job.id.clone())));
+                self.notice = self
+                    .tr(
+                        "已向运行端发送取消请求，等待终态确认。",
+                        "Cancellation sent to runtime; awaiting terminal confirmation.",
+                    )
+                    .into();
+                self.notice_error = false;
             }
             return true;
         }
@@ -7395,9 +10447,66 @@ impl PluginPanel for RoboticsPanel {
             self.restore_control_selection(cx);
             return true;
         }
+        if self.handle_local_task_editor_modal_actions(cx, actions, backend, &s) {
+            return true;
+        }
+        if let Some(back_btn) = self.task_breadcrumb_back_btn.clone() {
+            if back_btn.as_button().clicked(actions) {
+                if let Some(reason) = self.active_control_reason(Some(&s), Some(backend)) {
+                    self.open_leave_section_guard(cx, Some(Section::Task), false, &reason);
+                    return true;
+                }
+                self.task_scoped_mode = false;
+                self.task_ui.hub_mode = task_ui::TaskHubMode::TaskList;
+                self.task_ui.hub_local_sig.clear();
+                self.switch(cx, &s, Section::Task);
+                return true;
+            }
+        }
+        for (button, tab_idx) in self.training_top_tabs.clone() {
+            if button.as_button().clicked(actions) {
+                let target = if tab_idx == 1 {
+                    Section::Rl
+                } else {
+                    Section::Task
+                };
+                if target != self.section {
+                    if let Some(reason) = self.active_control_reason(Some(&s), Some(backend)) {
+                        self.open_leave_section_guard(cx, Some(target), false, &reason);
+                        return true;
+                    }
+                    self.task_scoped_mode = false;
+                    if target == Section::Task {
+                        self.task_ui.hub_mode = task_ui::TaskHubMode::TaskList;
+                    }
+                    self.switch(cx, &s, target);
+                }
+                return true;
+            }
+        }
+        for (button, tab_idx) in &self.assembly_primary_tabs {
+            if button.as_button().clicked(actions) {
+                let tab = *tab_idx;
+                if tab != self.assembly_primary_tab_index() {
+                    if let Some(reason) = self.active_control_reason(Some(&s), Some(backend)) {
+                        self.pending_leave_assembly_tab = Some(tab);
+                        self.open_leave_section_guard(cx, None, false, &reason);
+                        return true;
+                    }
+                    self.apply_assembly_primary_tab(cx, &s, tab);
+                }
+                return true;
+            }
+        }
         for (button, section) in &self.steps {
             if button.as_button().clicked(actions) {
                 let section = *section;
+                if section != self.section {
+                    if let Some(reason) = self.active_control_reason(Some(&s), Some(backend)) {
+                        self.open_leave_section_guard(cx, Some(section), false, &reason);
+                        return true;
+                    }
+                }
                 self.switch(cx, &s, section);
                 return true;
             }
@@ -7467,6 +10576,8 @@ impl PluginPanel for RoboticsPanel {
                     cx,
                     if recorded {
                         0
+                    } else if self.camera_return == 4 {
+                        4
                     } else {
                         self.camera_return.min(2)
                     },
@@ -7474,7 +10585,34 @@ impl PluginPanel for RoboticsPanel {
             self.apply_layout(cx);
             return true;
         }
+        if self.handle_assembly_project_actions(cx, actions, backend, &s) {
+            return true;
+        }
         if self.assembly_handle_actions(cx, actions) {
+            return true;
+        }
+        if self.handle_task_ui_actions(cx, actions, backend, &s) {
+            return true;
+        }
+        if self.handle_model_registry_actions(cx, actions, backend, &s) {
+            return true;
+        }
+        if self.handle_curation_actions(cx, actions, &s) {
+            return true;
+        }
+        if self.handle_real_capture_actions(cx, actions) {
+            for b_intent in self.pending_backend_intents.drain(..) {
+                backend.dispatch(b_intent);
+            }
+            return true;
+        }
+        if self.handle_sim_vr_actions(cx, actions, backend) {
+            for n_intent in self.pending_nexus_intents.drain(..) {
+                backend.dispatch(dorobot_studio_core::api::Intent::Nexus(n_intent));
+            }
+            for b_intent in self.pending_backend_intents.drain(..) {
+                backend.dispatch(b_intent);
+            }
             return true;
         }
         if self
@@ -7495,6 +10633,12 @@ impl PluginPanel for RoboticsPanel {
             .selected(actions)
         {
             if let Some(section) = self.sections().get(index).copied() {
+                if section != self.section {
+                    if let Some(reason) = self.active_control_reason(Some(&s), Some(backend)) {
+                        self.open_leave_section_guard(cx, Some(section), false, &reason);
+                        return true;
+                    }
+                }
                 self.switch(cx, &s, section);
                 return true;
             }
@@ -7594,10 +10738,65 @@ impl PluginPanel for RoboticsPanel {
                 return true;
             }
         }
+        let viewport_uid = self.root.widget(cx, ids!(robotics_overview)).widget_uid();
+        if let Some(cmd) = actions
+            .filter_widget_actions(viewport_uid)
+            .filter_map(|a| match a.cast::<crate::viewport::RoboticsViewportAction>() {
+                crate::viewport::RoboticsViewportAction::DsimOrbit(cmd) => Some(cmd),
+                crate::viewport::RoboticsViewportAction::None => None,
+            })
+            .last()
+        {
+            let _ = self
+                .root
+                .robotics_viewport(cx, ids!(robotics_overview))
+                .take_pending_dsim_orbit();
+            self.runtime.dispatch_orch(
+                crate::unified_orchestration::UnifiedOrchIntent::SetDsimOrbit {
+                    azimuth: cmd.azimuth,
+                    elevation: cmd.elevation,
+                    distance: cmd.distance,
+                    lookat: cmd.lookat,
+                    reset: cmd.reset,
+                },
+            );
+            return true;
+        }
         if self.root.button(cx, ids!(robotics_fit)).clicked(actions) {
+            if self.section == Section::Scene && !self.scene_editor_ui.list_mode {
+                self.focus_selected_in_viewport(cx);
+                return true;
+            }
+            if self.section == Section::Data {
+                if let Some(mut rv) = self
+                    .root
+                    .widget(cx, ids!(curation_robot_viewport))
+                    .borrow_mut::<dorobot_studio_core::api::robotics::robot_assets::robot_view::RobotView>()
+                {
+                    if let Some((bmin, bmax)) = rv.robot().map(|r| r.bounds_world()) {
+                        rv.focus_world_bounds(cx, [bmin.x, bmin.y, bmin.z], [bmax.x, bmax.y, bmax.z]);
+                    }
+                }
+                return true;
+            }
             self.root
                 .robotics_viewport(cx, ids!(robotics_overview))
                 .fit(cx);
+            if let Some(cmd) = self
+                .root
+                .robotics_viewport(cx, ids!(robotics_overview))
+                .take_pending_dsim_orbit()
+            {
+                self.runtime.dispatch_orch(
+                    crate::unified_orchestration::UnifiedOrchIntent::SetDsimOrbit {
+                        azimuth: cmd.azimuth,
+                        elevation: cmd.elevation,
+                        distance: cmd.distance,
+                        lookat: cmd.lookat,
+                        reset: cmd.reset,
+                    },
+                );
+            }
             return true;
         }
         if self
@@ -7605,9 +10804,39 @@ impl PluginPanel for RoboticsPanel {
             .button(cx, ids!(robotics_reset_view))
             .clicked(actions)
         {
+            if self.section == Section::Scene && !self.scene_editor_ui.list_mode {
+                self.scene_editor_ui.pending_auto_frame = true;
+                self.root.redraw(cx);
+                return true;
+            }
+            if self.section == Section::Data {
+                if let Some(mut rv) = self
+                    .root
+                    .widget(cx, ids!(curation_robot_viewport))
+                    .borrow_mut::<dorobot_studio_core::api::robotics::robot_assets::robot_view::RobotView>()
+                {
+                    rv.reset_view(cx);
+                }
+                return true;
+            }
             self.root
                 .robotics_viewport(cx, ids!(robotics_overview))
                 .reset(cx);
+            if let Some(cmd) = self
+                .root
+                .robotics_viewport(cx, ids!(robotics_overview))
+                .take_pending_dsim_orbit()
+            {
+                self.runtime.dispatch_orch(
+                    crate::unified_orchestration::UnifiedOrchIntent::SetDsimOrbit {
+                        azimuth: cmd.azimuth,
+                        elevation: cmd.elevation,
+                        distance: cmd.distance,
+                        lookat: cmd.lookat,
+                        reset: cmd.reset,
+                    },
+                );
+            }
             return true;
         }
         if let Some(value) = self
@@ -7651,6 +10880,24 @@ impl PluginPanel for RoboticsPanel {
             self.set_field(cx, "batch_size", batch);
             self.set_field(cx, "microbatch_size", micro);
             return true;
+        }
+        if self.section == Section::Models {
+            for (idx, path) in [
+                ids!(exec_target_btn_local) as &[LiveId],
+                ids!(exec_target_btn_remote_sim),
+                ids!(exec_target_btn_real_vla),
+                ids!(exec_target_btn_nexus),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if self.root.button(cx, path).clicked(actions) {
+                    self.exec_target_index = idx;
+                    self.sync_training_workflow(cx, &s);
+                    self.root.redraw(cx);
+                    return true;
+                }
+            }
         }
         if let Some(index) = self
             .root
@@ -7722,6 +10969,34 @@ impl PluginPanel for RoboticsPanel {
             return true;
         }
         if self.root.button(cx, ids!(robotics_stop)).clicked(actions) {
+            let cl_now = self.runtime.closed_loop_snapshot();
+            if cl_now.busy {
+                self.runtime.dispatch_closed_loop(
+                    crate::closed_loop::ClosedLoopIntent::CancelRemoteTraining,
+                );
+            } else if cl_now.last_error.is_some() {
+                self.runtime.dispatch_closed_loop(
+                    crate::closed_loop::ClosedLoopIntent::ClearError,
+                );
+            }
+            let orch_now = self.runtime.orch_snapshot();
+            if orch_now.guided_state == dorobot_studio_core::guided_session::GuidedState::Recording
+                || orch_now.recorder_status.as_ref().is_some_and(|r| {
+                    r.state == dorobot_studio_core::guided_session::RecorderState::Recording
+                })
+            {
+                self.runtime.dispatch_orch(
+                    crate::unified_orchestration::UnifiedOrchIntent::SimVrTriggerGesture(
+                        crate::unified_orchestration::SimVrGesture::StopEpisode,
+                    ),
+                );
+            } else if orch_now.sequence_run.phase
+                == crate::unified_orchestration::SequenceRunPhase::Running
+            {
+                self.runtime.dispatch_orch(
+                    crate::unified_orchestration::UnifiedOrchIntent::CancelSkillSequence,
+                );
+            }
             if let Some(id) = self
                 .active_id
                 .as_ref()
@@ -7760,6 +11035,11 @@ impl PluginPanel for RoboticsPanel {
             }
             if kind == self.section.resource() {
                 self.inspect(cx, &s);
+            }
+            if kind == Kind::Device && self.section == Section::Scene {
+                self.scene_editor_ui.loaded_robot_key = None;
+                self.scene_editor_ui.clear_scene_list_sig();
+                self.update_pickers(cx, &s);
             }
             if kind == Kind::Task {
                 if let Some(draft) = self
@@ -7929,16 +11209,23 @@ impl PluginPanel for RoboticsPanel {
             }
             return true;
         }
-        false
+        flushed_task_intents || drain_task_intents
     }
     fn on_disable(&mut self, cx: &mut Cx) {
         // UI subscriptions/textures are disposable. Never cancel service-owned jobs.
         self.remember();
         self.frame_key = None;
         self.cameras = None;
+        self.dsim_camera_seqs = [0; 3];
         self.theme = None;
         self.notice.clear();
         self.root.modal(cx, ids!(robotics_confirm)).close(cx);
+        self.root
+            .widget(cx, ids!(robotics_confirm_accept))
+            .set_visible(cx, true);
+        self.task_ui.pending_delete = None;
+        self.sim_vr_ui.pending_decommission = None;
+        self.close_cloud_subform_modal(cx);
         self.confirmation = None;
         self.root.tooltip(cx, ids!(robotics_toast)).hide(cx);
         self.toast_until = None;
@@ -7961,6 +11248,403 @@ impl PluginPanel for RoboticsPanel {
         EDITOR_TRANSFER.with(|slot| *slot.borrow_mut() = None);
         self.notice = message.into();
         self.notice_error = true;
+    }
+    fn active_control_guard(&self, context: &PanelContext<'_>) -> Option<String> {
+        self.active_control_reason(context.backend.robotics(), Some(context.backend))
+    }
+    fn stop_active_control(&mut self, cx: &mut Cx, backend: &mut dyn Backend) {
+        self.stop_active_control_for_leave(cx, backend);
+    }
+    fn emergency_stop_active_control(
+        &mut self,
+        cx: &mut Cx,
+        backend: &mut dyn Backend,
+        _reason: &str,
+    ) {
+        self.pending_stop_confirmed_leave = None;
+        self.trigger_plugin_estop_no_disconnect(cx, backend);
+    }
+    fn has_open_modal(&self, cx: &Cx) -> bool {
+        self.root.modal(cx, ids!(robotics_confirm)).is_open()
+            || self.root.modal(cx, ids!(local_task_editor_modal)).is_open()
+            || self.root.modal(cx, ids!(cloud_subform_modal)).is_open()
+            || self.root.modal(cx, ids!(global_settings_modal)).is_open()
+            || self.root.modal(cx, ids!(scene_picker_modal)).is_open()
+    }
+}
+
+impl RoboticsPanel {
+    fn execute_pending_leave_action(
+        &mut self,
+        cx: &mut Cx,
+        s: &RoboticsSnapshot,
+        action: PendingLeaveAction,
+    ) {
+        match action {
+            PendingLeaveAction::AssemblyTab(tab) => {
+                self.apply_assembly_primary_tab(cx, s, tab);
+            }
+            PendingLeaveAction::AssemblyList => {
+                self.assembly_visual.project_view_mode = assembly::AssemblyViewMode::ProjectList;
+                self.assembly_visual.proj_list_sig.clear();
+                self.restore_control_selection(cx);
+            }
+            PendingLeaveAction::Section(target_section) => {
+                if self.lab == Lab::Training
+                    && matches!(target_section, Section::Task | Section::Rl)
+                {
+                    self.task_scoped_mode = false;
+                    if target_section == Section::Task {
+                        self.task_ui.hub_mode = task_ui::TaskHubMode::TaskList;
+                        self.task_ui.hub_local_sig.clear();
+                    }
+                }
+                self.switch(cx, s, target_section);
+            }
+        }
+    }
+
+    fn trigger_plugin_estop_no_disconnect(
+        &mut self,
+        _cx: &mut Cx,
+        backend: &mut dyn Backend,
+    ) {
+        let rc_active = self.runtime.with_real_capture(|rc| {
+            let now = Instant::now();
+            let f = rc.facts(now);
+            rc.is_busy_for_mode_switch() || f.connected.is_some() || f.teleop_enabled || f.enable_pending
+        });
+        if rc_active {
+            let _ = self
+                .runtime
+                .with_real_capture(|rc| rc.emergency_stop(Instant::now()));
+        }
+        // Send CancelSkillSequence + TriggerEstop ONLY — never Disconnect — so ARP/DSIM
+        // backend attachment and stop-confirmation observation stay intact.
+        self.runtime
+            .dispatch_orch(crate::unified_orchestration::UnifiedOrchIntent::CancelSkillSequence);
+        self.runtime
+            .dispatch_orch(crate::unified_orchestration::UnifiedOrchIntent::TriggerEstop);
+        self.last_host_estop_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
+        self.arp_rollout_supervisor.active = false;
+        if backend.record().recording {
+            backend.dispatch(Intent::RecordStop);
+        }
+        if backend.hardware().nano.as_ref().is_some_and(|n| n.active) {
+            backend.dispatch(Intent::DisconnectNanoBase);
+        }
+        if backend.workflow().simulation && backend.workflow().ready {
+            backend.dispatch(Intent::StopSimulation);
+        }
+        if backend.eval().driving {
+            backend.dispatch(Intent::StopRollout);
+        }
+        if backend.nexus().is_some_and(|n| n.busy) {
+            backend.dispatch(Intent::Nexus(
+                dorobot_studio_core::api::nexus::NexusIntent::Stop,
+            ));
+        }
+        if let Some(snap) = backend.robotics().cloned() {
+            for job in snap.jobs.values() {
+                if !job.phase.terminal() && Self::is_motion_job_op(job.request.operation) {
+                    backend.dispatch(Intent::Robotics(RoboticsIntent::StopJob(job.id.clone())));
+                }
+            }
+        }
+        self.notice = self
+            .tr(
+                "已触发急停 E-STOP：控制输出已中止，保持观测等待停机确认。",
+                "Emergency stop triggered: control halted while keeping observation for stop confirmation.",
+            )
+            .into();
+        self.notice_error = true;
+    }
+    fn is_motion_job_op(op: JobOperation) -> bool {
+        matches!(
+            op,
+            JobOperation::Collect
+                | JobOperation::TestModel
+                | JobOperation::RunModel
+                | JobOperation::InvokeSkill
+                | JobOperation::TestAgent
+                | JobOperation::RunOrchestration
+        )
+    }
+
+    pub(crate) fn active_control_reason(
+        &self,
+        s: Option<&RoboticsSnapshot>,
+        backend: Option<&dyn Backend>,
+    ) -> Option<String> {
+        let orch = self.runtime.orch_snapshot();
+        let estopped = orch.arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+            || orch.dsim_phase == "estopped";
+        let active_orch = (!estopped
+            && (orch.sim_loopback_active
+                || orch.dsim_connected
+                || matches!(
+                    orch.arp_state,
+                    dorobot_studio_core::arp_backend::ArpState::Connected
+                        | dorobot_studio_core::arp_backend::ArpState::LeaseHeld
+                        | dorobot_studio_core::arp_backend::ArpState::TeleopEnabled
+                        | dorobot_studio_core::arp_backend::ArpState::ReleasePending
+                )
+                || orch.sequence_run.phase
+                    == crate::unified_orchestration::SequenceRunPhase::Running))
+            || (estopped && !orch.stop_confirmed && !orch.sim_loopback_active);
+        if active_orch {
+            return Some(
+                self.tr(
+                    "正在运行仿真/遥操或技能序列控制会话",
+                    "An active simulation/teleop or skill-sequence control session is running",
+                )
+                .into(),
+            );
+        }
+        let rc_active = self.runtime.with_real_capture(|rc| {
+            let f = rc.facts(Instant::now());
+            rc.is_busy_for_mode_switch() || f.teleop_enabled || f.enable_pending
+        });
+        if rc_active {
+            return Some(
+                self.tr(
+                    "正在运行实机控制或采集会话",
+                    "An active real-hardware control or capture session is running",
+                )
+                .into(),
+            );
+        }
+        if self.arp_rollout_supervisor.active {
+            return Some(
+                self.tr("正在运行实机策略推理", "Live policy rollout is active")
+                    .into(),
+            );
+        }
+        if let Some(b) = backend {
+            if b.record().recording {
+                return Some(
+                    self.tr("正在录制串口机械臂数据", "Serial robot capture is recording")
+                        .into(),
+                );
+            }
+            if b.nexus().is_some_and(|n| {
+                n.busy
+                    && matches!(
+                        n.kind,
+                        Some(
+                            dorobot_studio_core::api::nexus::NexusKind::Capture
+                                | dorobot_studio_core::api::nexus::NexusKind::Rollout
+                        )
+                    )
+            }) {
+                return Some(
+                    self.tr("正在运行 Nexus 仿真控制会话", "A Nexus control/rollout session is active")
+                        .into(),
+                );
+            }
+        }
+        if let Some(snap) = s {
+            if snap
+                .jobs
+                .values()
+                .any(|j| !j.phase.terminal() && Self::is_motion_job_op(j.request.operation))
+            {
+                return Some(
+                    self.tr("正在执行机器人运动/智能体作业", "A robot motion or agent job is running")
+                        .into(),
+                );
+            }
+        }
+        None
+    }
+
+    pub(crate) fn open_leave_section_guard(
+        &mut self,
+        cx: &mut Cx,
+        target_section: Option<Section>,
+        back_to_assembly_list: bool,
+        reason: &str,
+    ) {
+        self.pending_leave_section = target_section;
+        self.pending_leave_assembly_list = back_to_assembly_list;
+        self.root
+            .label(cx, ids!(robotics_confirm_title))
+            .set_text(cx, self.tr("正在运行机器人控制任务", "Active Robot Control"));
+        self.root.label(cx, ids!(robotics_confirm_message)).set_text(
+            cx,
+            &format!(
+                "{reason}\n{}",
+                self.tr(
+                    "操作中不能直接离开页面。请选择取消留在当前页，或按顺序停机后再离开。",
+                    "Cannot leave while active. Stay on this page or stop the operation before leaving."
+                )
+            ),
+        );
+        self.root
+            .widget(cx, ids!(robotics_confirm_accept))
+            .set_visible(cx, true);
+        self.root
+            .button(cx, ids!(robotics_confirm_cancel))
+            .set_text(cx, self.tr("取消离页", "Cancel"));
+        self.root
+            .button(cx, ids!(robotics_confirm_accept))
+            .set_text(cx, self.tr("停机并离开", "Stop & Leave"));
+        self.root.modal(cx, ids!(robotics_confirm)).open(cx);
+        self.root.redraw(cx);
+    }
+
+    pub(crate) fn trigger_plugin_estop(
+        &mut self,
+        _cx: &mut Cx,
+        backend: &mut dyn Backend,
+        s: Option<&RoboticsSnapshot>,
+    ) {
+        let rc_has_hw = self.runtime.with_real_capture(|rc| {
+            let now = Instant::now();
+            let active = {
+                let f = rc.facts(now);
+                f.connected.is_some() || f.teleop_enabled || f.enable_pending
+            };
+            if active {
+                let _ = rc.emergency_stop(now);
+            }
+            active
+        });
+        let orch = self.runtime.orch_snapshot();
+        let has_real_hardware = rc_has_hw
+            || matches!(
+                orch.arp_state,
+                dorobot_studio_core::arp_backend::ArpState::Connected
+                    | dorobot_studio_core::arp_backend::ArpState::LeaseHeld
+                    | dorobot_studio_core::arp_backend::ArpState::TeleopEnabled
+                    | dorobot_studio_core::arp_backend::ArpState::ReleasePending
+                    | dorobot_studio_core::arp_backend::ArpState::Estopped
+            ) && !orch.sim_loopback_active
+            || backend.hardware().nano.as_ref().is_some_and(|n| n.active)
+            || backend.record().recording;
+        self.runtime
+            .dispatch_orch(crate::unified_orchestration::UnifiedOrchIntent::TriggerEstop);
+        self.arp_rollout_supervisor.active = false;
+        backend.dispatch(Intent::RecordStop);
+        backend.dispatch(Intent::DisconnectNanoBase);
+        backend.dispatch(Intent::StopSimulation);
+        if backend.eval().driving {
+            backend.dispatch(Intent::StopRollout);
+        }
+        backend.dispatch(Intent::Nexus(
+            dorobot_studio_core::api::nexus::NexusIntent::Stop,
+        ));
+        if let Some(snap) = s {
+            for job in snap.jobs.values() {
+                if !job.phase.terminal() && Self::is_motion_job_op(job.request.operation) {
+                    backend.dispatch(Intent::Robotics(RoboticsIntent::StopJob(job.id.clone())));
+                }
+            }
+        }
+        if has_real_hardware {
+            let epoch = dorobot_studio_core::whole_body::trigger_host_estop("workspace_estop");
+            self.last_host_estop_epoch = epoch;
+        }
+    }
+
+    fn reset_decommission_purge_toggle(&mut self, cx: &mut Cx) {
+        self.sim_vr_ui.cl_node_purge_work_history = false;
+        if let Some(btn) = &self.sim_vr_ui.btn_cl_node_purge_toggle {
+            btn.as_button().set_text(
+                cx,
+                self.tr("保留远端历史 (默认)", "Keep remote history (default)"),
+            );
+        }
+    }
+
+    pub(super) fn request_host_rearm(&mut self, cx: &mut Cx) {
+        self.clear_feedback(cx);
+        match self.runtime.request_authorized_host_rearm() {
+            Ok(true) => {
+                self.last_host_estop_clear_epoch =
+                    dorobot_studio_core::whole_body::host_estop_clear_epoch();
+                self.notice_error = false;
+            }
+            Ok(false) => {
+                self.notice = self
+                    .tr(
+                        "已向后端请求复位确认，等待确认后解除急停…",
+                        "Rearm requested; waiting for backend confirmation…",
+                    )
+                    .into();
+                self.notice_error = false;
+            }
+            Err(err) => {
+                self.notice = if err.contains("E_STOP_UNCONFIRMED") {
+                    self.tr(
+                        "急停尚未收到后端确认，禁止解除全局急停 (E_STOP_UNCONFIRMED)",
+                        "Cannot clear host E-STOP before stop is confirmed (E_STOP_UNCONFIRMED)",
+                    )
+                    .into()
+                } else {
+                    err
+                };
+                self.notice_error = true;
+            }
+        }
+    }
+
+    pub(crate) fn stop_active_control_for_leave(
+        &mut self,
+        _cx: &mut Cx,
+        backend: &mut dyn Backend,
+    ) {
+        let s_opt = backend.robotics().cloned();
+        let rc_active = self.runtime.with_real_capture(|rc| {
+            let f = rc.facts(Instant::now());
+            rc.is_busy_for_mode_switch() || f.teleop_enabled || f.enable_pending
+        });
+        if rc_active {
+            let _ = self
+                .runtime
+                .with_real_capture(|rc| rc.emergency_stop(Instant::now()));
+        }
+        let orch = self.runtime.orch_snapshot();
+        if orch.sim_loopback_active
+            || orch.dsim_connected
+            || orch.arp_state != dorobot_studio_core::arp_backend::ArpState::Disconnected
+            || orch.sequence_run.phase
+                == crate::unified_orchestration::SequenceRunPhase::Running
+        {
+            self.runtime
+                .dispatch_orch(crate::unified_orchestration::UnifiedOrchIntent::CancelSkillSequence);
+            self.runtime
+                .dispatch_orch(crate::unified_orchestration::UnifiedOrchIntent::Disconnect);
+        }
+        self.arp_rollout_supervisor.active = false;
+        if backend.record().recording {
+            backend.dispatch(Intent::RecordStop);
+        }
+        if backend.hardware().nano.as_ref().is_some_and(|n| n.active) {
+            backend.dispatch(Intent::DisconnectNanoBase);
+        }
+        if backend.workflow().simulation && backend.workflow().ready {
+            backend.dispatch(Intent::StopSimulation);
+        }
+        if backend.eval().driving {
+            backend.dispatch(Intent::StopRollout);
+        }
+        if backend.nexus().is_some_and(|n| n.busy) {
+            backend.dispatch(Intent::Nexus(
+                dorobot_studio_core::api::nexus::NexusIntent::Stop,
+            ));
+        }
+        if let Some(snap) = &s_opt {
+            for job in snap.jobs.values() {
+                if !job.phase.terminal() && Self::is_motion_job_op(job.request.operation) {
+                    backend.dispatch(Intent::Robotics(RoboticsIntent::StopJob(job.id.clone())));
+                }
+            }
+        }
+        self.notice = self
+            .tr("已按顺序停止当前控制操作。", "Stopped active control operation.")
+            .into();
+        self.notice_error = false;
     }
 }
 
@@ -7993,6 +11677,35 @@ fn finite_vector(value: Value) -> Result<[f64; 3], String> {
         Ok(vector)
     } else {
         Err("Transform must contain finite numbers".into())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn tests_support_check_transfer() -> Option<(Lab, Section, Option<ResourceRef>)> {
+    EDITOR_TRANSFER.with(|slot| {
+        slot.borrow().as_ref().map(|t| {
+            (
+                t.lab,
+                t.section,
+                t.selections.get(&Kind::Model).cloned(),
+            )
+        })
+    })
+}
+
+#[cfg(test)]
+impl RoboticsPanel {
+    pub(crate) fn set_section_for_test(&mut self, section: Section) {
+        self.section = section;
+    }
+    pub(crate) fn set_lang_for_test(&mut self, en: bool) {
+        self.en = en;
+    }
+    pub(crate) fn root_ref(&self) -> &WidgetRef {
+        &self.root
+    }
+    pub(crate) fn build_for_test(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
+        self.build(cx, s);
     }
 }
 

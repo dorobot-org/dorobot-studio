@@ -1449,6 +1449,12 @@ impl ClosedLoopService {
         self.detached_remote_job.is_some()
     }
 
+    pub fn has_detached_remote_job_for_node(&self, node_id: &str) -> bool {
+        self.detached_remote_job
+            .as_ref()
+            .is_some_and(|j| j.node_id == node_id)
+    }
+
     /// Re-open ONLY the SSH loopback tunnel for `node_id` without re-provisioning or restarting
     /// the remote daemon, verify `GET /v1/node/status` identity matches `node_id`, and allow
     /// cancelling a detached remote job once the tunnel is restored.
@@ -2003,6 +2009,33 @@ impl ClosedLoopService {
                         {
                             config.bearer_token = Some(tok);
                             bound_node_id = Some(sel_id);
+                        }
+                    }
+                }
+                if bound_node_id.is_none() {
+                    if let Some(target_origin) =
+                        dorobot_studio_core::cloud_bridge::canonical_http_origin(&config.host_url)
+                    {
+                        if let Some(sel_id) = self.state.selected_compute_node_id.as_ref() {
+                            if self.ssh_tunnels.get(sel_id).is_some_and(|t| {
+                                dorobot_studio_core::cloud_bridge::canonical_http_origin(
+                                    &t.local_url(),
+                                )
+                                .as_deref()
+                                    == Some(target_origin.as_str())
+                            }) {
+                                bound_node_id = Some(sel_id.clone());
+                            }
+                        }
+                        if bound_node_id.is_none() {
+                            bound_node_id = self.ssh_tunnels.iter().find_map(|(id, t)| {
+                                (dorobot_studio_core::cloud_bridge::canonical_http_origin(
+                                    &t.local_url(),
+                                )
+                                .as_deref()
+                                    == Some(target_origin.as_str()))
+                                .then(|| id.clone())
+                            });
                         }
                     }
                 }
@@ -2608,20 +2641,18 @@ impl ClosedLoopService {
                     return;
                 };
                 self.prune_dead_tunnels();
-                let local_tunnel_url = local_tunnel_url
-                    .map(|u| u.trim().to_string())
-                    .filter(|u| !u.is_empty())
-                    .or_else(|| self.ssh_tunnels.get(&node_id).map(|t| t.local_url()));
-                if local_tunnel_url.is_none()
+                let active_tunnel_url = self.ssh_tunnels.get(&node_id).map(|t| t.local_url());
+                if active_tunnel_url.is_none()
                     && node.transport_mode == NodeTransportMode::SshLoopbackTunnel
-                    && self
-                        .detached_remote_job
-                        .as_ref()
-                        .is_some_and(|j| j.node_id == node_id)
+                    && self.has_detached_remote_job_for_node(&node_id)
                 {
                     self.reconnect_compute_node_tunnel(node_id, token);
                     return;
                 }
+                let local_tunnel_url = local_tunnel_url
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .or(active_tunnel_url);
                 let mut target_cfg = match node.to_target_config(local_tunnel_url.as_deref(), None) {
                     Ok(c) => c,
                     Err(e) => {
@@ -6797,5 +6828,112 @@ mod tests {
         assert_eq!(svc.state.compute_nodes.len(), 1);
         assert_eq!(svc.state.compute_nodes[0].node_id, "gpu-ok");
         assert!(svc.state.last_error_code.is_none());
+    }
+
+    #[test]
+    fn red_green_pr142_autofilled_tunnel_submit_binds_node_and_probe_ignores_stale_port() {
+        use crate::closed_loop::{DaemonSupervisorKind, NodeAuthKind};
+        let spawn_sleeper = || {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("ping")
+                    .args(["-n", "30", "127.0.0.1"])
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                std::process::Command::new("sleep").arg("30").spawn().unwrap()
+            }
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut svc = ClosedLoopService::default();
+        let node = ComputeNodeConfig {
+            node_id: "gpu-auto".into(),
+            display_name: "GPU Auto".into(),
+            ssh_user: "demo".into(),
+            ssh_host: "host-auto.internal".into(),
+            ssh_port: 22,
+            auth: NodeAuthKind::SshAgent,
+            transport_mode: NodeTransportMode::SshLoopbackTunnel,
+            remote_daemon_port: 18591,
+            remote_root_dir: "~/.local/share/dorobot-node".into(),
+            remote_python_override: None,
+            supervisor: DaemonSupervisorKind::SystemdUser,
+            daemon_version: super::super::train_gateway::DAEMON_VERSION.into(),
+            pinned_tls_cert_sha256: None,
+            added_at_utc: String::new(),
+        };
+        svc.dispatch(ClosedLoopIntent::SaveComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node,
+        });
+        svc.state.selected_compute_node_id = Some("gpu-auto".into());
+        let unused_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = unused_listener.local_addr().unwrap().port();
+        drop(unused_listener);
+        let child = spawn_sleeper();
+        svc.ssh_tunnels.insert(
+            "gpu-auto".into(),
+            super::super::ssh_provision::SshTunnelHandle::from_child_for_test(child, port),
+        );
+        // Submit with auto-filled loopback URL AND manual bearer token: must STILL bind node_id.
+        let cfg = TrainingTargetConfig {
+            host_url: format!("http://127.0.0.1:{port}"),
+            transport: TrainingTransport::Http,
+            bearer_token: Some("0123456789abcdef0123456789abcdef".into()),
+            allow_local_fallback: false,
+            pinned_tls_cert_sha256: None,
+        };
+        svc.dispatch(ClosedLoopIntent::SubmitVerifiedReleaseTraining {
+            config: cfg,
+            job_id: "job-auto-1".into(),
+            expected_root: tmp.path().to_path_buf(),
+            manifest: ReleaseManifest {
+                schema_version: "1".into(),
+                release_id: "rel-auto".into(),
+                robot: RobotProfileId::UnitreeG1Dex1,
+                profile_id: "unitree_g1_23dof_dex1".into(),
+                provenance: EnvironmentMode::Sim,
+                format: super::super::DatasetFormat::WorkbenchBundle,
+                cloud_records: Vec::new(),
+                dataset_root: tmp.path().to_path_buf(),
+                files: std::collections::BTreeMap::new(),
+                bundle_sha256: "b".repeat(64),
+                qa: super::super::release::QaMetrics::default(),
+                created_at_utc: String::new(),
+            },
+            dataset_uri: String::new(),
+            policy_arch: "act".into(),
+            epochs: 1,
+        });
+        assert_eq!(svc.active_remote_node_id.as_deref(), Some("gpu-auto"));
+        svc.ssh_tunnels.clear();
+        if let Some(h) = svc.worker_thread.take() {
+            let _ = h.join();
+        }
+        svc.active_remote_node_id = None;
+        svc.state.busy = false;
+        svc.events_rx = None;
+
+        // With detached job and dead tunnel, ProbeComputeNode with stale local_tunnel_url MUST
+        // route through reconnect_compute_node_tunnel (401 E_UNAUTHORIZED without secret).
+        svc.detached_remote_job = Some(DetachedRemoteJob {
+            node_id: "gpu-auto".into(),
+            node_config_gen: svc.node_config_gen.get("gpu-auto").copied().unwrap_or(0),
+            job_id: "job-auto-1".into(),
+            submission_uncertain: false,
+        });
+        svc.node_secrets.remove("gpu-auto");
+        svc.dispatch(ClosedLoopIntent::ProbeComputeNode {
+            node_id: "gpu-auto".into(),
+            token: None,
+            local_tunnel_url: Some(format!("http://127.0.0.1:{port}")),
+        });
+        assert_eq!(svc.state.last_error_status, Some(401));
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_UNAUTHORIZED"));
+        assert!(svc.has_detached_remote_job_for_node("gpu-auto"));
+        assert!(!svc.has_detached_remote_job_for_node("gpu-other"));
     }
 }

@@ -4238,6 +4238,8 @@ struct MockExternalArpHooks {
     publish_estop_on_stop_rpc: Arc<AtomicBool>,
     fail_heartbeat: Arc<AtomicBool>,
     fail_estop_vendor: Arc<AtomicBool>,
+    fail_rearm_rpc: Arc<AtomicBool>,
+    bump_host_estop_and_fail_stop_on_rearm: Arc<AtomicBool>,
     publish_idle_then_estop_on_rearm: Arc<AtomicBool>,
     publish_pre_idle_pre_estop_post_idle_on_rearm: Arc<AtomicBool>,
     publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm: Arc<AtomicBool>,
@@ -4252,6 +4254,8 @@ impl Default for MockExternalArpHooks {
             publish_estop_on_stop_rpc: Arc::new(AtomicBool::new(false)),
             fail_heartbeat: Arc::new(AtomicBool::new(false)),
             fail_estop_vendor: Arc::new(AtomicBool::new(false)),
+            fail_rearm_rpc: Arc::new(AtomicBool::new(false)),
+            bump_host_estop_and_fail_stop_on_rearm: Arc::new(AtomicBool::new(false)),
             publish_idle_then_estop_on_rearm: Arc::new(AtomicBool::new(false)),
             publish_pre_idle_pre_estop_post_idle_on_rearm: Arc::new(AtomicBool::new(false)),
             publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm: Arc::new(AtomicBool::new(false)),
@@ -4550,7 +4554,19 @@ fn spawn_mock_external_arp_zenoh_with_hooks(
                             json!({"status":"ok","value":{"control_epoch":epoch_t.load(Ordering::SeqCst).to_string()}})
                         }
                         "rearm" => {
+                            if hooks_t.fail_rearm_rpc.load(Ordering::Acquire) {
+                                json!({"status":"error","code":"REARM_REJECTED","message":"mock rearm failure"})
+                            } else {
                             let n = epoch_t.fetch_add(1, Ordering::SeqCst) + 1;
+                            if hooks_t
+                                .bump_host_estop_and_fail_stop_on_rearm
+                                .swap(false, Ordering::AcqRel)
+                            {
+                                dorobot_studio_core::whole_body::trigger_host_estop(
+                                    "mock_in_flight_rearm_estop",
+                                );
+                                hooks_t.fail_estop_vendor.store(true, Ordering::Release);
+                            }
                             if hooks_t.publish_pre_idle_pre_estop_post_idle_on_rearm.load(Ordering::Acquire) {
                                 let rx = hooks_t.svc_rx_counter.lock().unwrap().clone();
                                 let before = rx.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
@@ -4618,6 +4634,7 @@ fn spawn_mock_external_arp_zenoh_with_hooks(
                                 wait_rx_counter(&rx, before + 2);
                             }
                             json!({"status":"ok","value":{"control_epoch":n.to_string()}})
+                            }
                         }
                         "release_session" => { claimed = false; json!({"status":"ok","value":{"released":true,"stop_handle":{"control_epoch":epoch_t.load(Ordering::SeqCst).to_string()}}}) }
                         _ => json!({"status":"ok","value":{}}),
@@ -5565,6 +5582,170 @@ fn red_green_pr151_undated_gate_rearms_cleanly_and_relatches_on_post_rpc_estop()
         |s| s.arp_state == ArpState::Estopped,
     );
 
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_pr142_rearm_with_host_epoch_holds_latch_until_backend_ack() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-142-epoch");
+    let mut svc = UnifiedOrchService::new();
+    hooks
+        .svc_rx_counter
+        .lock()
+        .unwrap()
+        .replace(svc.robot_state_rx_counter());
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-142".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-142-epoch".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "142-epoch connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // 1. Trigger E-STOP while vendor stop is unconfirmed: RearmWithHostEpoch must keep host latch.
+    hooks.fail_estop_vendor.store(true, Ordering::Release);
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("test_142_unconf");
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "142-epoch unconf estop", |s| {
+        s.arp_state == ArpState::Estopped && !s.stop_confirmed
+    });
+    let ops_before_unconf = ops.lock().unwrap().len();
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 });
+    wait_for(&mut svc, Duration::from_secs(4), "142-epoch unconf reject", |s| {
+        s.last_error_code.as_deref() == Some("E_STOP_UNCONFIRMED")
+    });
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+    assert!(!ops.lock().unwrap()[ops_before_unconf..].iter().any(|o| o == "rearm"));
+
+    // 2. Confirm stop, then bump host epoch: stale expected_epoch must be refused without rearm.
+    hooks.fail_estop_vendor.store(false, Ordering::Release);
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "142-epoch confirmed estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    let e2 = dorobot_studio_core::whole_body::trigger_host_estop("test_142_newer_epoch");
+    let ops_before_stale = ops.lock().unwrap().len();
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 });
+    wait_for(&mut svc, Duration::from_secs(4), "142-epoch stale reject", |s| {
+        s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    });
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+    assert!(!ops.lock().unwrap()[ops_before_stale..].iter().any(|o| o == "rearm"));
+
+    // 3. Matching expected_epoch succeeds on backend AND atomically clears host latch.
+    let ops_before_ok = ops.lock().unwrap().len();
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e2 });
+    let rearmed = wait_for(&mut svc, Duration::from_secs(4), "142-epoch rearmed", |s| {
+        s.arp_state == ArpState::Connected
+    });
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+    assert_ne!(rearmed.last_error_code.as_deref(), Some("E_ESTOP_LATCHED"));
+    assert!(ops.lock().unwrap()[ops_before_ok..].iter().any(|o| o == "rearm"));
+
+    dorobot_studio_core::whole_body::clear_host_estop();
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_pr142_rearm_abort_on_in_flight_estop_and_backend_rearm_failure() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-142-abort");
+    let mut svc = UnifiedOrchService::new();
+    hooks
+        .svc_rx_counter
+        .lock()
+        .unwrap()
+        .replace(svc.robot_state_rx_counter());
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-142-abort".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-142-abort".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "142-abort connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // Confirmed E-STOP establishes epoch e1 and stop_id_1.
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("test_142_abort_init");
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    let s1 = wait_for(&mut svc, Duration::from_secs(4), "142-abort estop 1", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    let stop_id_1 = s1.last_stop_id.clone().expect("expected stop_id_1");
+
+    // Case A: backend rearm RPC failure keeps host latch SET and ARP Estopped.
+    hooks.fail_rearm_rpc.store(true, Ordering::Release);
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 });
+    wait_for(&mut svc, Duration::from_secs(4), "142-abort rearm fail", |s| {
+        s.arp_state == ArpState::Estopped && s.last_error_code.is_some()
+    });
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+    hooks.fail_rearm_rpc.store(false, Ordering::Release);
+
+    // Case B: newer host E-STOP fires during in-flight rearm RPC AND follow-up operator_stop
+    // fails -> MUST generate a new stop_id, set stop_confirmed=false, return E_STOP_UNCONFIRMED,
+    // and block a subsequent Resume even when expected_epoch matches the new epoch e2.
+    hooks
+        .bump_host_estop_and_fail_stop_on_rearm
+        .store(true, Ordering::Release);
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 });
+    let s_abort = wait_for(&mut svc, Duration::from_secs(4), "142-abort in-flight estop", |s| {
+        s.arp_state == ArpState::Estopped
+            && s.last_error_code.as_deref() == Some("E_STOP_UNCONFIRMED")
+    });
+    assert!(!s_abort.stop_confirmed, "abort path must clear stop_confirmed when stop fails");
+    assert_ne!(
+        s_abort.last_stop_id.as_deref(),
+        Some(stop_id_1.as_str()),
+        "abort path must record a fresh stop_id"
+    );
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+    let e2 = dorobot_studio_core::whole_body::host_estop_epoch();
+    assert!(e2 > e1, "expected host epoch bump: e1={e1}, e2={e2}");
+
+    let ops_before_blocked = ops.lock().unwrap().len();
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e2 });
+    wait_for(
+        &mut svc,
+        Duration::from_secs(4),
+        "142-abort resume blocked while unconfirmed",
+        |s| s.last_error_code.as_deref() == Some("E_STOP_UNCONFIRMED"),
+    );
+    assert!(
+        !ops.lock().unwrap()[ops_before_blocked..]
+            .iter()
+            .any(|o| o == "rearm"),
+        "must not send gateway rearm while stop_confirmed is false"
+    );
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+
+    // Once vendor stop succeeds and confirms, matching epoch e2 completes rearm cleanly.
+    hooks.fail_estop_vendor.store(false, Ordering::Release);
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "142-abort confirmed stop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e2 });
+    wait_for(&mut svc, Duration::from_secs(4), "142-abort rearm ok", |s| {
+        s.arp_state == ArpState::Connected
+    });
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+
+    dorobot_studio_core::whole_body::clear_host_estop();
     svc.shutdown();
     stop.store(true, Ordering::Release);
     let _ = ws_thread.join();

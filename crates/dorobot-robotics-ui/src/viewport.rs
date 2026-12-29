@@ -750,7 +750,7 @@ impl RoboticsViewportRef {
         viewport.ready = ready;
         viewport.active = true;
         viewport.owner = match lab {
-            Lab::Training => PresentationOwner::Training,
+            Lab::Training | Lab::Scene => PresentationOwner::Training,
             Lab::Assembly => PresentationOwner::Assembly,
         };
         if viewport.light != light {
