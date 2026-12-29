@@ -745,7 +745,7 @@ impl<R: SshCommandRunner> NodeProvisionManager<R> {
               case \"$REAL_ROOT\" in /|\"$HOME\"|/tmp|/opt|/usr|/var|/etc|/home|/root) echo \"refusing system canonical deploy root: $REAL_ROOT\" >&2; exit 2;; esac; \
               if [ -d \"$ROOT\" ] && [ -n \"$(ls -A \"$ROOT\" 2>/dev/null)\" ]; then \
                 if [ -f \"$ROOT/.dorobot-train-node\" ]; then \
-                  grep -qx 'managed_by=dorobot-studio' \"$ROOT/.dorobot-train-node\" && grep -qx 'node_id={node_id}' \"$ROOT/.dorobot-train-node\" || {{ echo \"refusing deploy: ownership marker belongs to another node\" >&2; exit 4; }}; \
+                  grep -Fqx 'managed_by=dorobot-studio' \"$ROOT/.dorobot-train-node\" && grep -Fqx 'node_id={node_id}' \"$ROOT/.dorobot-train-node\" || {{ echo \"refusing deploy: ownership marker belongs to another node\" >&2; exit 4; }}; \
                 elif [ ! -f \"$ROOT/bin/dorobot-train-gateway\" ]; then \
                   echo \"refusing deploy: target directory is non-empty and unmanaged\" >&2; exit 5; \
                 fi; \
@@ -855,11 +855,11 @@ impl<R: SshCommandRunner> NodeProvisionManager<R> {
             REAL_ROOT=\"$(readlink -f \"$ROOT\" 2>/dev/null || echo \"$ROOT\")\"; \
             case \"$REAL_ROOT\" in /|\"$HOME\"|/tmp|/opt|/usr|/var|/etc|/home|/root) echo \"refusing system canonical decommission root: $REAL_ROOT\" >&2; exit 2;; esac; \
             if [ -f \"$ROOT/.dorobot-train-node\" ]; then \
-              grep -qx 'managed_by=dorobot-studio' \"$ROOT/.dorobot-train-node\" && grep -qx 'node_id={node_id}' \"$ROOT/.dorobot-train-node\" || {{ echo \"refusing decommission: ownership marker mismatch for {node_id}\" >&2; exit 4; }}; \
+              grep -Fqx 'managed_by=dorobot-studio' \"$ROOT/.dorobot-train-node\" && grep -Fqx 'node_id={node_id}' \"$ROOT/.dorobot-train-node\" || {{ echo \"refusing decommission: ownership marker mismatch for {node_id}\" >&2; exit 4; }}; \
             elif [ ! -f \"$ROOT/bin/dorobot-train-gateway\" ]; then \
               echo \"refusing decommission: dorobot deployment marker missing under $ROOT\" >&2; exit 3; \
             fi; \
-            {stop_part}; rm -f \"$HOME/.config/dorobot-node/token.env\" \"$ROOT/.dorobot-train-node\"; rm -rf \"$ROOT/bin\" \"$ROOT/worker\"{purge_part}",
+            {stop_part}; rm -f \"$HOME/.config/dorobot-node/token.env\"; rm -rf \"$ROOT/bin\" \"$ROOT/worker\"{purge_part}; rm -f \"$ROOT/.dorobot-train-node\"",
             node_id = cfg.node_id
         );
         let out = self.runner.run_ssh(cfg, secret, &cmd)?;
@@ -1451,5 +1451,45 @@ mod tests {
         .unwrap();
         assert_eq!(noisy_out.exit_code, 0);
         assert!(noisy_out.stdout.len() >= 131_072);
+    }
+
+    #[test]
+    fn red_green_pr152_marker_uses_literal_grep_and_deletes_after_rm_rf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("gw");
+        fs::write(&fake_bin, b"fake-bin").unwrap();
+        let wb = tmp.path().join("wb");
+        fs::create_dir_all(&wb).unwrap();
+        fs::write(wb.join("train_worker.py"), b"# w\n").unwrap();
+
+        let mut cfg = node(DaemonSupervisorKind::ManagedPidFile);
+        cfg.node_id = "gpu.alpha-01".into();
+        let secret = NodeRuntimeSecret {
+            bearer_token: Some("0123456789abcdef0123456789abcdef".into()),
+        };
+        let runner = MockRunner::default();
+        let mgr = NodeProvisionManager::new(runner.clone());
+        mgr.provision_daemon(&cfg, Some(&secret), &fake_bin, &wb).unwrap();
+        let prov_cmds = runner.commands.lock().unwrap().clone();
+        let mkdir_cmd = &prov_cmds[0];
+        assert!(mkdir_cmd.contains("grep -Fqx 'managed_by=dorobot-studio'"), "{mkdir_cmd}");
+        assert!(mkdir_cmd.contains("grep -Fqx 'node_id=gpu.alpha-01'"), "{mkdir_cmd}");
+        assert!(!mkdir_cmd.contains("grep -qx"), "regex grep -qx must not be used: {mkdir_cmd}");
+
+        let dec_runner = MockRunner::default();
+        let dec_mgr = NodeProvisionManager::new(dec_runner.clone());
+        dec_mgr.decommission_node(&cfg, Some(&secret), None, true, true).unwrap();
+        let dec_cmds = dec_runner.commands.lock().unwrap().clone();
+        let dec_cmd = &dec_cmds[0];
+        assert!(dec_cmd.contains("grep -Fqx 'managed_by=dorobot-studio'"), "{dec_cmd}");
+        assert!(dec_cmd.contains("grep -Fqx 'node_id=gpu.alpha-01'"), "{dec_cmd}");
+        assert!(!dec_cmd.contains("grep -qx"), "regex grep -qx must not be used: {dec_cmd}");
+        let rm_dirs_pos = dec_cmd.find("rm -rf \"$ROOT/bin\" \"$ROOT/worker\"").unwrap();
+        let rm_work_pos = dec_cmd.find("rm -rf \"$ROOT/work\"").unwrap();
+        let rm_marker_pos = dec_cmd.find("rm -f \"$ROOT/.dorobot-train-node\"").unwrap();
+        assert!(
+            rm_marker_pos > rm_dirs_pos && rm_marker_pos > rm_work_pos,
+            "ownership marker must be deleted strictly after rm -rf succeeds: {dec_cmd}"
+        );
     }
 }

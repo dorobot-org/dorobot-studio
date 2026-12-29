@@ -1336,6 +1336,110 @@ impl Default for ClosedLoopService {
     }
 }
 
+/// Poll `GET /v1/node/status` through an optional SSH loopback tunnel until the forwarding port
+/// accepts connections or `timeout` elapses, failing fast if the tunnel child exits early.
+fn wait_for_tunnel_node_status(
+    target_cfg: &TrainingTargetConfig,
+    mut tunnel: Option<&mut super::ssh_provision::SshTunnelHandle>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(NodeStatusResponse, u32), TrainingError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(t) = tunnel.as_deref_mut() {
+            if !t.is_alive() {
+                return Err(TrainingError::Unreachable(
+                    "SSH loopback tunnel exited before remote node became reachable".into(),
+                ));
+            }
+        }
+        let t0 = std::time::Instant::now();
+        match HttpTrainingClient::from_config(target_cfg).and_then(|mut c| c.node_status()) {
+            Ok(st) => return Ok((st, t0.elapsed().as_millis() as u32)),
+            Err(err) => {
+                let retryable = matches!(
+                    err,
+                    TrainingError::Unreachable(_)
+                        | TrainingError::Timeout(_)
+                        | TrainingError::Transport(_)
+                );
+                if !retryable || std::time::Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(poll_interval);
+            }
+        }
+    }
+}
+
+fn reconnect_tunnel_blocking<F>(
+    node: &ComputeNodeConfig,
+    resolved_token: String,
+    provision_gen: u64,
+    expected_ver: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+    open_tunnel: F,
+) -> Result<ClosedLoopEvent, TrainingError>
+where
+    F: FnOnce(
+        &ComputeNodeConfig,
+        u16,
+    ) -> Result<super::ssh_provision::SshTunnelHandle, TrainingError>,
+{
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| TrainingError::Internal(format!("bind local tunnel port failed: {e}")))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|e| TrainingError::Internal(format!("read local tunnel port failed: {e}")))?
+        .port();
+    drop(listener);
+    let mut tunnel = open_tunnel(node, local_port)?;
+    let tunnel_url = tunnel.local_url();
+    let target_cfg = node
+        .to_target_config(Some(&tunnel_url), Some(resolved_token.clone()))
+        .map_err(TrainingError::InvalidConfig)?;
+    let (st, rtt_ms) =
+        wait_for_tunnel_node_status(&target_cfg, Some(&mut tunnel), timeout, poll_interval)?;
+    if st.node_id != node.node_id {
+        drop(tunnel);
+        return Err(TrainingError::InvalidConfig(format!(
+            "Compute node identity mismatch after tunnel reconnect: expected {:?}, remote reported {:?}",
+            node.node_id, st.node_id
+        )));
+    }
+    let live = ComputeNodeLiveSnapshot {
+        node_id: node.node_id.clone(),
+        reachable: true,
+        tunnel_local_url: Some(tunnel_url),
+        last_heartbeat_utc: Some(
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ),
+        heartbeat_rtt_ms: Some(rtt_ms),
+        version_compatible: st.daemon_version == expected_ver,
+        daemon_version_remote: Some(st.daemon_version),
+        gpus: st.gpus,
+        disk_free_gib: st
+            .disk_free_bytes
+            .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0)),
+        disk_total_gib: st
+            .disk_total_bytes
+            .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0)),
+        active_job_id: st.active_job_id,
+        last_error: None,
+    };
+    Ok(ClosedLoopEvent::NodeTunnelReconnected {
+        node_id: node.node_id.clone(),
+        provision_gen,
+        tunnel,
+        secret: NodeRuntimeSecret {
+            bearer_token: Some(resolved_token),
+        },
+        live,
+        message: format!("Reconnected SSH tunnel to {}", node.node_id),
+    })
+}
+
 impl ClosedLoopService {
     pub fn state(&self) -> &ClosedLoopState {
         &self.state
@@ -1402,64 +1506,15 @@ impl ClosedLoopService {
         let _ = std::thread::Builder::new()
             .name("compute-node-reconnect".into())
             .spawn(move || {
-                let res = (|| -> Result<ClosedLoopEvent, TrainingError> {
-                    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| {
-                        TrainingError::Internal(format!("bind local tunnel port failed: {e}"))
-                    })?;
-                    let local_port = listener
-                        .local_addr()
-                        .map_err(|e| {
-                            TrainingError::Internal(format!("read local tunnel port failed: {e}"))
-                        })?
-                        .port();
-                    drop(listener);
-                    let tunnel =
-                        super::ssh_provision::open_ssh_loopback_tunnel(&node, local_port)?;
-                    let tunnel_url = tunnel.local_url();
-                    let target_cfg = node
-                        .to_target_config(Some(&tunnel_url), Some(resolved_token.clone()))
-                        .map_err(TrainingError::InvalidConfig)?;
-                    let t0 = std::time::Instant::now();
-                    let st = HttpTrainingClient::from_config(&target_cfg)
-                        .and_then(|mut c| c.node_status())?;
-                    if st.node_id != node.node_id {
-                        drop(tunnel);
-                        return Err(TrainingError::InvalidConfig(format!(
-                            "Compute node identity mismatch after tunnel reconnect: expected {:?}, remote reported {:?}",
-                            node.node_id, st.node_id
-                        )));
-                    }
-                    let live = ComputeNodeLiveSnapshot {
-                        node_id: node.node_id.clone(),
-                        reachable: true,
-                        tunnel_local_url: Some(tunnel_url),
-                        last_heartbeat_utc: Some(
-                            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                        ),
-                        heartbeat_rtt_ms: Some(t0.elapsed().as_millis() as u32),
-                        version_compatible: st.daemon_version == expected_ver,
-                        daemon_version_remote: Some(st.daemon_version),
-                        gpus: st.gpus,
-                        disk_free_gib: st
-                            .disk_free_bytes
-                            .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0)),
-                        disk_total_gib: st
-                            .disk_total_bytes
-                            .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0)),
-                        active_job_id: st.active_job_id,
-                        last_error: None,
-                    };
-                    Ok(ClosedLoopEvent::NodeTunnelReconnected {
-                        node_id: node.node_id.clone(),
-                        provision_gen,
-                        tunnel,
-                        secret: NodeRuntimeSecret {
-                            bearer_token: Some(resolved_token),
-                        },
-                        live,
-                        message: format!("Reconnected SSH tunnel to {}", node.node_id),
-                    })
-                })();
+                let res = reconnect_tunnel_blocking(
+                    &node,
+                    resolved_token,
+                    provision_gen,
+                    &expected_ver,
+                    Duration::from_secs(6),
+                    Duration::from_millis(250),
+                    super::ssh_provision::open_ssh_loopback_tunnel,
+                );
                 match res {
                     Ok(ev) => {
                         let _ = tx.send(ev);
@@ -2142,6 +2197,20 @@ impl ClosedLoopService {
                             self.state.selected_compute_node_id =
                                 nodes.first().map(|n| n.node_id.clone());
                         }
+                        let legacy_ids: Vec<String> = nodes
+                            .iter()
+                            .filter(|n| {
+                                super::compute_nodes::validate_remote_deploy_root(&n.remote_root_dir)
+                                    .is_err()
+                            })
+                            .map(|n| n.node_id.clone())
+                            .collect();
+                        if !legacy_ids.is_empty() {
+                            self.state.node_provision_status = Some(format!(
+                                "Migration warning: legacy remote_root_dir on [{}] must be updated to a dedicated directory or deleted before provisioning/decommissioning",
+                                legacy_ids.join(", ")
+                            ));
+                        }
                         self.state.compute_nodes = nodes;
                         if !detached_active {
                             self.clear_error();
@@ -2337,21 +2406,12 @@ impl ClosedLoopService {
                             let target_cfg = updated_node
                                 .to_target_config(tunnel_url.as_deref(), Some(token))
                                 .map_err(TrainingError::InvalidConfig)?;
-                            let deadline = std::time::Instant::now() + Duration::from_secs(6);
-                            let status = loop {
-                                let t0 = std::time::Instant::now();
-                                match HttpTrainingClient::from_config(&target_cfg)
-                                    .and_then(|mut c| c.node_status())
-                                {
-                                    Ok(st) => break Ok((st, t0.elapsed().as_millis() as u32)),
-                                    Err(err) => {
-                                        if std::time::Instant::now() >= deadline {
-                                            break Err(err);
-                                        }
-                                        std::thread::sleep(Duration::from_millis(250));
-                                    }
-                                }
-                            };
+                            let status = wait_for_tunnel_node_status(
+                                &target_cfg,
+                                tunnel.as_mut(),
+                                Duration::from_secs(6),
+                                Duration::from_millis(250),
+                            );
                             let (st, rtt_ms) = match status {
                                 Ok(pair) => pair,
                                 Err(err) => {
@@ -2433,6 +2493,10 @@ impl ClosedLoopService {
                     );
                     return;
                 };
+                if let Err(e) = node.validate() {
+                    self.set_plain_error(400, "E_INPUT_INVALID", false, e);
+                    return;
+                }
                 self.prune_dead_tunnels();
                 let active_job_id = self
                     .state
@@ -6479,5 +6543,259 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn red_green_pr152_reconnect_waits_for_tunnel_fails_fast_on_exit_and_checks_identity() {
+        use super::super::compute_nodes::{DaemonSupervisorKind, NodeAuthKind};
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+
+        let spawn_sleeper = || {
+            #[cfg(windows)]
+            {
+                Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new("sh")
+                    .args(["-c", "sleep 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+        };
+        let spawn_exiter = || {
+            #[cfg(windows)]
+            {
+                Command::new("cmd")
+                    .args(["/C", "exit 1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new("sh")
+                    .args(["-c", "exit 1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+        };
+
+        let node = ComputeNodeConfig {
+            node_id: "gpu-rec".into(),
+            display_name: "GPU Rec".into(),
+            ssh_user: "trainer".into(),
+            ssh_host: "host-rec.internal".into(),
+            ssh_port: 22,
+            auth: NodeAuthKind::SshAgent,
+            transport_mode: NodeTransportMode::SshLoopbackTunnel,
+            remote_daemon_port: 18590,
+            remote_root_dir: "~/.local/share/dorobot-node".into(),
+            remote_python_override: None,
+            supervisor: DaemonSupervisorKind::SystemdUser,
+            daemon_version: super::super::train_gateway::DAEMON_VERSION.into(),
+            pinned_tls_cert_sha256: None,
+            added_at_utc: "2026-12-28T00:00:00Z".into(),
+        };
+        let tok = "0123456789abcdef0123456789abcdef".to_string();
+
+        // (a) Keep listener bound: drop attempt 1 (transient error), serve 200 OK on attempt 2.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let delayed_port = listener.local_addr().unwrap().port();
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_c = std::sync::Arc::clone(&attempts);
+        let expected_ver = super::super::train_gateway::DAEMON_VERSION.to_string();
+        let ver_c = expected_ver.clone();
+        let delayed_srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let n = attempts_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    drop(s);
+                    continue;
+                }
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = format!(
+                    r#"{{"node_id":"gpu-rec","daemon_version":"{ver_c}","cuda_available":false,"gpus":[],"active_job_id":null}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        let ev = reconnect_tunnel_blocking(
+            &node,
+            tok.clone(),
+            7,
+            &expected_ver,
+            Duration::from_secs(6),
+            Duration::from_millis(30),
+            |_, _| {
+                Ok(super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                    spawn_sleeper(),
+                    delayed_port,
+                ))
+            },
+        )
+        .expect("reconnect must retry after transient drop and succeed on attempt 2");
+        delayed_srv.join().unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        match ev {
+            ClosedLoopEvent::NodeTunnelReconnected {
+                node_id,
+                provision_gen,
+                live,
+                ..
+            } => {
+                assert_eq!(node_id, "gpu-rec");
+                assert_eq!(provision_gen, 7);
+                assert!(live.reachable);
+            }
+            _ => panic!("expected NodeTunnelReconnected"),
+        }
+
+        // (b) Immediately exiting tunnel child fails fast with Unreachable.
+        let t_fail = std::time::Instant::now();
+        let dead_err = reconnect_tunnel_blocking(
+            &node,
+            tok.clone(),
+            7,
+            &expected_ver,
+            Duration::from_secs(4),
+            Duration::from_millis(30),
+            |_, port| {
+                let child = spawn_exiter();
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                    child, port,
+                ))
+            },
+        )
+        .err()
+        .expect("dead tunnel must fail fast");
+        assert!(matches!(dead_err, TrainingError::Unreachable(_)), "{dead_err:?}");
+        assert!(
+            t_fail.elapsed() < Duration::from_secs(2),
+            "dead tunnel must fail fast instead of waiting full timeout: {:?}",
+            t_fail.elapsed()
+        );
+
+        // (c) Mismatched node_id drops tunnel and returns InvalidConfig.
+        let mm_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mm_port = mm_listener.local_addr().unwrap().port();
+        let ver_mm = expected_ver.clone();
+        let mm_srv = std::thread::spawn(move || {
+            let (mut s, _) = mm_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let body = format!(
+                r#"{{"node_id":"other-node","daemon_version":"{ver_mm}","cuda_available":false,"gpus":[],"active_job_id":null}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let mm_err = reconnect_tunnel_blocking(
+            &node,
+            tok,
+            7,
+            &expected_ver,
+            Duration::from_secs(2),
+            Duration::from_millis(30),
+            |_, _| {
+                Ok(super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                    spawn_sleeper(),
+                    mm_port,
+                ))
+            },
+        )
+        .err()
+        .expect("mismatched node_id must fail");
+        mm_srv.join().unwrap();
+        assert!(
+            matches!(mm_err, TrainingError::InvalidConfig(ref m) if m.contains("identity mismatch")),
+            "{mm_err:?}"
+        );
+    }
+
+    #[test]
+    fn red_green_pr152_load_compute_nodes_warns_on_legacy_root_and_allows_delete() {
+        use super::super::compute_nodes::{DaemonSupervisorKind, NodeAuthKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = ComputeNodeConfig {
+            node_id: "gpu-ok".into(),
+            display_name: "Valid".into(),
+            ssh_user: "trainer".into(),
+            ssh_host: "ok.internal".into(),
+            ssh_port: 22,
+            auth: NodeAuthKind::SshAgent,
+            transport_mode: NodeTransportMode::SshLoopbackTunnel,
+            remote_daemon_port: 18590,
+            remote_root_dir: "~/.local/share/dorobot-node".into(),
+            remote_python_override: None,
+            supervisor: DaemonSupervisorKind::SystemdUser,
+            daemon_version: super::super::train_gateway::DAEMON_VERSION.into(),
+            pinned_tls_cert_sha256: None,
+            added_at_utc: "2026-12-28T00:00:00Z".into(),
+        };
+        let mut legacy = valid.clone();
+        legacy.node_id = "gpu-legacy".into();
+        legacy.remote_root_dir = "~".into();
+        std::fs::write(
+            ComputeNodeStore::config_path(tmp.path()),
+            serde_json::to_vec_pretty(&vec![valid.clone(), legacy.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        let mut svc = ClosedLoopService::default();
+        svc.dispatch(ClosedLoopIntent::LoadComputeNodes {
+            data_root: tmp.path().to_path_buf(),
+        });
+        assert_eq!(svc.state.compute_nodes.len(), 2);
+        let warn = svc.state.node_provision_status.as_deref().unwrap_or("");
+        assert!(warn.contains("gpu-legacy"), "expected migration warning: {warn}");
+
+        svc.dispatch(ClosedLoopIntent::ProvisionComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node_id: "gpu-legacy".into(),
+        });
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_INPUT_INVALID"));
+
+        svc.clear_error();
+        svc.dispatch(ClosedLoopIntent::DecommissionComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node_id: "gpu-legacy".into(),
+            cancel_confirmed: true,
+            purge_work_history: false,
+        });
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_INPUT_INVALID"));
+
+        svc.dispatch(ClosedLoopIntent::RemoveComputeNode {
+            data_root: tmp.path().to_path_buf(),
+            node_id: "gpu-legacy".into(),
+        });
+        assert_eq!(svc.state.compute_nodes.len(), 1);
+        assert_eq!(svc.state.compute_nodes[0].node_id, "gpu-ok");
+        assert!(svc.state.last_error_code.is_none());
     }
 }

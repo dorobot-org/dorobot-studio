@@ -322,7 +322,9 @@ pub fn validate_remote_deploy_root(path: &str) -> Result<(), String> {
 }
 
 impl ComputeNodeConfig {
-    pub fn validate(&self) -> Result<(), String> {
+    /// Storage-safe structural check allowing legacy `remote_root_dir` entries to load and be
+    /// edited or deleted after upgrading to stricter deploy-root validation.
+    pub fn validate_for_storage(&self) -> Result<(), String> {
         validate_node_id(&self.node_id)?;
         if self.display_name.trim().is_empty() || self.display_name.len() > 128 {
             return Err("display_name must be 1..=128 characters".into());
@@ -335,7 +337,7 @@ impl ComputeNodeConfig {
         if self.remote_daemon_port == 0 {
             return Err("remote_daemon_port must be 1..=65535".into());
         }
-        validate_remote_deploy_root(&self.remote_root_dir)?;
+        validate_remote_root(&self.remote_root_dir)?;
         if let Some(ref py) = self.remote_python_override {
             let p = py.trim();
             if !p.is_empty() {
@@ -358,6 +360,12 @@ impl ComputeNodeConfig {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_storage()?;
+        validate_remote_deploy_root(&self.remote_root_dir)?;
         Ok(())
     }
 
@@ -441,14 +449,14 @@ impl ComputeNodeStore {
             }
         })?;
         for n in &nodes {
-            n.validate()?;
+            n.validate_for_storage()?;
         }
         Ok(nodes)
     }
 
     pub fn save_atomic(data_root: &Path, nodes: &[ComputeNodeConfig]) -> Result<PathBuf, String> {
         for n in nodes {
-            n.validate()?;
+            n.validate_for_storage()?;
         }
         fs::create_dir_all(data_root)
             .map_err(|e| format!("create data_root {} failed: {e}", data_root.display()))?;
@@ -571,5 +579,44 @@ mod tests {
         fs::write(&legacy_path, r#"[{"transport_mode":"pinned_tls_direct"}]"#).unwrap();
         let leg_err = ComputeNodeStore::load(legacy_tmp.path()).unwrap_err();
         assert!(leg_err.contains("ssh_loopback_tunnel"), "{leg_err}");
+    }
+
+    #[test]
+    fn red_green_pr152_legacy_remote_root_nodes_load_and_allow_delete_while_strict_ops_reject() {
+        let valid = sample_node();
+        let mut nodes = vec![valid.clone()];
+        for (id, root) in [
+            ("legacy-tilde", "~"),
+            ("legacy-tmp", "/tmp"),
+            ("legacy-space", "~/my dir"),
+        ] {
+            let mut n = sample_node();
+            n.node_id = id.into();
+            n.remote_root_dir = root.into();
+            assert!(n.validate_for_storage().is_ok(), "storage validation should accept {root:?}");
+            assert!(n.validate().is_err(), "strict validation must reject {root:?}");
+            nodes.push(n);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = ComputeNodeStore::config_path(tmp.path());
+        fs::write(&path, serde_json::to_vec_pretty(&nodes).unwrap()).unwrap();
+
+        let loaded = ComputeNodeStore::load(tmp.path()).expect("legacy store must load cleanly");
+        assert_eq!(loaded.len(), 4);
+
+        // Saving updated list after removing legacy nodes succeeds.
+        let mut edited = loaded;
+        edited.retain(|n| n.node_id == valid.node_id);
+        edited[0].display_name = "Updated RTX 5090".into();
+        ComputeNodeStore::save_atomic(tmp.path(), &edited).expect("editing valid + deleting legacy must save");
+        let reloaded = ComputeNodeStore::load(tmp.path()).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].display_name, "Updated RTX 5090");
+
+        // Strict target config rejects legacy nodes.
+        let mut legacy = sample_node();
+        legacy.remote_root_dir = "~/my dir".into();
+        assert!(legacy.to_target_config(Some("http://127.0.0.1:18590"), None).is_err());
     }
 }
