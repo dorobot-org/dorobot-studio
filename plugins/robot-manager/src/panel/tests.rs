@@ -258,12 +258,13 @@ fn search_archive_revision_configuration_and_task_navigation_use_exact_version_r
     panel.lists(&mut cx, &backend.state);
     assert_eq!(panel.rows.len(), 1);
     panel.select_asset(&mut cx, &backend.state, asset.meta.reference.clone());
+    panel.switch(&mut cx, &backend.state, Mode::Configure);
     click(&mut cx, &mut panel, &mut backend, ids!(rm_new_version));
     assert_eq!(panel.import_id, asset.meta.reference.id);
     assert!(
         matches!(panel.import_request(&backend.state).unwrap(),RoboticsIntent::ImportRobot(r) if r.meta.reference.version==2)
     );
-    panel.switch(&mut cx, &backend.state, Mode::Browse);
+    panel.switch(&mut cx, &backend.state, Mode::Configure);
     click(&mut cx, &mut panel, &mut backend, ids!(rm_archive));
     assert!(backend.intents.is_empty());
     assert!(matches!(

@@ -50,36 +50,36 @@ impl WorkflowStepSpec {
 pub const SIM_STEPS: [WorkflowStepSpec; STEP_COUNT] = [
     WorkflowStepSpec {
         index: 0,
-        label_en: "1. Robot URDF",
-        label_zh: "1. 仿真本体",
+        label_en: "1. Select Robot",
+        label_zh: "① 选机器人",
         target: WorkflowTarget::Panel("robot_manager"),
     },
     WorkflowStepSpec {
         index: 1,
         label_en: "2. Sim Train",
-        label_zh: "2. 仿真训练",
+        label_zh: "② 仿真训练",
         target: WorkflowTarget::Panel("robotics_training_lab"),
     },
     WorkflowStepSpec {
         index: 2,
-        label_en: "3. Policy Eval",
-        label_zh: "3. 策略预测",
+        label_en: "3. Policy Test",
+        label_zh: "③ 策略测试",
         target: WorkflowTarget::Panel("robotics_assembly_lab"),
     },
     WorkflowStepSpec {
         index: 3,
         label_en: "4. 3D Replay",
-        label_zh: "4. 3D 回放",
+        label_zh: "④ 3D 回放",
         target: WorkflowTarget::Panel("dviz_view"),
     },
 ];
 
-/// Ordered 4-step real hardware / 20T edge closed loop.
+/// Ordered 4-step real hardware closed loop.
 pub const REAL_STEPS: [WorkflowStepSpec; STEP_COUNT] = [
     WorkflowStepSpec {
         index: 0,
-        label_en: "1. Rig Setup",
-        label_zh: "1. 实机接入",
+        label_en: "1. Connect Robot",
+        label_zh: "① 连接真机",
         target: WorkflowTarget::Screen {
             screen: Screen::Hardware,
             simulation: false,
@@ -87,8 +87,8 @@ pub const REAL_STEPS: [WorkflowStepSpec; STEP_COUNT] = [
     },
     WorkflowStepSpec {
         index: 1,
-        label_en: "2. Real Capture",
-        label_zh: "2. 实机采集",
+        label_en: "2. Capture Data",
+        label_zh: "② 采集数据",
         target: WorkflowTarget::Screen {
             screen: Screen::Record,
             simulation: false,
@@ -96,14 +96,14 @@ pub const REAL_STEPS: [WorkflowStepSpec; STEP_COUNT] = [
     },
     WorkflowStepSpec {
         index: 2,
-        label_en: "3. Policy Train",
-        label_zh: "3. 实机训练",
+        label_en: "3. Train Policy",
+        label_zh: "③ 训练模型",
         target: WorkflowTarget::Panel("nexus_train"),
     },
     WorkflowStepSpec {
         index: 3,
-        label_en: "4. 20T Live",
-        label_zh: "4. 20T 运行",
+        label_en: "4. Run on Robot",
+        label_zh: "④ 真机运行",
         target: WorkflowTarget::Panel("node_status"),
     },
 ];
@@ -124,35 +124,44 @@ impl WorkflowTrack {
         }
     }
 
+    pub fn guide_prefix(language: Language) -> &'static str {
+        match language {
+            Language::Chinese => "操作引导",
+            Language::English => "Guide",
+        }
+    }
+
     pub fn mode_label(self, language: Language) -> &'static str {
         match (self, language) {
             (WorkflowTrack::Sim, Language::Chinese) => "SIM 仿真",
-            (WorkflowTrack::Sim, Language::English) => "SIM Loop",
-            (WorkflowTrack::Real, Language::Chinese) => "REAL 实机/20T",
-            (WorkflowTrack::Real, Language::English) => "REAL / 20T",
+            (WorkflowTrack::Sim, Language::English) => "SIM",
+            (WorkflowTrack::Real, Language::Chinese) => "真机实操",
+            (WorkflowTrack::Real, Language::English) => "Real Robot",
         }
     }
 
     /// Explicit source & safety guard badge text (`ST-21` + `ST-17`).
     ///
-    /// Includes the active step counter (`[k/4]`) when on a mapped step so users
-    /// can read workflow, step index, and data provenance in one glance.
+    /// Includes the active step counter (`第 k/4 步` / `Step k/4`) when on a mapped step.
     pub fn source_badge(self, active_step: Option<usize>, language: Language) -> String {
-        let step_tag = active_step
-            .map(|idx| format!(" [{}/{}]", idx + 1, STEP_COUNT))
+        let zh_step = active_step
+            .map(|idx| format!(" · 第 {}/{} 步", idx + 1, STEP_COUNT))
+            .unwrap_or_default();
+        let en_step = active_step
+            .map(|idx| format!(" · Step {}/{}", idx + 1, STEP_COUNT))
             .unwrap_or_default();
         match (self, language) {
             (WorkflowTrack::Sim, Language::Chinese) => {
-                format!("SIM 仿真源{step_tag} · 产物不代表实机就绪")
+                format!("仿真模式{zh_step} · 离线验证")
             }
             (WorkflowTrack::Sim, Language::English) => {
-                format!("SIM Source{step_tag} · Not hardware-qualified")
+                format!("SIM{en_step} · Offline only")
             }
             (WorkflowTrack::Real, Language::Chinese) => {
-                format!("REAL 实机/20T{step_tag} · 低速受监督 · 禁仿真替代")
+                format!("真机模式{zh_step} · 低速监护")
             }
             (WorkflowTrack::Real, Language::English) => {
-                format!("REAL/20T{step_tag} · Supervised · No sim fallback")
+                format!("Real Robot{en_step} · Supervised")
             }
         }
     }
@@ -282,16 +291,16 @@ mod tests {
     #[test]
     fn badges_clearly_distinguish_sim_and_real_provenance() {
         let sim_zh = WorkflowTrack::Sim.source_badge(Some(1), Language::Chinese);
-        assert!(sim_zh.contains("SIM") && sim_zh.contains("[2/4]") && sim_zh.contains("不代表实机就绪"));
+        assert!(sim_zh.contains("仿真模式") && sim_zh.contains("第 2/4 步") && sim_zh.contains("离线验证"));
 
         let real_zh = WorkflowTrack::Real.source_badge(Some(0), Language::Chinese);
-        assert!(real_zh.contains("REAL") && real_zh.contains("[1/4]") && real_zh.contains("禁仿真替代"));
+        assert!(real_zh.contains("真机模式") && real_zh.contains("第 1/4 步") && real_zh.contains("低速监护"));
 
         let sim_en = WorkflowTrack::Sim.source_badge(Some(2), Language::English);
-        assert!(sim_en.contains("SIM") && sim_en.contains("[3/4]") && sim_en.contains("Not hardware-qualified"));
+        assert!(sim_en.contains("SIM") && sim_en.contains("Step 3/4") && sim_en.contains("Offline only"));
 
         let real_en = WorkflowTrack::Real.source_badge(Some(3), Language::English);
-        assert!(real_en.contains("REAL/20T") && real_en.contains("[4/4]") && real_en.contains("No sim fallback"));
+        assert!(real_en.contains("Real Robot") && real_en.contains("Step 4/4") && real_en.contains("Supervised"));
     }
 
     #[test]

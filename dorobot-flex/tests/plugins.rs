@@ -4097,3 +4097,231 @@ mod capture_review_tests {
         }
     }
 }
+
+#[test]
+fn robot_manager_cfg_section_stays_top_aligned_and_accepts_typed_text() {
+    use dorobot_flex::api::robotics::*;
+
+    struct RoboticsMock {
+        mock: MockBackend,
+        state: RoboticsSnapshot,
+    }
+    impl Backend for RoboticsMock {
+        fn robotics(&self) -> Option<&RoboticsSnapshot> {
+            Some(&self.state)
+        }
+        fn screen(&self) -> dorobot_flex::api::Screen {
+            self.mock.screen()
+        }
+        fn library(&self) -> &dorobot_flex::api::LibraryState {
+            self.mock.library()
+        }
+        fn hardware(&self) -> &dorobot_flex::api::HardwareState {
+            self.mock.hardware()
+        }
+        fn record(&self) -> &dorobot_flex::api::RecordState {
+            self.mock.record()
+        }
+        fn playback(&self) -> &dorobot_flex::api::PlaybackState {
+            self.mock.playback()
+        }
+        fn eval(&self) -> &dorobot_flex::api::EvalState {
+            self.mock.eval()
+        }
+        fn dispatch(&mut self, intent: Intent) {
+            self.mock.dispatch(intent);
+        }
+    }
+
+    let mut state = RoboticsSnapshot::default();
+    let unavailable = serde_json::json!({"available":false,"missing":["No adapter"]});
+    let asset: std::sync::Arc<RobotAsset> = std::sync::Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "schema":"dorobot.robot-asset.v1",
+            "meta":{"reference":{"id":"g1.asset","version":1},"name":"Unitree G1","description":""},
+            "content_sha256":"abc",
+            "archive":"imports/robots/g1",
+            "urdf":"g1.urdf",
+            "srdf":null,
+            "category":"humanoid",
+            "source":"Unitree",
+            "license":"BSD",
+            "files":[],
+            "robot_name":"g1_29dof",
+            "root_link":"pelvis",
+            "links":["pelvis"],
+            "joints":[],
+            "sensors":[],
+            "control_interfaces":[],
+            "semantic_groups":[],
+            "import":{"available":true,"missing":[]},
+            "preview":unavailable,
+            "simulation":unavailable,
+            "training":unavailable
+        }))
+        .unwrap(),
+    );
+    state
+        .resources
+        .robot_assets
+        .insert(asset.meta.reference.key(), asset);
+    let backend = std::rc::Rc::new(std::cell::RefCell::new(RoboticsMock {
+        mock: MockBackend::new(),
+        state,
+    }));
+
+    let slot: std::rc::Rc<std::cell::RefCell<Option<WidgetRef>>> = Default::default();
+    let reg_rc: std::rc::Rc<std::cell::RefCell<Option<PluginRegistry>>> = Default::default();
+    let app = slot.clone();
+    let reg_cb = reg_rc.clone();
+    let bk_cb = backend.clone();
+    let mut cx = Cx::new(Box::new(move |cx, event| {
+        if let Event::Actions(actions) = event {
+            if let Some(ref mut reg) = *reg_cb.borrow_mut() {
+                reg.handle_actions(cx, actions, &mut *bk_cb.borrow_mut());
+            }
+        }
+        let root = app.borrow().clone();
+        if let Some(root) = root {
+            root.handle_event(cx, event, &mut Scope::empty());
+        }
+    }));
+    cx.init_cx_os();
+    let mut registry = dorobot_flex::plugins::builtin_plugins();
+    cx.with_vm(|vm| {
+        dorobot_studio_core::register_ui(vm);
+        registry.register_widgets(vm);
+        assert!(vm.take_errors().is_empty());
+    });
+    let host_root = cx.with_vm(|vm| {
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.* use mod.widgets.*
+            View{
+                width: Fill height: Fill flow: Down
+                pages := View{width: Fill height: Fill}
+            }
+        });
+        WidgetRef::script_from_value(vm, value)
+    });
+    let pages = host_root.widget(&cx, ids!(pages));
+    registry.mount(&mut cx, &pages).unwrap();
+    registry.select("robot_manager").unwrap();
+    *reg_rc.borrow_mut() = Some(registry);
+    *slot.borrow_mut() = Some(host_root.clone());
+    let mut target = ui_checks::UiCheckTarget::new(&mut cx);
+    let mut localizer = dorobot_flex::i18n::Localizer::default();
+
+    let sync_and_draw = |cx: &mut Cx, reg_rc: &std::rc::Rc<std::cell::RefCell<Option<PluginRegistry>>>, host_root: &WidgetRef, target: &mut ui_checks::UiCheckTarget, backend: &std::rc::Rc<std::cell::RefCell<RoboticsMock>>, localizer: &mut dorobot_flex::i18n::Localizer| {
+        let bk = backend.borrow();
+        let context = PanelContext {
+            language: dorobot_studio_core::i18n::Language::Chinese,
+            backend: &*bk,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        reg_rc.borrow_mut().as_mut().unwrap().sync(cx, &context);
+        drop(bk);
+        let mut protected = std::collections::HashSet::new();
+        let rm = host_root.widget(cx, ids!(robot_manager));
+        if !rm.is_empty() {
+            protected.insert(rm.widget_uid());
+        }
+        localizer.apply(cx, host_root, dorobot_studio_core::i18n::Language::Chinese, &protected);
+        target.draw(cx, host_root, DRAWN_SIZE);
+        target.draw(cx, host_root, DRAWN_SIZE);
+    };
+
+    sync_and_draw(&mut cx, &reg_rc, &host_root, &mut target, &backend, &mut localizer);
+
+    let click_at = |cx: &mut Cx, x: f64, y: f64, t: f64| {
+        let button_raw_bits = MouseButton::PRIMARY.bits();
+        cx.dispatch_studio_msg(
+            studio::StudioToApp::MouseDown(studio::RemoteMouseDown {
+                button_raw_bits,
+                x,
+                y,
+                time: t,
+                modifiers: Default::default(),
+            }),
+            CxWindowPool::id_zero(),
+            Vec2d::default(),
+        );
+        cx.dispatch_studio_msg(
+            studio::StudioToApp::MouseUp(studio::RemoteMouseUp {
+                button_raw_bits,
+                x,
+                y,
+                time: t + 0.05,
+                modifiers: Default::default(),
+            }),
+            CxWindowPool::id_zero(),
+            Vec2d::default(),
+        );
+    };
+
+    // Select first robot asset in left list
+    let root = pages.widget(&cx, ids!(robot_manager));
+    let asset_rect = root.widget(&cx, ids!(rm_assets.rm_asset_0.btn)).area().rect(&cx);
+    click_at(&mut cx, asset_rect.pos.x + asset_rect.size.x / 2.0, asset_rect.pos.y + asset_rect.size.y / 2.0, 1.0);
+    sync_and_draw(&mut cx, &reg_rc, &host_root, &mut target, &backend, &mut localizer);
+
+    // Base & scene header must sit immediately below rm_context (never shoved to bottom-right).
+    let ctx_rect = root.widget(&cx, ids!(rm_context)).area().rect(&cx);
+    let toggle_rect = root.widget(&cx, ids!(rm_cfg_toggle)).area().rect(&cx);
+    let gap = toggle_rect.pos.y - (ctx_rect.pos.y + ctx_rect.size.y);
+    assert!(
+        gap >= 0.0 && gap <= 20.0,
+        "rm_cfg_toggle drifted below rm_context: ctx={ctx_rect:?}, toggle={toggle_rect:?}, gap={gap}"
+    );
+
+    // Expand Base & scene config via real click
+    click_at(&mut cx, toggle_rect.pos.x + toggle_rect.size.x / 2.0, toggle_rect.pos.y + toggle_rect.size.y / 2.0, 3.0);
+    sync_and_draw(&mut cx, &reg_rc, &host_root, &mut target, &backend, &mut localizer);
+    assert!(root.widget(&cx, ids!(rm_cfg_body)).visible());
+
+    // Hover ? badge then leave
+    let help_rect = root.widget(&cx, ids!(rm_cfg_help)).area().rect(&cx);
+    cx.dispatch_studio_msg(
+        studio::StudioToApp::MouseMove(studio::RemoteMouseMove {
+            x: help_rect.pos.x + 5.0,
+            y: help_rect.pos.y + 5.0,
+            time: 4.0,
+            modifiers: Default::default(),
+        }),
+        CxWindowPool::id_zero(),
+        Vec2d::default(),
+    );
+    cx.dispatch_studio_msg(
+        studio::StudioToApp::MouseMove(studio::RemoteMouseMove {
+            x: 10.0,
+            y: 10.0,
+            time: 4.1,
+            modifiers: Default::default(),
+        }),
+        CxWindowPool::id_zero(),
+        Vec2d::default(),
+    );
+
+    // Click rm_cfg_name and type Chinese + ASCII text
+    let input_rect = root.widget(&cx, ids!(rm_cfg_name)).area().rect(&cx);
+    assert!(input_rect.size.x > 100.0 && input_rect.size.y >= 28.0);
+    click_at(&mut cx, input_rect.pos.x + input_rect.size.x / 2.0, input_rect.pos.y + input_rect.size.y / 2.0, 6.0);
+    assert!(cx.has_key_focus(root.widget(&cx, ids!(rm_cfg_name)).area()));
+    sync_and_draw(&mut cx, &reg_rc, &host_root, &mut target, &backend, &mut localizer);
+    cx.dispatch_studio_msg(
+        studio::StudioToApp::TextInput(TextInputEvent {
+            input: "G1 抓木块".into(),
+            ..Default::default()
+        }),
+        CxWindowPool::id_zero(),
+        Vec2d::default(),
+    );
+    sync_and_draw(&mut cx, &reg_rc, &host_root, &mut target, &backend, &mut localizer);
+    assert_eq!(root.text_input(&mut cx, ids!(rm_cfg_name)).text(), "G1 抓木块");
+    cx.with_vm(|vm| {
+        let errs = vm.take_errors();
+        assert!(errs.is_empty(), "{errs:?}");
+    });
+}
