@@ -252,6 +252,75 @@ pub fn validate_remote_root(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Strictly validate that `path` is a dedicated deployment subdirectory (never `~`, `~/`, `/`,
+/// `/home/<user>`, `~/.local`, `~/.config`, `~/bin`, or a bare relative path) safe for remote
+/// provisioning and decommission cleanup.
+pub fn validate_remote_deploy_root(path: &str) -> Result<(), String> {
+    validate_remote_root(path)?;
+    let trimmed = path.trim();
+    if trimmed.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '!' | '#' | '%')
+    }) {
+        return Err("remote_root_dir must not contain whitespace or shell glob/expansion chars".into());
+    }
+    if trimmed == "~" || trimmed == "~/" || trimmed == "/" {
+        return Err("remote_root_dir must point to a dedicated deployment subdirectory".into());
+    }
+    let (is_home_rel, rest) = if let Some(r) = trimmed.strip_prefix("~/") {
+        if r.contains('~') {
+            return Err("remote_root_dir '~' is only allowed as leading '~/' prefix".into());
+        }
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('/') {
+        if r.contains('~') {
+            return Err("remote_root_dir '~' is only allowed as leading '~/' prefix".into());
+        }
+        (false, r)
+    } else {
+        return Err("remote_root_dir must start with '~/' or '/'".into());
+    };
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
+        return Err("remote_root_dir must point to a dedicated deployment subdirectory".into());
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return Err("remote_root_dir must not contain empty, '.', or '..' path segments".into());
+    }
+    if !is_home_rel {
+        const SYSTEM_TOP_DIRS: &[&str] = &[
+            "tmp", "opt", "usr", "var", "etc", "home", "root", "bin", "sbin", "lib", "lib64",
+            "srv", "run", "dev", "proc", "sys", "boot", "Users", "System", "Library",
+            "Applications",
+        ];
+        if segments.len() == 1 && SYSTEM_TOP_DIRS.contains(&segments[0]) {
+            return Err("remote_root_dir must not target a top-level system directory".into());
+        }
+        if matches!(segments[0], "home" | "Users") && segments.len() < 3 {
+            return Err("remote_root_dir must not target a user home directory directly".into());
+        }
+        if segments[0] == "etc"
+            || (segments[0] == "usr" && segments.get(1) == Some(&"local") && segments.len() <= 3)
+            || (segments[0] == "usr" && segments.get(1) == Some(&"bin"))
+            || (segments[0] == "var" && segments.get(1) == Some(&"tmp") && segments.len() == 2)
+        {
+            return Err("remote_root_dir must not target a shared system directory".into());
+        }
+    }
+    const FORBIDDEN_LEAVES: &[&str] = &[
+        "bin", "worker", "work", ".local", ".config", ".cache", ".ssh", "share", "tmp",
+        "Desktop", "Documents", "Downloads", "root", "home", "Users", "opt", "usr", "var", "etc",
+        "srv", "local",
+    ];
+    let leaf = *segments.last().unwrap_or(&"");
+    if FORBIDDEN_LEAVES.contains(&leaf) {
+        return Err(format!(
+            "remote_root_dir leaf '{leaf}' is too generic; use a dedicated directory such as ~/.local/share/dorobot-node"
+        ));
+    }
+    Ok(())
+}
+
 impl ComputeNodeConfig {
     pub fn validate(&self) -> Result<(), String> {
         validate_node_id(&self.node_id)?;
@@ -266,7 +335,7 @@ impl ComputeNodeConfig {
         if self.remote_daemon_port == 0 {
             return Err("remote_daemon_port must be 1..=65535".into());
         }
-        validate_remote_root(&self.remote_root_dir)?;
+        validate_remote_deploy_root(&self.remote_root_dir)?;
         if let Some(ref py) = self.remote_python_override {
             let p = py.trim();
             if !p.is_empty() {
@@ -437,6 +506,42 @@ mod tests {
         let mut bad_root = sample_node();
         bad_root.remote_root_dir = "/tmp;rm -rf /".into();
         assert!(bad_root.validate().is_err());
+
+        for unsafe_dir in [
+            "~",
+            "~/",
+            "/",
+            "/tmp",
+            "/opt",
+            "/home/ubuntu",
+            "~/.local",
+            "~/.config",
+            "~/bin",
+            "~/work",
+            "/usr/local",
+            "/usr/local/bin",
+            "/var/tmp",
+            "/opt/my dir",
+            "/opt/dorobot*",
+            "relative/dir",
+            "/opt//dorobot-node",
+        ] {
+            let err = validate_remote_deploy_root(unsafe_dir);
+            assert!(err.is_err(), "expected reject for unsafe deploy root {unsafe_dir:?}");
+        }
+        for safe_dir in [
+            "~/.local/share/dorobot-node",
+            "~/dorobot-node",
+            "/opt/dorobot-node",
+            "/srv/dorobot-train",
+            "/home/ubuntu/dorobot-node",
+            "/tmp/dorobot-node-test",
+        ] {
+            assert!(
+                validate_remote_deploy_root(safe_dir).is_ok(),
+                "expected accept for safe deploy root {safe_dir:?}"
+            );
+        }
 
         let node = sample_node();
         assert!(node.to_target_config(Some("http://127.0.0.1:18590"), None).is_ok());

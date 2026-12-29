@@ -5,8 +5,8 @@
 
 use super::{
     compute_nodes::{
-        ComputeNodeConfig, DaemonSupervisorKind, NodeAuthKind, NodeGpuTelemetry, NodeRuntimeSecret,
-        NodeTransportMode,
+        validate_remote_deploy_root, ComputeNodeConfig, DaemonSupervisorKind, NodeAuthKind,
+        NodeGpuTelemetry, NodeRuntimeSecret, NodeTransportMode,
     },
     is_valid_sha256_hex,
     train_gateway::{compute_checkpoint_sha256, safe_extract_tar, DAEMON_VERSION},
@@ -306,6 +306,108 @@ impl SystemOpenSshRunner {
     }
 }
 
+fn read_capped_stream<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn finish_child_with_stdin_timeout(
+    mut child: Child,
+    stdin_bytes: &[u8],
+    timeout: std::time::Duration,
+) -> Result<SshCommandOutput, TrainingError> {
+    const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = stdout_pipe.map(|r| std::thread::spawn(move || read_capped_stream(r, MAX_STREAM_BYTES)));
+    let stderr_thread = stderr_pipe.map(|r| std::thread::spawn(move || read_capped_stream(r, MAX_STREAM_BYTES)));
+
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        let r = stdin.write_all(stdin_bytes);
+        drop(stdin);
+        r
+    } else {
+        Ok(())
+    };
+    if let Err(e) = write_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stdout_thread {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_thread {
+            let _ = h.join();
+        }
+        return Err(TrainingError::Transport(format!(
+            "SSH stdin write failed: {e}"
+        )));
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_thread {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_thread {
+                        let _ = h.join();
+                    }
+                    return Err(TrainingError::Timeout(format!(
+                        "SSH command timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_thread {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_thread {
+                    let _ = h.join();
+                }
+                return Err(SystemOpenSshRunner::map_ssh_io_error(e));
+            }
+        }
+    };
+    let stdout_bytes = stdout_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(SshCommandOutput {
+        exit_code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    })
+}
+
+fn finish_child_with_stdin(
+    child: Child,
+    stdin_bytes: &[u8],
+) -> Result<SshCommandOutput, TrainingError> {
+    finish_child_with_stdin_timeout(child, stdin_bytes, std::time::Duration::from_secs(60))
+}
+
 impl SshCommandRunner for SystemOpenSshRunner {
     fn run_ssh(
         &self,
@@ -342,18 +444,8 @@ impl SshCommandRunner for SystemOpenSshRunner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(Self::map_ssh_io_error)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_bytes)
-                .map_err(|e| TrainingError::Transport(format!("SSH stdin write failed: {e}")))?;
-        }
-        let output = child.wait_with_output().map_err(Self::map_ssh_io_error)?;
-        Ok(SshCommandOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        let child = cmd.spawn().map_err(Self::map_ssh_io_error)?;
+        finish_child_with_stdin(child, stdin_bytes)
     }
 
     fn upload_file(
@@ -621,6 +713,7 @@ impl<R: SshCommandRunner> NodeProvisionManager<R> {
         workbench_dir: &Path,
     ) -> Result<String, TrainingError> {
         cfg.validate().map_err(TrainingError::InvalidConfig)?;
+        validate_remote_deploy_root(&cfg.remote_root_dir).map_err(TrainingError::InvalidConfig)?;
         let token = match secret.and_then(|s| s.bearer_token.as_deref()) {
             Some(raw) if !raw.is_empty() => validate_node_bearer_token(raw)?.to_string(),
             _ => generate_bearer_token_256bit(),
@@ -644,7 +737,24 @@ impl<R: SshCommandRunner> NodeProvisionManager<R> {
             }
         }
         let mkdir_cmd = format!(
-            "mkdir -p \"{sh_root}/bin\" \"{sh_root}/worker\" \"{sh_root}/work\" \"$HOME/.config/dorobot-node\" && chmod 700 \"$HOME/.config/dorobot-node\""
+            "set -eu; ROOT=\"{sh_root}\"; \
+            if [ -z \"$ROOT\" ] || [ \"$ROOT\" = \"/\" ] || [ \"$ROOT\" = \"$HOME\" ]; then echo \"refusing unsafe deploy root\" >&2; exit 2; fi; \
+            if [ -L \"$ROOT\" ] || [ -L \"$ROOT/bin\" ] || [ -L \"$ROOT/worker\" ] || [ -L \"$ROOT/work\" ]; then echo \"refusing symlink deploy path\" >&2; exit 2; fi; \
+            if [ -e \"$ROOT\" ]; then \
+              REAL_ROOT=\"$(readlink -f \"$ROOT\" 2>/dev/null || echo \"$ROOT\")\"; \
+              case \"$REAL_ROOT\" in /|\"$HOME\"|/tmp|/opt|/usr|/var|/etc|/home|/root) echo \"refusing system canonical deploy root: $REAL_ROOT\" >&2; exit 2;; esac; \
+              if [ -d \"$ROOT\" ] && [ -n \"$(ls -A \"$ROOT\" 2>/dev/null)\" ]; then \
+                if [ -f \"$ROOT/.dorobot-train-node\" ]; then \
+                  grep -qx 'managed_by=dorobot-studio' \"$ROOT/.dorobot-train-node\" && grep -qx 'node_id={node_id}' \"$ROOT/.dorobot-train-node\" || {{ echo \"refusing deploy: ownership marker belongs to another node\" >&2; exit 4; }}; \
+                elif [ ! -f \"$ROOT/bin/dorobot-train-gateway\" ]; then \
+                  echo \"refusing deploy: target directory is non-empty and unmanaged\" >&2; exit 5; \
+                fi; \
+              fi; \
+            fi; \
+            mkdir -p \"$ROOT/bin\" \"$ROOT/worker\" \"$ROOT/work\" \"$HOME/.config/dorobot-node\" && chmod 700 \"$HOME/.config/dorobot-node\" && \
+            printf 'managed_by=dorobot-studio\\nnode_id=%s\\nversion=%s\\n' '{node_id}' '{ver}' > \"$ROOT/.dorobot-train-node\"",
+            node_id = cfg.node_id,
+            ver = DAEMON_VERSION
         );
         let mk_out = self.runner.run_ssh(cfg, secret, &mkdir_cmd)?;
         if mk_out.exit_code != 0 {
@@ -715,6 +825,7 @@ impl<R: SshCommandRunner> NodeProvisionManager<R> {
         purge_work_history: bool,
     ) -> Result<(), TrainingError> {
         cfg.validate().map_err(TrainingError::InvalidConfig)?;
+        validate_remote_deploy_root(&cfg.remote_root_dir).map_err(TrainingError::InvalidConfig)?;
         if let Some(jid) = active_job_id {
             if !cancel_confirmed {
                 return Err(TrainingError::Busy(format!(
@@ -733,12 +844,23 @@ impl<R: SshCommandRunner> NodeProvisionManager<R> {
             }
         };
         let purge_part = if purge_work_history {
-            "rm -rf \"$ROOT/work\""
+            "; rm -rf \"$ROOT/work\""
         } else {
-            "true"
+            ""
         };
         let cmd = format!(
-            "ROOT=\"{sh_root}\"; {stop_part}; rm -f \"$HOME/.config/dorobot-node/token.env\"; rm -rf \"$ROOT/bin\" \"$ROOT/worker\"; {purge_part}"
+            "set -eu; ROOT=\"{sh_root}\"; \
+            if [ -z \"$ROOT\" ] || [ \"$ROOT\" = \"/\" ] || [ \"$ROOT\" = \"$HOME\" ]; then echo \"refusing unsafe decommission root\" >&2; exit 2; fi; \
+            if [ -L \"$ROOT\" ] || [ -L \"$ROOT/bin\" ] || [ -L \"$ROOT/worker\" ] || [ -L \"$ROOT/work\" ]; then echo \"refusing decommission on symlink path\" >&2; exit 2; fi; \
+            REAL_ROOT=\"$(readlink -f \"$ROOT\" 2>/dev/null || echo \"$ROOT\")\"; \
+            case \"$REAL_ROOT\" in /|\"$HOME\"|/tmp|/opt|/usr|/var|/etc|/home|/root) echo \"refusing system canonical decommission root: $REAL_ROOT\" >&2; exit 2;; esac; \
+            if [ -f \"$ROOT/.dorobot-train-node\" ]; then \
+              grep -qx 'managed_by=dorobot-studio' \"$ROOT/.dorobot-train-node\" && grep -qx 'node_id={node_id}' \"$ROOT/.dorobot-train-node\" || {{ echo \"refusing decommission: ownership marker mismatch for {node_id}\" >&2; exit 4; }}; \
+            elif [ ! -f \"$ROOT/bin/dorobot-train-gateway\" ]; then \
+              echo \"refusing decommission: dorobot deployment marker missing under $ROOT\" >&2; exit 3; \
+            fi; \
+            {stop_part}; rm -f \"$HOME/.config/dorobot-node/token.env\" \"$ROOT/.dorobot-train-node\"; rm -rf \"$ROOT/bin\" \"$ROOT/worker\"{purge_part}",
+            node_id = cfg.node_id
         );
         let out = self.runner.run_ssh(cfg, secret, &cmd)?;
         if out.exit_code != 0 {
@@ -980,6 +1102,8 @@ mod tests {
         assert!(msg.contains("SystemdUser"));
         let cmds = runner.commands.lock().unwrap().join("\n");
         assert!(cmds.contains("sha256sum -c"));
+        assert!(cmds.contains(".dorobot-train-node"));
+        assert!(cmds.contains("managed_by=dorobot-studio"));
         assert!(cmds.contains("chmod 600"));
         assert!(cmds.contains("systemctl --user enable dorobot-train-gateway.service && systemctl --user restart dorobot-train-gateway.service"));
 
@@ -1000,6 +1124,10 @@ mod tests {
         mgr.decommission_node(&cfg, None, Some("job-1"), true, false).unwrap();
         let last_cmd = runner.commands.lock().unwrap().last().cloned().unwrap();
         assert!(!last_cmd.contains("rm -rf \"$ROOT/work\""));
+        assert!(last_cmd.contains(".dorobot-train-node"));
+        assert!(last_cmd.contains("managed_by=dorobot-studio"));
+        assert!(last_cmd.contains("bin/dorobot-train-gateway"));
+        assert!(last_cmd.contains("[ -L \"$ROOT\" ]"));
         assert!(last_cmd.contains("rm -f \"$HOME/.config/dorobot-node/token.env\""));
 
         // Explicit purge removes work dir
@@ -1181,6 +1309,8 @@ mod tests {
         assert!(start_cmd.contains("XDG_RUNTIME_DIR") && start_cmd.contains("DBUS_SESSION_BUS_ADDRESS"));
         let decom_cmd = cmds.last().unwrap();
         assert!(decom_cmd.contains("ROOT=\"$HOME/.local/share/dorobot-node\""), "{decom_cmd}");
+        assert!(decom_cmd.contains(".dorobot-train-node"), "{decom_cmd}");
+        assert!(decom_cmd.contains("bin/dorobot-train-gateway"), "{decom_cmd}");
         assert!(decom_cmd.contains("XDG_RUNTIME_DIR") && decom_cmd.contains("DBUS_SESSION_BUS_ADDRESS"));
 
         let uploads = runner.uploads.lock().unwrap().clone();
@@ -1244,5 +1374,82 @@ mod tests {
             assert!(bad_runner.uploads.lock().unwrap().is_empty(), "invalid token must fail BEFORE any SCP upload");
             assert!(bad_runner.stdin_payloads.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn red_green_issue150_decommission_rejects_broad_root_and_stdin_error_reaps_child() {
+        let runner = MockRunner::default();
+        let mgr = NodeProvisionManager::new(runner.clone());
+        for bad_root in ["~", "/", "/home/trainer", "~/.local", "~/bin"] {
+            let mut bad_cfg = node(DaemonSupervisorKind::SystemdUser);
+            bad_cfg.remote_root_dir = bad_root.into();
+            let err = mgr
+                .decommission_node(&bad_cfg, None, None, true, true)
+                .unwrap_err();
+            assert!(
+                matches!(err, TrainingError::InvalidConfig(_)),
+                "expected InvalidConfig for {bad_root:?}, got {err:?}"
+            );
+        }
+        assert!(
+            runner.commands.lock().unwrap().is_empty(),
+            "rejected deploy roots must never execute any remote SSH command"
+        );
+
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Keep a PID check handle by waiting briefly before writing 256 KiB to trigger BrokenPipe.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let payload = vec![b'x'; 256 * 1024];
+        let err = finish_child_with_stdin(child, &payload).unwrap_err();
+        assert!(
+            matches!(err, TrainingError::Transport(ref m) if m.contains("SSH stdin write failed")),
+            "expected Transport stdin write error, got {err:?}"
+        );
+
+        // Concurrent stdout draining prevents pipe deadlock when child emits >64 KiB stdout
+        // before draining stdin.
+        #[cfg(windows)]
+        let noisy = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.Write('A' * 131072); [void][Console]::In.ReadToEnd()",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let noisy = Command::new("sh")
+            .args(["-c", "head -c 131072 /dev/zero | tr '\\0' 'A'; cat >/dev/null"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let noisy_out = finish_child_with_stdin_timeout(
+            noisy,
+            &vec![b'B'; 128 * 1024],
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(noisy_out.exit_code, 0);
+        assert!(noisy_out.stdout.len() >= 131_072);
     }
 }
