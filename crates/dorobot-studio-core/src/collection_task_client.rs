@@ -144,6 +144,8 @@ pub struct HealthInfo {
     pub version: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub max_episode_upload_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -434,6 +436,22 @@ pub struct CreateCollectionTaskRequest {
 }
 
 pub const MAX_CREATE_TASK_BYTES: usize = 65_536;
+pub const DEFAULT_EPISODE_UPLOAD_TIMEOUT_SECS: u64 = 60;
+pub const MAX_EPISODE_UPLOAD_TIMEOUT_SECS: u64 = 1800;
+
+/// Scale upload timeout proportionally to archive size (`60s + 1s/MiB`, clamped to `[60s, 1800s]`)
+/// so large LeRobot v3 single-episode archives do not fail prematurely at a hardcoded 60 seconds.
+pub fn compute_episode_upload_timeout(total_bytes: u64) -> Duration {
+    let extra_secs = total_bytes / (1024 * 1024);
+    Duration::from_secs(
+        DEFAULT_EPISODE_UPLOAD_TIMEOUT_SECS
+            .saturating_add(extra_secs)
+            .clamp(
+                DEFAULT_EPISODE_UPLOAD_TIMEOUT_SECS,
+                MAX_EPISODE_UPLOAD_TIMEOUT_SECS,
+            ),
+    )
+}
 
 impl CreateCollectionTaskRequest {
     pub fn validate(&self) -> Result<(), CloudTaskError> {
@@ -766,6 +784,14 @@ impl CloudTaskError {
                 match code {
                     "E_AUTH_INVALID_CREDENTIALS" => return Self::InvalidCredentials,
                     "E_SELF_CLAIM_FORBIDDEN" => return Self::SelfClaimForbidden,
+                    "E_CLOUD_VALIDATION_FAILED" => {
+                        let detail = val
+                            .get("detail")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Validation failed")
+                            .to_string();
+                        return Self::ValidationFailed(detail);
+                    }
                     "E_PROJECT_HAS_TASKS" => return Self::ProjectHasTasks,
                     "E_TASK_NOT_DELETABLE" => return Self::TaskNotDeletable,
                     "E_TASK_CLOSED" => return Self::TaskClosed,
@@ -1266,16 +1292,18 @@ impl CloudTaskClient {
         );
         body.extend_from_slice(archive_bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let total_len = body.len() as u64;
 
         let mut req = self
             .agent
             .post(url.as_str())
-            .timeout(Duration::from_secs(60))
+            .timeout(compute_episode_upload_timeout(total_len))
             .set("Authorization", &format!("Bearer {}", self.token))
             .set(
                 "Content-Type",
                 &format!("multipart/form-data; boundary={boundary}"),
-            );
+            )
+            .set("Content-Length", &total_len.to_string());
         let idem = idempotency_key.trim();
         if !idem.is_empty() && idem.bytes().all(|b| b.is_ascii_graphic()) {
             req = req.set("X-Idempotency-Key", idem);
@@ -1290,6 +1318,30 @@ impl CloudTaskClient {
         archive_path: &Path,
         filename: &str,
         idempotency_key: &str,
+    ) -> Result<UploadEpisodeReceipt, CloudTaskError> {
+        let file = File::open(archive_path)
+            .map_err(|e| CloudTaskError::ValidationFailed(format!("open archive failed: {e}")))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| CloudTaskError::ValidationFailed(format!("stat archive failed: {e}")))?
+            .len();
+        self.upload_episode_file_with_timeout(
+            dataset_id,
+            archive_path,
+            filename,
+            idempotency_key,
+            compute_episode_upload_timeout(file_len),
+        )
+    }
+
+    /// Stream a single-episode tar archive directly from disk using an explicit request timeout.
+    pub fn upload_episode_file_with_timeout(
+        &self,
+        dataset_id: &str,
+        archive_path: &Path,
+        filename: &str,
+        idempotency_key: &str,
+        timeout: Duration,
     ) -> Result<UploadEpisodeReceipt, CloudTaskError> {
         let file = File::open(archive_path)
             .map_err(|e| CloudTaskError::ValidationFailed(format!("open archive failed: {e}")))?;
@@ -1324,7 +1376,7 @@ impl CloudTaskClient {
         let mut req = self
             .agent
             .post(url.as_str())
-            .timeout(Duration::from_secs(60))
+            .timeout(timeout)
             .set("Authorization", &format!("Bearer {}", self.token))
             .set(
                 "Content-Type",
@@ -2131,5 +2183,22 @@ mod tests {
         client.delete_task("task-1").unwrap();
         client.release_dataset_lease("ds-1", "lease-1").unwrap();
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn red_green_issue150_upload_timeout_scales_with_archive_size() {
+        assert_eq!(compute_episode_upload_timeout(0), Duration::from_secs(60));
+        assert_eq!(
+            compute_episode_upload_timeout(128 * 1024 * 1024),
+            Duration::from_secs(188)
+        );
+        assert_eq!(
+            compute_episode_upload_timeout(512 * 1024 * 1024),
+            Duration::from_secs(572)
+        );
+        assert_eq!(
+            compute_episode_upload_timeout(10 * 1024 * 1024 * 1024),
+            Duration::from_secs(1800)
+        );
     }
 }
