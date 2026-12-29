@@ -83,7 +83,7 @@ fn parse_pax_path(data: &[u8]) -> Result<Option<String>, String> {
         let rec_len: usize = len_str
             .parse()
             .map_err(|_| format!("invalid PAX record length: {len_str:?}"))?;
-        if rec_len == 0 || pos.checked_add(rec_len).is_none_or(|end| end > data.len()) {
+        if rec_len <= sp + 1 || pos.checked_add(rec_len).is_none_or(|end| end > data.len()) {
             return Err("truncated PAX extended header record".into());
         }
         let rec = &data[pos + sp + 1..pos + rec_len];
@@ -2520,5 +2520,31 @@ mod tests {
             .unwrap();
         assert_eq!(ok.dataset_id, "ds-prov-good");
         srv.stop();
+    }
+
+    #[test]
+    fn red_green_pr153_malformed_pax_bounds_return_err_without_panic() {
+        for bad in [b"1 x".as_slice(), b"01 path=a".as_slice(), b"2 ".as_slice()] {
+            let res = parse_pax_path(bad);
+            assert!(res.is_err(), "expected Err for malformed PAX {bad:?}, got {res:?}");
+        }
+
+        let mut hdr = [0u8; 512];
+        let name = b"PaxHeaders.0/bad";
+        hdr[..name.len()].copy_from_slice(name);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        let pax = b"1 x";
+        hdr[124..136].copy_from_slice(format!("{:011o}\0", pax.len()).as_bytes());
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'x';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut tar = Vec::from(hdr);
+        tar.extend_from_slice(pax);
+        tar.resize(512 + 512 + 1024, 0);
+        let err = scan_tar_provenance(&tar).unwrap_err();
+        assert!(err.contains("PAX"), "unexpected error: {err}");
     }
 }

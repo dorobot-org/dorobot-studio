@@ -421,7 +421,7 @@ fn inspect_and_crop_parquet_handle(
     episode_index: u64,
     declared_length: u64,
 ) -> Result<(Option<(TempFileGuard, u64)>, bool), String> {
-    use arrow_array::{Array, Int64Array, RecordBatchReader};
+    use arrow_array::{Array, Int64Array};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::ArrowWriter;
     use std::io::{Seek, SeekFrom};
@@ -432,11 +432,24 @@ fn inspect_and_crop_parquet_handle(
     reader_file
         .seek(SeekFrom::Start(0))
         .map_err(|e| format!("seek parquet handle {}: {e}", src_display.display()))?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(reader_file)
-        .map_err(|e| format!("parse shared parquet {}: {e}", src_display.display()))?
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader_file)
+        .map_err(|e| format!("parse shared parquet {}: {e}", src_display.display()))?;
+    let parquet_meta = std::sync::Arc::clone(builder.metadata());
+    let file_meta = parquet_meta.file_metadata();
+    let schema = std::sync::Arc::clone(builder.schema());
+    let target_compression = parquet_meta
+        .row_groups()
+        .iter()
+        .flat_map(|rg| rg.columns().iter())
+        .map(|col| col.compression())
+        .find(|c| *c != parquet::basic::Compression::UNCOMPRESSED)
+        .unwrap_or(parquet::basic::Compression::SNAPPY);
+    let writer_props = parquet::file::properties::WriterProperties::builder()
+        .set_compression(target_compression)
+        .build();
+    let reader = builder
         .build()
         .map_err(|e| format!("build shared parquet reader {}: {e}", src_display.display()))?;
-    let schema = reader.schema();
     let Some(ep_col_idx) = schema
         .fields()
         .iter()
@@ -465,8 +478,15 @@ fn inspect_and_crop_parquet_handle(
         .map_err(|e| format!("create cropped parquet {}: {e}", tmp_path.display()))?;
     let guard = TempFileGuard(tmp_path);
 
-    let mut writer = ArrowWriter::try_new(out_file, schema, None)
+    let mut writer = ArrowWriter::try_new(out_file, schema, Some(writer_props))
         .map_err(|e| format!("init cropped parquet writer: {e}"))?;
+    if let Some(kvs) = file_meta.key_value_metadata() {
+        for kv in kvs {
+            if kv.key != "ARROW:schema" {
+                writer.append_key_value_metadata(kv.clone());
+            }
+        }
+    }
     let mut matched_rows = 0u64;
     let mut has_other_episodes = false;
     for batch_res in reader {
@@ -2230,5 +2250,71 @@ mod tests {
         assert_eq!(upload_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = data_dir;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_pr153_crop_preserves_arrow_and_parquet_metadata_and_snappy_compression() {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::metadata::KeyValue;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("shared.parquet");
+        let mut arrow_meta = HashMap::new();
+        arrow_meta.insert("huggingface".into(), r#"{"info":{"features":{}}}"#.into());
+        let schema = Arc::new(
+            Schema::new(vec![Field::new("episode_index", DataType::Int64, false)])
+                .with_metadata(arrow_meta),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![0, 0, 1, 1, 1]))],
+        )
+        .unwrap();
+        let out = File::create(&src_path).unwrap();
+        let mut writer = ArrowWriter::try_new(out, schema, None).unwrap();
+        writer.append_key_value_metadata(KeyValue::new(
+            "huggingface_dataset_card".into(),
+            Some("card-v3".into()),
+        ));
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let src_file = File::open(&src_path).unwrap();
+        let (cropped, shared) = inspect_and_crop_parquet_handle(&src_file, &src_path, 1, 3).unwrap();
+        assert!(shared);
+        let (guard, _) = cropped.expect("shared bucket must emit cropped parquet");
+
+        let rdr_builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(&guard.0).unwrap()).unwrap();
+        assert_eq!(
+            rdr_builder.schema().metadata().get("huggingface").map(String::as_str),
+            Some(r#"{"info":{"features":{}}}"#),
+            "Arrow schema huggingface metadata must be preserved"
+        );
+        let pmeta = rdr_builder.metadata();
+        let kvs = pmeta
+            .file_metadata()
+            .key_value_metadata()
+            .expect("parquet file KV metadata must be preserved");
+        assert!(
+            kvs.iter().any(|kv| kv.key == "huggingface_dataset_card" && kv.value.as_deref() == Some("card-v3")),
+            "parquet KV metadata must contain huggingface_dataset_card: {kvs:?}"
+        );
+        assert!(!pmeta.row_groups().is_empty());
+        for rg in pmeta.row_groups() {
+            for col in rg.columns() {
+                assert_eq!(
+                    col.compression(),
+                    Compression::SNAPPY,
+                    "UNCOMPRESSED source should upgrade to SNAPPY"
+                );
+            }
+        }
     }
 }
