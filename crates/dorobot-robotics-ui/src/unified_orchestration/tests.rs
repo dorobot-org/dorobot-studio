@@ -685,6 +685,7 @@ fn fb_image_meta(width: i32, height: i32, encoding_id: u8) -> Vec<u8> {
 
 #[test]
 fn dsim_simcontrol_v1_preview_and_step_roundtrip() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ctrl_port = ctrl_listener.local_addr().unwrap().port();
     let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -895,6 +896,7 @@ fn http_json(url: &str, method: &str, path: &str, body: Option<&str>) -> (u16, V
 
 #[test]
 fn e2e_web_vr_bidirectional_studio_sync_and_controllers() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let tmp = tempfile::tempdir().unwrap();
     let mut svc = UnifiedOrchService::new();
     svc.dispatch(UnifiedOrchIntent::StartSimLoopback {
@@ -1166,6 +1168,7 @@ fn e2e_web_vr_bidirectional_studio_sync_and_controllers() {
 
 #[test]
 fn e2e_unified_skill_sequence_safety_gates_and_web_vr_api() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let tmp = tempfile::tempdir().unwrap();
     let mut svc = UnifiedOrchService::new();
     svc.dispatch(UnifiedOrchIntent::StartSimLoopback {
@@ -1315,6 +1318,7 @@ fn e2e_unified_skill_sequence_safety_gates_and_web_vr_api() {
 
 #[test]
 fn hybrid_loopback_plus_dsim_forwards_joint_commands_and_serves_preview_bmp() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ctrl_port = ctrl_listener.local_addr().unwrap().port();
     let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1571,6 +1575,7 @@ fn fb_image_meta_with_frame(width: i32, height: i32, encoding_id: u8, frame_id: 
 
 #[test]
 fn dsim_multi_camera_routing_serves_all_four_camera_bmps() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ctrl_port = ctrl_listener.local_addr().unwrap().port();
     let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1736,6 +1741,7 @@ fn next_step_guidance_and_pico4_cheat_sheet_cover_all_lifecycle_states() {
 
 #[test]
 fn webxr_status_endpoint_validates_url_and_updates_snapshot() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let tmp = tempfile::tempdir().unwrap();
     let mut svc = UnifiedOrchService::new();
     svc.dispatch(UnifiedOrchIntent::SetWebVrPort(0));
@@ -1893,6 +1899,7 @@ fn gate_d_batch1_safety_invariants_and_web_vr_csrf() {
 
 #[test]
 fn gate_d_batch2_official_lerobot_v3_with_png_cameras_and_qa_release() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ctrl_port = ctrl_listener.local_addr().unwrap().port();
     let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2161,6 +2168,7 @@ fn resolve_effective_episode_fps_aligns_dsim_cadence_and_preserves_existing_info
 
 #[test]
 fn set_dsim_orbit_reads_default_posts_orbit_and_reset_and_works_under_estop() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ctrl_port = ctrl_listener.local_addr().unwrap().port();
     let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2362,6 +2370,7 @@ fn set_dsim_orbit_reads_default_posts_orbit_and_reset_and_works_under_estop() {
 
 #[test]
 fn orbit_errors_map_s3_and_never_clobber_estop_banner_and_coalesce_ahead_of_estop() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ctrl_port = ctrl_listener.local_addr().unwrap().port();
     let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2574,6 +2583,7 @@ fn orbit_errors_map_s3_and_never_clobber_estop_banner_and_coalesce_ahead_of_esto
 
 #[test]
 fn ready_to_start_home_seq_and_start_alignment_gate_fail_closed() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let tmp = tempfile::tempdir().unwrap();
     let mut svc = UnifiedOrchService::new();
     svc.dispatch(UnifiedOrchIntent::StartSimLoopback {
@@ -2889,6 +2899,7 @@ fn dataset_dir_dedups_prefix_and_splits_on_camera_or_fps_mismatch() {
 
 #[test]
 fn dsim_tick_recording_decoupled_from_slow_action_joint_and_reports_true_dropped_frames() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     use dorobot_studio_core::guided_session::{
         action_joint_topic, recorder_command_topic, recorder_status_topic,
         RecorderCmd, RecorderStatus,
@@ -3100,6 +3111,7 @@ fn dsim_tick_recording_decoupled_from_slow_action_joint_and_reports_true_dropped
 
 #[test]
 fn s2_start_managed_sim_env_blocks_handless_profiles_before_spawn() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let snapshot_path = manifest_dir.join("../../tools/g1_workbench/dorobot_profiles_snapshot.json");
     let snapshot: Value = serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
@@ -3140,6 +3152,7 @@ fn s2_start_managed_sim_env_blocks_handless_profiles_before_spawn() {
 
 #[test]
 fn p1_7_headset_connect_resets_stale_calibration_and_grips() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let mut svc = UnifiedOrchService::new();
     svc.dispatch(UnifiedOrchIntent::SimVrTriggerGesture(SimVrGesture::CalibrateXr));
     wait_for(&mut svc, Duration::from_secs(3), "pre-calibrated", |s| {
@@ -3223,6 +3236,7 @@ fn p1_c_should_attach_dsim_health_requires_matching_profile_id() {
 
 #[test]
 fn carbon_p2_6_p2_8_p2_10_p2_11_regressions() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     use super::dsim_ext::{decode_wire_joint_command, encode_wire_joint_command, WireJointCommand};
 
     // P2-6: Reject NaN float and invalid UTF-8 in IJCM decoder.
@@ -3477,6 +3491,7 @@ fn spawn_p0_0_mock_dsim(
 
 #[test]
 fn p0_0_home_robot_seeds_measured_and_suppresses_conflicting_studio_joint_cmd() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     // 1) Studio MuJoCo backend: HomeRobot must NOT emit neutral all-zero TAG_JOINT_COMMAND.
     let (cp, dp, stop, cmds, vr_poses, ct, dt) = spawn_p0_0_mock_dsim("mujoco-g1-studio", 0.25);
     let mut svc = UnifiedOrchService::new();
@@ -3539,6 +3554,7 @@ fn p0_0_home_robot_seeds_measured_and_suppresses_conflicting_studio_joint_cmd() 
 
 #[test]
 fn p2_2_assembly_preflight_blocks_estop_unloaded_and_real_without_c3_but_allows_sim() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     use crate::closed_loop::{C3SignOffRecord, ClosedLoopState};
     use crate::presets::{contract, ExampleProfile};
     use dorobot_studio_core::api::robotics::{
@@ -3651,6 +3667,7 @@ fn p2_2_assembly_preflight_blocks_estop_unloaded_and_real_without_c3_but_allows_
 
 #[test]
 fn p2_2_sequence_receipts_distinguish_stub_vs_measured_and_stop_on_failure() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let stub = SequenceStepReceipt {
         index: 0,
         skill_id: "nav@1".into(),
@@ -3741,8 +3758,8 @@ fn red_green_g41_idle_host_estop_latches_and_rearms_atomically() {
         s.arp_state == ArpState::Disconnected
     });
     assert!(
-        !dorobot_studio_core::whole_body::is_host_estop_latched(),
-        "host E-STOP latch must clear atomically on successful RearmAndReset"
+        dorobot_studio_core::whole_body::is_host_estop_latched(),
+        "orchestration RearmAndReset MUST NOT clear the global host E-STOP latch"
     );
     svc.shutdown();
 }
@@ -3969,6 +3986,7 @@ fn v18_w1_stale_rearm_in_same_batch_blocked_by_newer_estop() {
 
 #[test]
 fn v18_w1_disconnect_preserves_unconfirmed_estop() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ctrl_port = ctrl_listener.local_addr().unwrap().port();
     let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4059,4 +4077,560 @@ fn v18_w1_disconnect_preserves_unconfirmed_estop() {
     svc.shutdown();
     let _ = ctrl_thread.join();
     let _ = data_thread.join();
+}
+
+#[test]
+fn red_green_issue145_estop_blocks_connect_home_sequence_and_sim_vr_until_rearm() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut svc = UnifiedOrchService::new();
+    svc.dispatch(UnifiedOrchIntent::StartSimLoopback {
+        output_root: tmp.path().to_path_buf(),
+        task_title: "estop-gates".into(),
+        steps: vec!["reach".into()],
+        target_episodes: 1,
+    });
+    wait_for(&mut svc, Duration::from_secs(10), "loopback ready", |s| {
+        s.sim_loopback_active && s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // 1. Local ArpState::Estopped blocks motion, sequence, reconnect, and survives Disconnect.
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    let mut prev_trace = wait_for(&mut svc, Duration::from_secs(3), "local estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    })
+    .step_trace
+    .len();
+
+    svc.dispatch(UnifiedOrchIntent::HomeRobot);
+    prev_trace = wait_for(&mut svc, Duration::from_secs(3), "home blocked by local estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    })
+    .step_trace
+    .len();
+
+    svc.dispatch(UnifiedOrchIntent::RunSkillSequence {
+        name: "blocked".into(),
+        steps: vec![UnifiedSequenceStep {
+            skill_id: "h".into(),
+            label: "home".into(),
+            action_kind: "home".into(),
+            simulation_stub: false,
+            arguments: json!({}),
+        }],
+        timeout_sim_s: 5.0,
+    });
+    prev_trace = wait_for(&mut svc, Duration::from_secs(3), "seq blocked by local estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    })
+    .step_trace
+    .len();
+
+    svc.dispatch(UnifiedOrchIntent::SimVrUpdatePose(SimVrPose::default()));
+    let _ = wait_for(&mut svc, Duration::from_secs(3), "pose blocked by local estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    });
+
+    // Tracking state change under E-STOP must keep SafetyState::Estopped.
+    svc.dispatch(UnifiedOrchIntent::SimVrSetTrackingState(TrackingState::Ok));
+    let tr_under_estop = wait_for(&mut svc, Duration::from_secs(3), "tracking keeps estopped safety", |s| {
+        s.tracking_status.as_ref().is_some_and(|t| t.tracking_state == TrackingState::Ok)
+    });
+    assert_eq!(
+        tr_under_estop.tracking_status.as_ref().map(|t| t.safety_state),
+        Some(SafetyState::Estopped)
+    );
+
+    svc.dispatch(UnifiedOrchIntent::Disconnect);
+    let after_disc = wait_for(&mut svc, Duration::from_secs(3), "disconnect keeps estop", |s| {
+        !s.sim_loopback_active
+    });
+    assert_eq!(after_disc.arp_state, ArpState::Estopped, "Disconnect must preserve Estopped latch");
+    prev_trace = after_disc.step_trace.len();
+
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some("ws://127.0.0.1:1".into()),
+        arp_token: Some("tok".into()),
+        zenoh_endpoint: Some("tcp/127.0.0.1:1".into()),
+        robot_id: "g1".into(),
+    });
+    prev_trace = wait_for(&mut svc, Duration::from_secs(3), "connect blocked after disconnect estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    })
+    .step_trace
+    .len();
+
+    svc.dispatch(UnifiedOrchIntent::StartSimLoopback {
+        output_root: tmp.path().to_path_buf(),
+        task_title: "blocked-reconnect".into(),
+        steps: vec!["reach".into()],
+        target_episodes: 1,
+    });
+    let _ = wait_for(&mut svc, Duration::from_secs(3), "loopback blocked after disconnect estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    });
+
+    // Rearm clears local Estopped state.
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    prev_trace = wait_for(&mut svc, Duration::from_secs(3), "local rearm disconnected", |s| {
+        s.arp_state == ArpState::Disconnected
+    })
+    .step_trace
+    .len();
+
+    // 2. Global host E-STOP latch blocks ConnectExternal, StartSimLoopback, HomeRobot, sequence, and pose.
+    let _ = dorobot_studio_core::whole_body::trigger_host_estop("test_issue145");
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some("ws://127.0.0.1:1".into()),
+        arp_token: Some("tok".into()),
+        zenoh_endpoint: Some("tcp/127.0.0.1:1".into()),
+        robot_id: "g1".into(),
+    });
+    prev_trace = wait_for(&mut svc, Duration::from_secs(3), "connect blocked by host estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    })
+    .step_trace
+    .len();
+    svc.dispatch(UnifiedOrchIntent::StartSimLoopback {
+        output_root: tmp.path().to_path_buf(),
+        task_title: "blocked-host".into(),
+        steps: vec!["reach".into()],
+        target_episodes: 1,
+    });
+    prev_trace = wait_for(&mut svc, Duration::from_secs(3), "loopback blocked by host estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    })
+    .step_trace
+    .len();
+    svc.dispatch(UnifiedOrchIntent::HomeRobot);
+    prev_trace = wait_for(&mut svc, Duration::from_secs(3), "home blocked by host estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    })
+    .step_trace
+    .len();
+    svc.dispatch(UnifiedOrchIntent::RunSkillSequence {
+        name: "blocked-host".into(),
+        steps: vec![UnifiedSequenceStep {
+            skill_id: "h".into(),
+            label: "home".into(),
+            action_kind: "home".into(),
+            simulation_stub: false,
+            arguments: json!({}),
+        }],
+        timeout_sim_s: 5.0,
+    });
+    prev_trace = wait_for(&mut svc, Duration::from_secs(3), "seq blocked by host estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    })
+    .step_trace
+    .len();
+    svc.dispatch(UnifiedOrchIntent::SimVrUpdatePose(SimVrPose::default()));
+    let _ = wait_for(&mut svc, Duration::from_secs(3), "pose blocked by host estop", |s| {
+        s.step_trace.len() > prev_trace && s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    });
+    svc.shutdown();
+}
+
+fn spawn_mock_external_arp_zenoh(
+    robot_id: &'static str,
+) -> (
+    String,
+    String,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<Vec<String>>>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+    zenoh::Session,
+) {
+    use zenoh::Wait;
+    let probe_sock = TcpListener::bind("127.0.0.1:0").unwrap();
+    let zenoh_port = probe_sock.local_addr().unwrap().port();
+    drop(probe_sock);
+    let zenoh_ep = format!("tcp/127.0.0.1:{zenoh_port}");
+    let mut zcfg = zenoh::Config::default();
+    zcfg.insert_json5("listen/endpoints", &format!(r#"["{zenoh_ep}"]"#)).unwrap();
+    zcfg.insert_json5("scouting/multicast/enabled", "false").unwrap();
+    let z_sess = zenoh::open(zcfg).wait().unwrap();
+    let vendor_verbs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let vv_c = Arc::clone(&vendor_verbs);
+    let req_topic = format!("robot/{robot_id}/cmd/request");
+    let resp_topic = format!("robot/{robot_id}/cmd/response");
+    let _req_sub = z_sess
+        .declare_subscriber(req_topic)
+        .callback({
+            let z_pub = z_sess.clone();
+            move |sample| {
+                let req: Value = serde_json::from_slice(&sample.payload().to_bytes()).unwrap_or(Value::Null);
+                let verb = req["verb"].as_str().unwrap_or("");
+                vv_c.lock().unwrap().push(verb.to_string());
+                let data = match verb {
+                    "robot.get_capabilities" => json!({
+                        "model": "unitree_g1_23dof_dex1",
+                        "robot": {
+                            "joint_names": ["j0"],
+                            "cameras": ["head"],
+                            "teleop_modes": ["lowcmd_sim"],
+                            "control_groups": [],
+                            "reports_follow_phase": false
+                        },
+                        "commands": [
+                            { "verb": "robot.teleop.enable" },
+                            { "verb": "robot.teleop.disable" },
+                            { "verb": "robot.reset" },
+                            { "verb": "robot.estop" },
+                            { "verb": "robot.heartbeat" },
+                            { "verb": "robot.release_control" }
+                        ]
+                    }),
+                    "robot.heartbeat" => json!({ "deadline_ms": 500 }),
+                    _ => json!({}),
+                };
+                let _ = z_pub
+                    .put(&resp_topic, json!({ "request_id": req["request_id"], "ok": true, "data": data }).to_string())
+                    .wait();
+            }
+        })
+        .wait()
+        .unwrap();
+    // Leak subscriber guard lifetime to z_sess shutdown (test-scoped helper) via background keepalive.
+    let stop = Arc::new(AtomicBool::new(false));
+    let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ops_c = Arc::clone(&ops);
+    let stop_c = Arc::clone(&stop);
+    let ws_thread = thread::spawn(move || {
+        let _keep_sub = _req_sub;
+        let _ = ws_listener.set_nonblocking(true);
+        let mut next_sess = 0u32;
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        while !stop_c.load(Ordering::Acquire) {
+            let Ok((stream, _)) = ws_listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let ops_t = Arc::clone(&ops_c);
+            let stop_t = Arc::clone(&stop_c);
+            let epoch_t = Arc::clone(&epoch);
+            next_sess += 1;
+            let default_sid = format!("{robot_id}-lease-{next_sess}");
+            thread::spawn(move || {
+                let _ = stream.set_nonblocking(false);
+                let Ok(mut ws) = tungstenite::accept(stream) else { return };
+                let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(25)));
+                let mut claimed = false;
+                while !stop_t.load(Ordering::Acquire) {
+                    let msg = match ws.read() {
+                        Ok(tungstenite::Message::Text(t)) => t,
+                        Ok(tungstenite::Message::Ping(p)) => {
+                            let _ = ws.send(tungstenite::Message::Pong(p));
+                            continue;
+                        }
+                        Ok(tungstenite::Message::Close(_)) => break,
+                        Ok(_) => continue,
+                        Err(tungstenite::Error::Io(e))
+                            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                        Err(_) => break,
+                    };
+                    let Ok(req) = serde_json::from_str::<Value>(&msg) else { continue };
+                    let call_id = req["call_id"].clone();
+                    let op = req["operation"]["op"].as_str().unwrap_or("").to_string();
+                    ops_t.lock().unwrap().push(op.clone());
+                    let outcome = match op.as_str() {
+                        "open_session" => json!({"status":"ok","value":{"session_id":default_sid,"claimed":false,"heartbeat_interval_ns":"500000000"}}),
+                        "claim" => { claimed = true; json!({"status":"ok","value":{"session_id":req["operation"]["params"]["session_id"],"claimed":true,"heartbeat_interval_ns":"500000000"}}) }
+                        "heartbeat" => json!({"status":"ok","value":{"released":!claimed,"session":{"claimed":claimed}}}),
+                        "stop" => { claimed = false; json!({"status":"ok","value":{"control_epoch":epoch_t.load(Ordering::SeqCst).to_string()}}) }
+                        "rearm" => { let n = epoch_t.fetch_add(1, Ordering::SeqCst) + 1; json!({"status":"ok","value":{"control_epoch":n.to_string()}}) }
+                        "release_session" => { claimed = false; json!({"status":"ok","value":{"released":true,"stop_handle":{"control_epoch":epoch_t.load(Ordering::SeqCst).to_string()}}}) }
+                        _ => json!({"status":"ok","value":{}}),
+                    };
+                    let _ = ws.send(tungstenite::Message::Text(json!({"schema":"robot-exec/1","call_id":call_id,"outcome":outcome}).to_string()));
+                }
+            });
+        }
+    });
+    (format!("ws://127.0.0.1:{ws_port}"), zenoh_ep, ops, vendor_verbs, stop, ws_thread, z_sess)
+}
+
+#[test]
+fn red_green_issue145_connect_external_releases_previous_arp_lease_and_external_rearm_calls_backend() {
+    use zenoh::Wait;
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, ops, _vv, stop, ws_thread, z_sess) = spawn_mock_external_arp_zenoh("g1-ext");
+
+    let mut svc = UnifiedOrchService::new();
+    // First external connection claims lease 1.
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url.clone()),
+        arp_token: Some("tok-ext".into()),
+        zenoh_endpoint: Some(zenoh_ep.clone()),
+        robot_id: "g1-ext".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "ext 1 connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // Second ConnectExternal MUST release the old lease before opening the new session.
+    let ops_before_second = ops.lock().unwrap().len();
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-ext".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-ext".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "ext 2 connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled && ops.lock().unwrap().len() > ops_before_second + 1
+    });
+    let second_slice = ops.lock().unwrap()[ops_before_second..].to_vec();
+    let rel_pos = second_slice.iter().position(|o| o == "release_session");
+    let open_pos = second_slice.iter().position(|o| o == "open_session");
+    assert!(
+        matches!((rel_pos, open_pos), (Some(r), Some(o)) if r < o),
+        "ConnectExternal must release old ARP lease before opening new lease: {second_slice:?}"
+    );
+
+    // Remote telemetry GateState::Estopped must persist across ticks until explicit rearm.
+    let remote_estop_msg = json!({
+        "stream": "robot.state",
+        "schema": "robot.state.v1",
+        "payload": {
+            "gate_state": "ESTOPPED",
+            "phase": "NONE",
+            "robot_state": "ESTOPPED",
+            "lease_holder": ""
+        }
+    });
+    z_sess
+        .put("robot/g1-ext/state", remote_estop_msg.to_string())
+        .wait()
+        .unwrap();
+    let estop_snap = wait_for(&mut svc, Duration::from_secs(4), "remote telemetry estop", |s| {
+        s.arp_state == ArpState::Estopped && !s.heartbeat_ok
+    });
+    assert_eq!(estop_snap.arp_state, ArpState::Estopped);
+    thread::sleep(Duration::from_millis(250));
+    svc.poll();
+    {
+        let shared = svc.shared_snapshot();
+        let live = shared.read().unwrap();
+        assert_eq!(live.arp_state, ArpState::Estopped, "remote E-STOP must persist across ticks");
+        assert!(!live.heartbeat_ok);
+    }
+
+    // Host E-STOP latch MUST block rearming external physical ARP too (zero gateway rearm RPCs).
+    let ops_before_host_block = ops.lock().unwrap().len();
+    let _ = dorobot_studio_core::whole_body::trigger_host_estop("test_ext_rearm_block");
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    wait_for(&mut svc, Duration::from_secs(3), "ext rearm blocked by host estop", |s| {
+        s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+    });
+    assert!(
+        !ops.lock().unwrap()[ops_before_host_block..].iter().any(|o| o == "rearm"),
+        "must not send rearm RPC to external ARP while host E-STOP is latched"
+    );
+    assert!(
+        validate_assembly_preflight(
+            svc.state(),
+            &crate::closed_loop::ClosedLoopState::default(),
+            &dorobot_studio_core::api::robotics::RoboticsSnapshot::default(),
+            &default_demo_sequence(),
+            EnvironmentMode::Sim,
+            ComputeTier::Edge5090,
+        )
+        .is_err(),
+        "validate_assembly_preflight must reject under latched host E-STOP"
+    );
+    let _ = dorobot_studio_core::whole_body::clear_host_estop();
+
+    // External ARP E-STOP -> RearmAndReset MUST send real backend "rearm" and stay Connected across ticks.
+    let ops_before_rearm = ops.lock().unwrap().len();
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    let rearmed = wait_for(&mut svc, Duration::from_secs(4), "ext rearmed connected", |s| {
+        s.arp_state == ArpState::Connected
+    });
+    assert!(!rearmed.heartbeat_ok);
+    thread::sleep(Duration::from_millis(200));
+    svc.poll();
+    assert_eq!(svc.shared_snapshot().read().unwrap().arp_state, ArpState::Connected);
+    let rearm_slice = ops.lock().unwrap()[ops_before_rearm..].to_vec();
+    assert!(
+        rearm_slice.iter().any(|o| o == "rearm"),
+        "external ARP RearmAndReset must invoke backend rearm: {rearm_slice:?}"
+    );
+
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_issue145_api_state_never_exposes_pico4_token() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut svc = UnifiedOrchService::new_for_test(tmp.path().join("tls_pico4"));
+    svc.dispatch(UnifiedOrchIntent::StartSimLoopback {
+        output_root: tmp.path().to_path_buf(),
+        task_title: "pico4-token-leak".into(),
+        steps: vec!["reach".into()],
+        target_episodes: 1,
+    });
+    let ready = wait_for(&mut svc, Duration::from_secs(10), "web vr ready", |s| {
+        s.sim_loopback_active && s.web_vr_url.is_some()
+    });
+    let web_url = ready.web_vr_url.clone().unwrap();
+
+    svc.dispatch(UnifiedOrchIntent::StartManagedPico4Server {
+        lan_ip: Some("127.0.0.1".into()),
+        port: 0,
+        public_relay_url: None,
+    });
+    let pico_ready = wait_for(&mut svc, Duration::from_secs(6), "pico4 started", |s| {
+        s.pico4_paired_full_url.is_some()
+    });
+    let full_url = pico_ready.pico4_paired_full_url.clone().unwrap();
+    let secret_tok = full_url.split("token=").nth(1).unwrap().to_string();
+    assert!(!secret_tok.is_empty());
+
+    let (st, j) = http_json(&web_url, "GET", "/api/state", None);
+    assert_eq!(st, 200);
+    let pub_url = j["pico4_webxr_url"].as_str().unwrap_or("");
+    assert!(!pub_url.contains("token="), "GET /api/state leaked token param: {pub_url}");
+    assert!(!pub_url.contains(&secret_tok), "GET /api/state leaked secret token: {pub_url}");
+
+    // Even if SetPico4WebXrEndpoint receives a URL containing ?%74oken=..., /api/state and step_trace strip it.
+    svc.dispatch(UnifiedOrchIntent::SetPico4WebXrEndpoint {
+        url: Some("https://user:pass@192.168.1.10:8012/?%74oken=secret123&ws=wss://192.168.1.10:8012".into()),
+        headset_connected: true,
+        client_label: Some("PICO".into()),
+        start_gate: None,
+        synced_home_seq: None,
+        enforce_start_gate: None,
+    });
+    let updated = wait_for(&mut svc, Duration::from_secs(3), "endpoint updated", |s| {
+        s.xr_headset_connected
+    });
+    assert!(
+        updated.step_trace.iter().all(|l| !l.contains("secret123") && !l.contains("pass")),
+        "step_trace leaked raw URL secret: {:?}",
+        updated.step_trace
+    );
+    let (st2, j2) = http_json(&web_url, "GET", "/api/state", None);
+    assert_eq!(st2, 200);
+    let pub2 = j2["pico4_webxr_url"].as_str().unwrap_or("");
+    assert!(!pub2.contains("secret123") && !pub2.contains("pass") && !pub2.contains("token="), "{pub2}");
+    assert!(pub2.starts_with("https://192.168.1.10:8012/?ws="), "{pub2}");
+
+    // validate_webxr_url must not echo raw invalid URL secret.
+    let err = validate_webxr_url("http://evil.example/?token=supersecret").unwrap_err().to_string();
+    assert!(!err.contains("supersecret"), "validation error echoed URL: {err}");
+
+    // to_web_json sanitizes pico4_pairing_url and pico4_service.endpoint too.
+    let mut dirty = UnifiedOrchSnapshot::default();
+    dirty.pico4_pairing_url = Some("https://u:p@host:8012/?%54oken=leak1#frag".into());
+    dirty.pico4_service.endpoint = Some("https://u:p@host:8012/?token=leak2".into());
+    let wj = dirty.to_web_json();
+    let wj_str = wj.to_string();
+    assert!(!wj_str.contains("leak1") && !wj_str.contains("leak2") && !wj_str.contains("u:p"), "{wj_str}");
+    assert_eq!(
+        UnifiedOrchSnapshot::sanitize_public_pico4_url("not a valid url?token=leak3#sec"),
+        "not a valid url"
+    );
+
+    svc.shutdown();
+}
+
+#[test]
+fn red_green_issue145_loopback_to_external_arp_transition_cancels_sequence_and_stays_disarmed() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let tmp = tempfile::tempdir().unwrap();
+    let (ws_url, zenoh_ep, _ops, vendor_verbs, stop, ws_thread, z_sess) = spawn_mock_external_arp_zenoh("g1-trans");
+
+    let mut svc = UnifiedOrchService::new();
+    svc.dispatch(UnifiedOrchIntent::StartSimLoopback {
+        output_root: tmp.path().to_path_buf(),
+        task_title: "loopback-to-ext".into(),
+        steps: vec!["reach".into()],
+        target_episodes: 1,
+    });
+    wait_for(&mut svc, Duration::from_secs(10), "loopback ready", |s| {
+        s.sim_loopback_active && s.arp_state == ArpState::TeleopEnabled
+    });
+    svc.dispatch(UnifiedOrchIntent::SimVrTriggerGesture(SimVrGesture::CalibrateXr));
+    wait_for(&mut svc, Duration::from_secs(3), "calibrated on loopback", |s| {
+        s.vr_pose.calibrated
+    });
+    svc.dispatch(UnifiedOrchIntent::RunSkillSequence {
+        name: "sim-seq".into(),
+        steps: vec![
+            UnifiedSequenceStep {
+                skill_id: "stub".into(),
+                label: "stub".into(),
+                action_kind: "navigation_stub".into(),
+                simulation_stub: true,
+                arguments: json!({}),
+            },
+            UnifiedSequenceStep {
+                skill_id: "home".into(),
+                label: "home".into(),
+                action_kind: "home".into(),
+                simulation_stub: false,
+                arguments: json!({}),
+            },
+        ],
+        timeout_sim_s: 10.0,
+    });
+
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-trans".into(),
+    });
+    let ext = wait_for(&mut svc, Duration::from_secs(6), "switched to external ARP", |s| {
+        !s.sim_loopback_active && s.arp_state == ArpState::TeleopEnabled && s.device_id == "g1-trans"
+    });
+    assert!(!ext.sim_loopback_active);
+    assert!(!ext.vr_pose.calibrated, "ARP target switch must invalidate XR calibration");
+    assert_eq!(
+        ext.sequence_run.phase,
+        SequenceRunPhase::Cancelled,
+        "ARP target switch must cancel in-flight sim sequence"
+    );
+    thread::sleep(Duration::from_millis(120));
+    let verbs = vendor_verbs.lock().unwrap().clone();
+    assert!(
+        verbs.iter().all(|v| v != "robot.reset" && !v.contains("stand_up")),
+        "stale sim sequence must never send reset/stand_up to new external ARP: {verbs:?}"
+    );
+
+    // Direct VR pose streaming must be rejected on external ARP target.
+    let mut active_pose = SimVrPose::default();
+    active_pose.left_grip_held = true;
+    svc.dispatch(UnifiedOrchIntent::SimVrUpdatePose(active_pose));
+    wait_for(&mut svc, Duration::from_secs(3), "vr pose blocked on external arp", |s| {
+        s.last_error_code.as_deref() == Some("E_CAPABILITY_UNSUPPORTED")
+    });
+
+    // E-STOP -> RearmAndReset must stay disarmed (Connected, heartbeat_ok=false).
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "ext estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    svc.dispatch(UnifiedOrchIntent::RearmAndReset);
+    let rearmed = wait_for(&mut svc, Duration::from_secs(4), "ext rearmed disarmed", |s| {
+        s.arp_state == ArpState::Connected
+    });
+    assert!(!rearmed.heartbeat_ok);
+
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
 }

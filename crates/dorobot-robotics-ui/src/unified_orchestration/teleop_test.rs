@@ -823,6 +823,7 @@ mod tests {
 
     #[test]
     fn g08_teleop_test_real_pico4_webxr_server_starts_rotates_pin_and_stops() {
+        let _estop_guard = crate::HostEstopTestGuard::acquire();
         let cert_dir =
             std::env::temp_dir().join(format!("dorobot_g08_teleop_tls_{}", uuid::Uuid::new_v4()));
         let mut session = TeleopTestSession::new("unitree_g1_23dof_dex1");
@@ -852,6 +853,7 @@ mod tests {
 
     #[test]
     fn red_green_r22_teleop_stop_clears_stale_pose_and_reports_standby() {
+        let _estop_guard = crate::HostEstopTestGuard::acquire();
         let mut session = TeleopTestSession::new("unitree_g1_23dof_dex1");
         session
             .start(TeleopTestMode::Sim, "unitree_g1_23dof_dex1", false, 0, None)
