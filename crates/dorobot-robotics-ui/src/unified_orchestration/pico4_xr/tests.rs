@@ -578,22 +578,42 @@ fn pairing_pin_one_time_redeem_lockout_and_expiry() {
     let (code_reuse, _) = state.verify(&pin);
     assert_eq!(code_reuse, 401);
 
-    // 4 more bad guesses (total 5) trigger 429 lockout & rotate.
+    // 4 more bad guesses (total 5) trigger 429 lockout WITHOUT rotating the PIN.
+    let pin_before_lock = state.current_pin();
     for _ in 0..3 {
         assert_eq!(state.verify("000000").0, 401);
     }
     let (lock_code, lock_body) = state.verify("000000");
     assert_eq!(lock_code, 429);
     assert_eq!(lock_body["locked"], true);
+    assert_eq!(lock_body["error_code"], "E_PIN_LOCKED");
+    assert!(state.is_locked());
+    assert_eq!(state.current_pin(), pin_before_lock, "lockout must not auto-rotate PIN");
 
-    // Expiry returns 401 E_PIN_EXPIRED & rotates.
+    // Even the real PIN stays locked (429) while locked, and expiry does not clear the lock.
+    let (real_while_locked, real_body) = state.verify(&pin_before_lock);
+    assert_eq!(real_while_locked, 429);
+    assert_eq!(real_body["locked"], true);
+    state.expire_now_for_test();
+    assert!(state.rotate_if_expired().is_none(), "expiry must not silently unlock a locked PIN");
+    assert_eq!(state.verify(&pin_before_lock).0, 429);
+
+    // Operator manual unlock rotates both PIN and token and clears lockout.
+    let unlocked = state.unlock_and_rotate();
+    assert!(!state.is_locked());
+    assert_ne!(state.session_token(), "tok12345");
+    let (ok_after_unlock, _) = state.verify(&unlocked.pin);
+    assert_eq!(ok_after_unlock, 200);
+
+    // Expiry on unlocked state returns 401 E_PIN_EXPIRED & rotates.
     state.expire_now_for_test();
     let (exp_code, exp_body) = state.verify(&state.current_pin());
     assert_eq!(exp_code, 401);
     assert_eq!(exp_body["error_code"], "E_PIN_EXPIRED");
     let reasons = rotated.lock().unwrap();
     assert!(reasons.contains(&"redeemed".to_string()));
-    assert!(reasons.contains(&"lockout_rotated".to_string()));
+    assert!(!reasons.contains(&"lockout_rotated".to_string()));
+    assert!(reasons.contains(&"manual_unlock".to_string()));
     assert!(reasons.contains(&"expired".to_string()));
 }
 
@@ -1186,4 +1206,397 @@ fn p0_0_head_yaw_rotated_clutch_delta_maps_forward_to_robot_x() {
     );
     assert!((p_fwd.left_xyz[0] - 0.40).abs() < 1e-3, "got {:?}", p_fwd.left_xyz);
     assert!((p_fwd.left_xyz[1] - 0.20).abs() < 1e-3, "got {:?}", p_fwd.left_xyz);
+}
+
+#[test]
+fn red_green_issue145_non_controller_client_can_trigger_estop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Arc::new(RwLock::new(UnifiedOrchSnapshot::default()));
+    let estop_pending = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let mut srv = Pico4WebXrServer::start(
+        Pico4ServerConfig {
+            lan_host: "127.0.0.1".into(),
+            bind_host: "127.0.0.1".into(),
+            port: 0,
+            relay_url: None,
+            cert_dir: tmp.path().join("tls_non_owner_estop"),
+            fps: 10.0,
+            jpeg_quality: 70,
+        },
+        snap,
+        Arc::clone(&estop_pending),
+        cmd_tx,
+        |_| {},
+    )
+    .unwrap();
+    let port = srv.bound_port();
+    let tok = srv.session_token();
+    let cert_pem = std::fs::read(&srv.info.cert_path).unwrap();
+    let client_cfg = make_tls_client_config(&cert_pem);
+    let ws_url = format!("wss://127.0.0.1:{port}/ws?token={tok}");
+
+    let t1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    t1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (mut ws1, _) = tungstenite::client_tls_with_config(
+        &ws_url,
+        t1,
+        None,
+        Some(Connector::Rustls(Arc::clone(&client_cfg))),
+    )
+    .unwrap();
+    let t2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    t2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (mut ws2, _) = tungstenite::client_tls_with_config(
+        &ws_url,
+        t2,
+        None,
+        Some(Connector::Rustls(client_cfg)),
+    )
+    .unwrap();
+
+    // ws1 claims active_controller ownership.
+    ws1.send(Message::Text(json!({"type": "vr_session_start", "client": "Owner"}).to_string())).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Authenticated non-controller ws2 sends Left-X rising edge inside xr_frame -> MUST trigger E-STOP!
+    ws2.send(Message::Text(
+        json!({
+            "type": "xr_frame",
+            "head": {"pos": [0.0, 1.6, 0.0], "quat": [0.0, 0.0, 0.0, 1.0]},
+            "left": {"pos": [-0.2, 1.2, -0.3], "grip": 0.0, "trigger": 0.0, "a": true},
+            "right": {"pos": [0.2, 1.2, -0.3], "grip": 0.0, "trigger": 0.0}
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_first = false;
+    while Instant::now() < deadline {
+        if let Ok(WorkerMsg::Intent {
+            intent: UnifiedOrchIntent::TriggerEstop,
+            ..
+        }) = cmd_rx.recv_timeout(Duration::from_millis(50))
+        {
+            saw_first = true;
+            break;
+        }
+    }
+    assert!(saw_first, "non-controller Left X did not trigger E-STOP");
+    assert!(estop_pending.load(Ordering::SeqCst));
+
+    // Explicit {"type":"estop"} from non-controller also triggers E-STOP immediately.
+    estop_pending.store(false, Ordering::SeqCst);
+    ws2.send(Message::Text(json!({"type": "estop"}).to_string())).unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    let mut saw_second = false;
+    while Instant::now() < deadline2 {
+        if let Ok(WorkerMsg::Intent {
+            intent: UnifiedOrchIntent::TriggerEstop,
+            ..
+        }) = cmd_rx.recv_timeout(Duration::from_millis(50))
+        {
+            saw_second = true;
+            break;
+        }
+    }
+    assert!(saw_second, "non-controller explicit estop did not trigger E-STOP");
+    assert!(estop_pending.load(Ordering::SeqCst));
+
+    let _ = ws2.close(None);
+    let _ = ws1.close(None);
+    srv.stop();
+}
+
+#[test]
+fn red_green_issue145_half_open_controller_evicted_on_missed_pong() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Arc::new(RwLock::new(UnifiedOrchSnapshot::default()));
+    let estop_pending = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let mut srv = Pico4WebXrServer::start_with_ws_timeouts_for_test(
+        Pico4ServerConfig {
+            lan_host: "127.0.0.1".into(),
+            bind_host: "127.0.0.1".into(),
+            port: 0,
+            relay_url: None,
+            cert_dir: tmp.path().join("tls_half_open"),
+            fps: 10.0,
+            jpeg_quality: 70,
+        },
+        snap,
+        estop_pending,
+        cmd_tx,
+        |_| {},
+        Duration::from_millis(60),
+        Duration::from_millis(120),
+    )
+    .unwrap();
+    let port = srv.bound_port();
+    let tok = srv.session_token();
+    let cert_pem = std::fs::read(&srv.info.cert_path).unwrap();
+    let client_cfg = make_tls_client_config(&cert_pem);
+    let ws_url = format!("wss://127.0.0.1:{port}/ws?token={tok}");
+
+    let t1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    t1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let (mut ws1, _) = tungstenite::client_tls_with_config(
+        &ws_url,
+        t1,
+        None,
+        Some(Connector::Rustls(Arc::clone(&client_cfg))),
+    )
+    .unwrap();
+    ws1.send(Message::Text(json!({"type": "vr_session_start", "client": "HalfOpen"}).to_string())).unwrap();
+    // Do NOT read/pong on ws1 — simulate a half-open stalled headset!
+    std::thread::sleep(Duration::from_millis(320));
+
+    let t2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    t2.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let (mut ws2, _) = tungstenite::client_tls_with_config(
+        &ws_url,
+        t2,
+        None,
+        Some(Connector::Rustls(client_cfg)),
+    )
+    .unwrap();
+    ws2.send(Message::Text(json!({"type": "vr_session_start", "client": "Successor"}).to_string())).unwrap();
+    // Positively verify ws2 acquired controller ownership (no conflict, active xr_frame accepted).
+    ws2.send(Message::Text(
+        json!({
+            "type": "xr_frame",
+            "head": {"pos": [0.0, 1.6, 0.0], "quat": [0.0, 0.0, 0.0, 1.0]},
+            "left": {"pos": [-0.2, 1.2, -0.3], "grip": 0.0, "trigger": 0.0},
+            "right": {"pos": [0.2, 1.2, -0.3], "grip": 0.0, "trigger": 0.0}
+        })
+        .to_string(),
+    ))
+    .unwrap();
+
+    let mut got_conflict = false;
+    let mut got_status = false;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline && !got_status {
+        match ws2.read() {
+            Ok(Message::Text(t)) if t.contains("Another headset") => {
+                got_conflict = true;
+                break;
+            }
+            Ok(Message::Text(t)) if t.contains("\"type\":\"status\"") => {
+                got_status = true;
+                break;
+            }
+            Ok(Message::Text(_)) | Ok(Message::Binary(_)) | Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
+            Ok(Message::Close(_)) | Err(_) => break,
+        }
+    }
+    let mut got_ws2_pose = false;
+    let pose_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < pose_deadline {
+        match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(WorkerMsg::Intent {
+                intent: UnifiedOrchIntent::SimVrUpdatePose(_),
+                ..
+            }) => {
+                got_ws2_pose = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(!got_conflict, "half-open controller kept active_controller after missed pong");
+    assert!(got_status, "successor ws2 must receive active status frame without closing");
+    assert!(got_ws2_pose, "successor ws2 must own VR control and deliver xr_frame intent");
+    let _ = ws2.close(None);
+    drop(ws1);
+    srv.stop();
+}
+
+#[test]
+fn red_green_issue145_expired_pin_rotates_proactively_without_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Arc::new(RwLock::new(UnifiedOrchSnapshot::default()));
+    let estop_pending = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    let reasons = Arc::new(Mutex::new(Vec::<String>::new()));
+    let reasons_cb = Arc::clone(&reasons);
+    let mut srv = Pico4WebXrServer::start(
+        Pico4ServerConfig {
+            lan_host: "127.0.0.1".into(),
+            bind_host: "127.0.0.1".into(),
+            port: 0,
+            relay_url: None,
+            cert_dir: tmp.path().join("tls_pin_exp"),
+            fps: 10.0,
+            jpeg_quality: 70,
+        },
+        snap,
+        estop_pending,
+        cmd_tx,
+        move |info| {
+            reasons_cb.lock().unwrap().push(info.reason.to_string());
+        },
+    )
+    .unwrap();
+
+    let initial_pin = srv.current_pin_formatted();
+    srv.expire_pin_now_for_test();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if reasons.lock().unwrap().iter().any(|r| r == "expired") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        reasons.lock().unwrap().iter().any(|r| r == "expired"),
+        "expired PIN did not proactively rotate without verify()"
+    );
+    assert_ne!(srv.current_pin_formatted(), initial_pin);
+    srv.stop();
+}
+
+#[test]
+fn red_green_issue145_concurrent_pin_verify_and_relay_url_reject() {
+    let state = Arc::new(PairingPinState::new("tok-race".into(), |_| {}));
+    let pin = state.current_pin();
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let s = Arc::clone(&state);
+        let p = pin.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            s.verify(&p).0
+        }));
+    }
+    let codes: Vec<u16> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        codes.iter().filter(|&&c| c == 200).count(),
+        1,
+        "exactly one concurrent verify may redeem the one-time PIN: {codes:?}"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    for bad_relay in [
+        "https://relay.example.com/?token=x",
+        "https://relay.example.com/#frag",
+        "https://user:pass@relay.example.com",
+    ] {
+        let snap = Arc::new(RwLock::new(UnifiedOrchSnapshot::default()));
+        let estop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::channel();
+        let cfg = Pico4ServerConfig {
+            lan_host: "127.0.0.1".into(),
+            bind_host: "127.0.0.1".into(),
+            port: 0,
+            relay_url: Some(bad_relay.into()),
+            cert_dir: tmp.path().join("tls_bad_relay"),
+            fps: 10.0,
+            jpeg_quality: 70,
+        };
+        assert!(
+            Pico4WebXrServer::start(cfg, snap, estop, tx, |_| {}).is_err(),
+            "relay_url must reject {bad_relay}"
+        );
+    }
+}
+
+#[test]
+fn red_green_issue145_s3_api_pair_error_contract_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Arc::new(RwLock::new(UnifiedOrchSnapshot::default()));
+    let estop = Arc::new(AtomicBool::new(false));
+    let (tx, _rx) = mpsc::channel();
+    let mut srv = Pico4WebXrServer::start(
+        Pico4ServerConfig {
+            lan_host: "127.0.0.1".into(),
+            bind_host: "127.0.0.1".into(),
+            port: 0,
+            relay_url: None,
+            cert_dir: tmp.path().join("tls_pair_s3"),
+            fps: 10.0,
+            jpeg_quality: 70,
+        },
+        snap,
+        estop,
+        tx,
+        |_| {},
+    )
+    .unwrap();
+    let port = srv.bound_port();
+    let cert_pem = std::fs::read(&srv.info.cert_path).unwrap();
+    let client_cfg = make_tls_client_config(&cert_pem);
+
+    let cases: Vec<(&str, String, u16, &str, bool)> = vec![
+        (
+            "bad_origin",
+            "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"pin\":\"000000\"}".into(),
+            403,
+            "E_FORBIDDEN",
+            false,
+        ),
+        (
+            "bad_content_type",
+            "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"pin\":\"000000\"}".into(),
+            415,
+            "E_UNSUPPORTED_MEDIA_TYPE",
+            false,
+        ),
+        (
+            "missing_content_length",
+            "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".into(),
+            400,
+            "E_INPUT_INVALID",
+            false,
+        ),
+        (
+            "invalid_json",
+            "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{x}".into(),
+            400,
+            "E_INPUT_INVALID",
+            false,
+        ),
+        (
+            "wrong_pin",
+            "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"pin\":\"000000\"}".into(),
+            401,
+            "E_UNAUTHORIZED",
+            true,
+        ),
+    ];
+    for (name, req, want_st, want_code, want_rec) in cases {
+        let (st, _, body) = https_raw_request(port, Arc::clone(&client_cfg), &req);
+        let j: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        assert_eq!(st, want_st, "case {name}: {j}");
+        assert_eq!(j["error_code"].as_str(), Some(want_code), "case {name}: {j}");
+        assert_eq!(j["recoverable"].as_bool(), Some(want_rec), "case {name}: {j}");
+    }
+
+    // Trigger lockout -> 429 E_PIN_LOCKED, recoverable=false.
+    let mut last = (0u16, Value::Null);
+    for _ in 0..super::auth::PAIRING_PIN_MAX_FAILS {
+        let (st, _, body) = https_raw_request(
+            port,
+            Arc::clone(&client_cfg),
+            "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"pin\":\"000000\"}",
+        );
+        last = (st, serde_json::from_slice(&body).unwrap_or(Value::Null));
+    }
+    assert_eq!(last.0, 429, "{last:?}");
+    assert_eq!(last.1["error_code"].as_str(), Some("E_PIN_LOCKED"));
+    assert_eq!(last.1["recoverable"].as_bool(), Some(false));
+
+    // Verify 401 E_PIN_EXPIRED (recoverable=true) deterministically without racing the
+    // background proactive rotation ticker (tested separately above).
+    let exp_state = PairingPinState::new("tok-exp-contract".into(), |_| {});
+    exp_state.expire_now_for_test();
+    let (st_exp, j_exp) = exp_state.verify("000000");
+    assert_eq!(st_exp, 401, "{j_exp}");
+    assert_eq!(j_exp["error_code"].as_str(), Some("E_PIN_EXPIRED"));
+    assert_eq!(j_exp["recoverable"].as_bool(), Some(true));
+
+    srv.stop();
 }

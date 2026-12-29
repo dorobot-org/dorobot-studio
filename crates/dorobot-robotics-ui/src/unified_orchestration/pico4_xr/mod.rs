@@ -113,6 +113,7 @@ enum CtrlMsg {
 struct ClientSlot {
     id: u64,
     in_vr: bool,
+    prev_left_x: bool,
     label: String,
     tx: tokio_mpsc::Sender<CtrlMsg>,
 }
@@ -280,11 +281,29 @@ struct ServerShared {
     stop_tx: watch::Sender<bool>,
     _stop_rx: watch::Receiver<bool>,
     conn_sem: Arc<Semaphore>,
+    ws_ping_interval: Duration,
+    ws_read_timeout: Duration,
 }
 
 impl ServerShared {
     fn paired_full_url(&self) -> String {
         format!("{}/?token={}", self.pairing_url, self.pin_state.session_token())
+    }
+
+    fn trigger_estop_from_ws(&self) {
+        {
+            let mut b = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = b.latch_estop();
+        }
+        self.estop_pending.store(true, Ordering::SeqCst);
+        self.sync_queue.clear_for_estop();
+        let _ = self.cmd_tx.send(WorkerMsg::Intent {
+            intent: UnifiedOrchIntent::TriggerEstop,
+            source: "pico4_xr",
+            reply: None,
+        });
+        self.broadcast_alert("error", "E-STOP triggered from headset");
+        self.sync_client_connectivity(false);
     }
 
     fn is_stopped(&self) -> bool {
@@ -357,7 +376,7 @@ impl ServerShared {
         }
         let _ = self.cmd_tx.send(WorkerMsg::Intent {
             intent: UnifiedOrchIntent::SetPico4WebXrEndpoint {
-                url: Some(self.paired_full_url()),
+                url: Some(self.pairing_url.clone()),
                 headset_connected: connected,
                 client_label: label,
                 start_gate: gate,
@@ -444,6 +463,10 @@ impl ServerShared {
         };
         let mtype = obj.get("type").and_then(Value::as_str).unwrap_or("");
         match mtype {
+            "estop" | "trigger_estop" => {
+                self.trigger_estop_from_ws();
+                return;
+            }
             "hello" => {
                 let label = sanitize_label(obj.get("client").and_then(Value::as_str).unwrap_or("Browser"));
                 let mut g = self.clients.lock().unwrap_or_else(|e| e.into_inner());
@@ -507,24 +530,52 @@ impl ServerShared {
                 self.sync_client_connectivity(false);
             }
             "xr_frame" => {
-                let (claimed_new, conflict_tx) = {
+                let left_x = obj
+                    .get("left")
+                    .and_then(|l| l.get("a"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let explicit_estop = obj
+                    .get("estop")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                // Any authenticated client may trigger E-STOP even when another headset owns control.
+                let (non_owner_estop, claimed_new, conflict_tx) = {
                     let mut g = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.active_controller.is_none() {
+                    let is_owner = g.active_controller.is_none()
+                        || g.active_controller == Some(client_id);
+                    let prev_lx = g
+                        .clients
+                        .iter_mut()
+                        .find(|c| c.id == client_id)
+                        .map(|slot| {
+                            let prev = slot.prev_left_x;
+                            slot.prev_left_x = left_x;
+                            prev
+                        })
+                        .unwrap_or(false);
+                    if explicit_estop || (!is_owner && left_x && !prev_lx) {
+                        (true, false, None)
+                    } else if g.active_controller.is_none() {
                         g.active_controller = Some(client_id);
                         if let Some(slot) = g.clients.iter_mut().find(|c| c.id == client_id) {
                             slot.in_vr = true;
                         }
-                        (true, None)
+                        (false, true, None)
                     } else if g.active_controller != Some(client_id) {
                         let tx = g.clients.iter().find(|c| c.id == client_id).map(|c| c.tx.clone());
-                        (false, tx)
+                        (false, false, tx)
                     } else {
                         if let Some(slot) = g.clients.iter_mut().find(|c| c.id == client_id) {
                             slot.in_vr = true;
                         }
-                        (false, None)
+                        (false, false, None)
                     }
                 };
+                if non_owner_estop {
+                    self.trigger_estop_from_ws();
+                    return;
+                }
                 if let Some(tx) = conflict_tx {
                     let alert = json!({
                         "type": "alert",
@@ -585,14 +636,7 @@ impl ServerShared {
 
                 // Preempt ALL motion when Left X E-STOP triggers!
                 if actions.iter().any(|a| matches!(a, GestureAction::Estop)) {
-                    self.estop_pending.store(true, Ordering::SeqCst);
-                    self.sync_queue.clear_for_estop();
-                    let _ = self.cmd_tx.send(WorkerMsg::Intent {
-                        intent: UnifiedOrchIntent::TriggerEstop,
-                        source: "pico4_xr",
-                        reply: None,
-                    });
-                    self.sync_client_connectivity(false);
+                    self.trigger_estop_from_ws();
                     return;
                 }
 
@@ -674,6 +718,47 @@ impl Pico4WebXrServer {
         cmd_tx: Sender<WorkerMsg>,
         on_pin_rotate: impl Fn(&PinInfo) + Send + Sync + 'static,
     ) -> Result<Self, (String, String)> {
+        Self::start_inner(
+            config,
+            shared_snap,
+            estop_pending,
+            cmd_tx,
+            on_pin_rotate,
+            PING_INTERVAL,
+            PING_INTERVAL * 2,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn start_with_ws_timeouts_for_test(
+        config: Pico4ServerConfig,
+        shared_snap: Arc<RwLock<UnifiedOrchSnapshot>>,
+        estop_pending: Arc<AtomicBool>,
+        cmd_tx: Sender<WorkerMsg>,
+        on_pin_rotate: impl Fn(&PinInfo) + Send + Sync + 'static,
+        ws_ping_interval: Duration,
+        ws_read_timeout: Duration,
+    ) -> Result<Self, (String, String)> {
+        Self::start_inner(
+            config,
+            shared_snap,
+            estop_pending,
+            cmd_tx,
+            on_pin_rotate,
+            ws_ping_interval,
+            ws_read_timeout,
+        )
+    }
+
+    fn start_inner(
+        config: Pico4ServerConfig,
+        shared_snap: Arc<RwLock<UnifiedOrchSnapshot>>,
+        estop_pending: Arc<AtomicBool>,
+        cmd_tx: Sender<WorkerMsg>,
+        on_pin_rotate: impl Fn(&PinInfo) + Send + Sync + 'static,
+        ws_ping_interval: Duration,
+        ws_read_timeout: Duration,
+    ) -> Result<Self, (String, String)> {
         let relay_mode = config.relay_url.is_some();
         let clean_relay = config
             .relay_url
@@ -714,6 +799,16 @@ impl Pico4WebXrServer {
                 return Err((
                     "公网隧道 / FRP 地址必须使用 https://（Fail-Closed）。".into(),
                     "FRP / relay URL must start with https:// (Fail-Closed)".into(),
+                ));
+            }
+            if !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err((
+                    "公网隧道 / FRP 地址不得包含账号信息、查询参数或锚点（Fail-Closed）。".into(),
+                    "FRP / relay URL must not contain userinfo, query, or fragment".into(),
                 ));
             }
             let raw_host = parsed.host_str().ok_or_else(|| {
@@ -827,6 +922,8 @@ impl Pico4WebXrServer {
             stop_tx,
             _stop_rx: stop_rx_keepalive,
             conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS)),
+            ws_ping_interval,
+            ws_read_timeout,
         });
 
         let fps = config.fps.clamp(1.0, 60.0);
@@ -945,7 +1042,7 @@ impl Pico4WebXrServer {
 
     pub fn rotate_pairing_pin(&self, reason: &'static str) -> PinInfo {
         if reason == "manual" {
-            let info = self.shared.pin_state.rotate_pin_and_token(reason);
+            let info = self.shared.pin_state.unlock_and_rotate();
             self.shared.session_rev_tx.send_modify(|v| *v = v.wrapping_add(1));
             let txs: Vec<tokio_mpsc::Sender<CtrlMsg>> = {
                 let g = self.shared.clients.lock().unwrap_or_else(|e| e.into_inner());
@@ -967,6 +1064,11 @@ impl Pico4WebXrServer {
     #[cfg(test)]
     pub fn current_pin_formatted(&self) -> String {
         self.shared.pin_state.current_pin_formatted()
+    }
+
+    #[cfg(test)]
+    pub fn expire_pin_now_for_test(&self) {
+        self.shared.pin_state.expire_now_for_test();
     }
 
     #[cfg(test)]
@@ -1154,6 +1256,7 @@ fn run_compositor_loop(shared: Arc<ServerShared>, frame_period: Duration, jpeg_q
 
         if now.duration_since(last_status_push) >= Duration::from_millis(250) {
             last_status_push = now;
+            let _ = shared.pin_state.rotate_if_expired();
             let eff_gate = if has_owner {
                 &live_gate
             } else {
@@ -1463,7 +1566,7 @@ async fn handle_tls_connection(
                     400,
                     "Bad Request",
                     "application/json",
-                    br#"{"ok":false,"error_code":"E_INPUT_INVALID","error":"Duplicate Content-Length"}"#,
+                    br#"{"ok":false,"error_code":"E_INPUT_INVALID","recoverable":false,"error":"Duplicate Content-Length"}"#,
                 )
                 .await;
                 return;
@@ -1484,21 +1587,22 @@ async fn handle_tls_connection(
             403,
             "Forbidden",
             "application/json",
-            br#"{"ok":false,"error_code":"E_FORBIDDEN","error":"Invalid Host header"}"#,
+            br#"{"ok":false,"error_code":"E_FORBIDDEN","recoverable":false,"error":"Invalid Host header"}"#,
         )
         .await;
         return;
     }
 
-    let has_valid_token = {
+    let presented_token = {
         let q = parse_query_token(raw_target);
         let bearer = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string);
-        let presented = q.or(bearer).unwrap_or_default();
-        shared.pin_state.verify_token(&presented)
+        q.or(bearer).unwrap_or_default()
     };
+    let session_rev_rx = shared.session_rev_tx.subscribe();
+    let has_valid_token = shared.pin_state.verify_token(&presented_token);
 
     let is_ws_upgrade = headers
         .get("upgrade")
@@ -1510,6 +1614,7 @@ async fn handle_tls_connection(
             let body = json!({
                 "ok": false,
                 "error_code": "E_FORBIDDEN",
+                "recoverable": false,
                 "error": reason,
             })
             .to_string();
@@ -1522,7 +1627,7 @@ async fn handle_tls_connection(
                 401,
                 "Unauthorized",
                 "application/json",
-                br#"{"error":"invalid session token"}"#,
+                br#"{"ok":false,"error_code":"E_UNAUTHORIZED","recoverable":true,"error":"invalid session token"}"#,
             )
             .await;
             return;
@@ -1551,7 +1656,7 @@ async fn handle_tls_connection(
         {
             return;
         }
-        run_ws_session(tls, shared).await;
+        run_ws_session(tls, shared, presented_token, session_rev_rx).await;
         return;
     }
 
@@ -1560,6 +1665,7 @@ async fn handle_tls_connection(
             let body = json!({
                 "ok": false,
                 "error_code": "E_FORBIDDEN",
+                "recoverable": false,
                 "error": reason,
             })
             .to_string();
@@ -1575,7 +1681,7 @@ async fn handle_tls_connection(
                 415,
                 "Unsupported Media Type",
                 "application/json",
-                br#"{"ok":false,"error_code":"E_UNSUPPORTED_MEDIA_TYPE","error":"Content-Type must be application/json"}"#,
+                br#"{"ok":false,"error_code":"E_UNSUPPORTED_MEDIA_TYPE","recoverable":false,"error":"Content-Type must be application/json"}"#,
             )
             .await;
             return;
@@ -1587,7 +1693,7 @@ async fn handle_tls_connection(
                 400,
                 "Bad Request",
                 "application/json",
-                br#"{"ok":false,"error_code":"E_INPUT_INVALID","error":"Missing Content-Length"}"#,
+                br#"{"ok":false,"error_code":"E_INPUT_INVALID","recoverable":false,"error":"Missing Content-Length"}"#,
             )
             .await;
             return;
@@ -1598,7 +1704,7 @@ async fn handle_tls_connection(
                 400,
                 "Bad Request",
                 "application/json",
-                br#"{"ok":false,"error_code":"E_INPUT_INVALID","error":"Invalid body length"}"#,
+                br#"{"ok":false,"error_code":"E_INPUT_INVALID","recoverable":false,"error":"Invalid body length"}"#,
             )
             .await;
             return;
@@ -1609,7 +1715,7 @@ async fn handle_tls_connection(
                 400,
                 "Bad Request",
                 "application/json",
-                br#"{"ok":false,"error_code":"E_INPUT_INVALID","error":"Invalid body length"}"#,
+                br#"{"ok":false,"error_code":"E_INPUT_INVALID","recoverable":false,"error":"Invalid body length"}"#,
             )
             .await;
             return;
@@ -1625,7 +1731,7 @@ async fn handle_tls_connection(
                     400,
                     "Bad Request",
                     "application/json",
-                    br#"{"ok":false,"error_code":"E_INPUT_INVALID","error":"Truncated body"}"#,
+                    br#"{"ok":false,"error_code":"E_INPUT_INVALID","recoverable":false,"error":"Truncated body"}"#,
                 )
                 .await;
                 return;
@@ -1639,7 +1745,7 @@ async fn handle_tls_connection(
                 400,
                 "Bad Request",
                 "application/json",
-                br#"{"ok":false,"error_code":"E_INPUT_INVALID","error":"Invalid JSON"}"#,
+                br#"{"ok":false,"error_code":"E_INPUT_INVALID","recoverable":false,"error":"Invalid JSON"}"#,
             )
             .await;
             return;
@@ -1690,6 +1796,7 @@ async fn handle_tls_connection(
                 )
                 .await;
             } else {
+                let _ = shared.pin_state.rotate_if_expired();
                 write_http_response(
                     &mut tls,
                     200,
@@ -1822,6 +1929,8 @@ async fn handle_tls_connection(
 async fn run_ws_session(
     tls: tokio_rustls::server::TlsStream<TcpStream>,
     shared: Arc<ServerShared>,
+    presented_token: String,
+    mut session_rev_rx: tokio::sync::watch::Receiver<u64>,
 ) {
     let (mut reader, mut writer) = tokio::io::split(tls);
     let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel::<CtrlMsg>(32);
@@ -1832,11 +1941,19 @@ async fn run_ws_session(
         g.clients.push(ClientSlot {
             id,
             in_vr: false,
+            prev_left_x: false,
             label: "Browser".into(),
             tx: ctrl_tx.clone(),
         });
         id
     };
+    // Close revocation race between HTTP token verification and ClientSlot registration.
+    if session_rev_rx.has_changed().unwrap_or(true)
+        || !shared.pin_state.verify_token(&presented_token)
+    {
+        cleanup_client(&shared, client_id);
+        return;
+    }
 
     let mut jpeg_rx = shared.jpeg_tx.subscribe();
     let initial_jpg = jpeg_rx.borrow_and_update().1.clone();
@@ -1850,14 +1967,21 @@ async fn run_ws_session(
         }
     }
 
+    let (session_close_tx, mut session_close_rx) = tokio::sync::watch::channel(false);
     let writer_shared = Arc::clone(&shared);
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut stop_rx = writer_shared.stop_tx.subscribe();
-        while !*stop_rx.borrow() {
+        while !*stop_rx.borrow() && !*session_close_rx.borrow() {
             tokio::select! {
                 biased;
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), write_ws_frame(&mut writer, OP_CLOSE, &[])).await;
+                        break;
+                    }
+                }
+                res = session_close_rx.changed() => {
+                    if res.is_err() || *session_close_rx.borrow() {
                         let _ = tokio::time::timeout(Duration::from_millis(200), write_ws_frame(&mut writer, OP_CLOSE, &[])).await;
                         break;
                     }
@@ -1903,13 +2027,14 @@ async fn run_ws_session(
     });
 
     let mut reader_stop_rx = shared.stop_tx.subscribe();
-    let mut session_rev_rx = shared.session_rev_tx.subscribe();
     let mut decoder = WsFrameDecoder::new();
     let mut scratch = [0u8; 4096];
-    let mut ping_timer = tokio::time::interval(PING_INTERVAL);
+    let mut ping_timer = tokio::time::interval(shared.ws_ping_interval);
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Consume initial immediate tick so first ping fires after PING_INTERVAL.
+    // Consume initial immediate tick so first ping fires after ws_ping_interval.
     ping_timer.tick().await;
+    let mut awaiting_pong = false;
+    let mut last_rx = Instant::now();
 
     'session: while !shared.is_stopped() && !*reader_stop_rx.borrow() {
         tokio::select! {
@@ -1925,6 +2050,10 @@ async fn run_ws_session(
                 }
             }
             _ = ping_timer.tick() => {
+                if awaiting_pong || last_rx.elapsed() >= shared.ws_read_timeout {
+                    break 'session;
+                }
+                awaiting_pong = true;
                 if ctrl_tx.try_send(CtrlMsg::Ping(b"hb".to_vec())).is_err() {
                     break;
                 }
@@ -1941,10 +2070,15 @@ async fn run_ws_session(
                                 Ok(None) => break,
                                 Ok(Some(WsIncoming::Close)) | Err(_) => break 'session,
                                 Ok(Some(WsIncoming::Ping(payload))) => {
+                                    last_rx = Instant::now();
                                     let _ = ctrl_tx.try_send(CtrlMsg::Pong(payload));
                                 }
-                                Ok(Some(WsIncoming::Pong(_))) => {}
+                                Ok(Some(WsIncoming::Pong(_))) => {
+                                    last_rx = Instant::now();
+                                    awaiting_pong = false;
+                                }
                                 Ok(Some(WsIncoming::Text(text))) => {
+                                    last_rx = Instant::now();
                                     shared.handle_ws_text(client_id, &text);
                                 }
                             }
@@ -1955,9 +2089,17 @@ async fn run_ws_session(
         }
     }
 
-    let _ = ctrl_tx.try_send(CtrlMsg::Close);
-    let _ = writer_task.await;
+    // Release controller ownership immediately so a stalled peer socket cannot block eviction.
     cleanup_client(&shared, client_id);
+    let _ = session_close_tx.send(true);
+    let _ = ctrl_tx.try_send(CtrlMsg::Close);
+    drop(ctrl_tx);
+    if tokio::time::timeout(Duration::from_millis(500), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 fn cleanup_client(shared: &ServerShared, client_id: u64) {

@@ -115,6 +115,18 @@ impl Default for UnifiedOrchService {
 
 impl UnifiedOrchService {
     pub fn new() -> Self {
+        Self::new_inner(
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(pico4_cert_dir: PathBuf) -> Self {
+        Self::new_inner(Some(pico4_cert_dir))
+    }
+
+    fn new_inner(#[cfg(test)] pico4_test_cert_dir: Option<PathBuf>) -> Self {
         let initial = UnifiedOrchSnapshot::default();
         let shared_snap = Arc::new(RwLock::new(initial.clone()));
         let estop_pending = Arc::new(AtomicBool::new(false));
@@ -138,6 +150,8 @@ impl UnifiedOrchService {
                     worker_estop,
                     worker_orbit,
                     worker_orbit_flag,
+                    #[cfg(test)]
+                    pico4_test_cert_dir,
                 )
             })
             .ok();
@@ -262,6 +276,7 @@ struct WorkerState {
     web_vr: Option<WebVrServer>,
     loopback: Option<SimLoopbackHost>,
     arp: Option<ArpRemoteBackend<ArpWsClient>>,
+    arp_is_external: bool,
     zenoh: Option<zenoh::Session>,
     recorder_status_sub: Option<Subscriber<zenoh::handlers::RingChannelHandler<Sample>>>,
     joint_state_sub: Option<Subscriber<zenoh::handlers::RingChannelHandler<Sample>>>,
@@ -281,9 +296,14 @@ struct WorkerState {
     active_sequence: Option<ActiveSequence>,
     last_error_from_orbit: bool,
     synced_home_seq: u64,
+    last_rearmed_stop_id: Option<String>,
     estop_pending: Arc<AtomicBool>,
     managed_dsim: Option<ManagedChild>,
     pico4_server: Option<Pico4WebXrServer>,
+    #[cfg(test)]
+    pico4_test_cert_dir: Option<PathBuf>,
+    #[cfg(test)]
+    pico4_test_loopback_ephemeral: bool,
     dsim_start_gen: u64,
     dsim_start_cancel: Option<Arc<AtomicBool>>,
     dirty: bool,
@@ -308,6 +328,7 @@ impl WorkerState {
             web_vr: None,
             loopback: None,
             arp: None,
+            arp_is_external: false,
             zenoh: None,
             recorder_status_sub: None,
             joint_state_sub: None,
@@ -327,9 +348,14 @@ impl WorkerState {
             active_sequence: None,
             last_error_from_orbit: false,
             synced_home_seq: 0,
+            last_rearmed_stop_id: None,
             estop_pending,
             managed_dsim: None,
             pico4_server: None,
+            #[cfg(test)]
+            pico4_test_cert_dir: None,
+            #[cfg(test)]
+            pico4_test_loopback_ephemeral: false,
             dsim_start_gen: 0,
             dsim_start_cancel: None,
             dirty: true,
@@ -445,6 +471,12 @@ impl WorkerState {
         self.snap.last_error_recoverable = None;
     }
 
+    fn estop_active(&self) -> bool {
+        self.snap.arp_state == ArpState::Estopped
+            || self.estop_pending.load(Ordering::SeqCst)
+            || dorobot_studio_core::whole_body::is_host_estop_latched()
+    }
+
     fn disconnect_all(&mut self) {
         // Signal the Web VR server to stop first so in-flight HTTP handlers unblock quickly.
         if let Some(web_vr) = self.web_vr.take() {
@@ -457,6 +489,7 @@ impl WorkerState {
         if let Some(mut arp) = self.arp.take() {
             let _ = arp.release_lease();
         }
+        self.arp_is_external = false;
         if let Some(mut dsim) = self.dsim.take() {
             let _ = dsim.send_control(ControlAction::Stop);
         }
@@ -478,8 +511,8 @@ impl WorkerState {
             self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
             self.snap.sequence_run.error = Some("Disconnected".into());
         }
-        let keep_unconfirmed_estop =
-            self.snap.arp_state == ArpState::Estopped && !self.snap.stop_confirmed;
+        let keep_estop = self.snap.arp_state == ArpState::Estopped;
+        let keep_unconfirmed_estop = keep_estop && !self.snap.stop_confirmed;
         self.snap.sim_loopback_active = false;
         self.snap.release_stop_enabled = false;
         if !keep_unconfirmed_estop {
@@ -497,7 +530,7 @@ impl WorkerState {
         if let Ok(mut feed) = self.live_feed.lock() {
             feed.dsim_publish_hz = None;
         }
-        if !keep_unconfirmed_estop {
+        if !keep_estop {
             self.snap.arp_state = ArpState::Disconnected;
         }
         self.snap.heartbeat_ok = false;
@@ -507,6 +540,7 @@ impl WorkerState {
         self.snap.capture_stage = CaptureStage::Idle;
         self.snap.home_seq = 0;
         self.synced_home_seq = 0;
+        self.last_rearmed_stop_id = None;
         self.snap.start_gate_enforced = false;
         self.snap.start_gate = StartGateStatus::default();
         self.snap.recorder_status = None;
@@ -643,6 +677,9 @@ impl WorkerState {
     }
 
     fn send_dsim_joint_and_vr_pose(&mut self, names: &[String], positions: &[f64], include_vr_pose: bool) {
+        if self.estop_active() {
+            return;
+        }
         let Some(dsim) = &mut self.dsim else {
             return;
         };
@@ -697,6 +734,9 @@ impl WorkerState {
     }
 
     fn publish_joint_command(&mut self, names: Vec<String>, positions: Vec<f64>) {
+        if self.estop_active() {
+            return;
+        }
         self.last_published_joint = Some(positions.clone());
         self.snap.latest_joint_names = names.clone();
         self.snap.latest_joint_positions = positions.clone();
@@ -767,7 +807,7 @@ impl WorkerState {
 
     fn home_robot(&mut self) -> Result<(), UnifiedOrchError> {
         self.clear_error();
-        if self.snap.arp_state == ArpState::Estopped {
+        if self.estop_active() {
             return Err(self.set_error(UnifiedOrchError::EstopLatched));
         }
         if self.snap.guided_state == GuidedState::Recording {
@@ -835,7 +875,7 @@ impl WorkerState {
 
     fn handle_next_episode(&mut self) -> Result<(), UnifiedOrchError> {
         self.clear_error();
-        if self.snap.arp_state == ArpState::Estopped {
+        if self.estop_active() {
             return Err(self.set_error(UnifiedOrchError::EstopLatched));
         }
         if self.guided.is_none() {
@@ -874,7 +914,7 @@ impl WorkerState {
         timeout_sim_s: f64,
     ) -> Result<(), UnifiedOrchError> {
         self.clear_error();
-        if self.snap.arp_state == ArpState::Estopped {
+        if self.estop_active() {
             return Err(self.set_error(UnifiedOrchError::EstopLatched));
         }
         if self.active_sequence.is_some()
@@ -988,7 +1028,7 @@ impl WorkerState {
         let Some(mut active) = self.active_sequence.take() else {
             return;
         };
-        if self.snap.arp_state == ArpState::Estopped {
+        if self.estop_active() {
             self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
             self.snap.sequence_run.error = Some("Halted by E-STOP".into());
             self.push_trace("sequence halted by E-STOP");
@@ -1286,7 +1326,8 @@ impl WorkerState {
                 });
                 let was_connected = self.snap.xr_headset_connected;
                 if let Some(ref u) = url {
-                    self.snap.pico4_webxr_url = Some(u.trim().to_string());
+                    let sanitized = UnifiedOrchSnapshot::sanitize_public_pico4_url(u);
+                    self.snap.pico4_webxr_url = Some(sanitized);
                 } else if !headset_connected && start_gate.is_none() {
                     self.snap.pico4_webxr_url = None;
                 }
@@ -1325,7 +1366,8 @@ impl WorkerState {
                     self.snap.capture_stage = CaptureStage::Idle;
                     self.push_trace("PICO 4 WebXR headset disconnected (calibration invalidated)");
                 } else if let Some(ref u) = url {
-                    self.push_trace(format!("PICO 4 WebXR endpoint -> {u}"));
+                    let sanitized = UnifiedOrchSnapshot::sanitize_public_pico4_url(u);
+                    self.push_trace(format!("PICO 4 WebXR endpoint -> {sanitized}"));
                 }
                 self.refresh_start_gate_authority();
                 self.clear_error();
@@ -1338,6 +1380,9 @@ impl WorkerState {
                 steps,
                 target_episodes,
             } => {
+                if self.estop_active() {
+                    return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                }
                 self.disconnect_all();
                 self.clear_error();
                 let profile_id = self.snap.profile_id.clone();
@@ -1450,6 +1495,7 @@ impl WorkerState {
                 self.snap.task = Some(task);
                 self.output_root = Some(output_root);
                 self.arp = Some(arp);
+                self.arp_is_external = false;
                 self.zenoh = Some(session);
                 self.loopback = Some(host);
                 self.web_vr = Some(web_vr);
@@ -1473,6 +1519,9 @@ impl WorkerState {
                 robot_id,
             } => {
                 self.clear_error();
+                if self.estop_active() {
+                    return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                }
                 if let Some(ep) = dsim_endpoint
                     .as_deref()
                     .map(str::trim)
@@ -1571,6 +1620,52 @@ impl WorkerState {
                     arp_token.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     zenoh_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                 ) {
+                    if let Some(mut old_arp) = self.arp.take() {
+                        if let Err(e) = old_arp.release_lease() {
+                            self.snap.arp_state = old_arp.state();
+                            self.snap.heartbeat_ok = false;
+                            self.arp = Some(old_arp);
+                            return Err(self.set_error(map_arp_error(e)));
+                        }
+                        self.snap.arp_state = ArpState::Disconnected;
+                        self.snap.heartbeat_ok = false;
+                    }
+                    // Cancel any in-flight sequence and reset XR/home state before switching ARP target
+                    // so stale sim actions can never dispatch stand_up/reset onto the new robot.
+                    if self.active_sequence.take().is_some()
+                        || self.snap.sequence_run.phase == SequenceRunPhase::Running
+                    {
+                        self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
+                        self.snap.sequence_run.error =
+                            Some("Cancelled: ARP target switched".into());
+                    }
+                    self.snap.vr_pose.calibrated = false;
+                    self.snap.vr_pose.left_grip_held = false;
+                    self.snap.vr_pose.right_grip_held = false;
+                    self.prev_left_grip_held = false;
+                    self.prev_right_grip_held = false;
+                    self.last_published_joint = None;
+                    self.snap.home_seq = 0;
+                    self.synced_home_seq = 0;
+                    self.last_rearmed_stop_id = None;
+                    self.snap.start_gate = StartGateStatus::default();
+                    self.refresh_start_gate_authority();
+                    if self.snap.sim_loopback_active {
+                        if let Some(web_vr) = self.web_vr.take() {
+                            drop(web_vr);
+                        }
+                        self.snap.web_vr_url = None;
+                        self.loopback = None;
+                        self.guided = None;
+                        self.recorder_status_sub = None;
+                        self.joint_state_sub = None;
+                        self.robot_state_sub = None;
+                        self.zenoh = None;
+                        self.snap.sim_loopback_active = false;
+                        self.snap.guided_state = GuidedState::Idle;
+                        self.snap.capture_stage = CaptureStage::Idle;
+                    }
+                    self.arp_is_external = false;
                     let rid = if robot_id.trim().is_empty() {
                         self.snap.device_id.clone()
                     } else {
@@ -1607,6 +1702,7 @@ impl WorkerState {
                     self.snap.arp_state = arp.state();
                     self.snap.heartbeat_ok = true;
                     self.arp = Some(arp);
+                    self.arp_is_external = true;
                     self.zenoh = Some(session);
                     self.push_trace("external ARP + Zenoh connected");
                     self.dirty = true;
@@ -1618,6 +1714,9 @@ impl WorkerState {
                 Ok(())
             }
             UnifiedOrchIntent::SimVrUpdatePose(pose) => {
+                if self.estop_active() {
+                    return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                }
                 let mut clean = pose.sanitized();
                 // Keep server-owned tracking/calibration flags authoritative.
                 clean.tracking_state = self.snap.vr_pose.tracking_state;
@@ -1629,10 +1728,6 @@ impl WorkerState {
                 self.prev_right_grip_held = clean.right_grip_held;
                 self.snap.vr_pose = clean.clone();
                 self.refresh_start_gate_authority();
-
-                if self.snap.arp_state == ArpState::Estopped {
-                    return Err(self.set_error(UnifiedOrchError::EstopLatched));
-                }
                 let active_grip = profile_control_spec(&self.snap.profile_id)
                     .ok()
                     .and_then(|s| s.teleop_hand)
@@ -1653,7 +1748,7 @@ impl WorkerState {
                     self.dirty = true;
                     return Ok(());
                 }
-                if self.arp.is_some() && !self.snap.sim_loopback_active && self.dsim.is_none() {
+                if self.arp_is_external && self.dsim.is_none() {
                     return Err(self.set_error(UnifiedOrchError::CapabilityUnsupported(
                         "Direct VR pose streaming is disabled on external ARP targets; use onboard teleop pipeline".into(),
                     )));
@@ -1694,7 +1789,7 @@ impl WorkerState {
                     self.snap.vr_pose.calibrated = false;
                     self.snap.vr_pose.left_grip_held = false;
                     self.snap.vr_pose.right_grip_held = false;
-                    if self.prev_left_grip_held || self.prev_right_grip_held {
+                    if (self.prev_left_grip_held || self.prev_right_grip_held) && !self.estop_active() {
                         let names = self.snap.latest_joint_names.clone();
                         let pos = self.snap.latest_joint_positions.clone();
                         self.send_dsim_joint_and_vr_pose(&names, &pos, true);
@@ -1709,10 +1804,14 @@ impl WorkerState {
                     }
                 }
                 self.refresh_start_gate_authority();
-                let safety = match state {
-                    TrackingState::Ok => SafetyState::Active,
-                    TrackingState::Degraded => SafetyState::Clamped,
-                    TrackingState::Lost => SafetyState::FrozenLost,
+                let safety = if self.estop_active() {
+                    SafetyState::Estopped
+                } else {
+                    match state {
+                        TrackingState::Ok => SafetyState::Active,
+                        TrackingState::Degraded => SafetyState::Clamped,
+                        TrackingState::Lost => SafetyState::FrozenLost,
+                    }
                 };
                 self.publish_tracking(state, safety);
                 self.push_trace(format!("tracking -> {state:?} ({safety:?})"));
@@ -1725,7 +1824,7 @@ impl WorkerState {
             UnifiedOrchIntent::NextEpisode => self.handle_next_episode(),
             UnifiedOrchIntent::ControllerDiscard { pressed_early } => {
                 self.clear_error();
-                if self.snap.arp_state == ArpState::Estopped {
+                if self.estop_active() {
                     return Err(self.set_error(UnifiedOrchError::EstopLatched));
                 }
                 if self.guided.is_none() {
@@ -1768,6 +1867,7 @@ impl WorkerState {
             UnifiedOrchIntent::TriggerEstop => {
                 let stop_id = new_stop_id();
                 self.snap.last_stop_id = Some(stop_id.clone());
+                self.last_rearmed_stop_id = None;
                 self.snap.pending_next_episode = false;
                 self.review_ready_since = None;
                 self.snap.review_settle_remaining_ms = 0;
@@ -1857,27 +1957,14 @@ impl WorkerState {
                         "Cannot rearm before backend confirms E-STOP; retry E-STOP or verify physical remote".into(),
                     )));
                 }
-                self.clear_error();
-                if let Some(arp) = &mut self.arp {
-                    if self.snap.sim_loopback_active {
-                        let mode = select_teleop_mode(arp, &self.snap.profile_id);
-                        if let Err(e) = arp
-                            .stand_up_reset()
-                            .and_then(|()| arp.enable_teleop(mode))
-                        {
-                            return Err(self.set_error(map_arp_error(e)));
-                        }
-                        self.snap.arp_state = arp.state();
-                        self.snap.heartbeat_ok = true;
-                    } else {
-                        // External physical ARP: rearm clears safety latch into disarmed Connected state only.
-                        // Never auto-stand or auto-enable teleop; operator must explicitly re-enable.
-                        self.snap.arp_state = ArpState::Connected;
-                        self.snap.heartbeat_ok = false;
-                    }
-                } else {
-                    self.snap.arp_state = ArpState::Disconnected;
+                let host_estop_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+                if host_estop_latched
+                    && (self.snap.sim_loopback_active || self.dsim.is_some() || self.arp.is_some())
+                {
+                    return Err(self.set_error(UnifiedOrchError::EstopLatched));
                 }
+                let pre_rearm_stop_id = self.snap.last_stop_id.clone();
+                self.clear_error();
                 if let Some(dsim) = &mut self.dsim {
                     match dsim
                         .send_control(ControlAction::Rearm)
@@ -1892,6 +1979,72 @@ impl WorkerState {
                         Err(e) => return Err(self.set_error(map_dsim_error(e))),
                     }
                 }
+                if let Some(arp) = &mut self.arp {
+                    if !self.arp_is_external && self.snap.sim_loopback_active {
+                        let mode = select_teleop_mode(arp, &self.snap.profile_id);
+                        if let Err(e) = arp
+                            .stand_up_reset()
+                            .and_then(|()| arp.enable_teleop(mode))
+                        {
+                            self.snap.arp_state = arp.state();
+                            self.snap.heartbeat_ok = false;
+                            return Err(self.set_error(map_arp_error(e)));
+                        }
+                        self.snap.arp_state = arp.state();
+                        self.snap.heartbeat_ok = true;
+                    } else {
+                        // External physical ARP: call backend rearm into disarmed Connected state only.
+                        // Never auto-stand or auto-enable teleop; operator must explicitly re-enable.
+                        if let Err(e) = arp.rearm_disarmed("Studio operator rearm") {
+                            self.snap.arp_state = arp.state();
+                            self.snap.heartbeat_ok = false;
+                            return Err(self.set_error(map_arp_error(e)));
+                        }
+                        self.snap.arp_state = arp.state();
+                        self.snap.heartbeat_ok = false;
+                    }
+                    self.last_rearmed_stop_id = pre_rearm_stop_id.clone();
+                } else {
+                    self.snap.arp_state = ArpState::Disconnected;
+                }
+                // Inspect buffered robot.state telemetry instead of discarding blindly: ignore only
+                // stale pre-rearm frames, and immediately re-latch if a newer stop_request arrived.
+                let mut buffered_rs = Vec::new();
+                if let Some(sub) = &self.robot_state_sub {
+                    while let Ok(Some(sample)) = sub.try_recv() {
+                        if let Some(msg) = parse_robot_state(&sample.payload().to_bytes()) {
+                            buffered_rs.push(msg);
+                        }
+                    }
+                }
+                for msg in buffered_rs {
+                    let release_on = msg.mode.release_stop.text() == Some("on");
+                    if self.snap.release_stop_enabled != release_on {
+                        self.snap.release_stop_enabled = release_on;
+                    }
+                    if msg.gate_state == GateState::Estopped
+                        && msg
+                            .robot
+                            .as_ref()
+                            .and_then(|r| r.stop_request.text())
+                            .is_some_and(|id| Some(id) != pre_rearm_stop_id.as_deref())
+                    {
+                        if let Some(arp) = &mut self.arp {
+                            arp.mark_remote_estop();
+                        }
+                        self.snap.arp_state = ArpState::Estopped;
+                        self.snap.heartbeat_ok = false;
+                        self.last_rearmed_stop_id = None;
+                        if self.active_sequence.take().is_some()
+                            || self.snap.sequence_run.phase == SequenceRunPhase::Running
+                        {
+                            self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
+                            self.snap.sequence_run.error =
+                                Some("Halted by remote E-STOP".into());
+                        }
+                        self.refresh_start_gate_authority();
+                    }
+                }
                 // Always invalidate calibration on rearm and NEVER overwrite real tracking LOST with OK!
                 self.snap.vr_pose.calibrated = false;
                 self.snap.vr_pose.left_grip_held = false;
@@ -1899,7 +2052,9 @@ impl WorkerState {
                 self.prev_left_grip_held = false;
                 self.prev_right_grip_held = false;
                 let kept_tracking = self.snap.vr_pose.tracking_state;
-                let safety = if kept_tracking == TrackingState::Ok {
+                let safety = if host_estop_latched {
+                    SafetyState::Estopped
+                } else if kept_tracking == TrackingState::Ok {
                     SafetyState::Active
                 } else {
                     SafetyState::FrozenLost
@@ -1930,14 +2085,14 @@ impl WorkerState {
                 self.snap.capture_stage = CaptureStage::Idle;
                 self.refresh_start_gate_authority();
                 self.push_trace("rearm & reset complete (calibration cleared; tracking preserved)");
-                dorobot_studio_core::whole_body::clear_host_estop();
+                // Never clear the global host E-STOP latch from orchestration.
                 self.dirty = true;
                 Ok(())
             }
             UnifiedOrchIntent::SendDsimControl(action_str) => {
-                let Some(dsim) = &mut self.dsim else {
+                if self.dsim.is_none() {
                     return Err(self.set_error(UnifiedOrchError::NotConnected));
-                };
+                }
                 let action = match action_str.trim() {
                     "reset" => ControlAction::Reset,
                     "pause" => ControlAction::Pause,
@@ -1955,6 +2110,32 @@ impl WorkerState {
                             "Unknown DSIM control action: {other}"
                         ))));
                     }
+                };
+                if matches!(action, ControlAction::Rearm)
+                    && (!self.snap.stop_confirmed
+                        || dorobot_studio_core::whole_body::is_host_estop_latched())
+                {
+                    return Err(self.set_error(if !self.snap.stop_confirmed {
+                        UnifiedOrchError::StopUnconfirmed(
+                            "Cannot rearm DSIM before E-STOP is confirmed".into(),
+                        )
+                    } else {
+                        UnifiedOrchError::EstopLatched
+                    }));
+                }
+                if self.estop_active()
+                    && !matches!(
+                        action,
+                        ControlAction::Estop
+                            | ControlAction::Stop
+                            | ControlAction::Pause
+                            | ControlAction::Rearm
+                    )
+                {
+                    return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                }
+                let Some(dsim) = &mut self.dsim else {
+                    return Err(self.set_error(UnifiedOrchError::NotConnected));
                 };
                 let result = match dsim.send_control(action) {
                     Ok(resp) => {
@@ -2093,6 +2274,9 @@ impl WorkerState {
         task_title: String,
     ) -> Result<(), UnifiedOrchError> {
         self.clear_error();
+        if self.estop_active() {
+            return Err(self.set_error(UnifiedOrchError::EstopLatched));
+        }
         // Gate B S2: fail closed on handless profiles BEFORE spawning any simulator process.
         if let Err(err) = profile_control_spec(&self.snap.profile_id) {
             self.snap.dsim_service.phase = ManagedServicePhase::Failed;
@@ -2162,6 +2346,18 @@ impl WorkerState {
             return;
         }
         self.dsim_start_cancel = None;
+        if self.estop_active() || self.estop_pending.load(Ordering::SeqCst) {
+            if let Ok(mut launch) = result {
+                if let Some(mut child) = launch.child.take() {
+                    child.stop_graceful(ManagedServiceKind::DsimMujoco.stop_grace());
+                }
+            }
+            self.snap.dsim_service.phase = ManagedServicePhase::Stopped;
+            self.snap.sim_env_starting_step = None;
+            let _ = self.set_error(UnifiedOrchError::EstopLatched);
+            self.dirty = true;
+            return;
+        }
         match result {
             Ok(mut launch) => {
                 let ep = launch.endpoint.clone();
@@ -2309,7 +2505,18 @@ impl WorkerState {
         let prev_lan = self.snap.pico4_selected_lan_ip.clone();
         self.stop_managed_pico4_server();
 
-        let target_port = if port == 0 { 8012 } else { port };
+        #[cfg(test)]
+        let test_ephemeral = self.pico4_test_loopback_ephemeral;
+        #[cfg(not(test))]
+        let test_ephemeral = false;
+
+        let target_port = if test_ephemeral && port == 0 {
+            0
+        } else if port == 0 {
+            8012
+        } else {
+            port
+        };
         let cands = list_lan_ipv4_candidates(relay_mode);
         self.snap.pico4_lan_candidates = cands.clone();
         let is_valid_lan = |ip: &str| {
@@ -2329,11 +2536,17 @@ impl WorkerState {
         self.snap.pico4_relay_mode = relay_mode;
         self.snap.pico4_relay_url = clean_relay.clone();
 
-        let bind_host = if relay_mode {
+        let bind_host = if relay_mode || test_ephemeral {
             "127.0.0.1".to_string()
         } else {
             "0.0.0.0".to_string()
         };
+        #[cfg(test)]
+        let cert_dir = self
+            .pico4_test_cert_dir
+            .clone()
+            .unwrap_or_else(|| dorobot_studio_core::runtime::user_data().join("tls").join("pico4"));
+        #[cfg(not(test))]
         let cert_dir = dorobot_studio_core::runtime::user_data().join("tls").join("pico4");
         let cfg = Pico4ServerConfig {
             lan_host: chosen_lan,
@@ -2370,9 +2583,9 @@ impl WorkerState {
                 self.snap.pico4_selected_lan_ip = Some(info.lan_host);
                 self.snap.pico4_relay_mode = info.relay_mode;
                 self.snap.pico4_relay_url = info.relay_url;
-                self.snap.pico4_pairing_url = Some(info.pairing_url);
-                self.snap.pico4_paired_full_url = Some(info.paired_full_url.clone());
-                self.snap.pico4_webxr_url = Some(info.paired_full_url);
+                self.snap.pico4_pairing_url = Some(info.pairing_url.clone());
+                self.snap.pico4_paired_full_url = Some(info.paired_full_url);
+                self.snap.pico4_webxr_url = Some(info.pairing_url);
                 self.snap.pico4_pairing_pin = Some(info.pin_formatted);
                 self.push_trace(format!(
                     "PICO 4 in-process Rust HTTPS/WSS ready (bind={}:{})",
@@ -2427,7 +2640,7 @@ impl WorkerState {
 
     fn handle_gesture(&mut self, gesture: SimVrGesture) -> Result<(), UnifiedOrchError> {
         self.clear_error();
-        if self.snap.arp_state == ArpState::Estopped && gesture != SimVrGesture::BothPalmsStop {
+        if self.estop_active() && gesture != SimVrGesture::BothPalmsStop {
             return Err(self.set_error(UnifiedOrchError::EstopLatched));
         }
         let result = match gesture {
@@ -2690,10 +2903,13 @@ impl WorkerState {
         }
         if let Some(arp) = &mut self.arp {
             let prev_state = arp.state();
+            let prev_hb = self.snap.heartbeat_ok;
             let hb_res = arp.maintain_lease();
             self.snap.arp_state = arp.state();
-            self.snap.heartbeat_ok = hb_res.is_ok();
-            if self.snap.arp_state != prev_state {
+            self.snap.heartbeat_ok =
+                matches!(self.snap.arp_state, ArpState::LeaseHeld | ArpState::TeleopEnabled)
+                    && hb_res.is_ok();
+            if self.snap.arp_state != prev_state || self.snap.heartbeat_ok != prev_hb {
                 self.dirty = true;
             }
         }
@@ -2803,6 +3019,62 @@ impl WorkerState {
                 }
             }
         }
+        // Process authoritative robot.state safety telemetry BEFORE stepping active sequences
+        // so an incoming remote E-STOP always halts the sequence before dispatching another step.
+        let mut robot_state_updates = Vec::new();
+        if let Some(sub) = &self.robot_state_sub {
+            while let Ok(Some(sample)) = sub.try_recv() {
+                if let Some(msg) = parse_robot_state(&sample.payload().to_bytes()) {
+                    robot_state_updates.push(msg);
+                }
+            }
+        }
+        for msg in robot_state_updates {
+            let release_on = msg.mode.release_stop.text() == Some("on");
+            if self.snap.release_stop_enabled != release_on {
+                self.snap.release_stop_enabled = release_on;
+                self.dirty = true;
+            }
+            if msg.gate_state == GateState::Estopped {
+                let is_stale_rearmed = self.last_rearmed_stop_id.is_some()
+                    && msg
+                        .robot
+                        .as_ref()
+                        .and_then(|r| r.stop_request.text())
+                        .is_some_and(|id| Some(id) == self.last_rearmed_stop_id.as_deref());
+                if is_stale_rearmed {
+                    continue;
+                }
+                self.last_rearmed_stop_id = None;
+                if let Some(arp) = &mut self.arp {
+                    if arp.state() != ArpState::Estopped {
+                        arp.mark_remote_estop();
+                    }
+                }
+                if self.snap.arp_state != ArpState::Estopped {
+                    self.snap.arp_state = ArpState::Estopped;
+                    self.snap.heartbeat_ok = false;
+                    self.snap.vr_pose.calibrated = false;
+                    self.snap.vr_pose.left_grip_held = false;
+                    self.snap.vr_pose.right_grip_held = false;
+                    self.prev_left_grip_held = false;
+                    self.prev_right_grip_held = false;
+                    if self.active_sequence.take().is_some()
+                        || self.snap.sequence_run.phase == SequenceRunPhase::Running
+                    {
+                        self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
+                        self.snap.sequence_run.error =
+                            Some("Halted by remote E-STOP".into());
+                    }
+                    self.snap.capture_stage = CaptureStage::Idle;
+                    self.refresh_start_gate_authority();
+                    self.dirty = true;
+                }
+            } else if self.last_rearmed_stop_id.is_some() {
+                self.last_rearmed_stop_id = None;
+            }
+        }
+
         self.step_active_sequence();
 
         if let Some(sub) = &self.joint_state_sub {
@@ -2813,29 +3085,6 @@ impl WorkerState {
                     self.snap.latest_joint_names = msg.joint_names;
                     self.snap.latest_joint_positions = msg.positions;
                     self.dirty = true;
-                }
-            }
-        }
-
-        if let Some(sub) = &self.robot_state_sub {
-            while let Ok(Some(sample)) = sub.try_recv() {
-                if let Some(msg) = parse_robot_state(&sample.payload().to_bytes()) {
-                    let release_on = msg.mode.release_stop.text() == Some("on");
-                    if self.snap.release_stop_enabled != release_on {
-                        self.snap.release_stop_enabled = release_on;
-                        self.dirty = true;
-                    }
-                    if msg.gate_state == GateState::Estopped
-                        && self.snap.arp_state != ArpState::Estopped
-                    {
-                        self.snap.arp_state = ArpState::Estopped;
-                        self.snap.vr_pose.calibrated = false;
-                        self.snap.vr_pose.left_grip_held = false;
-                        self.snap.vr_pose.right_grip_held = false;
-                        self.prev_left_grip_held = false;
-                        self.prev_right_grip_held = false;
-                        self.dirty = true;
-                    }
                 }
             }
         }
@@ -3011,8 +3260,14 @@ fn run_worker(
     estop_pending: Arc<AtomicBool>,
     pending_orbit: Arc<Mutex<Option<PendingDsimOrbit>>>,
     orbit_notified: Arc<AtomicBool>,
+    #[cfg(test)] pico4_test_cert_dir: Option<PathBuf>,
 ) {
     let mut state = WorkerState::new(cmd_tx, shared_snap, Arc::clone(&estop_pending));
+    #[cfg(test)]
+    if let Some(dir) = pico4_test_cert_dir {
+        state.pico4_test_cert_dir = Some(dir);
+        state.pico4_test_loopback_ephemeral = true;
+    }
     state.publish_shared_snap();
     let _ = snap_tx.send(state.snap.clone());
     loop {
@@ -3077,16 +3332,12 @@ fn run_worker(
             let _ = snap_tx.send(state.snap.clone());
             break;
         }
-        for (gen, output_root, task_title, result) in dsim_ready_events {
-            state.handle_managed_dsim_ready(gen, output_root, task_title, result);
-            state.publish_shared_snap();
-        }
         if let Some(pin_fmt) = pin_updates.pop() {
             state.snap.pico4_pairing_pin = pin_fmt;
             state.dirty = true;
             state.publish_shared_snap();
         }
-        // Always prioritize safety stops ahead of queued non-safety intents & camera orbit updates.
+        // Always prioritize safety stops ahead of queued non-safety intents, delayed sim starts & camera orbit updates.
         let estop_ran_this_batch = !estop_intents.is_empty();
         for (intent, source, reply) in estop_intents {
             state.snap.last_action_source = Some(source.to_string());
@@ -3097,6 +3348,10 @@ fn run_worker(
             if let Some(reply_tx) = reply {
                 let _ = reply_tx.send(res.map(|()| state.snap.clone()));
             }
+        }
+        for (gen, output_root, task_title, result) in dsim_ready_events {
+            state.handle_managed_dsim_ready(gen, output_root, task_title, result);
+            state.publish_shared_snap();
         }
         for (intent, source, reply) in normal_intents {
             state.snap.last_action_source = Some(source.to_string());
@@ -3434,7 +3689,9 @@ pub fn validate_assembly_preflight(
     if steps.is_empty() {
         return Err("Assembly sequence must contain at least one step".into());
     }
-    if orch.arp_state == ArpState::Estopped {
+    if orch.arp_state == ArpState::Estopped
+        || dorobot_studio_core::whole_body::is_host_estop_latched()
+    {
         return Err("Blocked by E-STOP: rearm before executing assembly sequence".into());
     }
     if (orch.sim_loopback_active || target_env == crate::closed_loop::EnvironmentMode::Real)

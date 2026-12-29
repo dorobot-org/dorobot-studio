@@ -62,7 +62,7 @@ pub const PAIRING_KEYPAD_HTML: &[u8] = r#"<!doctype html>
       const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin})});
       const j=await r.json().catch(()=>({}));
       if(r.ok&&j.redirect_url){location.replace(j.redirect_url);return;}
-      err.textContent=j.locked?'错误次数过多，配对码已刷新，请查看 Studio':(j.error_code==='E_PIN_EXPIRED'?'配对码已过期，已自动刷新':'配对码错误，请重试');
+      err.textContent=j.locked?'错误次数过多，配对已锁定，请在 Studio 中手动解锁/刷新配对码':(j.error_code==='E_PIN_EXPIRED'?'配对码已过期，已自动刷新':'配对码错误，请重试');
       pin='';draw();
     }catch(e){err.textContent='网络错误，请重试';draw();}
   }
@@ -136,6 +136,7 @@ struct PinInner {
     session_token: String,
     expires_at: Instant,
     failed_attempts: u32,
+    locked: bool,
 }
 
 pub struct PairingPinState {
@@ -155,6 +156,7 @@ impl PairingPinState {
                 session_token,
                 expires_at: Instant::now() + PAIRING_PIN_TTL,
                 failed_attempts: 0,
+                locked: false,
             }),
             on_rotate: Box::new(on_rotate),
         }
@@ -187,15 +189,46 @@ impl PairingPinState {
         format_pin(&pin)
     }
 
+    #[cfg(test)]
+    pub fn is_locked(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).locked
+    }
+
+    pub fn unlock_and_rotate(&self) -> PinInfo {
+        self.rotate_inner("manual_unlock", true, true)
+    }
+
     pub fn rotate(&self, reason: &'static str) -> PinInfo {
-        self.rotate_inner(reason, false)
+        self.rotate_inner(reason, false, false)
     }
 
-    pub fn rotate_pin_and_token(&self, reason: &'static str) -> PinInfo {
-        self.rotate_inner(reason, true)
+    pub fn rotate_if_expired(&self) -> Option<PinInfo> {
+        let now = Instant::now();
+        let new_pin = generate_six_digit_pin();
+        let formatted = format_pin(&new_pin);
+        let info = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.locked || (!guard.pin.is_empty() && now <= guard.expires_at) {
+                return None;
+            }
+            guard.pin = new_pin.clone();
+            guard.expires_at = now + PAIRING_PIN_TTL;
+            guard.failed_attempts = 0;
+            PinInfo {
+                #[cfg(test)]
+                pin: new_pin,
+                pin_formatted: formatted,
+                #[cfg(test)]
+                reason: "expired",
+            }
+        };
+        (self.on_rotate)(&info);
+        Some(info)
     }
 
-    fn rotate_inner(&self, reason: &'static str, rotate_token: bool) -> PinInfo {
+    fn rotate_inner(&self, reason: &'static str, rotate_token: bool, clear_lock: bool) -> PinInfo {
+        #[cfg(not(test))]
+        let _ = reason;
         let new_pin = generate_six_digit_pin();
         let formatted = format_pin(&new_pin);
         let new_token = if rotate_token {
@@ -211,6 +244,9 @@ impl PairingPinState {
             }
             guard.expires_at = Instant::now() + PAIRING_PIN_TTL;
             guard.failed_attempts = 0;
+            if clear_lock {
+                guard.locked = false;
+            }
             guard.session_token.clone()
         };
         let info = PinInfo {
@@ -237,43 +273,80 @@ impl PairingPinState {
             .filter(|c| !matches!(c, '-' | ' ' | '\t'))
             .collect();
         let now = Instant::now();
-        let (status, body, rotate_reason) = {
+        let candidate_pin = generate_six_digit_pin();
+        let (status, body, rotated_info) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.pin.is_empty() || now > guard.expires_at {
+            if guard.locked {
+                (
+                    429,
+                    json!({
+                        "ok": false,
+                        "error_code": "E_PIN_LOCKED",
+                        "locked": true,
+                        "recoverable": false,
+                        "error": "Pairing locked after too many failed attempts; operator must unlock/rotate PIN in Studio"
+                    }),
+                    None,
+                )
+            } else if guard.pin.is_empty() || now > guard.expires_at {
+                guard.pin = candidate_pin.clone();
+                guard.expires_at = now + PAIRING_PIN_TTL;
+                guard.failed_attempts = 0;
+                let info = PinInfo {
+                    #[cfg(test)]
+                    pin: candidate_pin.clone(),
+                    pin_formatted: format_pin(&candidate_pin),
+                    #[cfg(test)]
+                    reason: "expired",
+                };
                 (
                     401,
                     json!({
                         "ok": false,
                         "error_code": "E_PIN_EXPIRED",
+                        "recoverable": true,
                         "error": "PIN expired; rotated"
                     }),
-                    Some("expired"),
+                    Some(info),
                 )
             } else if clean.len() == 6
                 && clean.is_ascii()
                 && clean.bytes().all(|b| b.is_ascii_digit())
                 && constant_time_eq(clean.as_bytes(), guard.pin.as_bytes())
             {
+                let redirect_token = guard.session_token.clone();
+                guard.pin = candidate_pin.clone();
+                guard.expires_at = now + PAIRING_PIN_TTL;
+                guard.failed_attempts = 0;
+                let info = PinInfo {
+                    #[cfg(test)]
+                    pin: candidate_pin.clone(),
+                    pin_formatted: format_pin(&candidate_pin),
+                    #[cfg(test)]
+                    reason: "redeemed",
+                };
                 (
                     200,
                     json!({
                         "ok": true,
-                        "redirect_url": format!("/?token={}", guard.session_token)
+                        "redirect_url": format!("/?token={redirect_token}")
                     }),
-                    Some("redeemed"),
+                    Some(info),
                 )
             } else {
                 guard.failed_attempts = guard.failed_attempts.saturating_add(1);
                 if guard.failed_attempts >= PAIRING_PIN_MAX_FAILS {
+                    guard.locked = true;
                     (
                         429,
                         json!({
                             "ok": false,
-                            "error_code": "E_UNAUTHORIZED",
+                            "error_code": "E_PIN_LOCKED",
                             "locked": true,
-                            "error": "Too many failed attempts; PIN rotated in Studio"
+                            "recoverable": false,
+                            "error": "Too many failed attempts; pairing locked until operator unlocks/rotates PIN in Studio"
                         }),
-                        Some("lockout_rotated"),
+                        None,
                     )
                 } else {
                     let rem = PAIRING_PIN_MAX_FAILS - guard.failed_attempts;
@@ -282,6 +355,7 @@ impl PairingPinState {
                         json!({
                             "ok": false,
                             "error_code": "E_UNAUTHORIZED",
+                            "recoverable": true,
                             "attempts_remaining": rem,
                             "error": "Invalid pairing PIN"
                         }),
@@ -290,8 +364,8 @@ impl PairingPinState {
                 }
             }
         };
-        if let Some(reason) = rotate_reason {
-            self.rotate(reason);
+        if let Some(info) = rotated_info {
+            (self.on_rotate)(&info);
         }
         (status, body)
     }

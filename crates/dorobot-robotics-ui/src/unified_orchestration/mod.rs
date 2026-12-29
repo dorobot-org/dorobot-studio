@@ -333,9 +333,9 @@ pub fn validate_webxr_url(url: &str) -> Result<(), UnifiedOrchError> {
         false
     };
     if !allowed {
-        return Err(UnifiedOrchError::InvalidConfig(format!(
-            "WebXR URL must be https://... or http://127.0.0.1..., got {trimmed:?}"
-        )));
+        return Err(UnifiedOrchError::InvalidConfig(
+            "WebXR URL must be https://... or http://127.0.0.1...".into(),
+        ));
     }
     Ok(())
 }
@@ -1537,6 +1537,42 @@ impl UnifiedOrchSnapshot {
         parts.join("  →  ")
     }
 
+    /// Strip userinfo and any percent-decoded `token` query parameter before exposing PICO 4 URLs
+    /// on unauthenticated endpoints or logs.
+    pub(crate) fn sanitize_public_pico4_url(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let Ok(mut parsed) = url::Url::parse(trimmed) else {
+            return trimmed
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_string();
+        };
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        if parsed.query().is_some()
+            && parsed
+                .query_pairs()
+                .any(|(k, _)| k.eq_ignore_ascii_case("token"))
+        {
+            let kept: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("token"))
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if kept.is_empty() {
+                parsed.set_query(None);
+            } else {
+                let mut pairs = parsed.query_pairs_mut();
+                pairs.clear();
+                for (k, v) in kept {
+                    pairs.append_pair(&k, &v);
+                }
+            }
+        }
+        parsed.to_string()
+    }
+
     /// Serialize the live snapshot for the embedded Web Virtual VR HTTP console
     /// without requiring `NexusPreview` to derive `Serialize`.
     pub fn to_web_json(&self) -> serde_json::Value {
@@ -1593,7 +1629,10 @@ impl UnifiedOrchSnapshot {
             m.insert("stop_confirmed".into(), serde_json::json!(self.stop_confirmed));
             m.insert("last_error_status".into(), serde_json::json!(self.last_error_status));
             m.insert("last_error_recoverable".into(), serde_json::json!(self.last_error_recoverable));
-            m.insert("pico4_webxr_url".into(), serde_json::json!(self.pico4_webxr_url));
+            m.insert(
+                "pico4_webxr_url".into(),
+                serde_json::json!(self.pico4_webxr_url.as_deref().map(Self::sanitize_public_pico4_url)),
+            );
             m.insert("xr_headset_connected".into(), serde_json::json!(self.xr_headset_connected));
             m.insert("xr_headset_client".into(), serde_json::json!(self.xr_headset_client));
             m.insert("next_step_zh".into(), serde_json::json!(self.next_step_guidance(false)));
@@ -1606,10 +1645,18 @@ impl UnifiedOrchSnapshot {
             m.insert("capture_stage".into(), serde_json::json!(format!("{:?}", self.capture_stage)));
             m.insert("start_gate_enforced".into(), serde_json::json!(self.start_gate_enforced));
             m.insert("start_gate".into(), serde_json::json!(self.start_gate));
-            m.insert("pico4_pairing_url".into(), serde_json::json!(self.pico4_pairing_url));
+            m.insert(
+                "pico4_pairing_url".into(),
+                serde_json::json!(self.pico4_pairing_url.as_deref().map(Self::sanitize_public_pico4_url)),
+            );
             m.insert("pico4_relay_mode".into(), serde_json::json!(self.pico4_relay_mode));
             m.insert("dsim_service".into(), serde_json::json!(self.dsim_service));
-            m.insert("pico4_service".into(), serde_json::json!(self.pico4_service));
+            let mut pico4_service_sanitized = self.pico4_service.clone();
+            pico4_service_sanitized.endpoint = pico4_service_sanitized
+                .endpoint
+                .as_deref()
+                .map(Self::sanitize_public_pico4_url);
+            m.insert("pico4_service".into(), serde_json::json!(pico4_service_sanitized));
             m.insert("sim_env_starting_step".into(), serde_json::json!(self.sim_env_starting_step));
         }
         out
