@@ -292,6 +292,12 @@ pub trait ArpRemoteControl {
     /// Hand the arms back to the robot's own controller: `robot.teleop.handback`
     /// `{"confirm": true}`, sent only after the operator confirmed it.
     fn handback_arm(&mut self) -> Result<HandbackStarted, ArpError>;
+    /// Rearm the ARP gateway safety latch into a disarmed `Connected` state (releasing any
+    /// stale lease without standing up or enabling teleop).
+    fn rearm_disarmed(&mut self, reason: &str) -> Result<(), ArpError>;
+    /// Record an authoritative remote E-STOP observed on `robot.state` telemetry, revoking
+    /// active vendor heartbeat/teleop state so subsequent ticks preserve `Estopped`.
+    fn mark_remote_estop(&mut self);
     /// The operator's Stop: `emergency_stop` under the id made at the click, whose gateway `stop`
     /// also names the recovery prompt the operator saw. The vendor `robot.estop` never carries it.
     fn operator_stop(
@@ -398,6 +404,11 @@ impl<T: ArpTransport> ArpRemoteBackend<T> {
     /// The id of the last stop that was sent since the last call, if any was.
     pub fn take_sent_stop(&mut self) -> Option<String> {
         self.sent_stop.take()
+    }
+
+    /// Whether the latest stop was confirmed by both robot and gateway (holding a valid rearm epoch).
+    pub fn has_confirmed_stop_epoch(&self) -> bool {
+        self.rearm_epoch.is_some()
     }
 
     fn name_stop(&mut self, stop_id: &str) {
@@ -770,6 +781,31 @@ impl<T: ArpTransport> ArpRemoteControl for ArpRemoteBackend<T> {
         recover_prompt: Option<String>,
     ) -> Result<(), ArpError> {
         self.stop_robot(stop_id, recover_prompt.as_deref())
+    }
+
+    fn rearm_disarmed(&mut self, reason: &str) -> Result<(), ArpError> {
+        if self.state != ArpState::Estopped {
+            return Ok(());
+        }
+        self.release_lease()?;
+        if self.rearm_epoch.is_none() {
+            self.rearm_epoch = Some(self.gateway_stop()?);
+        }
+        if let Err(error) = self.rearm(reason) {
+            self.rearm_epoch = None;
+            return Err(error);
+        }
+        self.state = ArpState::Connected;
+        Ok(())
+    }
+
+    fn mark_remote_estop(&mut self) {
+        self.state = ArpState::Estopped;
+        self.rearm_epoch = None;
+        self.vendor_active = false;
+        self.pending_mode = None;
+        self.teleop_may_be_enabled = false;
+        self.transport.stop_vendor_heartbeat();
     }
 
     fn maintain_lease(&mut self) -> Result<(), ArpError> {
@@ -2540,6 +2576,66 @@ mod tests {
         assert!(!backend.teleop_enabled());
         assert_eq!(backend.state(), ArpState::Connected);
         assert_eq!(backend.transport.calls.last().unwrap().0, "release_session");
+    }
+
+    #[test]
+    fn rearm_disarmed_sends_gateway_rearm_without_stand_up_or_teleop() {
+        let mut backend = MockArpBackend::default();
+        backend.connect().unwrap();
+        backend.open_and_claim_lease().unwrap();
+        backend.enable_teleop(TeleopMode::LowcmdSim).unwrap();
+        backend.operator_stop("stop-ext-1", None).unwrap();
+        assert_eq!(backend.state(), ArpState::Estopped);
+
+        backend.rearm_disarmed("Studio operator rearm").unwrap();
+        assert_eq!(backend.state(), ArpState::Connected);
+        assert!(!backend.teleop_enabled());
+        assert!(backend.maintain_lease().is_ok());
+        assert_eq!(backend.state(), ArpState::Connected);
+
+        let calls = &backend.transport.calls;
+        assert!(
+            calls.iter().any(|(op, params)| {
+                op == "rearm" && params["reason"] == "Studio operator rearm"
+            }),
+            "expected gateway rearm call in {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(op, _)| op.contains("stand_up")),
+            "rearm_disarmed must not send stand_up: {calls:?}"
+        );
+        let enable_count = calls.iter().filter(|(op, _)| op.contains("enable")).count();
+        assert_eq!(enable_count, 1, "rearm_disarmed must not re-enable teleop: {calls:?}");
+    }
+
+    #[test]
+    fn rearm_disarmed_failure_keeps_estopped_state() {
+        let mut backend = MockArpBackend::default();
+        backend.connect().unwrap();
+        backend.open_and_claim_lease().unwrap();
+        backend.emergency_stop().unwrap();
+        assert_eq!(backend.state(), ArpState::Estopped);
+
+        backend.transport.fail = Some(("rearm", ArpError::rejected("EPOCH_MISMATCH")));
+        assert!(backend.rearm_disarmed("Studio operator rearm").is_err());
+        assert_eq!(backend.state(), ArpState::Estopped);
+    }
+
+    #[test]
+    fn mark_remote_estop_clears_vendor_state_and_stops_heartbeat() {
+        let mut backend = MockArpBackend::default();
+        backend.connect().unwrap();
+        backend.open_and_claim_lease().unwrap();
+        backend.enable_teleop(TeleopMode::LowcmdSim).unwrap();
+        assert_eq!(backend.state(), ArpState::TeleopEnabled);
+        let stops_before = backend.transport.heartbeat_stops.len();
+
+        backend.mark_remote_estop();
+        assert_eq!(backend.state(), ArpState::Estopped);
+        assert!(!backend.teleop_enabled());
+        assert!(backend.transport.heartbeat_stops.len() > stops_before);
+        assert!(backend.maintain_lease().is_ok());
+        assert_eq!(backend.state(), ArpState::Estopped);
     }
 
     #[test]

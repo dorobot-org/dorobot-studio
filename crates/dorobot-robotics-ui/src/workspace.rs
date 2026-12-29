@@ -1,4 +1,6 @@
 mod assembly;
+#[cfg(test)]
+pub(crate) use assembly::format_sequence_receipt_line;
 
 use crate::presets::ExampleProfile;
 use crate::style;

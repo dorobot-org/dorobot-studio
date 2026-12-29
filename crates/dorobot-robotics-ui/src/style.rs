@@ -417,3 +417,28 @@ pub fn notice(cx: &mut Cx, root: &WidgetRef, path: &[LiveId], error: bool) {
     let error = if error { 1. } else { 0. };
     script_apply_eval!(cx,widget,{draw_text +:{light:#(light) error:#(error)}});
 }
+
+pub const STATUS_LIGHT_BG: [u32; 4] = [0xE6E8EB, 0xE3F5EC, 0xFFF3D6, 0xFDE7EA];
+pub const STATUS_LIGHT_FG: [u32; 4] = [0x20242A, 0x115230, 0x7A4B00, 0x8F1821];
+pub const STATUS_DARK_BG: [u32; 4] = [0x323842, 0x183828, 0x3D2E14, 0x4A1D22];
+pub const STATUS_DARK_FG: [u32; 4] = [0xECEFF4, 0x7FE0AA, 0xFFD080, 0xFFA3AB];
+
+#[cfg(test)]
+pub(crate) fn srgb_luminance(hex: u32) -> f64 {
+    let chan = |shift: u32| -> f64 {
+        let s = ((hex >> shift) & 0xFF) as f64 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * chan(16) + 0.7152 * chan(8) + 0.0722 * chan(0)
+}
+
+/// WCAG 2.2 contrast ratio between two `0xRRGGBB` sRGB colors.
+#[cfg(test)]
+pub(crate) fn wcag_contrast(fg: u32, bg: u32) -> f64 {
+    let (l1, l2) = (srgb_luminance(fg), srgb_luminance(bg));
+    (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+}
