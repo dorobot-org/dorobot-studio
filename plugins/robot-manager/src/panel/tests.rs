@@ -2,10 +2,13 @@ use super::*;
 use dorobot_studio_core::api::{
     mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState, Screen,
 };
+static SUBNAV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Recorder {
     inner: MockBackend,
     state: RoboticsSnapshot,
     intents: Vec<Intent>,
+    _subnav_lock: std::sync::MutexGuard<'static, ()>,
 }
 impl Backend for Recorder {
     fn robotics(&self) -> Option<&RoboticsSnapshot> {
@@ -34,6 +37,7 @@ impl Backend for Recorder {
     }
 }
 fn setup() -> (Cx, RobotManagerPanel, Recorder) {
+    let subnav_lock = SUBNAV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.init_cx_os();
     let panel = cx.with_vm(|vm| {
@@ -51,6 +55,7 @@ fn setup() -> (Cx, RobotManagerPanel, Recorder) {
             inner: MockBackend::new(),
             state: RoboticsSnapshot::default(),
             intents: vec![],
+            _subnav_lock: subnav_lock,
         },
     )
 }
@@ -198,7 +203,7 @@ fn registry_timer_route_adopts_real_background_preview_and_locale_without_user_a
     let urdf=source.join("box.urdf");fs::write(&urdf,"<robot name='periodic_box'><link name='base'><visual><geometry><box size='1 1 1'/></geometry></visual></link></robot>").unwrap();
     let reference=ResourceRef{id:"periodic.box".into(),version:1};
     let asset=robot_assets::import(&data,RobotImportRequest{meta:ResourceMeta{reference:reference.clone(),name:"Opaque model name".into(),description:String::new()},package_root:source,urdf,srdf:None,category:"other".into(),source:"isolated CPU fixture".into(),license:"Fixture".into()}).unwrap();
-    let mut backend=Recorder{inner:MockBackend::new(),state:RoboticsSnapshot::default(),intents:vec![]};backend.state.data_root=data;backend.state.revision=1;backend.state.resources.robot_assets.insert(reference.key(),Arc::new(asset));
+    let mut backend=Recorder{inner:MockBackend::new(),state:RoboticsSnapshot::default(),intents:vec![],_subnav_lock:SUBNAV_TEST_LOCK.lock().unwrap_or_else(|e|e.into_inner())};backend.state.data_root=data;backend.state.revision=1;backend.state.resources.robot_assets.insert(reference.key(),Arc::new(asset));
     backend.state.robot_import=Some(RobotImportState{generation:1,reference,phase:"completed".into(),message:"Imported".into()});
     let mut cx=Cx::new(Box::new(|_,_|{}));cx.init_cx_os();let mut registry=PluginRegistry::default();registry.register(Box::new(crate::RobotManagerPlugin)).unwrap();
     cx.with_vm(|vm|{vm.capture_errors();dorobot_studio_core::register_ui(vm);registry.register_widgets(vm);});
@@ -334,12 +339,43 @@ fn quick_fill_presets_populate_import_draft_fields() {
     assert!(!panel.root.button(&cx, ids!(rm_quick_g1)).is_empty());
     click(&mut cx, &mut panel, &mut backend, ids!(rm_quick_g1));
     assert_eq!(panel.input("name"), "Unitree G1");
-    assert!(panel.input("package").ends_with("data/g1"));
-    assert!(panel.input("urdf").ends_with("data/g1/g1.urdf"));
+    assert!(std::path::Path::new(&panel.input("package"))
+        .ends_with(std::path::Path::new("data").join("g1")));
+    assert!(std::path::Path::new(&panel.input("urdf"))
+        .ends_with(std::path::Path::new("data").join("g1").join("g1.urdf")));
     assert_eq!(panel.input("source"), "Unitree");
     assert_eq!(panel.input("license"), "BSD-3-Clause");
     click(&mut cx, &mut panel, &mut backend, ids!(rm_quick_so101));
     assert_eq!(panel.input("name"), "SO-101");
     assert!(panel.input("urdf").ends_with("so101_new_calib.urdf"));
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn chinese_empty_state_has_no_english_preview_prompt_and_cta_navigates_to_training_lab() {
+    let (mut cx, mut panel, mut backend) = setup();
+    panel.sync(
+        &mut cx,
+        &PanelContext {
+            backend: &backend,
+            language: Language::Chinese,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        },
+    );
+    let preview_txt = panel.root.label(&mut cx, ids!(rm_preview_state)).text();
+    let empty_txt = panel.root.label(&mut cx, ids!(rm_empty_message)).text();
+    let cta_txt = panel.root.button(&mut cx, ids!(rm_enter_sim_capture)).text();
+    assert!(!preview_txt.contains("Select a description to preview"), "got {preview_txt}");
+    assert!(!empty_txt.contains("Select a description to preview"), "got {empty_txt}");
+    assert!(cta_txt.contains("仿真") || cta_txt.contains("示教"), "got {cta_txt}");
+    assert!(panel.root.button(&mut cx, ids!(rm_enter_sim_capture)).visible());
+    click(&mut cx, &mut panel, &mut backend, ids!(rm_enter_sim_capture));
+    assert_eq!(
+        panel.take_navigation().as_deref(),
+        Some("robotics_training_lab")
+    );
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
 }

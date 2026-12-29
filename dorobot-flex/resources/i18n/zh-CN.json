@@ -26,7 +26,8 @@
   "Recording from Nexus. Place the cube on the plate, then finish the episode.": "正在录制 Nexus。将方块放入托盘后结束录制。",
   "Review the take, then save it or discard it and record again.": "检查本段录制，然后保存，或丢弃后重录。",
   "Training & inference": "训练与推理",
-  "Training": "训练",
+  "Training": "采集与训练",
+  "Scenes": "场景",
   "Assembly": "装配",
   "Robot Library": "机器人库",
   "Robots": "机器人",
@@ -460,6 +461,9 @@
   "Data collection": "数据采集",
   "Orchestration": "任务编排",
   "Data workspace": "数据工作区",
+  "Live teleop capture": "实机遥操数采",
+  "Run diagnostics": "运行诊断",
+  "Component debug": "组件调试",
   "Loading robot model…": "正在加载机器人模型…",
   "Could not load robot model: {0}": "机器人模型加载失败：{0}",
   "Visualization": "可视化",
@@ -515,5 +519,7 @@
   "Board link · {0}": "板卡链路 · {0}",
   "Board address · [robot@]host[:port] (e.g. tdpi@192.168.1.100)": "板卡地址 · [robot@]host[:port]（例如 tdpi@192.168.1.100）",
   "Live connect · type the board address first, e.g. tdpi@192.168.1.100": "实时连接 · 请先填写板卡地址，例如 tdpi@192.168.1.100",
-  "Board address · [robot@]host[:port] (e.g. tdpi@192.168.1.100) · optional port, default 7447": "板卡地址 · [robot@]host[:port]（例如 tdpi@192.168.1.100）· 端口可省，默认 7447"
+  "Board address · [robot@]host[:port] (e.g. tdpi@192.168.1.100) · optional port, default 7447": "板卡地址 · [robot@]host[:port]（例如 tdpi@192.168.1.100）· 端口可省，默认 7447",
+  "Robot setup · choose Nano simulation to return.": "机器人设置 · 选择 Nano 仿真即可返回。",
+  "Version {0} is immutable; create a new version": "版本 {0} 不可直接覆盖，请派生新版本"
 }

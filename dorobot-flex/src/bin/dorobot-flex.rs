@@ -25,7 +25,7 @@ use makepad_widgets::*;
 /// against that clock rather than counting frames of its own.
 const PLAYBACK_TIMER_FPS: f64 = 60.0;
 
-app_main!(App, font_assets: [INTER_FONT_ASSET]);
+app_main!(App, font_set: System, font_assets: [INTER_FONT_ASSET]);
 
 // Focused buttons own Space/Return; playback shortcuts must not perform a
 // second, unrelated action when a person activates one with the keyboard.
@@ -370,39 +370,260 @@ script_mod! {
                     flow: Right width: Fill height: Fill
                     show_bg: true draw_bg.color: mod.theme.color_bg_app
                     sidebar := View{
-                        width: 196 height: Fill flow: Down padding: 12.0 spacing: 8.0
+                        width: 268 height: Fill flow: Down padding: 12.0 spacing: 6.0
                         show_bg: true draw_bg.color: mod.theme.color_bg_container
-                        View{width: Fill height: Fit padding: Inset{left: 12. top: 8. bottom: 12.}
-                            Label{padding: 0.0 text: "DoRobot Studio"
-                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.TEXT_TITLE{}}}
+                        brand_header := View{width: Fill height: 52 flow: Right spacing: 8.0 align: Align{y: 0.5} padding: Inset{left: 8. top: 4. bottom: 4.}
+                            brand_icon := View{width: 28 height: 28 align: Align{x: 0.5 y: 0.5} show_bg: true
+                                draw_bg +: { pixel: fn() {
+                                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                    sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, 4.0)
+                                    sdf.fill(#x2563EB)
+                                    sdf.circle(self.rect_size.x * 0.5, self.rect_size.y * 0.36, 3.0)
+                                    sdf.stroke(#xFFFFFF, 1.8)
+                                    sdf.move_to(7.5, 20.5)
+                                    sdf.line_to(11.0, 15.5)
+                                    sdf.line_to(17.0, 15.5)
+                                    sdf.line_to(20.5, 20.5)
+                                    sdf.stroke(#xFFFFFF, 1.8)
+                                    return sdf.result
+                                }}
+                            }
+                            Label{width: Fit padding: 0.0 text: "DoRobot"
+                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 12.5}}}
+                            brand_tag := View{width: Fit height: 18 align: Align{y: 0.5} padding: Inset{left: 5. right: 5.} show_bg: true
+                                draw_bg +: {light: instance(1.0) pixel: fn() {
+                                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 3.0)
+                                    sdf.fill_keep(mix(#x1C222B, #xF1F3F6, self.light))
+                                    sdf.stroke(mix(#x2A313C, #xE2E6ED, self.light), 1.0)
+                                    return sdf.result
+                                }}
+                                brand_tag_lbl := Label{width: Fit padding: 0.0 text: "Studio"
+                                    draw_text +: {
+                                        light: instance(1.0)
+                                        get_color: fn() { return mix(#x8B949E, #x5D6878, self.light) }
+                                        text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 8.5}
+                                    }}
+                            }
                         }
-                        View{width: Fill height: Fit padding: Inset{left: 12. top: 4.}
+                        View{width: Fill height: Fit padding: Inset{left: 10. top: 2.}
                             Label{padding: 0.0 text: "Plugins"
                                 draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}}}
                         }
-                        plugin_tools := View{width: Fill height: Fit flow: Down spacing: 4.}
-                        View{width: Fill height: 1 show_bg: true draw_bg.color: mod.theme.color_bg_app}
-                        data_workspace := mod.widgets.ux.SidebarButton{text: "Data workspace"}
-                        Filler{}
-                        sidebar_tools := View{width: Fill height: 32 flow: Right spacing: 4.
-                            language_toggle := mod.widgets.ux.QuietButton{
-                                width: 32 height: 32 padding: 0. text: "EN"
-                                a11y_name: "Switch language: English / 简体中文"
+                        sidebar_scroll := ScrollYView{width: Fill height: Fill flow: Down
+                            View{width: Fill height: Fit flow: Down spacing: 4. padding: Inset{right: 4.}
+                                plugin_tools := View{width: Fill height: Fit flow: Down spacing: 4.}
+                                unified_subnav := View{visible: false width: Fill height: Fit flow: Down spacing: 3.
+                                    padding: Inset{left: 16. right: 2. top: 4. bottom: 6.}
+                                    subnav_header := Label{width: Fill height: Fit padding: Inset{left: 8. bottom: 2.} text: ""
+                                        draw_text +: {
+                                            light: instance(1.0)
+                                            get_color: fn() { return mix(#x8B949E, #x5D6878, self.light) }
+                                            text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 8.5}
+                                        }}
+                                    subnav_btn_0 := mod.widgets.ux.QuietButton{width: Fill height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
+                                        draw_bg +: {light: instance(1.0) on: instance(0.0) pixel: fn(){
+                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                            let idle = #x00000000
+                                            let hov = mix(#x242B36, #xE9EDF2, self.light)
+                                            let act = mix(#x1A2A44, #xEFF6FF, self.light)
+                                            let fill = mix(mix(idle, hov, max(self.hover, self.down)), act, self.on)
+                                            sdf.fill_keep(fill)
+                                            let foc = mix(#x60A5FA, #x2563EB, self.light)
+                                            sdf.stroke(mix(#x00000000, foc, self.focus), 1.5 * self.focus)
+                                            return sdf.result
+                                        }}
+                                        draw_text +: {light: instance(1.0) on: instance(0.0) text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.75} get_color: fn(){
+                                            let idle = mix(#xB0BAC7, #x434D5B, self.light)
+                                            let act = mix(#x93C5FD, #x1E40AF, self.light)
+                                            return mix(idle, act, self.on)
+                                        }}
+                                    }
+                                    subnav_btn_1 := mod.widgets.ux.QuietButton{width: Fill height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
+                                        draw_bg +: {light: instance(1.0) on: instance(0.0) pixel: fn(){
+                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                            let idle = #x00000000
+                                            let hov = mix(#x242B36, #xE9EDF2, self.light)
+                                            let act = mix(#x1A2A44, #xEFF6FF, self.light)
+                                            let fill = mix(mix(idle, hov, max(self.hover, self.down)), act, self.on)
+                                            sdf.fill_keep(fill)
+                                            let foc = mix(#x60A5FA, #x2563EB, self.light)
+                                            sdf.stroke(mix(#x00000000, foc, self.focus), 1.5 * self.focus)
+                                            return sdf.result
+                                        }}
+                                        draw_text +: {light: instance(1.0) on: instance(0.0) text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.75} get_color: fn(){
+                                            let idle = mix(#xB0BAC7, #x434D5B, self.light)
+                                            let act = mix(#x93C5FD, #x1E40AF, self.light)
+                                            return mix(idle, act, self.on)
+                                        }}
+                                    }
+                                    subnav_btn_2 := mod.widgets.ux.QuietButton{width: Fill height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
+                                        draw_bg +: {light: instance(1.0) on: instance(0.0) pixel: fn(){
+                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                            let idle = #x00000000
+                                            let hov = mix(#x242B36, #xE9EDF2, self.light)
+                                            let act = mix(#x1A2A44, #xEFF6FF, self.light)
+                                            let fill = mix(mix(idle, hov, max(self.hover, self.down)), act, self.on)
+                                            sdf.fill_keep(fill)
+                                            let foc = mix(#x60A5FA, #x2563EB, self.light)
+                                            sdf.stroke(mix(#x00000000, foc, self.focus), 1.5 * self.focus)
+                                            return sdf.result
+                                        }}
+                                        draw_text +: {light: instance(1.0) on: instance(0.0) text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.75} get_color: fn(){
+                                            let idle = mix(#xB0BAC7, #x434D5B, self.light)
+                                            let act = mix(#x93C5FD, #x1E40AF, self.light)
+                                            return mix(idle, act, self.on)
+                                        }}
+                                    }
+                                    subnav_btn_3 := mod.widgets.ux.QuietButton{width: Fill height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
+                                        draw_bg +: {light: instance(1.0) on: instance(0.0) pixel: fn(){
+                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                            let idle = #x00000000
+                                            let hov = mix(#x242B36, #xE9EDF2, self.light)
+                                            let act = mix(#x1A2A44, #xEFF6FF, self.light)
+                                            let fill = mix(mix(idle, hov, max(self.hover, self.down)), act, self.on)
+                                            sdf.fill_keep(fill)
+                                            let foc = mix(#x60A5FA, #x2563EB, self.light)
+                                            sdf.stroke(mix(#x00000000, foc, self.focus), 1.5 * self.focus)
+                                            return sdf.result
+                                        }}
+                                        draw_text +: {light: instance(1.0) on: instance(0.0) text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.75} get_color: fn(){
+                                            let idle = mix(#xB0BAC7, #x434D5B, self.light)
+                                            let act = mix(#x93C5FD, #x1E40AF, self.light)
+                                            return mix(idle, act, self.on)
+                                        }}
+                                    }
+                                    subnav_active_item := Label{visible: false width: Fill height: Fit max_lines: 1 text_overflow: Ellipsis padding: Inset{left: 10. top: 2.} text: ""
+                                        draw_text +: {
+                                            light: instance(1.0)
+                                            get_color: fn() { return mix(#x60A5FA, #x1D4ED8, self.light) }
+                                            text_style: mod.widgets.ux.TEXT_META{}
+                                        }}
+                                }
+                                View{width: Fill height: 1 margin: Inset{top: 4. bottom: 4.} show_bg: true draw_bg.color: mod.theme.color_bg_app}
+                                other_plugin_tools := View{width: Fill height: Fit flow: Down spacing: 2.}
+                                View{width: Fill height: 1 margin: Inset{top: 4. bottom: 4.} show_bg: true draw_bg.color: mod.theme.color_bg_app}
+                                data_workspace := mod.widgets.ux.SidebarButton{text: "Data workspace"}
                             }
-                            appearance := mod.widgets.ux.QuietButton{width: Fill height: 32 text: "Light appearance"}
+                        }
+                        sidebar_cloud_status := View{width: Fill height: Fit flow: Down padding: Inset{left: 8. right: 8. top: 6. bottom: 6.} spacing: 2.
+                            show_bg: true
+                            draw_bg +: {light: instance(1.0) pixel: fn() {
+                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                sdf.fill_keep(mix(#x161B22, #xF6F7F9, self.light))
+                                sdf.stroke(mix(#x2A313C, #xE2E6ED, self.light), 1.0)
+                                return sdf.result
+                            }}
+                            sidebar_cloud_lbl := Label{width: Fill max_lines: 1 text_overflow: Ellipsis padding: 0.0 text: "○ 未启动本机测试服务"
+                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5}}}
+                            sidebar_cloud_url := Label{width: Fill max_lines: 1 text_overflow: Ellipsis padding: 0.0 text: "点击右上角全局设置配置"
+                                draw_text +: {
+                                    light: instance(1.0)
+                                    get_color: fn() { return mix(#x8B949E, #x5D6878, self.light) }
+                                    text_style: mod.widgets.ux.TEXT_META{}
+                                }}
+                        }
+                        sidebar_tools_sep := View{width: Fill height: 1 show_bg: true draw_bg +: {light: instance(1.0) pixel: fn() { return mix(#x2A313C, #xE2E6ED, self.light) }}}
+                        sidebar_tools := View{width: Fill height: 30 flow: Right spacing: 4.
+                            language_toggle := mod.widgets.ux.QuietButton{
+                                width: 34 height: 30 padding: 0. text: "EN"
+                                a11y_name: "Switch language: English / 简体中文"
+                                draw_bg +: {radius: 4.0}
+                            }
+                            appearance := mod.widgets.ux.QuietButton{width: Fill height: 30 text: "Light appearance"
+                                draw_bg +: {radius: 4.0}
+                            }
                         }
                     }
                     sidebar_resize := View{width: 8 height: Fill cursor: MouseCursor.ColResize}
                     workspace := View{
                         width: Fill height: Fill flow: Down
                         page_header := View{
-                            width: Fill height: 36 flow: Right align: Align{y: 0.5}
-                            padding: Inset{left: 16. right: 12. top: 0. bottom: 0.} spacing: 16.0
+                            width: Fill height: 52 flow: Right align: Align{y: 0.5}
+                            padding: Inset{left: 16. right: 16. top: 0. bottom: 0.} spacing: 8.0
+                            show_bg: true
+                            draw_bg +: {
+                                light: instance(1.0)
+                                pixel: fn() {
+                                    let bg = mix(#x161B22, #xFFFFFF, self.light)
+                                    let line = mix(#x2A313C, #xE2E6ED, self.light)
+                                    let t = step(self.rect_size.y - 1.0, self.pos.y * self.rect_size.y)
+                                    return mix(bg, line, t)
+                                }
+                            }
                             page_title := Label{width: Fit height: Fit padding: 0.0 text: "Library"
-                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 14.0}} }
-                            status := Label{width: Fill height: Fit padding: 0.0 max_lines: 1 text_overflow: Ellipsis text: ""
-                                draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}} }
-                            help_toggle := mod.widgets.ux.QuietButton{text: "Help"}
+                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 11.5}} }
+                            status_wrap := View{width: Fill height: Fit clip_x: true
+                                status := Label{width: Fill height: Fit padding: 0.0 max_lines: 1 text_overflow: Ellipsis text: ""
+                                    draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}} }
+                            }
+                            header_mode_pill := mod.widgets.ux.QuietButton{width: Fit height: 28 padding: Inset{left: 10. right: 10.} text: "● 仿真模式"
+                                draw_bg +: {
+                                    light: instance(1.0)
+                                    real_mode: instance(0.0)
+                                    pixel: fn() {
+                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 14.0)
+                                        let sim_bg = mix(#x172554, #xEFF6FF, self.light)
+                                        let sim_bd = mix(#x2563EB, #x93C5FD, self.light)
+                                        let real_bg = mix(#x3D2E14, #xFFFBEB, self.light)
+                                        let real_bd = mix(#xD99026, #xD97706, self.light)
+                                        sdf.fill_keep(mix(sim_bg, real_bg, self.real_mode))
+                                        sdf.stroke(mix(sim_bd, real_bd, self.real_mode), 1.0 + 0.5 * max(self.hover, self.focus))
+                                        return sdf.result
+                                    }
+                                }
+                                draw_text +: {
+                                    light: instance(1.0)
+                                    real_mode: instance(0.0)
+                                    text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5}
+                                    get_color: fn() {
+                                        let sim_fg = mix(#x93C5FD, #x1D4ED8, self.light)
+                                        let real_fg = mix(#xFCD34D, #x92400E, self.light)
+                                        return mix(sim_fg, real_fg, self.real_mode)
+                                    }
+                                }
+                            }
+                            header_safety_pill := View{width: Fit height: 28 align: Align{y: 0.5} padding: Inset{left: 10. right: 10.} show_bg: true
+                                draw_bg +: {
+                                    light: instance(1.0)
+                                    latched: instance(0.0)
+                                    pixel: fn() {
+                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 14.0)
+                                        let ok_bg = mix(#x143326, #xECFDF5, self.light)
+                                        let ok_bd = mix(#x2E8B57, #x1E6F43, self.light)
+                                        let warn_bg = mix(#x3D2E14, #xFFFBEB, self.light)
+                                        let warn_bd = mix(#xD99026, #x9A6100, self.light)
+                                        sdf.fill_keep(mix(ok_bg, warn_bg, self.latched))
+                                        sdf.stroke(mix(ok_bd, warn_bd, self.latched), 1.0)
+                                        return sdf.result
+                                    }
+                                }
+                                header_safety_lbl := Label{width: Fit padding: 0.0 max_lines: 1 text: "✓ 安全待命"
+                                    draw_text +: {
+                                        light: instance(1.0)
+                                        latched: instance(0.0)
+                                        text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5}
+                                        get_color: fn() {
+                                            let ok_fg = mix(#x4ADE80, #x15803D, self.light)
+                                            let warn_fg = mix(#xFCD34D, #x92400E, self.light)
+                                            return mix(ok_fg, warn_fg, self.latched)
+                                        }
+                                    }
+                                }
+                            }
+                            host_cloud_badge := mod.widgets.ux.QuietButton{width: Fit height: 28 min_height: 28 text: "Cloud 未登录"
+                                draw_text +: {text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5}}}
+                            host_global_settings_btn := mod.widgets.ux.ToolButton{height: 28 min_height: 28 text: "⚙ 全局设置"
+                                draw_text +: {text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5}}}
+                            help_toggle := mod.widgets.ux.QuietButton{height: 28 min_height: 28 text: "Help"
+                                draw_text +: {text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5}}}
                         }
                         flow_bar := View{
                             width: Fill height: 46 flow: Right align: Align{y: 0.5}
@@ -722,6 +943,287 @@ script_mod! {
                             tooltip_label +: {width: Fit text: "English / 简体中文"}
                         }
                     }
+                    host_global_settings_modal := Modal{fade_ms: 120
+                        content +: {
+                            width: 840 height: Fit flow: Down padding: 20.0 spacing: 14.0
+                            show_bg: true
+                            draw_bg +: {
+                                light: instance(1.0)
+                                pixel: fn() {
+                                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 8.0)
+                                    sdf.fill_keep(mix(#x0D1117, #xF6F7F9, self.light))
+                                    sdf.stroke(mix(#x2A313C, #xCBD5E1, self.light), 1.0)
+                                    return sdf.result
+                                }
+                            }
+                            View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}
+                                View{width: Fill height: Fit flow: Down spacing: 2.0
+                                    host_gs_title := Label{width: Fill padding: 0.0 text: "全局设置"
+                                        draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 12.0}}}
+                                    host_gs_subtitle := Label{width: Fill padding: 0.0 max_lines: 1 text: "统一管理云端协同服务环境、协作账号会话与界面语言/外观。"
+                                        draw_text +: {
+                                            light: instance(1.0)
+                                            get_color: fn() { return mix(#x8B949E, #x5D6878, self.light) }
+                                            text_style: mod.widgets.ux.TEXT_META{}
+                                        }}
+                                }
+                                host_gs_close := mod.widgets.ux.QuietButton{width: 30 height: 30 padding: 0. text: "✕"
+                                    draw_bg +: {radius: 4.0}}
+                            }
+                            host_gs_hdr_line := View{width: Fill height: 1 show_bg: true draw_bg +: {light: instance(1.0) pixel: fn() { return mix(#x2A313C, #xE2E6ED, self.light) }}}
+                            host_gs_scroll := ScrollYView{width: Fill height: Fit max_height: 620 flow: Down spacing: 14.0
+                                host_gs_card_cloud := View{
+                                    width: Fill height: Fit flow: Down padding: 20.0 spacing: 14.0 show_bg: true
+                                    draw_bg +: {
+                                        light: instance(1.0)
+                                        pixel: fn() {
+                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0)
+                                            sdf.fill_keep(mix(#x161B22, #xFFFFFF, self.light))
+                                            sdf.stroke(mix(#x2A313C, #xE2E6ED, self.light), 1.0)
+                                            return sdf.result
+                                        }
+                                    }
+                                    View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}
+                                        View{width: Fill height: Fit flow: Down spacing: 2.0
+                                            host_gs_cloud_hdr := Label{width: Fill padding: 0.0 text: "云端服务环境"
+                                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 11.0}}}
+                                            host_gs_cloud_sub := Label{width: Fill padding: 0.0 text: "非本机回环地址强制校验加密 HTTPS 连接。"
+                                                draw_text +: {
+                                                    light: instance(1.0)
+                                                    get_color: fn() { return mix(#x8B949E, #x5D6878, self.light) }
+                                                    text_style: mod.widgets.ux.TEXT_META{}
+                                                }}
+                                        }
+                                        host_gs_local_toggle := mod.widgets.ux.ToolButton{width: Fit height: 30 min_height: 30 text: "⚡ 本机测试 Cloud: 关"}
+                                    }
+                                    View{width: Fill height: Fit flow: Right spacing: 10.0
+                                        host_gs_preset_local := mod.widgets.ux.ToolButton{width: Fill height: 64 min_height: 64 text: "本机测试服务\nhttp://127.0.0.1:18080"
+                                            draw_bg +: {light: instance(1.0) selected: instance(0.0) pixel: fn(){
+                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                                let base_bg = mix(#x1C222B, #xF6F7F9, self.light)
+                                                let hov_bg = mix(#x242B36, #xE9EDF2, self.light)
+                                                let sel_bg = mix(#x1A2A44, #xEFF6FF, self.light)
+                                                sdf.fill_keep(mix(mix(base_bg, hov_bg, max(self.hover, self.down)), sel_bg, self.selected))
+                                                let base_bd = mix(#x3D4654, #xC8D0DC, self.light)
+                                                let sel_bd = mix(#x3B82F6, #x2563EB, self.light)
+                                                sdf.stroke(mix(base_bd, sel_bd, self.selected), 1.0 + 0.5 * self.selected)
+                                                return sdf.result
+                                            }}
+                                            draw_text +: {light: instance(1.0) selected: instance(0.0) text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5} get_color: fn(){
+                                                return mix(mix(#xE6EDF3, #x111827, self.light), mix(#x93C5FD, #x1E40AF, self.light), self.selected)
+                                            }}
+                                        }
+                                        host_gs_preset_lan := mod.widgets.ux.ToolButton{width: Fill height: 64 min_height: 64 text: "局域网协同服务\nhttp://192.168.1.10:8000"
+                                            draw_bg +: {light: instance(1.0) selected: instance(0.0) pixel: fn(){
+                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                                let base_bg = mix(#x1C222B, #xF6F7F9, self.light)
+                                                let hov_bg = mix(#x242B36, #xE9EDF2, self.light)
+                                                let sel_bg = mix(#x1A2A44, #xEFF6FF, self.light)
+                                                sdf.fill_keep(mix(mix(base_bg, hov_bg, max(self.hover, self.down)), sel_bg, self.selected))
+                                                let base_bd = mix(#x3D4654, #xC8D0DC, self.light)
+                                                let sel_bd = mix(#x3B82F6, #x2563EB, self.light)
+                                                sdf.stroke(mix(base_bd, sel_bd, self.selected), 1.0 + 0.5 * self.selected)
+                                                return sdf.result
+                                            }}
+                                            draw_text +: {light: instance(1.0) selected: instance(0.0) text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5} get_color: fn(){
+                                                return mix(mix(#xE6EDF3, #x111827, self.light), mix(#x93C5FD, #x1E40AF, self.light), self.selected)
+                                            }}
+                                        }
+                                        host_gs_preset_https := mod.widgets.ux.ToolButton{width: Fill height: 64 min_height: 64 text: "公网 HTTPS 服务\nhttps://cloud.dorobot.ai"
+                                            draw_bg +: {light: instance(1.0) selected: instance(0.0) pixel: fn(){
+                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                                let base_bg = mix(#x1C222B, #xF6F7F9, self.light)
+                                                let hov_bg = mix(#x242B36, #xE9EDF2, self.light)
+                                                let sel_bg = mix(#x1A2A44, #xEFF6FF, self.light)
+                                                sdf.fill_keep(mix(mix(base_bg, hov_bg, max(self.hover, self.down)), sel_bg, self.selected))
+                                                let base_bd = mix(#x3D4654, #xC8D0DC, self.light)
+                                                let sel_bd = mix(#x3B82F6, #x2563EB, self.light)
+                                                sdf.stroke(mix(base_bd, sel_bd, self.selected), 1.0 + 0.5 * self.selected)
+                                                return sdf.result
+                                            }}
+                                            draw_text +: {light: instance(1.0) selected: instance(0.0) text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5} get_color: fn(){
+                                                return mix(mix(#xE6EDF3, #x111827, self.light), mix(#x93C5FD, #x1E40AF, self.light), self.selected)
+                                            }}
+                                        }
+                                    }
+                                    View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}
+                                        host_gs_url_lbl := Label{width: 84 padding: 0.0 text: "Cloud URL"
+                                            draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.TEXT_META{}}}
+                                        host_gs_url := WorkflowInput{width: Fill height: 34 min_height: 34 empty_text: "https://cloud.example.com"
+                                            draw_bg +: {border_radius: 4.0}}
+                                        host_gs_test_btn := mod.widgets.ux.PrimaryButton{width: Fit height: 34 min_height: 34 padding: Inset{left: 14. right: 14.} text: "连通性检测"
+                                            draw_bg +: {pixel: fn(){
+                                                let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                                let fill = mix(mix(#x2563EB, #x1D4ED8, self.hover), #x1E40AF, self.down)
+                                                sdf.fill_keep(mix(fill, #x64748B, self.disabled))
+                                                sdf.stroke(mix(#x00000000, #x60A5FA, self.focus), 1.5 * self.focus)
+                                                return sdf.result
+                                            }}
+                                            draw_text +: {text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 10.5} get_color: fn(){ return #xFFFFFF }}
+                                        }
+                                    }
+                                    host_gs_status := Label{width: Fill height: Fit padding: 0.0 max_lines: 2 text: ""
+                                        draw_text +: {
+                                            light: instance(1.0)
+                                            get_color: fn() { return mix(#x8B949E, #x5D6878, self.light) }
+                                            text_style: mod.widgets.ux.TEXT_META{}
+                                        }}
+                                }
+                                host_gs_card_account := View{
+                                    width: Fill height: Fit flow: Down padding: 20.0 spacing: 14.0 show_bg: true
+                                    draw_bg +: {
+                                        light: instance(1.0)
+                                        pixel: fn() {
+                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                            sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0)
+                                            sdf.fill_keep(mix(#x161B22, #xFFFFFF, self.light))
+                                            sdf.stroke(mix(#x2A313C, #xE2E6ED, self.light), 1.0)
+                                            return sdf.result
+                                        }
+                                    }
+                                    View{width: Fill height: Fit flow: Right spacing: 8.0 align: Align{y: 0.5}
+                                        View{width: Fill height: Fit flow: Down spacing: 2.0
+                                            host_gs_acc_hdr := Label{width: Fill padding: 0.0 text: "协作账号会话"
+                                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 11.0}}}
+                                            host_gs_acc_sub := Label{width: Fill padding: 0.0 text: "登录后立即清除内存中的密码明文；支持在演示账号间快速切换。"
+                                                draw_text +: {
+                                                    light: instance(1.0)
+                                                    get_color: fn() { return mix(#x8B949E, #x5D6878, self.light) }
+                                                    text_style: mod.widgets.ux.TEXT_META{}
+                                                }}
+                                        }
+                                        host_gs_logout_btn := mod.widgets.ux.ToolButton{width: Fit height: 30 min_height: 30 text: "退出登录"}
+                                        host_gs_reset_btn := mod.widgets.ux.ToolButton{width: Fit height: 30 min_height: 30 text: "重置会话"}
+                                    }
+                                    View{width: Fill height: Fit flow: Right spacing: 20.0 align: Align{y: 0.0}
+                                        View{width: Fill{weight: 55.0} height: Fit flow: Down spacing: 10.0
+                                            View{width: Fill height: Fit flow: Down spacing: 4.0
+                                                host_gs_user_lbl := Label{width: Fill padding: 0.0 text: "用户名"
+                                                    draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.TEXT_META{}}}
+                                                host_gs_user := WorkflowInput{width: Fill height: 34 min_height: 34 empty_text: "dora"
+                                                    draw_bg +: {border_radius: 4.0}}
+                                            }
+                                            View{width: Fill height: Fit flow: Down spacing: 4.0
+                                                host_gs_pass_lbl := Label{width: Fill padding: 0.0 text: "密码"
+                                                    draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.TEXT_META{}}}
+                                                host_gs_pass := WorkflowInput{width: Fill height: 34 min_height: 34 is_password: true empty_text: "密码（仅内存）"
+                                                    draw_bg +: {border_radius: 4.0}}
+                                            }
+                                            host_gs_hint := Label{width: Fill padding: 0.0 max_lines: 2 text: "默认演示账号：dora / dora123 · 自定义密码绝不落盘"
+                                                draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}}}
+                                            View{width: Fill height: Fit flow: Right align: Align{x: 1.0 y: 0.5}
+                                                host_gs_login_btn := mod.widgets.ux.PrimaryButton{width: Fit min_width: 148 padding: Inset{left: 16. right: 16.} height: 34 min_height: 34 text: "登录协同会话"
+                                                    draw_bg +: {pixel: fn(){
+                                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                                        let fill = mix(mix(#x2563EB, #x1D4ED8, self.hover), #x1E40AF, self.down)
+                                                        sdf.fill_keep(mix(fill, #x64748B, self.disabled))
+                                                        sdf.stroke(mix(#x00000000, #x60A5FA, self.focus), 1.5 * self.focus)
+                                                        return sdf.result
+                                                    }}
+                                                    draw_text +: {text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 10.5} get_color: fn(){ return #xFFFFFF }}
+                                                }
+                                            }
+                                        }
+                                        View{width: Fill{weight: 45.0} height: Fit flow: Down spacing: 8.0
+                                            host_gs_account_lbl := Label{width: Fill padding: 0.0 text: "快速切换预设演示账号"
+                                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 9.5}}}
+                                            host_gs_quick_dora := mod.widgets.ux.ToolButton{width: Fill height: 42 min_height: 42 text: "dora · 发布者（管理模型/场景/装配）"}
+                                            host_gs_quick_bob := mod.widgets.ux.ToolButton{width: Fill height: 42 min_height: 42 text: "bob · 协作者（复核与仿真验证）"}
+                                            host_gs_account_pick := DropDown{
+                                                width: Fill height: 34 min_height: 34 margin: 0.0 align: Align{x: 0.0 y: 0.5}
+                                                padding: Inset{left: 10. right: 34. top: 0. bottom: 0.}
+                                                popup_max_height: 220
+                                                labels: ["选择演示账号…", "dora（发布者）", "bob（协作者）"]
+                                                popup_menu: PopupMenuFlat{
+                                                    width: 280.0 height: Fit padding: Inset{left: 5.0 right: 5.0 top: 5.0 bottom: 5.0}
+                                                    draw_bg +: {light: instance(0.0) pixel: fn(){
+                                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                                        sdf.fill_keep(mix(#x232831, #xFFFFFF, self.light))
+                                                        sdf.stroke(mix(#x5A6577, #x7A8494, self.light), 1.0)
+                                                        return sdf.result
+                                                    }}
+                                                    menu_item: PopupMenuItem{
+                                                        width: Fill height: 32.0 min_height: 32.0 align: Align{x: 0.0 y: 0.5}
+                                                        padding: Inset{left: 26.0 right: 12.0 top: 0.0 bottom: 0.0}
+                                                        draw_text +: {light: instance(0.0) text_style: mod.widgets.ux.TEXT_META{} get_color: fn(){
+                                                            let idle = mix(#xF0F4F8, #x1A202C, self.light)
+                                                            let hov = mix(#xFFFFFF, #x163E7A, self.light)
+                                                            return mix(mix(idle, hov, self.hover), #xFFFFFF, self.active)
+                                                        }}
+                                                        draw_bg +: {light: instance(0.0) pixel: fn(){
+                                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                            sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 3.0)
+                                                            let hov = mix(#x00000000, mix(#x323B49, #xEBF2FC, self.light), self.hover)
+                                                            sdf.fill(mix(hov, #x2563EB, self.active))
+                                                            let c = vec2(12.0, 0.5 * self.rect_size.y)
+                                                            sdf.move_to(c.x - 3.5, c.y + 0.0)
+                                                            sdf.line_to(c.x - 1.0, c.y + 2.8)
+                                                            sdf.line_to(c.x + 3.8, c.y - 2.8)
+                                                            sdf.stroke(mix(#x00000000, #xFFFFFF, self.active), 1.5)
+                                                            return sdf.result
+                                                        }}
+                                                    }
+                                                }
+                                                draw_bg +: {light: instance(0.0) pixel: fn(){
+                                                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                                    let base = mix(#x242B36, #xFFFFFF, self.light)
+                                                    let hov = mix(#x343C48, #xF5F7FA, self.light)
+                                                    let fill = mix(base, hov, self.hover)
+                                                    let stroke = mix(mix(#x5A6577, #x768295, self.light), #x2563EB, max(self.focus, self.down))
+                                                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
+                                                    sdf.fill_keep(fill)
+                                                    sdf.stroke(stroke, 1.0)
+                                                    let cx = self.rect_size.x - 14.0
+                                                    let cy = self.rect_size.y * 0.5
+                                                    sdf.move_to(cx - 4.0, cy - 2.0)
+                                                    sdf.line_to(cx + 4.0, cy - 2.0)
+                                                    sdf.line_to(cx, cy + 2.5)
+                                                    sdf.close_path()
+                                                    sdf.fill(mix(#xD0D8E2, #x4B5563, self.light))
+                                                    return sdf.result
+                                                }}
+                                                draw_text +: {light: instance(0.0) text_style: mod.widgets.ux.TEXT_META{} get_color: fn(){
+                                                    return mix(#xE6EDF3, #x111827, self.light)
+                                                }}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    leave_guard_modal := Modal{fade_ms: 100
+                        content +: {
+                            width: 460 height: Fit flow: Down padding: 18.0 spacing: 12.0
+                            show_bg: true
+                            draw_bg +: {
+                                light: instance(1.0)
+                                pixel: fn() {
+                                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0)
+                                    sdf.fill_keep(mix(#x20252D, #xF6F8FB, self.light))
+                                    sdf.stroke(mix(#x4B5563, #xB4BCC8, self.light), 1.0)
+                                    return sdf.result
+                                }
+                            }
+                            leave_guard_title := Label{width: Fill height: Fit padding: 0.0 text: "正在运行机器人控制任务"
+                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 14.0}} }
+                            leave_guard_desc := Label{width: Fill height: Fit max_lines: 6 padding: 0.0 text: ""
+                                draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.TEXT_META{}} }
+                            View{width: Fill height: 32 flow: Right spacing: 8.0 align: Align{x: 1.0 y: 0.5}
+                                leave_guard_cancel := mod.widgets.ux.ToolButton{width: Fit height: 30 text: "取消离页"}
+                                leave_guard_stop_leave := mod.widgets.nx.HotBtn{width: Fit height: 30 padding: Inset{left: 14. right: 14. top: 0. bottom: 0.} text: "停机并离开"}
+                            }
+                        }
+                    }
                 }
             }
             replay_window := Window{
@@ -808,7 +1310,7 @@ pub struct App {
     folder_request: Option<FolderRequest>,
     #[rust]
     monitor_open: bool,
-    #[rust(196.0)]
+    #[rust(268.0)]
     sidebar_width: f64,
     #[rust]
     resizing_sidebar: bool,
@@ -838,6 +1340,8 @@ pub struct App {
     /// 会停在旧语言上，直到下一次数据变化才跟上。
     #[rust]
     strip_lang: Option<Language>,
+    #[rust]
+    chrome_pill_sig: Option<(u64, bool, bool, Language)>,
     /// 当前激活的工作流轨道（仿真闭环 vs 实机 / 20T 端侧闭环）。
     #[rust(WorkflowTrack::Sim)]
     flow_track: WorkflowTrack,
@@ -850,9 +1354,381 @@ pub struct App {
     /// Wayland + IBus 场景下 `makepad-hal` 丢弃英文 `wl_keyboard` 字符的兜底缓冲。
     #[rust]
     wayland_ascii: WaylandAsciiFallback,
+    #[rust(false)]
+    host_gs_open: bool,
+    #[rust(false)]
+    host_gs_modal_opened: bool,
+    #[rust(false)]
+    host_gs_seeded: bool,
+    #[rust]
+    host_gs_account_lang: Option<Language>,
+    #[rust(0)]
+    host_gs_req_gen: u64,
+    #[rust]
+    host_gs_rx: Option<(u64, std::sync::mpsc::Receiver<HostCloudJobResult>)>,
+    #[rust]
+    host_gs_badge_drawn: Option<(u64, Language)>,
+    #[rust]
+    host_gs_theme_drawn: Option<(bool, u64)>,
+    #[rust(false)]
+    leave_guard_open: bool,
+    #[rust(false)]
+    leave_guard_modal_opened: bool,
+    #[rust]
+    leave_guard_reason: String,
+    #[rust]
+    pending_leave_target: Option<HostLeaveTarget>,
+    #[rust]
+    awaiting_stop_leave: Option<(HostLeaveTarget, std::time::Instant)>,
+}
+
+enum HostLeaveTarget {
+    Panel(PanelDescriptor),
+    Screen(Screen),
+    FlowModeSim,
+    FlowModeReal,
+    FlowStep(usize),
+    OpenDatasetToTraining,
+}
+
+fn is_host_motion_job_op(op: dorobot_studio_core::api::robotics::JobOperation) -> bool {
+    use dorobot_studio_core::api::robotics::JobOperation;
+    matches!(
+        op,
+        JobOperation::Collect
+            | JobOperation::TestModel
+            | JobOperation::RunModel
+            | JobOperation::InvokeSkill
+            | JobOperation::TestAgent
+            | JobOperation::RunOrchestration
+    )
+}
+
+enum HostCloudJobResult {
+    Login {
+        url: String,
+        result: Result<(String, String), String>,
+    },
+    Test(Result<usize, String>),
+    Logout,
+}
+
+pub(crate) fn sidebar_merged_title(plugin_id: &str, language: Language) -> Option<&'static str> {
+    match (plugin_id, language) {
+        ("dorobot.control", Language::Chinese) => Some("机器人控制（已合并）"),
+        ("dorobot.control", Language::English) => Some("Robot control (Merged)"),
+        ("dorobot.collection", Language::Chinese) => Some("数据采集（已合并）"),
+        ("dorobot.collection", Language::English) => Some("Data collection (Merged)"),
+        ("dorobot.policy", Language::Chinese) => Some("训练与推理（已合并）"),
+        ("dorobot.policy", Language::English) => Some("Training & inference (Merged)"),
+        _ => None,
+    }
+}
+
+pub(crate) fn should_follow_navigation_on_screen_change(
+    selected_panel: Option<&str>,
+    opening_saved: bool,
+) -> bool {
+    if opening_saved {
+        return true;
+    }
+    !matches!(selected_panel, Some("robot_manager" | "robotics_training_lab"))
+}
+
+pub(crate) fn should_switch_flow_track_in_place(selected_panel: Option<&str>) -> bool {
+    matches!(
+        selected_panel,
+        Some(
+            "robot_manager"
+                | "robotics_scene_lab"
+                | "robotics_training_lab"
+                | "robotics_assembly_lab"
+        )
+    )
+}
+
+fn should_auto_redirect_nexus_job(
+    active_panel: Option<&str>,
+    kind: Option<NexusKind>,
+) -> Option<&'static str> {
+    match (active_panel, kind) {
+        (Some("nexus_setup"), Some(NexusKind::Capture)) => Some("follow_navigation"),
+        (Some("nexus_train"), Some(NexusKind::Rollout)) => Some("nexus_rollout"),
+        _ => None,
+    }
 }
 
 impl App {
+    fn panel_context(&self) -> PanelContext<'_> {
+        PanelContext {
+            backend: &*self.backend,
+            language: self.language,
+            rig_editing: self.rig_editing,
+            show_help: self.workflow_help,
+            show_details: false,
+            live_controls: self.backend.playback().live.is_some(),
+        }
+    }
+    fn host_active_control_reason(&self) -> Option<String> {
+        if let Some(reason) = self.plugins.active_control_guard(&self.panel_context()) {
+            return Some(reason);
+        }
+        let en = self.language == Language::English;
+        if self.backend.hardware().nano.as_ref().is_some_and(|n| n.active) {
+            return Some(if en {
+                "Adora Nano base control is active.".into()
+            } else {
+                "Nano 底盘总线控制处于活跃状态。".into()
+            });
+        }
+        if self.backend.record().recording {
+            return Some(if en {
+                "Data recording is currently running.".into()
+            } else {
+                "当前正在录制数据。".into()
+            });
+        }
+        if self.backend.eval().driving {
+            return Some(if en {
+                "Policy rollout is actively driving.".into()
+            } else {
+                "策略推理控制正在运行。".into()
+            });
+        }
+        if self.backend.playback().live.is_some() {
+            return Some(if en {
+                "Live robot stream is connected.".into()
+            } else {
+                "实时机器人流处于连接状态。".into()
+            });
+        }
+        if self.backend.nexus().is_some_and(|n| {
+            n.busy
+                && matches!(
+                    n.kind,
+                    Some(NexusKind::Capture | NexusKind::Rollout)
+                )
+        }) {
+            return Some(if en {
+                "A Nexus control or rollout session is active.".into()
+            } else {
+                "Nexus 仿真控制或推理会话正在运行。".into()
+            });
+        }
+        None
+    }
+    fn is_noop_leave_target(&self, target: &HostLeaveTarget) -> bool {
+        match target {
+            HostLeaveTarget::Panel(p) => {
+                if let Some(screen) = p.legacy_screen {
+                    self.plugins.selected().is_none() && self.backend.screen() == screen
+                } else {
+                    self.plugins.selected() == Some(p.id)
+                }
+            }
+            HostLeaveTarget::Screen(s) => {
+                self.plugins.selected().is_none() && self.backend.screen() == *s
+            }
+            _ => false,
+        }
+    }
+    fn stop_host_direct_backends(&mut self) {
+        if self.backend.eval().driving {
+            self.backend.dispatch(Intent::StopRollout);
+        }
+        if self.backend.workflow().simulation && self.backend.workflow().ready {
+            self.backend.dispatch(Intent::StopSimulation);
+        }
+        if self.backend.record().recording {
+            self.backend.dispatch(Intent::RecordStop);
+        }
+        if self.backend.hardware().nano.as_ref().is_some_and(|n| n.active) {
+            self.backend.dispatch(Intent::DisconnectNanoBase);
+        }
+        if self.backend.playback().live.is_some() {
+            self.backend.dispatch(Intent::DisconnectLive);
+        }
+        if self.backend.nexus().is_some_and(|n| n.busy) {
+            self.backend.dispatch(Intent::Nexus(NexusIntent::Stop));
+        }
+        let active_jobs: Vec<String> = self
+            .backend
+            .robotics()
+            .map(|s| {
+                s.jobs
+                    .values()
+                    .filter(|j| !j.phase.terminal() && is_host_motion_job_op(j.request.operation))
+                    .map(|j| j.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for job_id in active_jobs {
+            self.backend.dispatch(Intent::Robotics(
+                dorobot_studio_core::api::robotics::RoboticsIntent::StopJob(job_id),
+            ));
+        }
+    }
+    fn stop_active_controls_stack(&mut self, cx: &mut Cx) {
+        self.plugins.stop_all_active_controls(cx, &mut *self.backend);
+        self.stop_host_direct_backends();
+    }
+    fn trigger_emergency_stop_all(&mut self, cx: &mut Cx, reason: &str) {
+        self.awaiting_stop_leave = None;
+        self.pending_leave_target = None;
+        let _epoch = dorobot_studio_core::whole_body::trigger_host_estop(reason);
+        self.plugins
+            .emergency_stop_all_active_controls(cx, &mut *self.backend, reason);
+        self.stop_host_direct_backends();
+        let msg = if self.language == Language::English {
+            "E-STOP triggered (hotkey): halted active robot control outputs"
+        } else {
+            "紧急停机已触发（快捷键）：已中止活跃的机器人控制与运动作业"
+        };
+        self.ui.label(cx, ids!(status)).set_text(cx, msg);
+    }
+    fn effective_sim_mode(&self) -> bool {
+        if self.plugins.selected() == Some("robotics_training_lab") {
+            dorobot_studio_core::real_teleop::capture_effective_sim_mode()
+                .unwrap_or_else(|| self.backend.workflow().simulation)
+        } else {
+            self.backend.workflow().simulation
+        }
+    }
+    fn any_modal_open(&self, cx: &Cx) -> bool {
+        self.host_gs_open
+            || self.leave_guard_open
+            || self.ui.modal(cx, ids!(host_global_settings_modal)).is_open()
+            || self.ui.modal(cx, ids!(leave_guard_modal)).is_open()
+            || self.plugins.has_open_modal(cx)
+    }
+    fn request_guarded_leave(&mut self, cx: &mut Cx, target: HostLeaveTarget) {
+        if self.is_noop_leave_target(&target) {
+            return;
+        }
+        if let Some(reason) = self.host_active_control_reason() {
+            self.pending_leave_target = Some(target);
+            self.leave_guard_reason = reason;
+            self.leave_guard_open = true;
+            self.leave_guard_modal_opened = false;
+            self.sync_leave_guard_modal(cx);
+            return;
+        }
+        self.execute_leave_target(cx, target);
+    }
+    fn execute_leave_target(&mut self, _cx: &mut Cx, target: HostLeaveTarget) {
+        match target {
+            HostLeaveTarget::Panel(panel) => self.open_panel(panel),
+            HostLeaveTarget::Screen(screen) => self.navigate(screen),
+            HostLeaveTarget::FlowModeSim => {
+                self.external_stream = false;
+                self.backend.dispatch(Intent::SelectSimulation(true));
+                let actual_sim = self.backend.workflow().simulation;
+                self.flow_track = if actual_sim {
+                    WorkflowTrack::Sim
+                } else {
+                    WorkflowTrack::Real
+                };
+                if actual_sim {
+                    if self.plugins.selected() != Some("robotics_training_lab") {
+                        dorobot_studio_core::real_teleop::set_real_capture_active(false);
+                    }
+                    if should_switch_flow_track_in_place(self.plugins.selected()) {
+                        if self.plugins.selected() == Some("robotics_training_lab") {
+                            dorobot_studio_core::real_teleop::request_open_sim_capture();
+                        }
+                    } else {
+                        self.activate_workflow_target(WorkflowTrack::Sim.steps()[0].target);
+                    }
+                }
+            }
+            HostLeaveTarget::FlowModeReal => {
+                self.external_stream = false;
+                self.backend.dispatch(Intent::SelectSimulation(false));
+                let actual_sim = self.backend.workflow().simulation;
+                self.flow_track = if actual_sim {
+                    WorkflowTrack::Sim
+                } else {
+                    WorkflowTrack::Real
+                };
+                if !actual_sim {
+                    if should_switch_flow_track_in_place(self.plugins.selected()) {
+                        if self.plugins.selected() == Some("robotics_training_lab") {
+                            dorobot_studio_core::real_teleop::request_open_real_capture();
+                        }
+                    } else {
+                        self.activate_workflow_target(WorkflowTrack::Real.steps()[0].target);
+                    }
+                }
+            }
+            HostLeaveTarget::FlowStep(index) => {
+                let track = self.flow_track;
+                if track == WorkflowTrack::Real {
+                    self.backend.dispatch(Intent::SelectSimulation(false));
+                    if index == 0 {
+                        dorobot_studio_core::real_teleop::open_robot_hw_calibration_tab();
+                        dorobot_studio_core::real_teleop::set_real_capture_active(false);
+                    } else if index == 1 {
+                        dorobot_studio_core::real_teleop::request_open_real_capture();
+                    } else {
+                        dorobot_studio_core::real_teleop::set_real_capture_active(false);
+                    }
+                }
+                self.activate_workflow_target(track.steps()[index].target);
+            }
+            HostLeaveTarget::OpenDatasetToTraining => {
+                self.backend.dispatch(Intent::Nexus(NexusIntent::UseOpenDataset));
+                dorobot_studio_core::real_teleop::open_training_local_act();
+                if self.plugins.select("robotics_training_lab").is_err() {
+                    if let Err(error) = self.plugins.select("nexus_train") {
+                        ::log::warn!("{error}");
+                    }
+                }
+            }
+        }
+    }
+    fn sync_leave_guard_modal(&mut self, cx: &mut Cx) {
+        let modal = self.ui.modal(cx, ids!(leave_guard_modal));
+        if modal.is_empty() {
+            return;
+        }
+        if !self.leave_guard_open {
+            self.leave_guard_modal_opened = false;
+            if modal.is_open() {
+                modal.close(cx);
+            }
+            return;
+        }
+        let en = self.language == Language::English;
+        let light = frame::light_mode();
+        let mut content = self.ui.widget(cx, ids!(leave_guard_modal.content));
+        script_apply_eval!(cx, content, { draw_bg +: { light: #(light) } });
+        self.ui.label(cx, ids!(leave_guard_title)).set_text(
+            cx,
+            if en {
+                "Active Robot Control"
+            } else {
+                "正在运行机器人控制任务"
+            },
+        );
+        let suffix = if en {
+            "Cannot leave while active. Cancel to stay, or stop the operation stack before leaving."
+        } else {
+            "操作中不能直接离开当前页面。请选择取消离页，或按顺序停机后再离开。"
+        };
+        self.ui
+            .label(cx, ids!(leave_guard_desc))
+            .set_text(cx, &format!("{}\n{suffix}", self.leave_guard_reason));
+        self.ui
+            .button(cx, ids!(leave_guard_cancel))
+            .set_text(cx, if en { "Cancel" } else { "取消离页" });
+        self.ui
+            .button(cx, ids!(leave_guard_stop_leave))
+            .set_text(cx, if en { "Stop & Leave" } else { "停机并离开" });
+        if !self.leave_guard_modal_opened {
+            self.leave_guard_modal_opened = true;
+            modal.open(cx);
+        }
+    }
     fn navigate(&mut self, screen: Screen) {
         self.plugins.follow_navigation();
         let target = if self.plugins.screen_available(screen) { screen } else { self.data_screen };
@@ -886,11 +1762,28 @@ impl App {
         if bar.is_empty() {
             return;
         }
-        let (track, active_step) = workflow_guide::resolve(
+        let show_flow = !matches!(
+            self.plugins.selected(),
+            Some(
+                "robot_manager"
+                    | "robotics_scene_lab"
+                    | "robotics_training_lab"
+                    | "robotics_assembly_lab"
+                    | "page_diagnostics"
+                    | "page_dora_cli"
+                    | "node_status"
+            )
+        );
+        bar.set_visible(cx, show_flow);
+        if !show_flow {
+            return;
+        }
+        let (track, active_step) = workflow_guide::resolve_with_real_capture(
             self.flow_track,
             self.plugins.selected(),
             self.backend.screen(),
             self.backend.workflow().simulation,
+            dorobot_studio_core::real_teleop::is_real_capture_active(),
         );
         self.flow_track = track;
 
@@ -1003,12 +1896,211 @@ impl App {
         if data && matches!(screen, Screen::Library | Screen::Play | Screen::Eval) {
             self.data_screen = screen;
         }
-        self.ui.label(cx, ids!(page_title)).set_text(cx, plugin.map_or("Data workspace", |p| p.title));
+        let en = self.language == Language::English;
+        let active_id = self.plugins.selected();
+        let sub_snap =
+            dorobot_studio_core::cloud_bridge::current_host_sub_nav_for(active_id.unwrap_or(""));
+        let title_text = if let Some(p) = plugin {
+            let base = if en {
+                p.title.to_string()
+            } else {
+                match p.id {
+                    "robot_manager" => "机器人库".into(),
+                    "robotics_scene_lab" => "场景".into(),
+                    "robotics_training_lab" => "采集与训练".into(),
+                    "robotics_assembly_lab" => "装配".into(),
+                    _ => p.title.to_string(),
+                }
+            };
+            if sub_snap.plugin_id == p.id {
+                let leaf = if en { &sub_snap.leaf_en } else { &sub_snap.leaf_zh };
+                if !leaf.is_empty() {
+                    format!("{base}  ›  {leaf}")
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+        } else {
+            if en { "Data workspace".into() } else { "数据工作区".into() }
+        };
+        self.ui.label(cx, ids!(page_title)).set_text(cx, &title_text);
         let show_plugin_tabs = !data && plugin.is_some_and(|p| p.panels.len() > 1);
         self.ui.widget(cx, ids!(workspace_tabs)).set_visible(cx, data || show_plugin_tabs);
         self.ui.widget(cx, ids!(workspace_tabs.plugin_tabs)).set_visible(cx, show_plugin_tabs);
         self.ui.widget(cx, ids!(workspace_tabs.data_tabs)).set_visible(cx, data);
         let light = frame::light_mode();
+        let sim_mode = self.effective_sim_mode();
+        let latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+        let pill_sig = (light.to_bits(), latched, sim_mode, self.language);
+        let chrome_changed = self.chrome_pill_sig != Some(pill_sig);
+        if chrome_changed {
+            self.chrome_pill_sig = Some(pill_sig);
+            let mut hdr = self.ui.widget(cx, ids!(page_header));
+            if !hdr.is_empty() {
+                script_apply_eval!(cx, hdr, { draw_bg +: { light: #(light) } });
+            }
+            let mut st_sep = self.ui.widget(cx, ids!(sidebar_tools_sep));
+            if !st_sep.is_empty() {
+                script_apply_eval!(cx, st_sep, { draw_bg +: { light: #(light) } });
+            }
+            let mut brand_tag = self.ui.widget(cx, ids!(brand_tag));
+            if !brand_tag.is_empty() {
+                script_apply_eval!(cx, brand_tag, { draw_bg +: { light: #(light) } });
+            }
+            for txt_path in [
+                ids!(brand_tag_lbl) as &[LiveId],
+                ids!(subnav_header),
+                ids!(subnav_active_item),
+                ids!(sidebar_cloud_url),
+            ] {
+                let mut w = self.ui.widget(cx, txt_path);
+                if !w.is_empty() {
+                    script_apply_eval!(cx, w, { draw_text +: { light: #(light) } });
+                }
+            }
+        }
+        // 2-level indented sidebar sub-navigation for unified modules only.
+        let subnav = self.ui.widget(cx, ids!(unified_subnav));
+        let entries: Option<(&str, &[(&str, &str)])> = match active_id {
+            Some("robot_manager") => Some((
+                if en { "Robot Library" } else { "机器人库" },
+                &[
+                    ("资产与设备目录", "Catalog & Devices"),
+                    ("+ 登记实体机器人", "+ Onboard Device"),
+                    ("硬件标定与镜像", "Calibration & Mirror"),
+                    ("免任务遥操测试", "Teleop Test"),
+                ],
+            )),
+            Some("robotics_scene_lab") => Some((
+                if en { "Scenes" } else { "场景" },
+                &[("场景资产库", "Scene Library")],
+            )),
+            Some("robotics_training_lab") => Some((
+                if en { "Capture & Training" } else { "采集与训练" },
+                &[
+                    ("任务与协同目录", "Tasks & Cloud"),
+                    ("强化学习 (RL)", "RL Locomotion"),
+                ],
+            )),
+            Some("robotics_assembly_lab") => Some((
+                if en { "Assembly" } else { "装配" },
+                &[
+                    ("装配项目库", "Project Library"),
+                    ("底层构件台账", "Components Ledger"),
+                ],
+            )),
+            _ => None,
+        };
+        if !subnav.is_empty() {
+            subnav.set_visible(cx, entries.is_some());
+            if let Some((hdr_txt, items)) = entries {
+                self.ui.label(cx, ids!(subnav_header)).set_text(cx, hdr_txt);
+                let btns: [&[LiveId]; 4] = [
+                    ids!(subnav_btn_0),
+                    ids!(subnav_btn_1),
+                    ids!(subnav_btn_2),
+                    ids!(subnav_btn_3),
+                ];
+                let active_idx = if sub_snap.plugin_id == active_id.unwrap_or("") {
+                    sub_snap.active_sub_idx as usize
+                } else {
+                    0
+                };
+                for (i, path) in btns.iter().enumerate() {
+                    let b = self.ui.widget(cx, path);
+                    if let Some((zh, e)) = items.get(i) {
+                        b.set_visible(cx, true);
+                        b.set_text(cx, if en { e } else { zh });
+                        frame::sync_nav_button(cx, &b, i == active_idx, light);
+                    } else {
+                        b.set_visible(cx, false);
+                    }
+                }
+                let item_lbl = self.ui.label(cx, ids!(subnav_active_item));
+                if let Some(name) = sub_snap
+                    .active_item_label
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && sub_snap.plugin_id == active_id.unwrap_or(""))
+                {
+                    item_lbl.set_visible(cx, true);
+                    item_lbl.set_text(cx, &format!("▸ {name}"));
+                } else {
+                    item_lbl.set_visible(cx, false);
+                }
+            }
+        }
+        // Bottom sidebar local cloud status card + calm top-bar mode & safety pills.
+        let mut scs = self.ui.widget(cx, ids!(sidebar_cloud_status));
+        if !scs.is_empty() {
+            if chrome_changed {
+                script_apply_eval!(cx, scs, { draw_bg +: { light: #(light) } });
+            }
+            if let Some((u, _)) = dorobot_studio_core::cloud_bridge::local_demo_info() {
+                self.ui.label(cx, ids!(sidebar_cloud_lbl)).set_text(
+                    cx,
+                    if en { "● Local Test Server" } else { "● 本机测试服务运行中" },
+                );
+                self.ui.label(cx, ids!(sidebar_cloud_url)).set_text(cx, &sanitize_display_url(&u));
+            } else {
+                let csnap = dorobot_studio_core::cloud_bridge::snapshot();
+                if !csnap.cloud_url.is_empty() {
+                    self.ui.label(cx, ids!(sidebar_cloud_lbl)).set_text(
+                        cx,
+                        if en { "● Cloud Configured" } else { "● 已配置云端服务" },
+                    );
+                    self.ui.label(cx, ids!(sidebar_cloud_url)).set_text(cx, &sanitize_display_url(&csnap.cloud_url));
+                } else {
+                    self.ui.label(cx, ids!(sidebar_cloud_lbl)).set_text(
+                        cx,
+                        if en { "○ Local Test Idle" } else { "○ 本机测试服务未启动" },
+                    );
+                    self.ui.label(cx, ids!(sidebar_cloud_url)).set_text(
+                        cx,
+                        if en { "Configure in Settings" } else { "右上角全局设置可启动" },
+                    );
+                }
+            }
+        }
+        let mode_btn = self.ui.button(cx, ids!(header_mode_pill));
+        if !mode_btn.is_empty() && chrome_changed {
+            let real_f = if sim_mode { 0.0_f64 } else { 1.0_f64 };
+            mode_btn.set_text(
+                cx,
+                match (sim_mode, en) {
+                    (true, false) => "● 仿真模式",
+                    (false, false) => "● 实机模式",
+                    (true, true) => "● SIM Mode",
+                    (false, true) => "● REAL Mode",
+                },
+            );
+            let mut mode_w = self.ui.widget(cx, ids!(header_mode_pill));
+            script_apply_eval!(cx, mode_w, {
+                draw_bg +: { light: #(light) real_mode: #(real_f) }
+                draw_text +: { light: #(light) real_mode: #(real_f) }
+            });
+        }
+        let latch_f = if latched { 1.0_f64 } else { 0.0_f64 };
+        let mut sp = self.ui.widget(cx, ids!(header_safety_pill));
+        let mut sl = self.ui.widget(cx, ids!(header_safety_lbl));
+        if !sp.is_empty() && chrome_changed {
+            script_apply_eval!(cx, sp, { draw_bg +: { light: #(light) latched: #(latch_f) } });
+            script_apply_eval!(cx, sl, { draw_text +: { light: #(light) latched: #(latch_f) } });
+            self.ui.label(cx, ids!(header_safety_lbl)).set_text(
+                cx,
+                match (latched, en) {
+                    (false, false) => "✓ 安全待命",
+                    (true, false) => "⏸ 已急停 · 现场保留",
+                    (false, true) => "✓ Standby",
+                    (true, true) => "⏸ E-STOP Latched",
+                },
+            );
+        }
+        let show_tabs = data || plugin.is_some_and(|p| p.panels.len() > 1);
+        self.ui.widget(cx, ids!(workspace_tabs)).set_visible(cx, show_tabs);
+        self.ui.widget(cx, ids!(workspace_tabs.plugin_tabs)).set_visible(cx, !data && show_tabs);
+        self.ui.widget(cx, ids!(workspace_tabs.data_tabs)).set_visible(cx, data);
         frame::sync_nav_button(cx, &self.ui.widget(cx, ids!(data_workspace)), data, light);
         let data_tabs = self.ui.widget(cx, ids!(workspace_tabs.data_tabs));
         let nexus = self.backend.nexus();
@@ -1022,14 +2114,14 @@ impl App {
     }
     fn sync_plugins(&mut self, cx: &mut Cx) {
         let live_controls = self.backend.screen() != Screen::Live || self.external_stream
-            || self.backend.hardware().nano.is_some()
+            || self.backend.hardware().nano.as_ref().is_some_and(|n| n.active)
             || self.backend.live_connection().is_some_and(|c| c.phase.active());
         self.plugins.sync(cx, &PanelContext { backend: &*self.backend, language: self.language, rig_editing: self.rig_editing,
             show_help: self.workflow_help, show_details: self.workflow_more, live_controls });
     }
     fn sync_periodic_plugins(&mut self, cx: &mut Cx) -> bool {
         let live_controls = self.backend.screen() != Screen::Live || self.external_stream
-            || self.backend.hardware().nano.is_some()
+            || self.backend.hardware().nano.as_ref().is_some_and(|n| n.active)
             || self.backend.live_connection().is_some_and(|c| c.phase.active());
         self.plugins.sync_periodic(cx, &PanelContext { backend: &*self.backend, language: self.language, rig_editing: self.rig_editing,
             show_help: self.workflow_help, show_details: self.workflow_more, live_controls })
@@ -1069,6 +2161,13 @@ impl App {
         // 面板自己负责这一屏的数据文字；标题与按钮仍照常随语言切换。
         // 路径必须写到实际嵌套层（面板根挂在 `pages` 下，id 即面板 id）。
         for path in [
+            "main_window.body.workspace.page_header.host_cloud_badge",
+            "main_window.body.workspace.page_header.header_mode_pill",
+            "main_window.body.workspace.page_header.header_safety_pill",
+            "unified_subnav",
+            "sidebar_cloud_status",
+            "host_global_settings_modal",
+            "leave_guard_modal",
             "pages.node_status.top.badge",
             "pages.node_status.live_state",
             "pages.node_status.source",
@@ -1118,7 +2217,19 @@ impl App {
         protect("pages.orchestration");
         // Dual-workflow bar manages its own bilingual labels and active-step provenance badge.
         protect("flow_bar");
+        for pid in ["dorobot.control", "dorobot.collection", "dorobot.policy"] {
+            if let Some(uid) = self.plugins.toolbox_widget_uid(pid) {
+                protected.insert(uid);
+            }
+        }
         self.localizer.apply(cx, &self.ui, self.language, &protected);
+        for pid in ["dorobot.control", "dorobot.collection", "dorobot.policy"] {
+            if let Some(title) = sidebar_merged_title(pid, self.language) {
+                self.plugins.set_toolbox_title(cx, pid, title);
+            }
+        }
+        self.sync_host_cloud_ui(cx);
+        self.sync_leave_guard_modal(cx);
     }
 
     fn display_status(&self) -> &str {
@@ -1127,14 +2238,27 @@ impl App {
         }
         if matches!(
             self.plugins.selected(),
-            Some("hardware_live_mirror" | "nexus_setup" | "nexus_train" | "nexus_rollout" | "orchestration")
+            Some(
+                "hardware_live_mirror"
+                    | "nexus_setup"
+                    | "nexus_train"
+                    | "nexus_rollout"
+                    | "orchestration"
+                    | "robotics_assembly_lab"
+                    | "robotics_training_lab"
+                    | "robotics_scene_lab"
+            )
         )
             || (self.backend.screen() == Screen::Record && self.nexus_record())
         {
             return "";
         }
         let status = self.backend.status().unwrap_or("Demo · no hardware connected");
-        if status.starts_with("Simulation setup") { "Ready" }
+        if self.plugins.selected() == Some("robotics_training_lab")
+            && status.starts_with("Robot setup · choose Nano simulation")
+        {
+            ""
+        } else if status.starts_with("Simulation setup") { "Ready" }
         else if status.starts_with("Real robot setup") || status.starts_with("Choose a USB serial port") { "Not connected" }
         else { status }
     }
@@ -1339,6 +2463,7 @@ impl App {
                 preferences::Session::snapshot(&*self.backend, frame::light_mode() < 0.5);
             state.sidebar_width = self.sidebar_width;
             state.language = self.language;
+            state.selected_panel = self.plugins.selected().map(str::to_owned);
             if let Err(error) = preferences::save(&path, &state) {
                 ::log::warn!("Could not save UI preferences: {}", error.kind());
             }
@@ -1568,7 +2693,7 @@ impl App {
     /// Repaint every screen from the current backend snapshot.
     fn sync(&mut self, cx: &mut Cx) {
         self.ui
-            .label(cx, ids!(main_window.body.workspace.page_header.status))
+            .label(cx, ids!(main_window.body.workspace.page_header.status_wrap.status))
             .set_text(
                 cx,
                 self.display_status(),
@@ -1600,6 +2725,25 @@ impl App {
         );
         self.sync_workspace_navigation(cx);
         self.sync_flow_bar(cx);
+        self.sync_host_cloud_ui(cx);
+        self.sync_leave_guard_modal(cx);
+        if let Some((target, since)) = self.awaiting_stop_leave.take() {
+            if self.host_active_control_reason().is_none() {
+                self.execute_leave_target(cx, target);
+                self.sync_workspace_navigation(cx);
+            } else if since.elapsed() >= std::time::Duration::from_secs(5) {
+                let msg = if self.language == Language::English {
+                    "Stop not yet confirmed; stayed on current page. Verify stillness or press F12 E-STOP."
+                } else {
+                    "停机尚未确认，已保留当前页面。请确认机器人静止或按 F12 急停。"
+                };
+                self.ui
+                    .label(cx, ids!(main_window.body.workspace.page_header.status_wrap.status))
+                    .set_text(cx, msg);
+            } else {
+                self.awaiting_stop_leave = Some((target, since));
+            }
+        }
         frame::theme_chrome(cx, &self.ui, light);
         frame::apply_light(
             cx,
@@ -1607,6 +2751,19 @@ impl App {
             &[
                 (ids!(appearance), frame::Themed::Both),
                 (ids!(language_toggle), frame::Themed::Both),
+                (ids!(host_cloud_badge), frame::Themed::Both),
+                (ids!(host_global_settings_btn), frame::Themed::Both),
+                (ids!(host_gs_quick_dora), frame::Themed::Both),
+                (ids!(host_gs_quick_bob), frame::Themed::Both),
+                (ids!(leave_guard_cancel), frame::Themed::Both),
+                (ids!(leave_guard_stop_leave), frame::Themed::Both),
+                (ids!(host_gs_close), frame::Themed::Both),
+                (ids!(host_gs_url), frame::Themed::Bg),
+                (ids!(host_gs_user), frame::Themed::Bg),
+                (ids!(host_gs_pass), frame::Themed::Bg),
+                (ids!(host_gs_local_toggle), frame::Themed::Both),
+                (ids!(host_gs_logout_btn), frame::Themed::Both),
+                (ids!(host_gs_reset_btn), frame::Themed::Both),
                 (ids!(setup_card), frame::Themed::Bg),
                 (ids!(setup_rescan), frame::Themed::Both),
                 (ids!(setup_replay), frame::Themed::Both),
@@ -1723,7 +2880,40 @@ impl App {
                 self.ui.widget(cx, path).set_visible(cx, false);
             }
         }
+        let pre_sub_snap = self
+            .plugins
+            .selected()
+            .map(dorobot_studio_core::cloud_bridge::current_host_sub_nav_for);
         self.sync_plugins(cx);
+        let mut need_nav_resync = false;
+        if let Some(sim_sync) = dorobot_studio_core::real_teleop::take_host_simulation_mode_sync() {
+            if self.backend.workflow().simulation != sim_sync {
+                self.backend.dispatch(Intent::SelectSimulation(sim_sync));
+            }
+            let actual_sim = self.backend.workflow().simulation;
+            self.flow_track = if actual_sim {
+                WorkflowTrack::Sim
+            } else {
+                WorkflowTrack::Real
+            };
+            if actual_sim != sim_sync
+                && self.plugins.selected() == Some("robotics_training_lab")
+            {
+                if actual_sim {
+                    dorobot_studio_core::real_teleop::request_open_sim_capture();
+                } else {
+                    dorobot_studio_core::real_teleop::request_open_real_capture();
+                }
+            }
+            need_nav_resync = true;
+        }
+        let post_sub_snap = self
+            .plugins
+            .selected()
+            .map(dorobot_studio_core::cloud_bridge::current_host_sub_nav_for);
+        if need_nav_resync || post_sub_snap != pre_sub_snap {
+            self.sync_workspace_navigation(cx);
+        }
         self.localize(cx);
     }
 }
@@ -1741,13 +2931,16 @@ mod navigation_tests {
             backend, plugins, started: false, rig_editing: false, external_stream: false,
             workflow_help: false, workflow_more: false, playback_timer: Timer::default(),
             last_tick: None, last_refresh: None, hub_upload: None, folder_request: None,
-            monitor_open: false, sidebar_width: 196.0, resizing_sidebar: false, data_screen: Screen::Play,
+            monitor_open: false, sidebar_width: 268.0, resizing_sidebar: false, data_screen: Screen::Play,
             // 产品路径靠 `#[rust(..)]` 的默认值构造，测试这里是字面量，必须逐个写明；
             // 否则 `--tests` 构建缺字段，而 `--bin` 构建照样通过。
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
+            chrome_pill_sig: None,
             flow_track: WorkflowTrack::Sim, flow_drawn: None, live_controls_drawn: None,
             wayland_ascii: WaylandAsciiFallback::default(),
+            host_gs_open: false, host_gs_modal_opened: false, host_gs_seeded: false, host_gs_account_lang: None, host_gs_req_gen: 0, host_gs_rx: None, host_gs_badge_drawn: None, host_gs_theme_drawn: None,
+            leave_guard_open: false, leave_guard_modal_opened: false, leave_guard_reason: String::new(), pending_leave_target: None, awaiting_stop_leave: None,
         }
     }
 
@@ -1801,6 +2994,124 @@ mod navigation_tests {
     }
 
     #[test]
+    fn red_green_pr142_host_login_persistence_binds_token_origin_and_clears_on_logout() {
+        use dorobot_studio_core::cloud_bridge::{
+            resolve_bound_token_for_url, PersistedCloudAuth,
+        };
+        let mut p = PersistedCloudAuth::default();
+        apply_host_login_persistence(&mut p, "https://server-a.example/api", "tok-a", "alice", false);
+        assert_eq!(p.cloud_url, "https://server-a.example/api");
+        assert!(!p.use_local_demo_server);
+        assert_eq!(p.saved_token_origin.as_deref(), Some("https://server-a.example"));
+        assert_eq!(
+            resolve_bound_token_for_url(
+                p.saved_token.as_deref(),
+                p.saved_token_origin.as_deref(),
+                &p.cloud_url,
+                p.use_local_demo_server,
+                "https://server-a.example/v1",
+            ),
+            Some("tok-a")
+        );
+
+        apply_host_login_persistence(&mut p, "http://127.0.0.1:18080", "tok-demo", "dora", true);
+        assert_eq!(p.cloud_url, "https://server-a.example/api");
+        assert!(p.use_local_demo_server);
+        assert_eq!(p.saved_token_origin.as_deref(), Some("http://127.0.0.1:18080"));
+        assert_eq!(
+            resolve_bound_token_for_url(
+                p.saved_token.as_deref(),
+                p.saved_token_origin.as_deref(),
+                &p.cloud_url,
+                p.use_local_demo_server,
+                "https://server-a.example/v1",
+            ),
+            None
+        );
+
+        apply_host_login_persistence(&mut p, "https://server-b.example:8443", "tok-b", "bob", false);
+        assert!(!p.use_local_demo_server);
+        assert_eq!(p.saved_token_origin.as_deref(), Some("https://server-b.example:8443"));
+        assert_eq!(
+            resolve_bound_token_for_url(
+                p.saved_token.as_deref(),
+                p.saved_token_origin.as_deref(),
+                &p.cloud_url,
+                p.use_local_demo_server,
+                "https://server-b.example:8443/v1",
+            ),
+            Some("tok-b")
+        );
+        assert_eq!(
+            resolve_bound_token_for_url(
+                p.saved_token.as_deref(),
+                p.saved_token_origin.as_deref(),
+                &p.cloud_url,
+                p.use_local_demo_server,
+                "https://server-a.example/v1",
+            ),
+            None
+        );
+
+        clear_persisted_token(&mut p);
+        assert!(p.saved_token.is_none());
+        assert!(p.saved_token_origin.is_none());
+    }
+
+    #[test]
+    fn red_green_pr142_host_reset_invalidates_inflight_login_result() {
+        let mut app = app_with_disabled_control();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let before = dorobot_studio_core::cloud_bridge::snapshot();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.host_gs_rx = Some((app.host_gs_req_gen, rx));
+        tx.send(HostCloudJobResult::Login {
+            url: "https://stale-server.example".into(),
+            result: Ok(("stale-tok".into(), "stale-user".into())),
+        })
+        .unwrap();
+        app.invalidate_host_cloud_requests();
+        assert!(!app.poll_host_cloud_job(&mut cx));
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let stale_gen = app.host_gs_req_gen.wrapping_sub(1);
+        app.host_gs_rx = Some((stale_gen, rx2));
+        tx2.send(HostCloudJobResult::Login {
+            url: "https://stale-server.example".into(),
+            result: Ok(("stale-tok".into(), "stale-user".into())),
+        })
+        .unwrap();
+        assert!(!app.poll_host_cloud_job(&mut cx));
+        let after = dorobot_studio_core::cloud_bridge::snapshot();
+        assert_eq!(after.revision, before.revision);
+        assert_ne!(after.active_token, "stale-tok");
+    }
+
+    #[test]
+    fn red_green_nexus_capture_and_rollout_do_not_hijack_robotics_training_lab() {
+        assert_eq!(
+            should_auto_redirect_nexus_job(Some("robotics_training_lab"), Some(NexusKind::Capture)),
+            None
+        );
+        assert_eq!(
+            should_auto_redirect_nexus_job(Some("robotics_training_lab"), Some(NexusKind::Rollout)),
+            None
+        );
+        assert_eq!(
+            should_auto_redirect_nexus_job(Some("nexus_setup"), Some(NexusKind::Capture)),
+            Some("follow_navigation")
+        );
+        assert_eq!(
+            should_auto_redirect_nexus_job(Some("nexus_train"), Some(NexusKind::Rollout)),
+            Some("nexus_rollout")
+        );
+        assert_eq!(
+            should_auto_redirect_nexus_job(Some("nexus_setup"), Some(NexusKind::Train)),
+            None
+        );
+    }
+
+    #[test]
     fn disabled_plugin_current_screen_is_replaced_before_syncing_navigation() {
         let mut app = app_with_disabled_control();
         app.backend.dispatch(Intent::Navigate(Screen::Hardware));
@@ -1839,11 +3150,14 @@ mod navigation_tests {
             backend, plugins, started: false, rig_editing: false, external_stream: false,
             workflow_help: false, workflow_more: false, playback_timer: Timer::default(),
             last_tick: None, last_refresh: None, hub_upload: None, folder_request: None,
-            monitor_open: false, sidebar_width: 196.0, resizing_sidebar: false, data_screen: Screen::Library,
+            monitor_open: false, sidebar_width: 268.0, resizing_sidebar: false, data_screen: Screen::Library,
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
+            chrome_pill_sig: None,
             flow_track: WorkflowTrack::Sim, flow_drawn: None, live_controls_drawn: None,
             wayland_ascii: WaylandAsciiFallback::default(),
+            host_gs_open: false, host_gs_modal_opened: false, host_gs_seeded: false, host_gs_account_lang: None, host_gs_req_gen: 0, host_gs_rx: None, host_gs_badge_drawn: None, host_gs_theme_drawn: None,
+            leave_guard_open: false, leave_guard_modal_opened: false, leave_guard_reason: String::new(), pending_leave_target: None, awaiting_stop_leave: None,
         };
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -1877,31 +3191,39 @@ mod navigation_tests {
             app.ui = WidgetRef::script_from_value(vm, value);
         });
 
-        // Switch to REAL Step 1 (Rig Setup) and verify simulation=false + Chinese REAL badge.
+        // Switch to REAL Step 1 (Rig Setup) and verify it routes to robot_manager while hiding redundant flow_bar on unified modules.
         app.flow_track = WorkflowTrack::Real;
         app.activate_workflow_target(WorkflowTrack::Real.steps()[0].target);
         app.sync_flow_bar(&mut cx);
         assert_eq!(app.flow_track, WorkflowTrack::Real);
-        assert_eq!(app.backend.screen(), Screen::Hardware);
+        assert_eq!(app.plugins.selected(), Some("robot_manager"));
         assert!(!app.backend.workflow().simulation);
-        assert_eq!(app.ui.label(&cx, ids!(flow_bar.flow_prefix)).text(), "操作引导");
-        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("真机模式 · 第 1/4 步"));
+        assert!(!app.ui.widget(&cx, ids!(flow_bar)).visible(), "flow_bar hides on unified robot_manager module");
 
-        // Switch to SIM Step 2 (Training Lab) in English and verify SIM badge.
+        // Switch to SIM Step 2 (Training Lab) and confirm flow_bar stays hidden on unified modules.
         app.language = Language::English;
         app.flow_track = WorkflowTrack::Sim;
         app.activate_workflow_target(WorkflowTrack::Sim.steps()[1].target);
         app.sync_flow_bar(&mut cx);
         assert_eq!(app.flow_track, WorkflowTrack::Sim);
         assert_eq!(app.plugins.selected(), Some("robotics_training_lab"));
+        assert!(!app.ui.widget(&cx, ids!(flow_bar)).visible(), "flow_bar hides on unified robotics_training_lab module");
+
+        // Switch to non-unified Data workspace screen and assert flow_bar renders #143 Guide + SIM badge.
+        app.activate_workflow_target(WorkflowTarget::Screen { screen: Screen::Play, simulation: true });
+        app.flow_drawn = None;
+        app.backend.dispatch(Intent::SelectSimulation(true));
+        app.sync_flow_bar(&mut cx);
+        assert!(app.ui.widget(&cx, ids!(flow_bar)).visible(), "flow_bar visible on non-unified Data workspace");
         assert_eq!(app.ui.label(&cx, ids!(flow_bar.flow_prefix)).text(), "Guide");
-        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("SIM · Step 2/4"));
+        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("SIM · Step 4/4"));
 
         // Re-sync REAL badge under light appearance (`light=1.0`) as well and assert shared tokens.
         frame::set_light_mode(1.0);
         app.flow_track = WorkflowTrack::Real;
-        app.activate_workflow_target(WorkflowTrack::Real.steps()[0].target);
+        app.backend.dispatch(Intent::SelectSimulation(false));
         app.sync_flow_bar(&mut cx);
+        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("Real Robot"));
         frame::set_light_mode(0.0);
 
         let flex_src = include_str!("dorobot-flex.rs");
@@ -1940,6 +3262,212 @@ mod navigation_tests {
             let _ = WidgetRef::script_from_value(vm, hot);
             assert!(vm.take_errors().is_empty());
         });
+    }
+
+    #[test]
+    fn red_green_g25_host_modal_dismiss_clears_open_flag_without_reopen() {
+        let mut app = app_with_disabled_control();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                View{
+                    host_cloud_badge := mod.widgets.ux.QuietButton{text: ""}
+                    host_global_settings_btn := mod.widgets.ux.ToolButton{text: ""}
+                    host_global_settings_modal := Modal{
+                        content +: {
+                            width: 520 height: Fit
+                            show_bg: true
+                            draw_bg +: { light: instance(1.0) }
+                        }
+                    }
+                }
+            });
+            app.ui = WidgetRef::script_from_value(vm, value);
+        });
+        // Frame 1: user opens modal -> host_gs_modal_opened flips true and modal opens.
+        app.host_gs_open = true;
+        app.host_gs_modal_opened = false;
+        app.sync_host_cloud_ui(&mut cx);
+        let modal = app.ui.modal(&cx, ids!(host_global_settings_modal));
+        assert!(modal.is_open());
+        assert!(app.host_gs_open && app.host_gs_modal_opened);
+
+        // Simulate Escape / backdrop dismiss closing the widget natively.
+        modal.close(&mut cx);
+        assert!(!modal.is_open());
+
+        // Frame 2: sync MUST clear host_gs_open instead of reopening!
+        app.sync_host_cloud_ui(&mut cx);
+        assert!(!app.host_gs_open);
+        assert!(!app.host_gs_modal_opened);
+        assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn v18_w1_host_has_no_outer_estop_and_f12_preempts_all_channels() {
+        let mut app = app_with_disabled_control();
+        app.language = Language::Chinese;
+        let flex_src = include_str!("dorobot-flex.rs");
+        let prod_src = flex_src.split("#[cfg(test)]").next().unwrap_or(flex_src);
+        assert!(
+            !prod_src.contains("host_global_estop_btn :="),
+            "Outer host page_header must not render a permanent global E-STOP button"
+        );
+        assert!(
+            flex_src.contains("\"leave_guard_modal\""),
+            "leave_guard_modal must be protected from Localizer overwrite"
+        );
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                View{
+                    status := Label{text: ""}
+                }
+            });
+            app.ui = WidgetRef::script_from_value(vm, value);
+        });
+        dorobot_studio_core::whole_body::clear_host_estop();
+        app.trigger_emergency_stop_all(&mut cx, "host_hotkey_estop");
+        assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+        assert_eq!(
+            dorobot_studio_core::whole_body::host_estop_reason(),
+            "host_hotkey_estop"
+        );
+        assert!(app.ui.label(&cx, ids!(status)).text().contains("紧急停机已触发"));
+        dorobot_studio_core::whole_body::clear_host_estop();
+    }
+
+    #[test]
+    fn v18_w1_leave_guard_blocks_silent_leave_and_stops_stack_on_confirm() {
+        let mut app = app_with_disabled_control();
+        app.language = Language::Chinese;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                View{
+                    leave_guard_modal := Modal{
+                        content +: {
+                            width: 460 height: Fit
+                            show_bg: true
+                            draw_bg +: { light: instance(1.0) }
+                            leave_guard_title := Label{text: ""}
+                            leave_guard_desc := Label{text: ""}
+                            leave_guard_cancel := mod.widgets.ux.ToolButton{text: ""}
+                            leave_guard_stop_leave := mod.widgets.ux.ToolButton{text: ""}
+                        }
+                    }
+                }
+            });
+            app.ui = WidgetRef::script_from_value(vm, value);
+        });
+        app.backend.dispatch(Intent::RecordStart);
+        assert!(
+            app.host_active_control_reason().is_some(),
+            "active recording must trigger the leave-page guard"
+        );
+        app.request_guarded_leave(&mut cx, HostLeaveTarget::Screen(Screen::Play));
+        assert!(app.leave_guard_open);
+        assert!(app.ui.modal(&cx, ids!(leave_guard_modal)).is_open());
+        assert_eq!(app.ui.button(&cx, ids!(leave_guard_cancel)).text(), "取消离页");
+        assert_eq!(app.ui.button(&cx, ids!(leave_guard_stop_leave)).text(), "停机并离开");
+        assert_ne!(app.backend.screen(), Screen::Play);
+        // Cancel preserves active state and page.
+        app.leave_guard_open = false;
+        app.pending_leave_target = None;
+        app.sync_leave_guard_modal(&mut cx);
+        assert!(!app.ui.modal(&cx, ids!(leave_guard_modal)).is_open());
+        assert!(app.backend.record().recording);
+        assert_ne!(app.backend.screen(), Screen::Play);
+        // Confirm stops stack and leaves.
+        app.request_guarded_leave(&mut cx, HostLeaveTarget::Screen(Screen::Play));
+        let target = app
+            .pending_leave_target
+            .take()
+            .expect("pending leave target must be recorded");
+        app.stop_active_controls_stack(&mut cx);
+        assert!(
+            !app.backend.record().recording,
+            "Stop & Leave must stop active recording before navigating"
+        );
+        app.leave_guard_open = false;
+        app.sync_leave_guard_modal(&mut cx);
+        app.execute_leave_target(&mut cx, target);
+        assert_eq!(app.backend.screen(), Screen::Play);
+    }
+
+    #[test]
+    fn v182_p1_5_inactive_nano_never_triggers_host_leave_guard() {
+        let mut fb = dorobot_studio_core::api::files::FileBackend::new("does/not/exist");
+        fb.dispatch(Intent::SelectNanoBase(true));
+        fb.dispatch(Intent::ConnectNanoBase {
+            mock: false,
+            port: String::new(),
+        });
+        assert!(fb.hardware().nano.as_ref().is_some_and(|n| !n.active));
+        let mut app = app_with_disabled_control();
+        app.backend = Box::new(fb);
+        assert!(
+            app.host_active_control_reason().is_none(),
+            "inactive Nano base after failed connect must not trigger host leave-page guard"
+        );
+    }
+
+    #[test]
+    fn v18_w2_routes_never_target_hidden_legacy_screens_and_session_migrates() {
+        let flex_src = include_str!("dorobot-flex.rs");
+        let after_tests = flex_src
+            .rsplit_once("fn handle_timer(&mut self")
+            .map(|(_, tail)| tail)
+            .unwrap_or("");
+        assert!(!after_tests.is_empty(), "production App methods must be present");
+        let prod = format!(
+            "{}\n{after_tests}",
+            flex_src.split("#[cfg(test)]").next().unwrap_or(flex_src)
+        );
+        assert!(
+            !prod.contains("self.navigate(Screen::Hardware)"),
+            "Library/setup actions must route to robot_manager instead of hidden Screen::Hardware"
+        );
+        assert!(
+            !prod.contains("self.plugins.select(\"nexus_setup\")"),
+            "handle_timer must not auto-hijack into hidden nexus_setup"
+        );
+        assert!(
+            flex_src.contains("KeyCode::Key1 => Some(HostLeaveTarget::Panel"),
+            "Ctrl/Cmd+1..4 must target unified panels"
+        );
+        let mut app = app_with_disabled_control();
+        app.backend.dispatch(Intent::Navigate(Screen::Hardware));
+        assert!(matches!(
+            dorobot_flex::workflow_guide::REAL_STEPS[0].target,
+            WorkflowTarget::Panel("robot_manager")
+        ));
+        dorobot_studio_core::cloud_bridge::request_open_host_settings();
+        assert!(dorobot_studio_core::cloud_bridge::take_open_host_settings_request());
+        assert!(!dorobot_studio_core::cloud_bridge::take_open_host_settings_request());
+    }
+
+    #[test]
+    fn red_green_g42_nano_subtitle_localized_and_hidden_on_assembly() {
+        assert_eq!(
+            i18n::text(
+                Language::Chinese,
+                "Robot setup · choose Nano simulation to return."
+            ),
+            "机器人设置 · 选择 Nano 仿真即可返回。"
+        );
+        let mut app = app_with_disabled_control();
+        app.plugins.select("robotics_assembly_lab").unwrap();
+        assert_eq!(app.display_status(), "");
     }
 
     #[test]
@@ -2164,12 +3692,402 @@ mod navigation_tests {
         assert_ne!(base, failed);
         assert_ne!(streaming, failed);
     }
+
+    #[test]
+    fn flow_mode_switches_in_place_on_primary_labs() {
+        for panel in [
+            "robot_manager",
+            "robotics_scene_lab",
+            "robotics_training_lab",
+            "robotics_assembly_lab",
+        ] {
+            assert!(
+                should_switch_flow_track_in_place(Some(panel)),
+                "{panel} should switch SIM/REAL in place"
+            );
+        }
+        for panel in [
+            None,
+            Some("page_hardware"),
+            Some("page_record"),
+            Some("slam_nav_console"),
+            Some("aisle_task"),
+        ] {
+            assert!(
+                !should_switch_flow_track_in_place(panel),
+                "{panel:?} should not switch SIM/REAL in place"
+            );
+        }
+    }
+
+    #[test]
+    fn red_green_r25_app_main_uses_system_font_set() {
+        assert!(FontSet::System.prefers_system_fonts());
+        let manifest = std::str::from_utf8(FontSet::System.manifest_bytes()).unwrap();
+        assert!(
+            !manifest.contains("LXGWWenKai"),
+            "System font manifest must not require LXGWWenKai: {manifest}"
+        );
+        assert!(
+            !manifest.contains("NotoColorEmoji"),
+            "System font manifest must not require NotoColorEmoji: {manifest}"
+        );
+        assert!(
+            include_str!("dorobot-flex.rs")
+                .contains("app_main!(App, font_set: System, font_assets: [INTER_FONT_ASSET]);"),
+            "dorobot-flex.rs app_main! must opt into font_set: System"
+        );
+    }
+
+    #[test]
+    fn u8_sidebar_merged_badges_and_unified_lab_anti_hijack() {
+        assert_eq!(
+            sidebar_merged_title("dorobot.control", Language::Chinese),
+            Some("机器人控制（已合并）")
+        );
+        assert_eq!(
+            sidebar_merged_title("dorobot.control", Language::English),
+            Some("Robot control (Merged)")
+        );
+        assert_eq!(
+            sidebar_merged_title("dorobot.collection", Language::Chinese),
+            Some("数据采集（已合并）")
+        );
+        assert_eq!(
+            sidebar_merged_title("dorobot.collection", Language::English),
+            Some("Data collection (Merged)")
+        );
+        assert_eq!(
+            sidebar_merged_title("dorobot.policy", Language::Chinese),
+            Some("训练与推理（已合并）")
+        );
+        assert_eq!(
+            sidebar_merged_title("dorobot.policy", Language::English),
+            Some("Training & inference (Merged)")
+        );
+        for other in [
+            "dorobot.robot_manager",
+            "dorobot.scene_lab",
+            "dorobot.training_lab",
+            "dorobot.assembly_lab",
+            "dorobot.aisle",
+            "dorobot.dviz",
+            "dorobot.slam_nav_console",
+            "dorobot.diagnostics",
+            "dorobot.dora_cli",
+        ] {
+            assert_eq!(sidebar_merged_title(other, Language::Chinese), None);
+            assert_eq!(sidebar_merged_title(other, Language::English), None);
+        }
+
+        // Unified labs must stay selected when backend emits Screen::Hardware / Screen::Record.
+        assert!(!should_follow_navigation_on_screen_change(Some("robot_manager"), false));
+        assert!(!should_follow_navigation_on_screen_change(Some("robotics_training_lab"), false));
+        assert!(should_follow_navigation_on_screen_change(Some("robotics_training_lab"), true));
+        assert!(should_follow_navigation_on_screen_change(Some("page_hardware"), false));
+        assert!(should_follow_navigation_on_screen_change(None, false));
+    }
+
+    #[test]
+    fn u9_d02_d03_d04_sidebar_status_and_host_modal_localization() {
+        let mut app = app_with_disabled_control();
+        assert_eq!(app.sidebar_width, 268.0);
+        let src = include_str!("dorobot-flex.rs");
+        assert!(src.contains("#[rust(268.0)]"));
+        assert!(src.contains("width: 268 height: Fill flow: Down padding: 12.0 spacing: 6.0"));
+        assert!(src.contains("host_gs_account_lbl := Label{width: Fill padding: 0.0 text: \"快速切换预设演示账号\""));
+        assert!(src.contains("width: 840 height: Fit flow: Down padding: 20.0 spacing: 14.0"));
+        assert!(src.contains("host_gs_scroll := ScrollYView{width: Fill height: Fit max_height: 620 flow: Down spacing: 14.0"));
+        assert!(src.contains("width: 280.0 height: Fit padding: Inset{left: 5.0 right: 5.0 top: 5.0 bottom: 5.0}"));
+        assert!(src.contains("Default demo: dora / dora123 · Passwords stay in memory only"));
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let modal_host = cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                View{
+                    host_global_settings_modal := Modal{fade_ms: 100
+                        content +: {
+                            width: 560 height: Fit flow: Down padding: 16.0 spacing: 10.0
+                            host_gs_account_lbl := Label{width: 124 padding: 0.0 text: "Switch Account"}
+                        }
+                    }
+                }
+            });
+            let host = WidgetRef::script_from_value(vm, value);
+            let errs = vm.take_errors();
+            assert!(errs.is_empty(), "Makepad VM errors in host modal check: {errs:?}");
+            host
+        });
+        let lbl = modal_host.widget(&cx, ids!(host_gs_account_lbl));
+        let lbl_w = lbl
+            .borrow::<Label>()
+            .expect("host_gs_account_lbl must resolve as Label")
+            .walk
+            .width;
+        assert_eq!(lbl_w, Size::Fixed(124.0));
+        assert_eq!(lbl.text(), "Switch Account");
+        app.backend.dispatch(Intent::ConnectNanoBase { mock: false, port: String::new() });
+        for panel in ["robotics_training_lab", "robotics_scene_lab", "robotics_assembly_lab"] {
+            app.plugins.select(panel).unwrap();
+            assert_eq!(app.display_status(), "", "stale backend error must be suppressed on {panel}");
+        }
+        assert_eq!(
+            localize_host_cloud_status("请填写 Cloud URL、用户名和密码", true),
+            "Enter Cloud URL, username, and password"
+        );
+        assert_eq!(
+            localize_host_cloud_status("Enter Cloud URL, username, and password", false),
+            "请填写 Cloud URL、用户名和密码"
+        );
+        assert_eq!(
+            localize_host_cloud_status("登录成功：dora", true),
+            "Signed in as dora"
+        );
+        assert_eq!(
+            localize_host_cloud_status("Signed in as bob", false),
+            "登录成功：bob"
+        );
+        assert_eq!(
+            localize_host_cloud_status("已退出登录", true),
+            "Signed out"
+        );
+        assert_eq!(
+            localize_host_cloud_status("已登出并重置会话", true),
+            "Session reset"
+        );
+    }
+
+    #[test]
+    fn red_green_u9d_d09_host_gs_dropdown_survives_timer_localize_and_selects_account() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        struct Target {
+            pass: DrawPass,
+            draw_list: DrawList2d,
+            overlay: Overlay,
+        }
+        impl Target {
+            fn new(cx: &mut Cx) -> Self {
+                Self {
+                    pass: DrawPass::new(cx),
+                    draw_list: DrawList2d::new(cx),
+                    overlay: cx.with_vm(Overlay::script_new),
+                }
+            }
+            fn draw(&mut self, cx: &mut Cx, root: &WidgetRef) {
+                let size = DVec2 { x: 800.0, y: 600.0 };
+                self.pass.set_size(cx, size);
+                let event = DrawEvent::default();
+                let mut draw = CxDraw::new(cx, &event);
+                let mut cx2d = Cx2d::new(&mut draw);
+                cx2d.begin_pass(&self.pass, None);
+                self.draw_list.begin_always(&mut cx2d);
+                self.overlay.begin(&mut cx2d);
+                cx2d.begin_root_turtle(size, Layout::flow_down());
+                root.draw_all(&mut cx2d, &mut Scope::empty());
+                cx2d.end_pass_sized_turtle();
+                self.overlay.end(&mut cx2d);
+                self.draw_list.end(&mut cx2d);
+                cx2d.end_pass(&self.pass);
+            }
+        }
+
+        let mut app = app_with_disabled_control();
+        app.language = Language::Chinese;
+        frame::set_light_mode(1.0);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                View{
+                    width: Fill height: Fill
+                    host_cloud_badge := mod.widgets.ux.QuietButton{text: ""}
+                    host_global_settings_btn := mod.widgets.ux.ToolButton{text: ""}
+                    host_global_settings_modal := Modal{fade_ms: 100
+                        content +: {
+                            width: 560 height: Fit flow: Down padding: 16.0 spacing: 10.0
+                            show_bg: true
+                            draw_bg +: { light: instance(1.0) }
+                            host_gs_title := Label{text: "全局设置 · 云端与账号"}
+                            host_gs_close := mod.widgets.ux.QuietButton{width: 30 height: 26 text: "✕"}
+                            host_gs_status := Label{text: ""}
+                            host_gs_preset_local := mod.widgets.ux.ToolButton{text: "本机测试"}
+                            host_gs_preset_lan := mod.widgets.ux.ToolButton{text: "局域网"}
+                            host_gs_preset_https := mod.widgets.ux.ToolButton{text: "公网 HTTPS"}
+                            host_gs_url_lbl := Label{width: 124 text: "Cloud URL"}
+                            host_gs_url := TextInput{width: Fill height: 30 empty_text: "https://cloud.example.com"}
+                            host_gs_local_toggle := mod.widgets.ux.ToolButton{text: "⚡ 本机测试 Cloud: 关"}
+                            host_gs_test_btn := mod.widgets.ux.ToolButton{text: "测试连接"}
+                            host_gs_account_lbl := Label{width: 124 text: "切换账号"}
+                            host_gs_account_pick := DropDown{
+                                width: Fill height: 30 margin: 0.0 align: Align{x: 0.0 y: 0.5}
+                                padding: Inset{left: 10. right: 34. top: 0. bottom: 0.}
+                                popup_max_height: 220
+                                labels: ["选择演示账号…", "dora（发布者）", "bob（协作者）"]
+                                popup_menu: PopupMenuFlat{
+                                    width: 398.0 height: Fit padding: Inset{left: 5.0 right: 5.0 top: 5.0 bottom: 5.0}
+                                    draw_bg +: {light: instance(0.0) pixel: fn(){
+                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 8.0)
+                                        sdf.fill_keep(mix(#x232831, #xFFFFFF, self.light))
+                                        sdf.stroke(mix(#x5A6577, #x7A8494, self.light), 1.0)
+                                        return sdf.result
+                                    }}
+                                    menu_item: PopupMenuItem{
+                                        width: Fill height: 32.0 min_height: 32.0 align: Align{x: 0.0 y: 0.5}
+                                        padding: Inset{left: 26.0 right: 12.0 top: 0.0 bottom: 0.0}
+                                        draw_text +: {light: instance(0.0) text_style: mod.widgets.ux.TEXT_META{} get_color: fn(){
+                                            let idle = mix(#xF0F4F8, #x1A202C, self.light)
+                                            let hov = mix(#xFFFFFF, #x163E7A, self.light)
+                                            return mix(mix(idle, hov, self.hover), #xFFFFFF, self.active)
+                                        }}
+                                        draw_bg +: {light: instance(0.0) pixel: fn(){
+                                            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                            sdf.box(1.0, 1.0, self.rect_size.x - 2.0, self.rect_size.y - 2.0, 5.0)
+                                            let hov = mix(#x00000000, mix(#x323B49, #xEBF2FC, self.light), self.hover)
+                                            sdf.fill(mix(hov, #x2557A7, self.active))
+                                            let c = vec2(12.0, 0.5 * self.rect_size.y)
+                                            sdf.move_to(c.x - 3.5, c.y + 0.0)
+                                            sdf.line_to(c.x - 1.0, c.y + 2.8)
+                                            sdf.line_to(c.x + 3.8, c.y - 2.8)
+                                            sdf.stroke(mix(#x00000000, #xFFFFFF, self.active), 1.5)
+                                            return sdf.result
+                                        }}
+                                    }
+                                }
+                                draw_bg +: {light: instance(0.0) pixel: fn(){
+                                    let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                    let base = mix(#x2A303A, #xFFFFFF, self.light)
+                                    let hov = mix(#x343C48, #xF5F7FA, self.light)
+                                    let fill = mix(base, hov, self.hover)
+                                    let stroke = mix(mix(#x5A6577, #x7A8494, self.light), #x2557A7, max(self.focus, self.down))
+                                    sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0)
+                                    sdf.fill_keep(fill)
+                                    sdf.stroke(stroke, 1.0)
+                                    let cx = self.rect_size.x - 14.0
+                                    let cy = self.rect_size.y * 0.5
+                                    sdf.move_to(cx - 4.0, cy - 2.0)
+                                    sdf.line_to(cx + 4.0, cy - 2.0)
+                                    sdf.line_to(cx, cy + 2.5)
+                                    sdf.close_path()
+                                    sdf.fill(mix(#xD0D8E2, #x4E5865, self.light))
+                                    return sdf.result
+                                }}
+                                draw_text +: {light: instance(0.0) text_style: mod.widgets.ux.TEXT_META{} get_color: fn(){
+                                    return mix(#xEEF2F7, #x1A202C, self.light)
+                                }}
+                            }
+                            host_gs_user_lbl := Label{width: 124 text: "用户名"}
+                            host_gs_user := TextInput{width: Fill height: 30 empty_text: "dora"}
+                            host_gs_pass_lbl := Label{width: 124 text: "密码"}
+                            host_gs_pass := TextInput{width: Fill height: 30 is_password: true empty_text: "密码（仅内存）"}
+                            host_gs_hint := Label{text: ""}
+                            host_gs_login_btn := mod.widgets.ux.PrimaryButton{text: "登录"}
+                            host_gs_logout_btn := mod.widgets.ux.ToolButton{text: "退出登录"}
+                            host_gs_reset_btn := mod.widgets.ux.ToolButton{text: "重置会话"}
+                        }
+                    }
+                }
+            });
+            app.ui = WidgetRef::script_from_value(vm, value);
+            let errs = vm.take_errors();
+            assert!(errs.is_empty(), "Makepad VM errors building D09 fixture: {errs:?}");
+        });
+
+        let mut target = Target::new(&mut cx);
+        app.host_gs_open = true;
+        app.host_gs_modal_opened = false;
+        app.sync_host_cloud_ui(&mut cx);
+        target.draw(&mut cx, &app.ui);
+
+        let acc_pick = app.ui.widget(&cx, ids!(host_gs_account_pick));
+        acc_pick.borrow_mut::<DropDown>().unwrap().set_active(&mut cx);
+        target.draw(&mut cx, &app.ui);
+        assert!(
+            acc_pick.borrow::<DropDown>().unwrap().owns_the_menu(&mut cx),
+            "host_gs_account_pick must own its PopupMenu immediately after open+draw"
+        );
+
+        for _ in 0..5 {
+            app.localize(&mut cx);
+            app.sync_host_cloud_ui(&mut cx);
+        }
+        cx.reload_generation = cx.reload_generation.wrapping_add(1);
+        app.sync_host_cloud_ui(&mut cx);
+        assert!(
+            acc_pick.borrow::<DropDown>().unwrap().owns_the_menu(&mut cx),
+            "D09: Timer localize/sync_host_cloud_ui must NOT replace open DropDown popup_menu"
+        );
+
+        // Non-demo URL clears password; active local demo server URL autofills demo credentials.
+        app.ui
+            .text_input(&cx, ids!(host_gs_url))
+            .set_text(&mut cx, "http://127.0.0.1:41234");
+        let acc_uid = acc_pick.widget_uid();
+        let select_dora_non_demo = cx.capture_actions(|cx| {
+            cx.widget_action(acc_uid, DropDownAction::Select(1));
+        });
+        assert!(app.handle_host_cloud_actions(&mut cx, &select_dora_non_demo));
+        assert_eq!(app.ui.text_input(&cx, ids!(host_gs_user)).text(), "dora");
+        assert_eq!(app.ui.text_input(&cx, ids!(host_gs_pass)).text(), "");
+
+        struct DemoServerGuard;
+        impl Drop for DemoServerGuard {
+            fn drop(&mut self) {
+                dorobot_studio_core::cloud_bridge::stop_local_demo_server();
+            }
+        }
+        let (demo_url, _) =
+            dorobot_studio_core::cloud_bridge::start_local_demo_server().expect("start local demo server");
+        let _guard = DemoServerGuard;
+        app.ui
+            .text_input(&cx, ids!(host_gs_url))
+            .set_text(&mut cx, &demo_url);
+        let select_dora = cx.capture_actions(|cx| {
+            cx.widget_action(acc_uid, DropDownAction::Select(1));
+        });
+        assert!(app.handle_host_cloud_actions(&mut cx, &select_dora));
+        assert_eq!(app.ui.text_input(&cx, ids!(host_gs_user)).text(), "dora");
+        assert_eq!(app.ui.text_input(&cx, ids!(host_gs_pass)).text(), "dora123");
+
+        let select_bob = cx.capture_actions(|cx| {
+            cx.widget_action(acc_uid, DropDownAction::Select(2));
+        });
+        assert!(app.handle_host_cloud_actions(&mut cx, &select_bob));
+        assert_eq!(app.ui.text_input(&cx, ids!(host_gs_user)).text(), "bob");
+        assert_eq!(app.ui.text_input(&cx, ids!(host_gs_pass)).text(), "bob123");
+
+        acc_pick.borrow_mut::<DropDown>().unwrap().set_closed(&mut cx);
+        let close_uid = app.ui.widget(&cx, ids!(host_gs_close)).widget_uid();
+        let close_act = cx.capture_actions(|cx| {
+            cx.widget_action(close_uid, ButtonAction::Clicked(KeyModifiers::default()));
+        });
+        assert!(app.handle_host_cloud_actions(&mut cx, &close_act));
+        assert!(!app.host_gs_open);
+        assert!(!app.ui.modal(&cx, ids!(host_global_settings_modal)).is_open());
+    }
 }
 
 impl MatchEvent for App {
     fn handle_startup(&mut self, cx: &mut Cx) {
         self.plugins.mount(cx, &self.ui.widget(cx, ids!(pages))).expect("插件界面挂载失败");
-        self.plugins.mount_toolbox(cx, &self.ui.widget(cx, ids!(plugin_tools))).expect("插件工具箱挂载失败");
+        self.plugins
+            .mount_toolbox_split(
+                cx,
+                &self.ui.widget(cx, ids!(plugin_tools)),
+                &self.ui.widget(cx, ids!(other_plugin_tools)),
+                &[
+                    "dorobot.robot_manager",
+                    "dorobot.scene_lab",
+                    "dorobot.training_lab",
+                    "dorobot.assembly_lab",
+                ],
+            )
+            .expect("插件工具箱挂载失败");
+        self.style_unified_sidebar_buttons(cx);
         self.plugins.mount_tabs(cx, &self.ui.widget(cx, ids!(workspace_tabs.plugin_tabs))).expect("插件标签栏挂载失败");
         let args: Vec<String> = std::env::args().collect();
         self.external_stream = args.iter().any(|a| a == "--live-socket");
@@ -2183,7 +4101,7 @@ impl MatchEvent for App {
             .unwrap_or_else(|| saved.as_ref().map_or(Language::English, |s| s.language));
         if let Some(saved) = &saved {
             if saved.sidebar_width.is_finite() {
-                self.sidebar_width = saved.sidebar_width.clamp(176.0, 320.0);
+                self.sidebar_width = saved.sidebar_width.clamp(268.0, 340.0);
             }
             saved.restore(
                 &mut *self.backend,
@@ -2239,6 +4157,35 @@ impl MatchEvent for App {
         let flow = self.backend.workflow();
         self.ui.text_input(cx, ids!(wf_task)).set_text(cx, &flow.task);
         self.ui.text_input(cx, ids!(wf_destination)).set_text(cx, &flow.destination);
+        if saved.is_none()
+            && !self.external_stream
+            && !args.iter().any(|a| a == "--screen" || a == "--open" || a == "--dataset")
+        {
+            if let Err(error) = self.plugins.select("robot_manager") {
+                ::log::warn!("{error}");
+            }
+        } else if !self.external_stream && !args.iter().any(|a| a == "--screen") {
+            let restored = saved.as_ref().and_then(|s| s.selected_panel.as_deref());
+            let migrated = match restored {
+                Some(p) if !matches!(p, "nexus_setup" | "nexus_train" | "nexus_rollout") => {
+                    Some(p)
+                }
+                Some("nexus_setup" | "nexus_train" | "nexus_rollout") => {
+                    Some("robotics_training_lab")
+                }
+                None => match self.backend.screen() {
+                    Screen::Hardware | Screen::Live => Some("robot_manager"),
+                    Screen::Record => Some("robotics_training_lab"),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(panel_id) = migrated {
+                if let Err(error) = self.plugins.select(panel_id) {
+                    ::log::warn!("{error}");
+                }
+            }
+        }
         self.sync(cx);
         self.started = true;
         self.playback_timer = cx.start_interval(1.0 / PLAYBACK_TIMER_FPS);
@@ -2261,15 +4208,24 @@ impl MatchEvent for App {
         let nexus_busy_before = self.backend.nexus().is_some_and(|state| state.busy);
         self.backend.poll();
         let nexus_finished = nexus_busy_before && !self.backend.nexus().is_some_and(|state| state.busy);
-        if nexus_record_before && !self.nexus_record() && self.backend.screen() == Screen::Record
-            && self.plugins.selected().is_none()
-        {
-            if let Err(error) = self.plugins.select("nexus_setup") { ::log::warn!("{error}"); }
+        if dorobot_studio_core::cloud_bridge::take_open_host_settings_request() {
+            self.host_gs_open = true;
+            self.host_gs_modal_opened = false;
+            self.host_gs_seeded = false;
+            self.sync_host_cloud_ui(cx);
+        }
+        if dorobot_studio_core::real_teleop::take_open_robot_hw_calibration_request() {
+            if let Err(error) = self.plugins.select("robot_manager") {
+                ::log::warn!("{error}");
+            }
+            self.sync(cx);
         }
         if nexus_finished || screen_before != self.backend.screen() || nexus_record_before != self.nexus_record() {
             self.sync(cx);
         } else if self.plugins.wants_periodic_sync() {
-            self.sync_periodic_plugins(cx);
+            if self.sync_periodic_plugins(cx) {
+                self.ui.redraw(cx);
+            }
         } else if matches!(
             self.plugins.selected(),
             Some("hardware_live_mirror" | "page_dora_cli")
@@ -2402,7 +4358,7 @@ impl MatchEvent for App {
                         "page_play.timeline.tl_body.tl.track_area",
                         "page_play.timeline.tl_body.controls.speed_btn",
                         "page_hardware.content.camera_a_panel.content.calib.joints.joint_0.readout",
-                        "main_window.body.workspace.page_header.status",
+                        "main_window.body.workspace.page_header.status_wrap.status",
                         "main_window.body.workspace.page_header.page_title",
                         "main_window.body.workspace.page_header",
                         "flow_bar",
@@ -2419,7 +4375,7 @@ impl MatchEvent for App {
                         "page_play.timeline.tl_head",
                         "workspace_tabs.plugin_tabs.plugin_tab_aisle_task", "workspace_tabs.plugin_tabs.plugin_tab_aisle_scene", "workspace_tabs.plugin_tabs.plugin_tab_aisle_run", "workspace_tabs.plugin_tabs.plugin_tab_aisle_evidence",
                         "aisle_task.nano", "aisle_task.g1", "aisle_task.instruction", "aisle_task.reference", "aisle_task.onboard", "aisle_task.author_inputs", "aisle_task.review_controller", "aisle_task.controller_changes", "aisle_task.diff_scroll", "aisle_task.codex", "aisle_task.octos", "aisle_task.older", "aisle_task.newer", "aisle_task.revise", "aisle_task.revise_codex", "aisle_scene.standard", "aisle_scene.compliant", "aisle_scene.level", "aisle_scene.impact", "aisle_scene.still", "aisle_scene.slide_pos", "aisle_scene.slide_neg", "aisle_scene.original_visuals", "aisle_scene.compact_visuals", "aisle_scene.on_time", "aisle_scene.late_rgb", "aisle_scene.frozen_rgb", "aisle_scene.layout0", "aisle_scene.layout1", "aisle_scene.layout2", "aisle_scene.seed_input", "aisle_scene.apply_seed", "aisle_scene.inspect", "aisle_scene.room_mode", "aisle_scene.robot_mode", "aisle_scene.survey_path", "aisle_scene.joint_card", "aisle_scene.joint_mode", "aisle_scene.joint_query", "aisle_scene.joint_count", "aisle_scene.joint_name", "aisle_scene.joint_detail", "aisle_scene.joint_previous", "aisle_scene.joint_next", "aisle_scene.room_detail", "aisle_scene.import_survey", "aisle_scene.photo_octos", "aisle_scene.photo_codex", "aisle_scene.apply_draft", "aisle_scene.discard_draft", "aisle_scene.geometry", "aisle_scene.save_geometry", "aisle_scene.survey_card", "aisle_scene.room_ambient", "aisle_scene.room_friction", "aisle_scene.save_environment", "aisle_scene.default_room", "aisle_run.camera_label", "aisle_run.local_run", "aisle_run.workers", "aisle_run.node", "aisle_run.connect", "aisle_run.refresh", "aisle_run.clock", "aisle_run.period", "aisle_run.sample_job", "aisle_run.queue_stream", "aisle_run.queue_background", "aisle_run.older_job", "aisle_run.newer_job", "aisle_run.cancel_job", "aisle_run.fetch_job", "aisle_run.start_run", "aisle_run.stop_run", "aisle_evidence.room_baseline", "aisle_evidence.room_details", "aisle_evidence.status", "aisle_evidence.summary_title", "aisle_evidence.detail", "aisle_evidence.verdict", "aisle_evidence.device_mode", "aisle_evidence.device_replay", "aisle_evidence.device_listen", "aisle_evidence.device_stop", "aisle_evidence.device_endpoint", "aisle_evidence.device_folder", "aisle_evidence.trial_mode", "aisle_evidence.evaluation_mode", "aisle_evidence.archive_path", "aisle_evidence.baseline_path", "aisle_evidence.compare_archives", "aisle_evidence.verify_archive", "aisle_evidence.earlier_failure", "aisle_evidence.later_failure", "aisle_evidence.previous", "aisle_evidence.next", "aisle_evidence.folder", "aisle_evidence.export", "aisle_evidence.replay", "aisle_evidence.decision_rgb", "aisle_evidence.previous_change", "aisle_evidence.current_change", "aisle_evidence.train_reach", "aisle_evidence.train_grasp",
-                        "data_workspace", "plugin_tools", "plugin_tabs", "data_tabs",
+                        "data_workspace", "other_plugin_tools", "plugin_tools", "plugin_tabs", "data_tabs",
                         "workspace_tabs.plugin_tabs.plugin_tab_page_hardware", "workspace_tabs.plugin_tabs.plugin_tab_hardware_teleop", "workspace_tabs.plugin_tabs.plugin_tab_page_record",
                         "workspace_tabs.data_tabs.tab_library", "workspace_tabs.data_tabs.tab_play", "workspace_tabs.data_tabs.tab_eval",
                         "appearance",
@@ -2591,7 +4547,7 @@ impl MatchEvent for App {
             }
             let header_status = i18n::text(self.language, self.display_status());
             self.ui
-                .label(cx, ids!(main_window.body.workspace.page_header.status))
+                .label(cx, ids!(main_window.body.workspace.page_header.status_wrap.status))
                 .set_text(cx, &header_status);
             match self.backend.screen() {
                 Screen::Library => self
@@ -2630,18 +4586,37 @@ impl MatchEvent for App {
     }
 
     fn handle_key_down(&mut self, cx: &mut Cx, e: &KeyEvent) {
-        if e.modifiers.logo || e.modifiers.control {
+        if (e.modifiers.logo || e.modifiers.control)
+            && !self.any_modal_open(cx)
+            && !dorobot_studio_core::whole_body::is_host_modal_open()
+        {
             let target = match e.key_code {
-                KeyCode::Key1 => Some(Screen::Hardware),
-                KeyCode::Key2 => Some(Screen::Live),
-                KeyCode::Key3 => Some(Screen::Record),
-                KeyCode::Key4 => Some(Screen::Play),
-                KeyCode::Key5 => Some(Screen::Library),
-                KeyCode::Key6 => Some(Screen::Eval),
+                KeyCode::Key1 => Some(HostLeaveTarget::Panel(PanelDescriptor {
+                    id: "robot_manager",
+                    title: "Robots",
+                    legacy_screen: None,
+                })),
+                KeyCode::Key2 => Some(HostLeaveTarget::Panel(PanelDescriptor {
+                    id: "robotics_scene_lab",
+                    title: "Scenes",
+                    legacy_screen: None,
+                })),
+                KeyCode::Key3 => Some(HostLeaveTarget::Panel(PanelDescriptor {
+                    id: "robotics_training_lab",
+                    title: "Capture & Train",
+                    legacy_screen: None,
+                })),
+                KeyCode::Key4 => Some(HostLeaveTarget::Panel(PanelDescriptor {
+                    id: "robotics_assembly_lab",
+                    title: "Assembly",
+                    legacy_screen: None,
+                })),
+                KeyCode::Key5 => Some(HostLeaveTarget::Screen(Screen::Library)),
+                KeyCode::Key6 => Some(HostLeaveTarget::Screen(Screen::Play)),
                 _ => None,
             };
             if let Some(target) = target {
-                self.navigate(target);
+                self.request_guarded_leave(cx, target);
                 self.sync(cx);
                 return;
             }
@@ -2685,41 +4660,103 @@ impl MatchEvent for App {
         let previous_job = self.backend.nexus().and_then(|state| state.job_dir.clone());
         let opening_saved = (self.plugins.selected() == Some("nexus_setup")
             && self.ui.button(cx, ids!(nexus_setup.open_saved)).clicked(actions))
-            || (self.plugins.selected() == Some("aisle_evidence") && self.ui.button(cx, ids!(aisle_evidence.replay)).clicked(actions));
+            || (self.plugins.selected() == Some("aisle_evidence") && self.ui.button(cx, ids!(aisle_evidence.replay)).clicked(actions))
+            || dorobot_studio_core::real_teleop::take_open_data_workspace_request();
         let mut dirty = self.plugins.handle_actions(cx, actions, &mut *self.backend);
+        let open_data_after = dorobot_studio_core::real_teleop::take_open_data_workspace_request();
+        if open_data_after {
+            let dest = if self.backend.screen() == Screen::Play {
+                Screen::Play
+            } else {
+                self.data_screen
+            };
+            self.request_guarded_leave(cx, HostLeaveTarget::Screen(dest));
+            dirty = true;
+        }
+        let opening_saved = opening_saved || open_data_after;
+        if dorobot_studio_core::cloud_bridge::take_open_host_settings_request() {
+            self.host_gs_open = true;
+            self.host_gs_modal_opened = false;
+            self.host_gs_seeded = false;
+            self.sync_host_cloud_ui(cx);
+            dirty = true;
+        }
+        if dorobot_studio_core::real_teleop::take_open_robot_hw_calibration_request() {
+            if let Err(error) = self.plugins.select("robot_manager") {
+                ::log::warn!("{error}");
+            }
+            dirty = true;
+        }
         if dirty {
-            if self.backend.screen() != previous_screen || (opening_saved && self.backend.screen() == Screen::Play) {
+            let follow_allowed = should_follow_navigation_on_screen_change(
+                self.plugins.selected(),
+                opening_saved && self.backend.screen() == Screen::Play,
+            );
+            if follow_allowed
+                && (self.backend.screen() != previous_screen
+                    || (opening_saved && self.backend.screen() == Screen::Play))
+            {
                 self.plugins.follow_navigation();
             }
             if let Some(state) = self.backend.nexus() {
                 if state.job_dir != previous_job {
-                    match state.kind {
-                        Some(NexusKind::Capture) => self.plugins.follow_navigation(),
-                        Some(NexusKind::Rollout) => {
-                            if let Err(error) = self.plugins.select("nexus_rollout") { ::log::warn!("{error}"); }
+                    match should_auto_redirect_nexus_job(self.plugins.selected(), state.kind) {
+                        Some("follow_navigation") => self.plugins.follow_navigation(),
+                        Some(target) => {
+                            if let Err(error) = self.plugins.select(target) { ::log::warn!("{error}"); }
                         }
-                        _ => {}
+                        None => {}
                     }
                 }
             }
         }
         if let Some(panel) = self.plugins.toolbox_selection(cx, actions).or_else(|| self.plugins.tab_selection(actions)) {
-            self.open_panel(panel);
+            self.request_guarded_leave(cx, HostLeaveTarget::Panel(panel));
             dirty = true;
+        }
+        // ---- 2-level sidebar sub-navigation & calm top-bar mode toggle ----
+        if self.ui.button(cx, ids!(header_mode_pill)).clicked(actions) {
+            if self.effective_sim_mode() {
+                self.request_guarded_leave(cx, HostLeaveTarget::FlowModeReal);
+            } else {
+                self.request_guarded_leave(cx, HostLeaveTarget::FlowModeSim);
+            }
+            dirty = true;
+        }
+        {
+            use dorobot_studio_core::cloud_bridge::{push_sidebar_sub_nav_command, SidebarSubNavCommand};
+            let active_id = self.plugins.selected();
+            let btns: [&[LiveId]; 4] = [
+                ids!(subnav_btn_0),
+                ids!(subnav_btn_1),
+                ids!(subnav_btn_2),
+                ids!(subnav_btn_3),
+            ];
+            for (idx, path) in btns.iter().enumerate() {
+                if self.ui.button(cx, path).clicked(actions) {
+                    match (active_id, idx) {
+                        (Some("robot_manager"), 0) => push_sidebar_sub_nav_command(SidebarSubNavCommand::RobotTab(0)),
+                        (Some("robot_manager"), 1) => push_sidebar_sub_nav_command(SidebarSubNavCommand::OpenRobotWizard),
+                        (Some("robot_manager"), 2) => push_sidebar_sub_nav_command(SidebarSubNavCommand::RobotTab(4)),
+                        (Some("robot_manager"), 3) => push_sidebar_sub_nav_command(SidebarSubNavCommand::RobotTab(3)),
+                        (Some("robotics_scene_lab"), 0) => push_sidebar_sub_nav_command(SidebarSubNavCommand::SceneLibrary),
+                        (Some("robotics_training_lab"), 0) => push_sidebar_sub_nav_command(SidebarSubNavCommand::TrainingTab(0)),
+                        (Some("robotics_training_lab"), 1) => push_sidebar_sub_nav_command(SidebarSubNavCommand::TrainingTab(1)),
+                        (Some("robotics_assembly_lab"), 0) => push_sidebar_sub_nav_command(SidebarSubNavCommand::AssemblyTab(0)),
+                        (Some("robotics_assembly_lab"), 1) => push_sidebar_sub_nav_command(SidebarSubNavCommand::AssemblyTab(1)),
+                        _ => {}
+                    }
+                    dirty = true;
+                }
+            }
         }
         // ---- 顶栏双流程引导条（SIM 仿真闭环 / REAL 实机与 20T 端侧闭环）----
         if self.ui.button(cx, ids!(flow_bar.flow_mode_sim)).clicked(actions) {
-            self.flow_track = WorkflowTrack::Sim;
-            self.external_stream = false;
-            self.backend.dispatch(Intent::SelectSimulation(true));
-            self.activate_workflow_target(WorkflowTrack::Sim.steps()[0].target);
+            self.request_guarded_leave(cx, HostLeaveTarget::FlowModeSim);
             dirty = true;
         }
         if self.ui.button(cx, ids!(flow_bar.flow_mode_real)).clicked(actions) {
-            self.flow_track = WorkflowTrack::Real;
-            self.external_stream = false;
-            self.backend.dispatch(Intent::SelectSimulation(false));
-            self.activate_workflow_target(WorkflowTrack::Real.steps()[0].target);
+            self.request_guarded_leave(cx, HostLeaveTarget::FlowModeReal);
             dirty = true;
         }
         for (index, path) in [
@@ -2732,11 +4769,7 @@ impl MatchEvent for App {
         .enumerate()
         {
             if self.ui.button(cx, path).clicked(actions) {
-                let track = self.flow_track;
-                if track == WorkflowTrack::Real {
-                    self.backend.dispatch(Intent::SelectSimulation(false));
-                }
-                self.activate_workflow_target(track.steps()[index].target);
+                self.request_guarded_leave(cx, HostLeaveTarget::FlowStep(index));
                 dirty = true;
             }
         }
@@ -2842,7 +4875,41 @@ impl MatchEvent for App {
             });
             dirty = true;
         }
-        if self.ui.button(cx,ids!(help_toggle)).clicked(actions) { self.workflow_help = !self.workflow_help; dirty = true; }
+        if self.ui.button(cx, ids!(help_toggle)).clicked(actions) { self.workflow_help = !self.workflow_help; dirty = true; }
+        if self.handle_host_cloud_actions(cx, actions) {
+            dirty = true;
+        }
+        if self.leave_guard_open {
+            let dismissed = self.ui.modal(cx, ids!(leave_guard_modal)).dismissed(actions);
+            if dismissed || self.ui.button(cx, ids!(leave_guard_cancel)).clicked(actions) {
+                self.leave_guard_open = false;
+                self.leave_guard_modal_opened = false;
+                self.pending_leave_target = None;
+                self.awaiting_stop_leave = None;
+                self.sync_leave_guard_modal(cx);
+                dirty = true;
+            } else if self.ui.button(cx, ids!(leave_guard_stop_leave)).clicked(actions) {
+                let target = self.pending_leave_target.take();
+                self.leave_guard_open = false;
+                self.leave_guard_modal_opened = false;
+                self.stop_active_controls_stack(cx);
+                self.sync_leave_guard_modal(cx);
+                if let Some(target) = target {
+                    if self.host_active_control_reason().is_none() {
+                        self.execute_leave_target(cx, target);
+                    } else {
+                        self.awaiting_stop_leave = Some((target, std::time::Instant::now()));
+                        let msg = if self.language == Language::English {
+                            "Stop requested; waiting for stop confirmation before leaving..."
+                        } else {
+                            "已发送停机指令，等待停机确认后自动离开..."
+                        };
+                        self.ui.label(cx, ids!(status)).set_text(cx, msg);
+                    }
+                }
+                dirty = true;
+            }
+        }
         if self.ui.button(cx,ids!(wf_more)).clicked(actions) { self.workflow_more = !self.workflow_more; dirty = true; }
         if self.ui.text_input(cx, ids!(wf_task)).changed(actions).is_some() || self.ui.text_input(cx, ids!(wf_destination)).changed(actions).is_some() {
             self.backend.dispatch(Intent::SetCapturePreferences { task: self.ui.text_input(cx, ids!(wf_task)).text(), destination: self.ui.text_input(cx, ids!(wf_destination)).text() });
@@ -3033,18 +5100,17 @@ impl MatchEvent for App {
             dirty = true;
         }
         if self.ui.button(cx, ids!(data_workspace)).clicked(actions) {
-            self.navigate(self.data_screen);
+            self.request_guarded_leave(cx, HostLeaveTarget::Screen(self.data_screen));
             dirty = true;
         }
         let data_tabs = self.ui.widget(cx, ids!(workspace_tabs.data_tabs));
         if data_tabs.visible() && data_tabs.button(cx, ids!(use_training)).clicked(actions) {
-            self.backend.dispatch(Intent::Nexus(NexusIntent::UseOpenDataset));
-            if let Err(error) = self.plugins.select("nexus_train") { ::log::warn!("{error}"); }
+            self.request_guarded_leave(cx, HostLeaveTarget::OpenDatasetToTraining);
             dirty = true;
         }
         for (path, screen) in [(ids!(tab_library) as &[LiveId], Screen::Library), (ids!(tab_play), Screen::Play), (ids!(tab_eval), Screen::Eval)] {
             if data_tabs.visible() && data_tabs.button(cx, path).clicked(actions) {
-                self.navigate(screen);
+                self.request_guarded_leave(cx, HostLeaveTarget::Screen(screen));
                 dirty = true;
             }
         }
@@ -3058,6 +5124,8 @@ impl MatchEvent for App {
         }
         if self.ui.button(cx, ids!(appearance)).clicked(actions) {
             frame::toggle_light_mode();
+            self.chrome_pill_sig = None;
+            cx.redraw_all();
             dirty = true;
         }
 
@@ -3067,7 +5135,16 @@ impl MatchEvent for App {
             .clicked(actions)
             || self.ui.button(cx, ids!(setup_rig)).clicked(actions)
         {
-            self.navigate(Screen::Hardware); dirty = true;
+            dorobot_studio_core::real_teleop::open_robot_hw_calibration_tab();
+            self.request_guarded_leave(
+                cx,
+                HostLeaveTarget::Panel(PanelDescriptor {
+                    id: "robot_manager",
+                    title: "Robots",
+                    legacy_screen: None,
+                }),
+            );
+            dirty = true;
         }
         if self
             .ui
@@ -3130,7 +5207,15 @@ impl MatchEvent for App {
         // Library: open the clicked dataset.
         let lib = self.ui.library_screen(cx, ids!(page_library));
         if lib.clicked_setup(cx, actions) {
-            self.navigate(Screen::Hardware);
+            dorobot_studio_core::real_teleop::open_robot_hw_calibration_tab();
+            self.request_guarded_leave(
+                cx,
+                HostLeaveTarget::Panel(PanelDescriptor {
+                    id: "robot_manager",
+                    title: "Robots",
+                    legacy_screen: None,
+                }),
+            );
             dirty = true;
         }
         if let Some(id) = lib.clicked_dataset(cx, actions, self.backend.library()) {
@@ -3223,6 +5308,16 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if let Event::KeyDown(e) = event {
+            if e.key_code == KeyCode::F12
+                || (e.key_code == KeyCode::Escape && e.modifiers.shift)
+            {
+                self.trigger_emergency_stop_all(cx, "host_hotkey_estop");
+                self.sync(cx);
+                self.ui.redraw(cx);
+                return;
+            }
+        }
         let closes_main_window = match event {
             Event::Shutdown => true,
             Event::WindowClosed(e) => {
@@ -3237,6 +5332,7 @@ impl AppMain for App {
             dorobot_plugin_dora_cli::shutdown_streams();
         }
         if matches!(event, Event::Shutdown) {
+            dorobot_studio_core::cloud_bridge::stop_local_demo_server();
             self.plugins.shutdown();
             self.backend.shutdown();
         }
@@ -3255,7 +5351,7 @@ impl AppMain for App {
                     .contains(e.abs);
             }
             Event::MouseMove(e) if self.resizing_sidebar => {
-                self.sidebar_width = e.abs.x.clamp(176.0, 320.0);
+                self.sidebar_width = e.abs.x.clamp(176.0, 340.0);
                 if let Some(mut sidebar) = self.ui.widget(cx, ids!(sidebar)).borrow_mut::<View>() {
                     sidebar.walk.width = Size::Fixed(self.sidebar_width);
                 }
@@ -3274,6 +5370,8 @@ impl AppMain for App {
             }
         }
         self.match_event(cx, event);
+        let host_modal_open = self.any_modal_open(cx);
+        dorobot_studio_core::whole_body::set_host_modal_open(host_modal_open);
         self.ui.handle_event(cx, event, &mut Scope::empty());
         if WaylandAsciiFallback::enabled() {
             let now = std::time::Instant::now();
@@ -3338,15 +5436,28 @@ impl AppMain for App {
         }
         if matches!(event, Event::LiveEdit | Event::ScriptReapply) && self.started {
             self.live_controls_drawn = None;
+            self.chrome_pill_sig = None;
             self.plugins.reapply(cx);
             let pages = self.ui.widget(cx, ids!(pages));
             let toolbox = self.ui.widget(cx, ids!(plugin_tools));
+            let other_toolbox = self.ui.widget(cx, ids!(other_plugin_tools));
             let tabs = self.ui.widget(cx, ids!(workspace_tabs.plugin_tabs));
             if let Err(error) = self.plugins.mount(cx, &pages)
-                .and_then(|_| self.plugins.mount_toolbox(cx, &toolbox))
+                .and_then(|_| self.plugins.mount_toolbox_split(
+                    cx,
+                    &toolbox,
+                    &other_toolbox,
+                    &[
+                        "dorobot.robot_manager",
+                        "dorobot.scene_lab",
+                        "dorobot.training_lab",
+                        "dorobot.assembly_lab",
+                    ],
+                ))
                 .and_then(|_| self.plugins.mount_tabs(cx, &tabs)) {
                 ::log::error!("插件重载失败：{error}");
             }
+            self.style_unified_sidebar_buttons(cx);
             // Refresh material-only edits without reopening meshes or losing
             // the recorded pose. All Nano views use the same URDF palette.
             for (path, model) in [
@@ -3381,6 +5492,996 @@ impl AppMain for App {
             self.sync(cx);
             self.ui.redraw(cx);
         }
-        if self.started && matches!(event, Event::Timer(_)) { self.localize(cx); }
+        if self.started && matches!(event, Event::Timer(_)) {
+            if self.poll_host_cloud_job(cx) {
+                self.sync_host_cloud_ui(cx);
+        self.sync_leave_guard_modal(cx);
+                self.sync_plugins(cx);
+                self.ui.redraw(cx);
+            }
+            self.localize(cx);
+        }
+    }
+}
+
+fn localize_host_cloud_status(raw: &str, en: bool) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if en {
+        if t == "请填写 Cloud URL、用户名和密码" {
+            return "Enter Cloud URL, username, and password".into();
+        }
+        if t == "已退出登录" {
+            return "Signed out".into();
+        }
+        if t == "已登出并重置会话" {
+            return "Session reset".into();
+        }
+        if t == "已停止本机测试 Cloud 服务" {
+            return "Local test Cloud stopped".into();
+        }
+        if t.starts_with("已启动本机测试 Cloud 服务") {
+            return "Local test Cloud started".into();
+        }
+        if let Some(u) = t.strip_prefix("登录成功：") {
+            return format!("Signed in as {u}");
+        }
+        if let Some(rest) = t.strip_prefix("连接成功（当前可见 ")
+            .and_then(|s| s.strip_suffix(" 条任务）"))
+        {
+            return format!("Connected ({rest} tasks visible)");
+        }
+    } else {
+        if t == "Enter Cloud URL, username, and password" {
+            return "请填写 Cloud URL、用户名和密码".into();
+        }
+        if t == "Signed out" {
+            return "已退出登录".into();
+        }
+        if t == "Session reset" {
+            return "已登出并重置会话".into();
+        }
+        if t == "Local test Cloud stopped" {
+            return "已停止本机测试 Cloud 服务".into();
+        }
+        if t == "Local test Cloud started" {
+            return "已启动本机测试 Cloud 服务，请登录或使用 dora / dora123".into();
+        }
+        if let Some(u) = t.strip_prefix("Signed in as ") {
+            return format!("登录成功：{u}");
+        }
+        if let Some(rest) = t
+            .strip_prefix("Connected (")
+            .and_then(|s| s.strip_suffix(" tasks visible)"))
+        {
+            return format!("连接成功（当前可见 {rest} 条任务）");
+        }
+    }
+    raw.to_string()
+}
+
+fn drop_down_is_open(cx: &Cx, widget: &WidgetRef) -> bool {
+    let mut node = makepad_widgets::makepad_draw::a11y_tree::Node::default();
+    if let Some(dd) = widget.borrow::<DropDown>() {
+        dd.semantics(cx, &mut node);
+    }
+    node.states
+        .contains(makepad_widgets::makepad_draw::a11y_tree::States::EXPANDED)
+}
+
+impl App {
+    /// Local visual sizing for the 4 unified main-module sidebar buttons ONLY.
+    /// Never modifies `ux.SidebarButton` prototype or the 6 teammate entries below the divider.
+    fn style_unified_sidebar_buttons(&self, cx: &mut Cx) {
+        let toolbox = self.ui.widget(cx, ids!(plugin_tools));
+        toolbox.try_children(&mut |_, mut child| {
+            script_apply_eval!(cx, child, {
+                height: 36 min_height: 36
+                draw_text +: { text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 10.5} }
+            });
+        });
+    }
+
+    fn sync_host_cloud_ui(&mut self, cx: &mut Cx) {
+        let en = self.language == Language::English;
+        let snap = dorobot_studio_core::cloud_bridge::snapshot();
+        let badge_key = (snap.revision, self.language);
+        if self.host_gs_badge_drawn != Some(badge_key) {
+            self.host_gs_badge_drawn = Some(badge_key);
+            self.ui
+                .button(cx, ids!(host_cloud_badge))
+                .set_text(cx, &snap.badge_text(en));
+            self.ui
+                .button(cx, ids!(host_global_settings_btn))
+                .set_text(cx, if en { "⚙ Settings" } else { "⚙ 全局设置" });
+        }
+        let modal = self.ui.modal(cx, ids!(host_global_settings_modal));
+        if modal.is_empty() {
+            return;
+        }
+        if !self.host_gs_open {
+            self.host_gs_modal_opened = false;
+            if modal.is_open() {
+                modal.close(cx);
+            }
+            dorobot_studio_core::whole_body::set_host_modal_open(
+                self.leave_guard_open || self.ui.modal(cx, ids!(leave_guard_modal)).is_open(),
+            );
+            return;
+        }
+        if !modal.is_open() {
+            if self.host_gs_modal_opened {
+                self.host_gs_open = false;
+                self.host_gs_modal_opened = false;
+                dorobot_studio_core::whole_body::set_host_modal_open(false);
+                return;
+            }
+            modal.open(cx);
+            self.host_gs_modal_opened = true;
+        }
+        dorobot_studio_core::whole_body::set_host_modal_open(true);
+        let light = frame::light_mode();
+        let theme_key = (light > 0.5, cx.reload_generation);
+        if self.host_gs_theme_drawn != Some(theme_key) {
+            let mut content = self.ui.widget(cx, ids!(host_global_settings_modal.content));
+            if !content.is_empty() {
+                script_apply_eval!(cx, content, { draw_bg +: { light: #(light) } });
+            }
+            for card_path in [
+                ids!(host_gs_card_cloud) as &[LiveId],
+                ids!(host_gs_card_account),
+            ] {
+                let mut c = self.ui.widget(cx, card_path);
+                if !c.is_empty() {
+                    script_apply_eval!(cx, c, { draw_bg +: { light: #(light) } });
+                }
+            }
+            let mut hdr_line = self.ui.widget(cx, ids!(host_gs_hdr_line));
+            if !hdr_line.is_empty() {
+                script_apply_eval!(cx, hdr_line, { draw_bg +: { light: #(light) } });
+            }
+            for txt_path in [
+                ids!(host_gs_subtitle) as &[LiveId],
+                ids!(host_gs_cloud_sub),
+                ids!(host_gs_acc_sub),
+                ids!(host_gs_status),
+            ] {
+                let mut w = self.ui.widget(cx, txt_path);
+                if !w.is_empty() {
+                    script_apply_eval!(cx, w, { draw_text +: { light: #(light) } });
+                }
+            }
+            let mut acc_pick = self.ui.widget(cx, ids!(host_gs_account_pick));
+            if acc_pick.is_empty() {
+                self.host_gs_theme_drawn = Some(theme_key);
+            } else if !drop_down_is_open(cx, &acc_pick) {
+                script_apply_eval!(cx, acc_pick, {
+                    draw_bg +: { light: #(light) }
+                    draw_text +: { light: #(light) }
+                    popup_menu +: {
+                        draw_bg +: { light: #(light) }
+                        menu_item +: {
+                            draw_bg +: { light: #(light) }
+                            draw_text +: { light: #(light) }
+                        }
+                    }
+                });
+                self.host_gs_theme_drawn = Some(theme_key);
+            }
+        }
+        self.ui.label(cx, ids!(host_gs_url_lbl)).set_text(cx, "Cloud URL");
+        self.ui
+            .button(cx, ids!(host_gs_preset_local))
+            .set_text(cx, if en { "Local Test\n127.0.0.1:18080" } else { "本机测试服务\n127.0.0.1:18080" });
+        self.ui
+            .button(cx, ids!(host_gs_preset_lan))
+            .set_text(cx, if en { "LAN Server\n192.168.1.10:8000" } else { "局域网协同服务\n192.168.1.10:8000" });
+        self.ui
+            .button(cx, ids!(host_gs_preset_https))
+            .set_text(cx, if en { "Public HTTPS\ncloud.dorobot.ai" } else { "公网 HTTPS 服务\ncloud.dorobot.ai" });
+        let cur_url = self.ui.text_input(cx, ids!(host_gs_url)).text();
+        let cur_norm = cur_url.trim().trim_end_matches('/');
+        let presets = dorobot_studio_core::cloud_bridge::load_persisted_cloud_auth().effective_presets();
+        for (pid, idx) in [
+            (ids!(host_gs_preset_local) as &[LiveId], 0usize),
+            (ids!(host_gs_preset_lan), 1usize),
+            (ids!(host_gs_preset_https), 2usize),
+        ] {
+            let matched = presets.get(idx).is_some_and(|p| {
+                let p_norm = p.url.trim().trim_end_matches('/');
+                (!cur_norm.is_empty() && cur_norm == p_norm)
+                    || (p.is_local_test
+                        && dorobot_studio_core::cloud_bridge::local_demo_info()
+                            .is_some_and(|(u, _)| u.trim().trim_end_matches('/') == cur_norm))
+            });
+            let sel = if matched { 1.0_f64 } else { 0.0_f64 };
+            let mut pb = self.ui.widget(cx, pid);
+            if !pb.is_empty() {
+                script_apply_eval!(cx, pb, {
+                    draw_bg +: { light: #(light) selected: #(sel) }
+                    draw_text +: { light: #(light) selected: #(sel) }
+                });
+            }
+        }
+        self.ui
+            .button(cx, ids!(host_gs_test_btn))
+            .set_text(cx, if en { "Check Health" } else { "连通性检测" });
+        self.ui.label(cx, ids!(host_gs_subtitle)).set_text(
+            cx,
+            if en { "Manage cloud endpoints, collaborative sessions, language, and appearance." }
+            else { "统一管理云端协同服务环境、协作账号会话与界面语言/外观。" },
+        );
+        self.ui.label(cx, ids!(host_gs_cloud_hdr)).set_text(
+            cx,
+            if en { "Cloud Service Environment" } else { "云端服务环境" },
+        );
+        self.ui.label(cx, ids!(host_gs_cloud_sub)).set_text(
+            cx,
+            if en { "Non-loopback endpoints require encrypted HTTPS." } else { "非本机回环地址强制校验加密 HTTPS 连接。" },
+        );
+        self.ui.label(cx, ids!(host_gs_acc_hdr)).set_text(
+            cx,
+            if en { "Collaboration Session" } else { "协作账号会话" },
+        );
+        self.ui.label(cx, ids!(host_gs_acc_sub)).set_text(
+            cx,
+            if en { "Passwords clear immediately from memory after sign-in." } else { "登录后立即清除内存中的密码明文；支持在演示账号间快速切换。" },
+        );
+        self.ui
+            .button(cx, ids!(host_gs_quick_dora))
+            .set_text(cx, if en { "dora · Publisher" } else { "dora · 发布者（管理模型/场景/装配）" });
+        self.ui
+            .button(cx, ids!(host_gs_quick_bob))
+            .set_text(cx, if en { "bob · Collaborator" } else { "bob · 协作者（复核与仿真验证）" });
+        self.ui.label(cx, ids!(host_gs_account_lbl)).set_text(
+            cx,
+            if en { "Switch Account" } else { "切换账号" },
+        );
+        self.ui
+            .label(cx, ids!(host_gs_user_lbl))
+            .set_text(cx, if en { "Username" } else { "用户名" });
+        self.ui
+            .label(cx, ids!(host_gs_pass_lbl))
+            .set_text(cx, if en { "Password" } else { "密码" });
+        self.ui
+            .button(cx, ids!(host_gs_login_btn))
+            .set_text(cx, if en { "Sign In" } else { "登录" });
+        self.ui
+            .button(cx, ids!(host_gs_logout_btn))
+            .set_text(cx, if en { "Sign Out" } else { "退出登录" });
+        self.ui
+            .button(cx, ids!(host_gs_reset_btn))
+            .set_text(cx, if en { "Reset Session" } else { "重置会话" });
+        if self.host_gs_account_lang != Some(self.language) {
+            self.host_gs_account_lang = Some(self.language);
+            let labels = if en {
+                vec![
+                    "Select demo account…".to_string(),
+                    "dora (Publisher)".to_string(),
+                    "bob (Collaborator)".to_string(),
+                ]
+            } else {
+                vec![
+                    "选择演示账号…".to_string(),
+                    "dora（发布者）".to_string(),
+                    "bob（协作者）".to_string(),
+                ]
+            };
+            let dd = self.ui.drop_down(cx, ids!(host_gs_account_pick));
+            let prev = dd.selected_item();
+            dd.set_labels(cx, labels);
+            dd.set_selected_item(cx, prev.min(2));
+            let mut pass_w = self.ui.widget(cx, ids!(host_gs_pass));
+            let existing_pw = pass_w.as_text_input().text();
+            let pw_hint = if en {
+                "Password (memory only)"
+            } else {
+                "密码（仅内存）"
+            };
+            script_apply_eval!(cx, pass_w, { empty_text: #(pw_hint) });
+            pass_w.as_text_input().set_text(cx, &existing_pw);
+        }
+        if !self.host_gs_seeded {
+            self.host_gs_seeded = true;
+            let persisted = dorobot_studio_core::cloud_bridge::load_persisted_cloud_auth();
+            let url = if !snap.cloud_url.is_empty() {
+                snap.cloud_url.clone()
+            } else {
+                persisted.cloud_url
+            };
+            let user = snap
+                .signed_in_user
+                .clone()
+                .filter(|u| !u.is_empty())
+                .or_else(|| (!persisted.saved_username.is_empty()).then_some(persisted.saved_username))
+                .unwrap_or_else(|| "dora".into());
+            self.ui.text_input(cx, ids!(host_gs_url)).set_text(cx, &url);
+            self.ui.text_input(cx, ids!(host_gs_user)).set_text(cx, &user);
+        }
+        let demo_on = dorobot_studio_core::cloud_bridge::local_demo_info().is_some();
+        self.ui.button(cx, ids!(host_gs_local_toggle)).set_text(
+            cx,
+            match (demo_on, en) {
+                (true, false) => "⚡ 本机测试 Cloud: 开",
+                (false, false) => "⚡ 本机测试 Cloud: 关",
+                (true, true) => "⚡ Local Test Cloud: ON",
+                (false, true) => "⚡ Local Test Cloud: OFF",
+            },
+        );
+        self.ui.label(cx, ids!(host_gs_title)).set_text(
+            cx,
+            if en {
+                "Global Settings · Cloud & Account"
+            } else {
+                "全局设置 · 云端与账号"
+            },
+        );
+        self.ui
+            .label(cx, ids!(host_gs_status))
+            .set_text(cx, &localize_host_cloud_status(&snap.status_text, en));
+        self.ui.label(cx, ids!(host_gs_hint)).set_text(
+            cx,
+            if en {
+                "Default demo: dora / dora123 · Passwords stay in memory only"
+            } else {
+                "默认演示账号：dora / dora123 · 自定义密码绝不落盘"
+            },
+        );
+        let busy = self.host_gs_rx.is_some();
+        self.ui.button(cx, ids!(host_gs_login_btn)).set_enabled(cx, !busy);
+        self.ui.button(cx, ids!(host_gs_test_btn)).set_enabled(cx, !busy);
+        self.ui
+            .button(cx, ids!(host_gs_logout_btn))
+            .set_enabled(cx, !busy && !snap.active_token.is_empty());
+    }
+
+    fn invalidate_host_cloud_requests(&mut self) {
+        self.host_gs_req_gen = self.host_gs_req_gen.wrapping_add(1);
+        self.host_gs_rx = None;
+    }
+
+    fn poll_host_cloud_job(&mut self, cx: &mut Cx) -> bool {
+        let Some((req_gen, rx)) = self.host_gs_rx.as_ref() else {
+            return false;
+        };
+        let req_gen = *req_gen;
+        let en = self.language == Language::English;
+        match rx.try_recv() {
+            Ok(HostCloudJobResult::Login { url, result }) => {
+                self.host_gs_rx = None;
+                if req_gen != self.host_gs_req_gen {
+                    return false;
+                }
+                match result {
+                    Ok((token, subject)) => {
+                        let clean_url = dorobot_studio_core::cloud_bridge::sanitize_http_url(&url)
+                            .unwrap_or_else(|| sanitize_display_url(&url));
+                        let is_local =
+                            dorobot_studio_core::cloud_bridge::is_local_demo_url(&clean_url);
+                        let mut persisted =
+                            dorobot_studio_core::cloud_bridge::load_persisted_cloud_auth();
+                        apply_host_login_persistence(
+                            &mut persisted,
+                            &clean_url,
+                            &token,
+                            &subject,
+                            is_local,
+                        );
+                        let _ = dorobot_studio_core::cloud_bridge::save_persisted_cloud_auth(
+                            &persisted,
+                        );
+                        let msg = if en {
+                            format!("Signed in as {subject}")
+                        } else {
+                            format!("登录成功：{subject}")
+                        };
+                        dorobot_studio_core::cloud_bridge::publish_session(
+                            clean_url,
+                            token,
+                            Some(subject),
+                            is_local,
+                            persisted.use_local_demo_server,
+                            msg,
+                            1,
+                        );
+                    }
+                    Err(err) => {
+                        let snap = dorobot_studio_core::cloud_bridge::snapshot();
+                        dorobot_studio_core::cloud_bridge::publish_session(
+                            snap.cloud_url,
+                            snap.active_token,
+                            snap.signed_in_user,
+                            snap.is_local_test,
+                            snap.use_local_demo_server,
+                            err,
+                            3,
+                        );
+                    }
+                }
+                self.sync_host_cloud_ui(cx);
+                true
+            }
+            Ok(HostCloudJobResult::Test(res)) => {
+                self.host_gs_rx = None;
+                if req_gen != self.host_gs_req_gen {
+                    return false;
+                }
+                let snap = dorobot_studio_core::cloud_bridge::snapshot();
+                let (msg, tone) = match res {
+                    Ok(total) => (
+                        if en {
+                            format!("Connected ({total} tasks visible)")
+                        } else {
+                            format!("连接成功（当前可见 {total} 条任务）")
+                        },
+                        1,
+                    ),
+                    Err(err) => (err, 3),
+                };
+                dorobot_studio_core::cloud_bridge::publish_session(
+                    snap.cloud_url,
+                    snap.active_token,
+                    snap.signed_in_user,
+                    snap.is_local_test,
+                    snap.use_local_demo_server,
+                    msg,
+                    tone,
+                );
+                self.sync_host_cloud_ui(cx);
+                true
+            }
+            Ok(HostCloudJobResult::Logout) => {
+                self.host_gs_rx = None;
+                if req_gen != self.host_gs_req_gen {
+                    return false;
+                }
+                self.sync_host_cloud_ui(cx);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.host_gs_rx = None;
+                if req_gen != self.host_gs_req_gen {
+                    return false;
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn fill_demo_account_preset(
+        &mut self,
+        cx: &mut Cx,
+        uname: &str,
+        local_pw: &str,
+        sync_pick_idx: Option<usize>,
+    ) {
+        let url = self.ui.text_input(cx, ids!(host_gs_url)).text();
+        self.ui.text_input(cx, ids!(host_gs_user)).set_text(cx, uname);
+        if dorobot_studio_core::cloud_bridge::is_local_demo_url(&url) {
+            self.ui.text_input(cx, ids!(host_gs_pass)).set_text(cx, local_pw);
+        } else {
+            self.ui.text_input(cx, ids!(host_gs_pass)).set_text(cx, "");
+        }
+        if let Some(idx) = sync_pick_idx {
+            self.ui
+                .drop_down(cx, ids!(host_gs_account_pick))
+                .set_selected_item(cx, idx);
+        }
+        self.sync_host_cloud_ui(cx);
+    }
+
+    fn handle_host_cloud_actions(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
+        use dorobot_studio_core::cloud_bridge;
+        use dorobot_studio_core::collection_task_client::{
+            CloudEndpointPolicy, CloudTaskClient, TaskFilters,
+        };
+        let en = self.language == Language::English;
+        if self.ui.button(cx, ids!(host_cloud_badge)).clicked(actions)
+            || self
+                .ui
+                .button(cx, ids!(host_global_settings_btn))
+                .clicked(actions)
+        {
+            self.host_gs_open = true;
+            self.host_gs_modal_opened = false;
+            self.host_gs_seeded = false;
+            self.sync_host_cloud_ui(cx);
+            return true;
+        }
+        if self.ui.button(cx, ids!(host_gs_close)).clicked(actions)
+            || self
+                .ui
+                .modal(cx, ids!(host_global_settings_modal))
+                .dismissed(actions)
+        {
+            self.host_gs_open = false;
+            self.host_gs_modal_opened = false;
+            self.sync_host_cloud_ui(cx);
+            return true;
+        }
+        for (btn_id, preset_idx) in [
+            (ids!(host_gs_preset_local) as &[LiveId], 0usize),
+            (ids!(host_gs_preset_lan), 1usize),
+            (ids!(host_gs_preset_https), 2usize),
+        ] {
+            if self.ui.button(cx, btn_id).clicked(actions) {
+                self.invalidate_host_cloud_requests();
+                let mut persisted = cloud_bridge::load_persisted_cloud_auth();
+                let presets = persisted.effective_presets();
+                if let Some(p) = presets.get(preset_idx) {
+                    if p.is_local_test {
+                        let target_url = if let Some((u, _)) = cloud_bridge::local_demo_info() {
+                            u
+                        } else if let Ok((u, _)) = cloud_bridge::start_local_demo_server() {
+                            u
+                        } else {
+                            p.url.clone()
+                        };
+                        persisted.use_local_demo_server = true;
+                        if persisted.saved_token_origin.is_none() {
+                            clear_persisted_token(&mut persisted);
+                        }
+                        let _ = cloud_bridge::save_persisted_cloud_auth(&persisted);
+                        cloud_bridge::publish_session(
+                            target_url.clone(),
+                            String::new(),
+                            None,
+                            true,
+                            true,
+                            if en {
+                                "Local test Cloud selected".into()
+                            } else {
+                                "已切换到本机测试 Cloud 服务，请登录或使用 dora / dora123".into()
+                            },
+                            2,
+                        );
+                        self.ui.text_input(cx, ids!(host_gs_url)).set_text(cx, &target_url);
+                    } else {
+                        self.ui.text_input(cx, ids!(host_gs_url)).set_text(cx, &p.url);
+                    }
+                    self.sync_host_cloud_ui(cx);
+                }
+                return true;
+            }
+        }
+        for (btn_id, uname, local_pw, pick_idx) in [
+            (ids!(host_gs_quick_dora) as &[LiveId], "dora", "dora123", 1usize),
+            (ids!(host_gs_quick_bob), "bob", "bob123", 2usize),
+        ] {
+            if self.ui.button(cx, btn_id).clicked(actions) {
+                self.fill_demo_account_preset(cx, uname, local_pw, Some(pick_idx));
+                return true;
+            }
+        }
+        if let Some(idx) = self
+            .ui
+            .drop_down(cx, ids!(host_gs_account_pick))
+            .selected(actions)
+        {
+            let picked = match idx {
+                1 => Some(("dora", "dora123")),
+                2 => Some(("bob", "bob123")),
+                _ => None,
+            };
+            if let Some((uname, local_pw)) = picked {
+                self.fill_demo_account_preset(cx, uname, local_pw, None);
+                return true;
+            }
+        }
+        if self.ui.button(cx, ids!(host_gs_reset_btn)).clicked(actions) {
+            self.invalidate_host_cloud_requests();
+            cloud_bridge::stop_local_demo_server();
+            let mut persisted = cloud_bridge::load_persisted_cloud_auth();
+            persisted.use_local_demo_server = false;
+            clear_persisted_token(&mut persisted);
+            persisted.saved_username.clear();
+            if cloud_bridge::is_ephemeral_local_url(&persisted.cloud_url) {
+                persisted.cloud_url.clear();
+            }
+            let _ = cloud_bridge::save_persisted_cloud_auth(&persisted);
+            self.ui
+                .text_input(cx, ids!(host_gs_url))
+                .set_text(cx, &persisted.cloud_url);
+            self.ui.text_input(cx, ids!(host_gs_user)).set_text(cx, "");
+            self.ui.text_input(cx, ids!(host_gs_pass)).set_text(cx, "");
+            cloud_bridge::reset_session(if en {
+                "Session reset".into()
+            } else {
+                "已登出并重置会话".into()
+            });
+            self.sync_host_cloud_ui(cx);
+            return true;
+        }
+        if self
+            .ui
+            .button(cx, ids!(host_gs_local_toggle))
+            .clicked(actions)
+        {
+            self.invalidate_host_cloud_requests();
+            if cloud_bridge::local_demo_info().is_some() {
+                cloud_bridge::stop_local_demo_server();
+                let mut persisted = cloud_bridge::load_persisted_cloud_auth();
+                persisted.use_local_demo_server = false;
+                clear_persisted_token(&mut persisted);
+                if cloud_bridge::is_ephemeral_local_url(&persisted.cloud_url) {
+                    persisted.cloud_url.clear();
+                }
+                let _ = cloud_bridge::save_persisted_cloud_auth(&persisted);
+                self.ui
+                    .text_input(cx, ids!(host_gs_url))
+                    .set_text(cx, &persisted.cloud_url);
+                cloud_bridge::publish_session(
+                    persisted.cloud_url,
+                    String::new(),
+                    None,
+                    false,
+                    false,
+                    if en {
+                        "Local test Cloud stopped".into()
+                    } else {
+                        "已停止本机测试 Cloud 服务".into()
+                    },
+                    0,
+                );
+            } else if let Ok((url, _)) = cloud_bridge::start_local_demo_server() {
+                let mut persisted = cloud_bridge::load_persisted_cloud_auth();
+                persisted.use_local_demo_server = true;
+                persisted.auto_login_preset_dev = true;
+                if persisted.saved_token_origin.is_none() {
+                    clear_persisted_token(&mut persisted);
+                }
+                let _ = cloud_bridge::save_persisted_cloud_auth(&persisted);
+                self.ui.text_input(cx, ids!(host_gs_url)).set_text(cx, &url);
+                cloud_bridge::publish_session(
+                    url,
+                    String::new(),
+                    None,
+                    true,
+                    true,
+                    if en {
+                        "Local test Cloud started".into()
+                    } else {
+                        "已启动本机测试 Cloud 服务，请登录或使用 dora / dora123".into()
+                    },
+                    2,
+                );
+            }
+            self.sync_host_cloud_ui(cx);
+            return true;
+        }
+        if self
+            .ui
+            .button(cx, ids!(host_gs_test_btn))
+            .clicked(actions)
+            && self.host_gs_rx.is_none()
+        {
+            let url = self.ui.text_input(cx, ids!(host_gs_url)).text().trim().to_string();
+            let csnap = cloud_bridge::snapshot();
+            // Astra P1-06: only send session token when target origin matches signed-in origin.
+            let tok = if !csnap.active_token.is_empty()
+                && url_origin(&url).is_some()
+                && url_origin(&url) == url_origin(&csnap.cloud_url)
+            {
+                csnap.active_token
+            } else {
+                String::new()
+            };
+            if !url.is_empty() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.host_gs_rx = Some((self.host_gs_req_gen, rx));
+                std::thread::spawn(move || {
+                    let res = CloudTaskClient::probe_health(&url, CloudEndpointPolicy::default())
+                        .and_then(|_| {
+                            if tok.is_empty() {
+                                Ok(0)
+                            } else {
+                                CloudTaskClient::new(&url, &tok)?
+                                    .list(&TaskFilters::default())
+                                    .map(|l| l.total)
+                            }
+                        })
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(HostCloudJobResult::Test(res));
+                });
+            }
+            self.sync_host_cloud_ui(cx);
+            return true;
+        }
+        if self
+            .ui
+            .button(cx, ids!(host_gs_login_btn))
+            .clicked(actions)
+            && self.host_gs_rx.is_none()
+        {
+            let url = self
+                .ui
+                .text_input(cx, ids!(host_gs_url))
+                .text()
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+            let user = self
+                .ui
+                .text_input(cx, ids!(host_gs_user))
+                .text()
+                .trim()
+                .to_string();
+            let pass = self.ui.text_input(cx, ids!(host_gs_pass)).text();
+            if url.is_empty() || user.is_empty() || pass.is_empty() {
+                let snap = cloud_bridge::snapshot();
+                cloud_bridge::publish_session(
+                    snap.cloud_url,
+                    snap.active_token,
+                    snap.signed_in_user,
+                    snap.is_local_test,
+                    snap.use_local_demo_server,
+                    if en {
+                        "Enter Cloud URL, username, and password".into()
+                    } else {
+                        "请填写 Cloud URL、用户名和密码".into()
+                    },
+                    3,
+                );
+            } else {
+                // Wipe raw password input immediately once dispatched.
+                self.ui.text_input(cx, ids!(host_gs_pass)).set_text(cx, "");
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.host_gs_rx = Some((self.host_gs_req_gen, rx));
+                std::thread::spawn(move || {
+                    let result = CloudTaskClient::login_password(
+                        &url,
+                        &user,
+                        &pass,
+                        CloudEndpointPolicy::default(),
+                    )
+                    .map(|(_, login)| (login.token, login.subject))
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(HostCloudJobResult::Login { url, result });
+                });
+            }
+            self.sync_host_cloud_ui(cx);
+            return true;
+        }
+        if self
+            .ui
+            .button(cx, ids!(host_gs_logout_btn))
+            .clicked(actions)
+        {
+            self.invalidate_host_cloud_requests();
+            let snap = cloud_bridge::snapshot();
+            let mut persisted = cloud_bridge::load_persisted_cloud_auth();
+            clear_persisted_token(&mut persisted);
+            let _ = cloud_bridge::save_persisted_cloud_auth(&persisted);
+            cloud_bridge::publish_session(
+                snap.cloud_url.clone(),
+                String::new(),
+                None,
+                snap.is_local_test,
+                persisted.use_local_demo_server,
+                if en {
+                    "Signed out".into()
+                } else {
+                    "已退出登录".into()
+                },
+                0,
+            );
+            if !snap.cloud_url.is_empty()
+                && !snap.active_token.is_empty()
+                && self.host_gs_rx.is_none()
+            {
+                if let Ok(client) = CloudTaskClient::new(&snap.cloud_url, &snap.active_token) {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.host_gs_rx = Some((self.host_gs_req_gen, rx));
+                    std::thread::spawn(move || {
+                        let _ = client.logout();
+                        let _ = tx.send(HostCloudJobResult::Logout);
+                    });
+                }
+            }
+            self.sync_host_cloud_ui(cx);
+            return true;
+        }
+        false
+    }
+}
+
+/// Extract normalized `scheme://host[:port]` origin via `url::Url` (normalizing default ports,
+/// hostname case, and IPv6 literals) so session tokens are never leaked across origins.
+fn url_origin(raw: &str) -> Option<String> {
+    dorobot_studio_core::cloud_bridge::canonical_http_origin(raw)
+}
+
+fn clear_persisted_token(
+    persisted: &mut dorobot_studio_core::cloud_bridge::PersistedCloudAuth,
+) {
+    persisted.saved_token = None;
+    persisted.saved_token_origin = None;
+}
+
+fn apply_host_login_persistence(
+    persisted: &mut dorobot_studio_core::cloud_bridge::PersistedCloudAuth,
+    clean_url: &str,
+    token: &str,
+    subject: &str,
+    is_local: bool,
+) {
+    if is_local {
+        persisted.use_local_demo_server = true;
+    } else {
+        persisted.use_local_demo_server = false;
+        persisted.cloud_url = clean_url.to_string();
+    }
+    persisted.saved_username = subject.to_string();
+    if let Some(orig) = dorobot_studio_core::cloud_bridge::canonical_http_origin(clean_url) {
+        persisted.saved_token = Some(token.to_string());
+        persisted.saved_token_origin = Some(orig);
+    } else {
+        clear_persisted_token(persisted);
+    }
+}
+
+/// Strip userinfo, query parameters, and fragment before displaying a URL in chrome UI.
+fn sanitize_display_url(raw: &str) -> String {
+    if let Some(clean) = dorobot_studio_core::cloud_bridge::sanitize_http_url(raw) {
+        return clean;
+    }
+    let trimmed = raw.trim();
+    trimmed.split(['?', '#']).next().unwrap_or("").to_string()
+}
+
+#[cfg(test)]
+mod host_cloud_security_tests {
+    use super::{sanitize_display_url, url_origin};
+
+    #[test]
+    fn red_green_v203_astra_cross_origin_token_isolation_and_url_sanitize() {
+        assert_eq!(
+            url_origin("https://CLOUD.dorobot.ai:443/api?token=secret"),
+            Some("https://cloud.dorobot.ai".to_string())
+        );
+        assert_eq!(
+            url_origin("http://127.0.0.1:80/api"),
+            url_origin("http://127.0.0.1")
+        );
+        assert_ne!(
+            url_origin("https://cloud.dorobot.ai"),
+            url_origin("https://other.example.com")
+        );
+        assert_ne!(
+            url_origin("http://127.0.0.1:18080"),
+            url_origin("http://127.0.0.1:18081")
+        );
+        assert_eq!(
+            sanitize_display_url("https://user:pass@cloud.dorobot.ai/v1?api_key=abc#frag"),
+            "https://cloud.dorobot.ai/v1"
+        );
+    }
+
+    fn srgb_luminance(rgb: u32) -> f64 {
+        let chan = |shift: u32| {
+            let v = ((rgb >> shift) & 0xFF) as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(16) + 0.7152 * chan(8) + 0.0722 * chan(0)
+    }
+
+    fn contrast(fg: u32, bg: u32) -> f64 {
+        let (l1, l2) = (srgb_luminance(fg), srgb_luminance(bg));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    fn parse_mix_pair(src: &str, marker: &str, needle: &str) -> (u32, u32) {
+        let start = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing widget marker {marker}"));
+        let slice = &src[start..(start + 2200).min(src.len())];
+        let line = slice
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("missing shader line containing {needle:?} under {marker}"));
+        let mix_pos = line.find("mix(#x").expect("mix(#x...) missing");
+        let after = &line[mix_pos + 6..];
+        let dark = u32::from_str_radix(&after[..6], 16).expect("dark hex");
+        let second = after.find("#x").expect("light #x missing");
+        let light = u32::from_str_radix(&after[second + 2..second + 8], 16).expect("light hex");
+        (dark, light)
+    }
+
+    fn hue_deg(rgb: u32) -> f64 {
+        let r = ((rgb >> 16) & 0xFF) as f64 / 255.0;
+        let g = ((rgb >> 8) & 0xFF) as f64 / 255.0;
+        let b = (rgb & 0xFF) as f64 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        if d < 1e-6 {
+            return 0.0;
+        }
+        let h = if (max - r).abs() < 1e-6 {
+            ((g - b) / d).rem_euclid(6.0)
+        } else if (max - g).abs() < 1e-6 {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        };
+        h * 60.0
+    }
+
+    #[test]
+    fn red_green_v202_host_chrome_wcag_aa_contrast() {
+        let src = include_str!("dorobot-flex.rs");
+        let (brand_bg_d, brand_bg_l) = parse_mix_pair(src, "brand_tag :=", "sdf.fill_keep(mix(");
+        let (brand_fg_d, brand_fg_l) = parse_mix_pair(src, "brand_tag_lbl :=", "return mix(");
+        let (cloud_bg_d, cloud_bg_l) =
+            parse_mix_pair(src, "sidebar_cloud_status :=", "sdf.fill_keep(mix(");
+        let (cloud_fg_d, cloud_fg_l) = parse_mix_pair(src, "sidebar_cloud_url :=", "return mix(");
+        let (sim_bg_d, sim_bg_l) = parse_mix_pair(src, "header_mode_pill :=", "let sim_bg = mix(");
+        let (sim_fg_d, sim_fg_l) = parse_mix_pair(src, "header_mode_pill :=", "let sim_fg = mix(");
+        let (real_bg_d, real_bg_l) =
+            parse_mix_pair(src, "header_mode_pill :=", "let real_bg = mix(");
+        let (real_fg_d, real_fg_l) =
+            parse_mix_pair(src, "header_mode_pill :=", "let real_fg = mix(");
+        let (ok_bg_d, ok_bg_l) = parse_mix_pair(src, "header_safety_pill :=", "let ok_bg = mix(");
+        let (ok_fg_d, ok_fg_l) = parse_mix_pair(src, "header_safety_lbl :=", "let ok_fg = mix(");
+        let (warn_bg_d, warn_bg_l) =
+            parse_mix_pair(src, "header_safety_pill :=", "let warn_bg = mix(");
+        let (warn_fg_d, warn_fg_l) =
+            parse_mix_pair(src, "header_safety_lbl :=", "let warn_fg = mix(");
+
+        for (name, fg, bg) in [
+            ("light brand_tag_lbl on brand_tag", brand_fg_l, brand_bg_l),
+            ("dark brand_tag_lbl on brand_tag", brand_fg_d, brand_bg_d),
+            ("light sidebar_cloud_url on sidebar_cloud_status", cloud_fg_l, cloud_bg_l),
+            ("dark sidebar_cloud_url on sidebar_cloud_status", cloud_fg_d, cloud_bg_d),
+            ("light header_mode_pill SIM", sim_fg_l, sim_bg_l),
+            ("dark header_mode_pill SIM", sim_fg_d, sim_bg_d),
+            ("light header_mode_pill REAL", real_fg_l, real_bg_l),
+            ("dark header_mode_pill REAL", real_fg_d, real_bg_d),
+            ("light header_safety_lbl standby", ok_fg_l, ok_bg_l),
+            ("dark header_safety_lbl standby", ok_fg_d, ok_bg_d),
+            ("light header_safety_lbl latched", warn_fg_l, warn_bg_l),
+            ("dark header_safety_lbl latched", warn_fg_d, warn_bg_d),
+        ] {
+            let ratio = contrast(fg, bg);
+            assert!(ratio >= 4.5, "{name} contrast {ratio:.2}:1 < 4.5:1 (#{fg:06X} on #{bg:06X})");
+        }
+
+        // Actual hue range assertions (blue SIM, amber REAL/latched, green standby).
+        assert!((200.0..=235.0).contains(&hue_deg(sim_fg_l)), "light SIM hue={}", hue_deg(sim_fg_l));
+        assert!((200.0..=235.0).contains(&hue_deg(sim_fg_d)), "dark SIM hue={}", hue_deg(sim_fg_d));
+        assert!((20.0..=55.0).contains(&hue_deg(real_fg_l)), "light REAL hue={}", hue_deg(real_fg_l));
+        assert!((35.0..=55.0).contains(&hue_deg(real_fg_d)), "dark REAL hue={}", hue_deg(real_fg_d));
+        assert!((120.0..=160.0).contains(&hue_deg(ok_fg_l)), "light OK hue={}", hue_deg(ok_fg_l));
+        assert!((120.0..=160.0).contains(&hue_deg(ok_fg_d)), "dark OK hue={}", hue_deg(ok_fg_d));
+        assert!((20.0..=55.0).contains(&hue_deg(warn_fg_l)), "light WARN hue={}", hue_deg(warn_fg_l));
+        assert!((35.0..=55.0).contains(&hue_deg(warn_fg_d)), "dark WARN hue={}", hue_deg(warn_fg_d));
+
+        // Wave 2: host_gs_test_btn & host_gs_login_btn use #2563EB (5.17:1 WCAG AA white text).
+        assert!(src.contains("host_gs_test_btn := mod.widgets.ux.PrimaryButton{"));
+        assert!(src.contains("host_gs_login_btn := mod.widgets.ux.PrimaryButton{"));
+        assert!(contrast(0xFFFFFF, 0x2563EB) >= 4.5, "host_gs CTA white on #2563EB < 4.5");
+        assert!(contrast(0xFFFFFF, 0x1D4ED8) >= 4.5, "host_gs CTA hover white on #1D4ED8 < 4.5");
+        assert!(contrast(0x1E40AF, 0xEFF6FF) >= 4.5, "subnav active light < 4.5");
+        assert!(contrast(0x93C5FD, 0x1A2A44) >= 4.5, "subnav active dark < 4.5");
+        assert!(contrast(0x5D6878, 0xF1F3F6) >= 4.5, "brand_tag light < 4.5");
+        assert!(contrast(0x8B949E, 0x1C222B) >= 4.5, "brand_tag dark < 4.5");
+    }
+
+    #[test]
+    fn s4_host_gs_pass_masking_enabled() {
+        let flex_src = include_str!("dorobot-flex.rs");
+        assert!(
+            flex_src.contains(
+                "host_gs_pass := WorkflowInput{width: Fill height: 34 min_height: 34 is_password: true"
+            ),
+            "V-08: host_gs_pass must enable is_password: true"
+        );
     }
 }

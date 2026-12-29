@@ -1,5 +1,6 @@
 //! Compile-time SDK plugin. Robot descriptions are separate from learned policy models.
 mod panel;
+mod physical_tab;
 mod preview;
 mod sim_runner;
 mod style;

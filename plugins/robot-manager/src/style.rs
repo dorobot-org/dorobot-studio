@@ -40,10 +40,16 @@ fn hit_splitter(rect: Rect, pos: DVec2) -> bool {
 
 impl Widget for RobotManagerPage {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        let modal = self.view.widget(cx, ids!(rm_confirm));
-        if modal.as_modal().is_open() {
+        let confirm = self.view.widget(cx, ids!(rm_confirm));
+        if confirm.as_modal().is_open() {
             self.split_drag = SplitDrag::None;
-            modal.handle_event(cx, event, scope);
+            confirm.handle_event(cx, event, scope);
+            return;
+        }
+        let wizard = self.view.widget(cx, ids!(rm_wizard_modal));
+        if !wizard.is_empty() && wizard.as_modal().is_open() {
+            self.split_drag = SplitDrag::None;
+            wizard.handle_event(cx, event, scope);
             return;
         }
         let left_rect = self.view.widget(cx, ids!(rm_split_left)).area().rect(cx);
@@ -148,13 +154,29 @@ mod components {
     script_mod! {
         use mod.prelude.widgets.* use mod.widgets.*
         mod.widgets.robotmanager={}
-        mod.widgets.robotmanager.Page=#(RobotManagerPage::register_widget(vm)) {width:Fill height:Fill flow:Down show_bg:true draw_bg+:{light:instance(1.) pixel:fn(){return mix(#x1D2026,#xE1E3E6,self.light)}}}
+        mod.widgets.robotmanager.Page=#(RobotManagerPage::register_widget(vm)) {width:Fill height:Fill flow:Down show_bg:true draw_bg+:{light:instance(1.) pixel:fn(){return mix(#x0D1117,#xF6F7F9,self.light)}}}
+        mod.widgets.robotmanager.SurfaceCard=mod.widgets.robotics.Card{}
+        mod.widgets.robotmanager.SubCard=mod.widgets.robotics.SubCard{}
+        mod.widgets.robotmanager.InspectorDrawer=mod.widgets.robotics.InspectorDrawer{}
         mod.widgets.robotmanager.Text=mod.widgets.robotics.Text
         mod.widgets.robotmanager.Body=mod.widgets.robotics.Body{text:"" max_lines:8}
         mod.widgets.robotmanager.Title=mod.widgets.robotics.Title{text:""}
         mod.widgets.robotmanager.Caption=mod.widgets.robotics.Caption{text:""}
         mod.widgets.robotmanager.Action=mod.widgets.robotics.Action{text:""}
+        mod.widgets.robotmanager.Ghost=mod.widgets.robotics.Ghost{text:""}
         mod.widgets.robotmanager.Primary=mod.widgets.robotics.Primary{text:""}
+        mod.widgets.robotmanager.Danger=mod.widgets.robotics.Danger{text:""}
+        mod.widgets.robotmanager.SoftDanger=mod.widgets.robotics.SoftDanger{text:""}
+        mod.widgets.robotmanager.PillRail=mod.widgets.robotics.PillRail{}
+        mod.widgets.robotmanager.PluginPrimaryTab=mod.widgets.robotics.PluginPrimaryTab{text:""}
+        mod.widgets.robotmanager.GroupDivider=mod.widgets.robotics.GroupDivider{}
+        mod.widgets.robotmanager.SubFeatureBar=mod.widgets.robotics.SubFeatureBar{}
+        mod.widgets.robotmanager.WorkspaceTab=mod.widgets.robotics.WorkspaceTab{text:""}
+        mod.widgets.robotmanager.StatusChip=mod.widgets.robotics.StatusChip{}
+        mod.widgets.robotmanager.Disclosure=mod.widgets.robotics.Disclosure{text:""}
+        mod.widgets.robotmanager.FilterChip=mod.widgets.robotics.FilterChip{text:""}
+        mod.widgets.robotmanager.CheckBox=mod.widgets.robotics.CheckBox{}
+        mod.widgets.robotmanager.FieldLabel=mod.widgets.robotics.FieldLabel{text:""}
         mod.widgets.robotmanager.ResourceRow=mod.widgets.robotics.ResourceRow{
             text:"" height:36 min_height:36 min_width:0 padding:Inset{left:8. right:8. top:0. bottom:0.}
             draw_text+:{
@@ -188,6 +210,12 @@ mod components {
 pub fn script_mod(vm: &mut ScriptVm) {
     dorobot_robotics_ui::register(vm);
     components::script_mod(vm);
+}
+
+pub fn set_toggle_active(cx: &mut Cx, widget: &WidgetRef, active: bool) {
+    let mut w = widget.clone();
+    let on = if active { 1.0_f64 } else { 0.0_f64 };
+    script_apply_eval!(cx, w, { draw_bg+:{ on:#(on) } draw_text+:{ on:#(on) } });
 }
 
 pub fn theme(cx: &mut Cx, root: &WidgetRef, last: &mut Option<(bool, u64)>) {
@@ -232,18 +260,25 @@ pub fn theme(cx: &mut Cx, root: &WidgetRef, last: &mut Option<(bool, u64)>) {
     }
     let mut modal = root.widget(cx, ids!(rm_confirm.content));
     dorobot_robotics_ui::apply_page_theme(cx, &modal, light);
+    let mut wizard = root.widget(cx, ids!(rm_wizard_modal.content));
     let mut confirm_title = root.widget(cx, ids!(rm_confirm_title));
     let mut confirmation = root.widget(cx, ids!(rm_confirmation));
     let mut toast = root.widget(cx, ids!(rm_toast.content));
     let mut help_tip = root.widget(cx, ids!(rm_help_tip.content));
     if light {
-        script_apply_eval!(cx,modal,{draw_bg+:{color:#xFFFFFF}});
+        script_apply_eval!(cx,modal,{draw_bg+:{color:#xFFFFFF border_color:#xCBD5E1}});
+        if !wizard.is_empty() {
+            script_apply_eval!(cx,wizard,{draw_bg+:{color:#xFFFFFF border_color:#xCBD5E1}});
+        }
         script_apply_eval!(cx,confirm_title,{draw_text+:{light:1.0 color:#x1B202B}});
         script_apply_eval!(cx,confirmation,{draw_text+:{light:1.0 color:#x2D3440}});
         script_apply_eval!(cx,toast,{draw_bg+:{color:#xFFFFFF} tooltip_label+:{draw_text+:{color:#x1B202B}}});
         script_apply_eval!(cx,help_tip,{draw_bg+:{color:#xF7F8FA} tooltip_label+:{draw_text+:{color:#x20242A}}});
     } else {
-        script_apply_eval!(cx,modal,{draw_bg+:{color:#x262B34}});
+        script_apply_eval!(cx,modal,{draw_bg+:{color:#x1E232B border_color:#x3B4454}});
+        if !wizard.is_empty() {
+            script_apply_eval!(cx,wizard,{draw_bg+:{color:#x1E232B border_color:#x3B4454}});
+        }
         script_apply_eval!(cx,confirm_title,{draw_text+:{light:0.0 color:#xF0F3F8}});
         script_apply_eval!(cx,confirmation,{draw_text+:{light:0.0 color:#xD5DCE6}});
         script_apply_eval!(cx,toast,{draw_bg+:{color:#x2B303A} tooltip_label+:{draw_text+:{color:#xECEFF4}}});
