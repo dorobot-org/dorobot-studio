@@ -102,6 +102,7 @@ pub struct RobotManagerPanel {
     theme: Option<(bool, u64)>,
     toast: Option<Instant>,
     toast_shown: bool,
+    toast_is_error: bool,
     last_scene_hint: String,
     serial: u64,
     config_section_expanded: bool,
@@ -114,6 +115,7 @@ pub struct RobotManagerPanel {
     sim_playing: bool,
     sim_play_started: Option<Instant>,
     sim_frame_idx: usize,
+    refresh_spin_started: Option<Instant>,
     physical: crate::physical_tab::PhysicalTabState,
     fleet_cards_sig: String,
     fleet_edit_btns: Vec<(WidgetRef, String)>,
@@ -286,7 +288,7 @@ impl RobotManagerPanel {
         script_eval!(vm,{
             use mod.prelude.widgets.* use mod.widgets.*
             mod.widgets.robotmanager.Page{padding:4 spacing:4
-                mod.widgets.robotmanager.SubFeatureBar{flow:Right padding:Inset{left:16 right:16 top:6 bottom:6} spacing:6 align:Align{y:0.5}
+                rm_sub_bar:=mod.widgets.robotmanager.SubFeatureBar{flow:Right padding:Inset{left:16 right:16 top:6 bottom:6} spacing:6 align:Align{y:0.5}
                     rm_title:=mod.widgets.robotmanager.Title{width:Fit visible:false text:"Robot Library"}
                     mod.widgets.robotmanager.GroupDivider{visible:false}
                     rm_back_to_list:=mod.widgets.robotmanager.Action{text:"← 返回机器人列表" visible:false}
@@ -322,11 +324,11 @@ impl RobotManagerPanel {
                                 rm_list_filter_physical:=mod.widgets.robotmanager.FilterChip{width:Fit text:"已登记实体机"}
                             }
                             View{width:Fill height:1}
-                            rm_list_search:=mod.widgets.robotmanager.Input{width:280 empty_text:"搜索机器人名称 / Profile / 端点"}
+                            rm_list_search:=mod.widgets.robotmanager.Input{width:280 height:34 min_height:34 empty_text:"搜索机器人名称 / Profile / 端点"}
                         }
                         View{width:Fill height:Fill flow:Right spacing:14
                             ScrollYView{width:Fill height:Fill flow:Down
-                                rm_unified_cards:=View{width:Fill height:Fit flow:Down spacing:14 padding:Inset{right:6 bottom:14}}
+                                rm_unified_cards:=View{width:Fill height:Fit flow:Down spacing:14 padding:Inset{right:0 bottom:14}}
                             }
                             rm_list_inspector:=mod.widgets.robotmanager.InspectorDrawer{width:400 height:Fill visible:false
                                 ScrollYView{width:Fill height:Fill flow:Down
@@ -336,14 +338,18 @@ impl RobotManagerPanel {
                         }
                     }
                 }
-                rm_models_page:=View{width:Fill height:Fill flow:Right spacing:0 padding:4 visible:false
+                rm_models_page:=View{width:Fill height:Fill flow:Right spacing:0 padding:0 visible:false
                     rm_columns:=View{width:Fill height:Fill flow:Right spacing:0 show_bg:true draw_bg.color:#x00000000
-                        rm_left_col:=View{width:268 height:Fill flow:Down
-                            mod.widgets.robotics.Page{width:Fill height:Fill padding:12 spacing:8
-                                View{width:Fill height:30 flow:Right spacing:6 align:Align{y:0.5}
+                        rm_left_col:=View{width:284 height:Fill flow:Down
+                            mod.widgets.robotics.Page{width:Fill height:Fill padding:12 spacing:8 show_bg:true draw_bg+:{pixel:fn(){return mix(#x161B22,#xFFFFFF,self.light)}}
+                                View{width:Fill height:32 flow:Right spacing:6 align:Align{y:0.5}
                                     rm_library:=mod.widgets.robotmanager.Title{width:Fill text:"Robot list"}
-                                    rm_refresh:=mod.widgets.robotmanager.Action{width:30 height:28 text:"↻"}
-                                    rm_new:=mod.widgets.robotmanager.Primary{height:28 text:"+ Import"}
+                                    rm_refresh:=mod.widgets.robotmanager.Action{
+                                        width:28 height:28 min_width:28 min_height:28 padding:0.0 spacing:0.0 align:Align{x:0.5 y:0.5}
+                                        icon_walk:Walk{width:14 height:14}
+                                        text:""
+                                    }
+                                    rm_new:=mod.widgets.robotmanager.Primary{height:28 min_height:28 padding:Inset{left:10. right:10. top:0. bottom:0.} text:"+ Import"}
                                 }
                                 rm_search:=mod.widgets.robotmanager.Input{empty_text:"Search"}
                                 View{width:Fill height:28 flow:Right spacing:4
@@ -357,9 +363,7 @@ impl RobotManagerPanel {
                                 rm_show_archived:=mod.widgets.robotmanager.Action{width:Fill text:"Show archived"}
                             }
                         }
-                    rm_split_left:=View{width:10 height:Fill cursor:MouseCursor.ColResize align:Align{x:0.5 y:0.5} show_bg:true draw_bg.color:#x00000000
-                        View{width:3 height:56 show_bg:true draw_bg.color:#x7A8496}
-                    }
+                    rm_split_left:=mod.widgets.robotics.Page{width:1 height:Fill cursor:MouseCursor.ColResize show_bg:true draw_bg+:{active:instance(0.0) pixel:fn(){return mix(mix(#x2A313C,#xE2E6ED,self.light),mix(#x60A5FA,#x2563EB,self.light),self.active)}}}
                     rm_center_col:=mod.widgets.robotics.Page{width:Fill height:Fill padding:8 spacing:6
                         rm_preview_state:=mod.widgets.robotmanager.Caption{max_lines:2 text:""}
                         View{width:Fill height:Fill flow:Overlay
@@ -396,11 +400,9 @@ impl RobotManagerPanel {
                         }
                         rm_capabilities:=mod.widgets.robotmanager.Caption{text:"" max_lines:3}
                     }
-                    rm_split_right:=View{width:10 height:Fill cursor:MouseCursor.ColResize align:Align{x:0.5 y:0.5} show_bg:true draw_bg.color:#x00000000
-                        View{width:3 height:56 show_bg:true draw_bg.color:#x7A8496}
-                    }
+                    rm_split_right:=mod.widgets.robotics.Page{width:1 height:Fill cursor:MouseCursor.ColResize show_bg:true draw_bg+:{active:instance(0.0) pixel:fn(){return mix(mix(#x2A313C,#xE2E6ED,self.light),mix(#x60A5FA,#x2563EB,self.light),self.active)}}}
                     rm_right_col:=View{width:328 height:Fill flow:Down
-                        rm_inspector:=mod.widgets.robotics.Page{width:Fill height:Fill padding:10 spacing:8
+                        rm_inspector:=mod.widgets.robotics.Page{width:Fill height:Fill padding:12 spacing:8 show_bg:true draw_bg+:{pixel:fn(){return mix(#x161B22,#xFFFFFF,self.light)}}
                             View{width:0 height:0 visible:false
                                 rm_browse:=mod.widgets.robotmanager.Action{width:0 height:0 visible:false text:"Overview"}
                                 rm_configure_mode:=mod.widgets.robotmanager.Action{width:0 height:0 visible:false text:"Params & config"}
@@ -421,18 +423,18 @@ impl RobotManagerPanel {
                                         }
                                         View{
                                             width:Fill height:30 flow:Right align:Align{y:0.5}
-                                            padding:Inset{left:10. right:10. top:0. bottom:0.} spacing:3.
+                                            padding:Inset{left:10. right:10. top:0. bottom:0.} spacing:6.
                                             rm_cfg_ghost:=Label{
                                                 width:Fit height:Fit padding:0. text:"▸ 基座与场景配置"
                                                 draw_text+:{
                                                     color:#x00000000
-                                                    text_style:mod.widgets.robotmanager.Text{font_size:12.0}
+                                                    text_style:mod.widgets.robotmanager.Text{font_size:10.5}
                                                 }
                                             }
                                             View{
-                                                width:15 height:22 align:Align{x:0.5 y:0.0}
+                                                width:16 height:30 align:Align{x:0.5 y:0.5}
                                                 rm_cfg_help:=View{
-                                                    width:14 height:14 align:Align{x:0.5 y:0.5}
+                                                    width:16 height:16 align:Align{x:0.5 y:0.5}
                                                     show_bg:true
                                                     draw_bg+:{
                                                         pixel:fn(){
@@ -774,7 +776,7 @@ impl RobotManagerPanel {
                     }
                 }
                 View{width:0 height:0 flow:Overlay
-                    rm_toast:=Tooltip{content+:{padding:12 tooltip_label+:{width:320 max_lines:5 draw_text+:{text_style:mod.widgets.robotmanager.Text{font_size:12.}}}}}
+                    rm_toast:=Tooltip{content+:{padding:Inset{left:14 right:14 top:10 bottom:10} draw_bg+:{color:#xECFDF5 border_color:#x22C55E border_size:1.0 border_radius:6.0} tooltip_label+:{width:300 padding:0.0 max_lines:4 draw_text+:{color:#x14532D text_style:mod.widgets.robotmanager.Text{font_size:11.0}}}}}
                     rm_help_tip:=Tooltip{content+:{padding:Inset{left:10. right:10. top:6. bottom:6.} tooltip_label+:{width:Fit max_lines:1 text:"设置机器人能不能移动，并配好仿真场地。" draw_text+:{color:#x20242A text_style:mod.widgets.robotmanager.Text{font_size:10.5}}}}}
                     rm_confirm:=Modal{fade_ms:100 content+:{width:520 height:Fit flow:Down padding:20 spacing:14 show_bg:true
                         draw_bg+:{color:uniform(#xFFFFFF) border_color:uniform(#xCBD5E1) pixel:fn(){let sdf=Sdf2d.viewport(self.pos*self.rect_size) sdf.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,8.) sdf.fill_keep(self.color) sdf.stroke(self.border_color,1.) return sdf.result}}
@@ -801,13 +803,13 @@ impl RobotManagerPanel {
                                 rm_wizard_step1_box:=View{width:Fill height:Fit flow:Down spacing:10
                                     rm_wiz_step1_hint:=mod.widgets.robotmanager.Caption{max_lines:2 text:"第 1 步 / 共 2 步：请选择要接入的实体机器人机型（不同机型将进入专属配置路径，互不混杂）"}
                                     View{width:Fill height:Fit flow:Right spacing:10
-                                        rm_wiz_preset_g1:=mod.widgets.robotmanager.Action{width:Fill height:Fit min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:12 bottom:12} text:"Unitree G1 双臂人形 (23-DoF + Dex1)  ·  以太网 / 局域网"}
-                                        rm_wiz_preset_so101:=mod.widgets.robotmanager.Action{width:Fill height:Fit min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:12 bottom:12} text:"SO-101 桌面机械臂 (6-DoF)  ·  USB 串口直连"}
-                                        rm_wiz_preset_so100:=mod.widgets.robotmanager.Action{width:Fill height:Fit min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:12 bottom:12} text:"SO-100 桌面机械臂 (6-DoF)  ·  USB 串口直连"}
+                                        rm_wiz_preset_g1:=mod.widgets.robotmanager.Action{width:Fill height:68 min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:10 bottom:10} label_walk:Walk{width:Fill height:Fit} label_align:Align{x:0.0 y:0.5} draw_text+:{max_lines:2 text_overflow:Ellipsis} text:"Unitree G1 双臂人形\n23-DoF + Dex1 · 以太网 / 局域网"}
+                                        rm_wiz_preset_so101:=mod.widgets.robotmanager.Action{width:Fill height:68 min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:10 bottom:10} label_walk:Walk{width:Fill height:Fit} label_align:Align{x:0.0 y:0.5} draw_text+:{max_lines:2 text_overflow:Ellipsis} text:"SO-101 桌面机械臂\n6-DoF · USB 串口直连"}
+                                        rm_wiz_preset_so100:=mod.widgets.robotmanager.Action{width:Fill height:68 min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:10 bottom:10} label_walk:Walk{width:Fill height:Fit} label_align:Align{x:0.0 y:0.5} draw_text+:{max_lines:2 text_overflow:Ellipsis} text:"SO-100 桌面机械臂\n6-DoF · USB 串口直连"}
                                     }
                                     View{width:Fill height:Fit flow:Right spacing:10
-                                        rm_wiz_preset_nano:=mod.widgets.robotmanager.Action{width:Fill height:Fit min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:12 bottom:12} text:"Adora Nano 双臂移动机器人  ·  USB 底盘与串口总线"}
-                                        rm_wiz_preset_custom:=mod.widgets.robotmanager.Action{width:Fill height:Fit min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:12 bottom:12} text:"自定义扩展机型 (高级手动配置)"}
+                                        rm_wiz_preset_nano:=mod.widgets.robotmanager.Action{width:Fill height:68 min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:10 bottom:10} label_walk:Walk{width:Fill height:Fit} label_align:Align{x:0.0 y:0.5} draw_text+:{max_lines:2 text_overflow:Ellipsis} text:"Adora Nano 双臂移动机器人\nUSB 底盘与串口总线"}
+                                        rm_wiz_preset_custom:=mod.widgets.robotmanager.Action{width:Fill height:68 min_height:68 align:Align{x:0.0 y:0.5} padding:Inset{left:14 right:14 top:10 bottom:10} label_walk:Walk{width:Fill height:Fit} label_align:Align{x:0.0 y:0.5} draw_text+:{max_lines:2 text_overflow:Ellipsis} text:"自定义扩展机型\n高级手动配置"}
                                     }
                                 }
                                 rm_wizard_step2_box:=View{width:Fill height:Fit flow:Down spacing:8 visible:false
@@ -922,6 +924,7 @@ impl RobotManagerPanel {
             theme: None,
             toast: None,
             toast_shown: false,
+            toast_is_error: false,
             last_scene_hint: String::new(),
             serial: 0,
             config_section_expanded: false,
@@ -934,6 +937,7 @@ impl RobotManagerPanel {
             sim_playing: false,
             sim_play_started: None,
             sim_frame_idx: 0,
+            refresh_spin_started: None,
             physical: crate::physical_tab::PhysicalTabState::load_default(),
             fleet_cards_sig: String::new(),
             fleet_edit_btns: Vec::new(),
@@ -1001,7 +1005,21 @@ impl RobotManagerPanel {
     fn clicked(&self, cx: &mut Cx, path: &[LiveId], a: &Actions) -> bool {
         self.root.button(cx, path).clicked(a)
     }
+    fn apply_toast_tone(&self, cx: &mut Cx) {
+        let light = dorobot_studio_core::ui::frame::light_mode() > 0.5;
+        style::apply_toast_theme(cx, &self.root, light, self.toast_is_error);
+    }
     fn notice(&mut self, cx: &mut Cx, text: &str) {
+        self.toast_is_error = false;
+        self.apply_toast_tone(cx);
+        self.root.label(cx, ids!(rm_status)).set_text(cx, text);
+        self.root.tooltip(cx, ids!(rm_toast)).set_text(cx, text);
+        self.toast = Some(Instant::now() + Duration::from_secs(5));
+        self.toast_shown = false;
+    }
+    fn notice_error(&mut self, cx: &mut Cx, text: &str) {
+        self.toast_is_error = true;
+        self.apply_toast_tone(cx);
         self.root.label(cx, ids!(rm_status)).set_text(cx, text);
         self.root.tooltip(cx, ids!(rm_toast)).set_text(cx, text);
         self.toast = Some(Instant::now() + Duration::from_secs(5));
@@ -1068,11 +1086,11 @@ impl RobotManagerPanel {
             "srdf" => Some("rm_browse_srdf"),
             _ => None,
         } {
-            let row=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* View{width:Fill height:30 flow:Right spacing:4}});WidgetRef::script_from_value(vm,value)});
+            let row=cx.with_vm(|vm|{let value=script_eval!(vm,{use mod.prelude.widgets.* use mod.widgets.* View{width:Fill height:34 flow:Right spacing:6 align:Align{y:0.5}}});WidgetRef::script_from_value(vm,value)});
             self.append(cx, &row, w.clone());
             self.action(cx, &row, id, "选择", "Choose");
             let mut button = row.widget(cx, &[LiveId::from_str(id)]);
-            script_apply_eval!(cx,button,{width:72});
+            script_apply_eval!(cx,button,{width:72 height:34 min_height:34});
             self.append(cx, parent, row);
             self.fields.insert(key, w);
             return;
@@ -1619,7 +1637,6 @@ impl RobotManagerPanel {
             (ids!(rm_list_btn_register), "+ 注册实体机", "+ Register Physical"),
             (ids!(rm_new), "+ 导入", "+ Import"),
             (ids!(rm_fit), "⌖ 重置视角", "⌖ Reset view"),
-            (ids!(rm_refresh), "↻", "↻"),
             (ids!(rm_library), "机器人列表", "Robot list"),
             (ids!(rm_configurations), "已保存配置", "Saved configurations"),
             (ids!(rm_browse), "概览与启动", "Overview"),
@@ -1704,11 +1721,11 @@ impl RobotManagerPanel {
             (ids!(rm_wizard_back_step1), "← 重选机型", "← Change Model"),
             (ids!(rm_wizard_scout_btn), "扫描局域网在线设备", "Scan LAN Devices"),
             (ids!(rm_phys_scan_ports_btn), "扫描本机 USB 串口", "Scan USB Serial Ports"),
-            (ids!(rm_wiz_preset_g1), "Unitree G1 双臂人形 (23-DoF + Dex1)  ·  以太网 / 局域网", "Unitree G1 Humanoid (23-DoF + Dex1)  ·  Ethernet / LAN"),
-            (ids!(rm_wiz_preset_so101), "SO-101 桌面机械臂 (6-DoF)  ·  USB 串口直连", "SO-101 Desktop Arm (6-DoF)  ·  USB Serial"),
-            (ids!(rm_wiz_preset_so100), "SO-100 桌面机械臂 (6-DoF)  ·  USB 串口直连", "SO-100 Desktop Arm (6-DoF)  ·  USB Serial"),
-            (ids!(rm_wiz_preset_nano), "Adora Nano 双臂移动机器人  ·  USB 底盘与串口总线", "Adora Nano Mobile Manipulator  ·  USB Base & Serial"),
-            (ids!(rm_wiz_preset_custom), "自定义扩展机型 (高级手动配置)", "Custom Robot Model (Advanced)"),
+            (ids!(rm_wiz_preset_g1), "Unitree G1 双臂人形\n23-DoF + Dex1 · 以太网 / 局域网", "Unitree G1 Humanoid\n23-DoF + Dex1 · Ethernet / LAN"),
+            (ids!(rm_wiz_preset_so101), "SO-101 桌面机械臂\n6-DoF · USB 串口直连", "SO-101 Desktop Arm\n6-DoF · USB Serial"),
+            (ids!(rm_wiz_preset_so100), "SO-100 桌面机械臂\n6-DoF · USB 串口直连", "SO-100 Desktop Arm\n6-DoF · USB Serial"),
+            (ids!(rm_wiz_preset_nano), "Adora Nano 双臂移动机器人\nUSB 底盘与串口总线", "Adora Nano Mobile Manipulator\nUSB Base & Serial"),
+            (ids!(rm_wiz_preset_custom), "自定义扩展机型\n高级手动配置", "Custom Robot Model\nAdvanced Manual Setup"),
             (ids!(rm_teleop_title), "内嵌遥操测试（仅测试模式 · 不创建任务 / 不写数据集）", "Embedded Teleop Test (test-only · no tasks / no dataset writes)"),
             (ids!(rm_teleop_lbl_target), "控制目标", "Target Robot"),
             (ids!(rm_teleop_lbl_source), "指令来源", "Control Source"),
@@ -4463,7 +4480,7 @@ impl RobotManagerPanel {
                 let row = cx.with_vm(|vm| {
                     let v = script_eval!(vm, {
                         use mod.prelude.widgets.* use mod.widgets.*
-                        View{width:Fill height:Fit flow:Right{wrap:true} spacing:6}
+                        View{width:Fill height:Fit flow:Right{wrap:true} spacing:6 align:Align{y:0.5}}
                     });
                     WidgetRef::script_from_value(vm, v)
                 });
@@ -4572,7 +4589,7 @@ impl RobotManagerPanel {
                 let row = cx.with_vm(|vm| {
                     let v = script_eval!(vm, {
                         use mod.prelude.widgets.* use mod.widgets.*
-                        View{width:Fill height:Fit flow:Right{wrap:true} spacing:6}
+                        View{width:Fill height:Fit flow:Right{wrap:true} spacing:6 align:Align{y:0.5}}
                     });
                     WidgetRef::script_from_value(vm, v)
                 });
@@ -4739,7 +4756,7 @@ impl RobotManagerPanel {
                 let row = cx.with_vm(|vm| {
                     let v = script_eval!(vm, {
                         use mod.prelude.widgets.* use mod.widgets.*
-                        View{width:Fill height:Fit flow:Right{wrap:true} spacing:6}
+                        View{width:Fill height:Fit flow:Right{wrap:true} spacing:6 align:Align{y:0.5}}
                     });
                     WidgetRef::script_from_value(vm, v)
                 });
@@ -5839,13 +5856,17 @@ impl PluginPanel for RobotManagerPanel {
                     && (self.mode != Mode::Import || import.reference.id == self.import_id)
                 {
                     self.last_import = key;
-                    let phase = match import.phase.as_str() {
-                        "validating" => self.tr("正在校验", "Validating"),
-                        "completed" => self.tr("导入完成", "Import complete"),
-                        _ => self.tr("导入失败", "Import failed"),
+                    let (phase, is_error) = match import.phase.as_str() {
+                        "validating" => (self.tr("正在校验", "Validating"), false),
+                        "completed" => (self.tr("导入完成", "Import complete"), false),
+                        _ => (self.tr("导入失败", "Import failed"), true),
                     };
                     let text = format!("{phase}: {}", diagnostic(&import.message, self.language));
-                    self.notice(cx, &text);
+                    if is_error {
+                        self.notice_error(cx, &text);
+                    } else {
+                        self.notice(cx, &text);
+                    }
                     if import.phase == "completed" {
                         self.select_asset(cx, s, import.reference.clone());
                     }
@@ -5926,9 +5947,50 @@ impl PluginPanel for RobotManagerPanel {
                 }
                 Err(e) => {
                     self.build(cx, s);
-                    self.notice(cx, &diagnostic(&e, self.language));
+                    self.notice_error(cx, &diagnostic(&e, self.language));
                 }
             }
+        }
+        {
+            let light = dorobot_studio_core::ui::frame::light_mode() > 0.5;
+            let spin_angle = if let Some(started) = self.refresh_spin_started {
+                let t = (started.elapsed().as_secs_f64() / 0.55).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                if t >= 1.0 {
+                    self.refresh_spin_started = None;
+                    0.0_f32
+                } else {
+                    (eased * std::f64::consts::TAU) as f32
+                }
+            } else {
+                0.0_f32
+            };
+            let refresh_w = self.root.widget(cx, ids!(rm_refresh));
+            if let Some(mut btn) = refresh_w.borrow_mut::<Button>() {
+                let mut changed = false;
+                if btn.draw_icon.svg_doc.is_none() {
+                    btn.draw_icon
+                        .load_from_str(dorobot_robotics_ui::web_kit::ICON_ROTATE_CW);
+                    changed = true;
+                }
+                let want_color = dorobot_robotics_ui::web_kit::hex_vec4f(if light {
+                    0x1A202C
+                } else {
+                    0xEEF2F7
+                });
+                if btn.draw_icon.color != want_color {
+                    btn.draw_icon.color = want_color;
+                    changed = true;
+                }
+                if (btn.draw_icon.rotation - spin_angle).abs() > 1e-4 {
+                    btn.draw_icon.rotation = spin_angle;
+                    changed = true;
+                }
+                if changed {
+                    btn.draw_icon.redraw(cx);
+                    btn.redraw(cx);
+                }
+            };
         }
         if self.sim_playing && self.preview_loaded {
             if let (Some(started), Some(total)) = (
@@ -5999,7 +6061,7 @@ impl PluginPanel for RobotManagerPanel {
             self.root.widget(cx, ids!(rm_hw_page)).set_visible(cx, false);
         }
         let previous_theme = self.theme;
-        style::theme(cx, &self.root, &mut self.theme);
+        style::theme_with_toast(cx, &self.root, &mut self.theme, self.toast_is_error);
         self.sync_primary_tab_chrome(cx);
         if self.theme != previous_theme {
             self.fleet_cards_sig.clear();
@@ -6080,28 +6142,21 @@ impl PluginPanel for RobotManagerPanel {
         self.sync_header_estop(cx, context.backend);
         if self.toast.is_some_and(|t| t > Instant::now()) {
             if !self.toast_shown {
-                let mut rect = self
-                    .root
-                    .widget(cx, ids!(rm_viewport))
-                    .area()
-                    .clipped_rect(cx);
-                if rect.size.x <= 1.0 || rect.size.y <= 1.0 {
-                    rect = self.root.area().clipped_rect(cx);
-                }
+                let rect = self.root.area().clipped_rect(cx);
                 if rect.size.x > 0. && rect.size.y > 0. {
                     self.root.tooltip(cx, ids!(rm_toast)).show_anchored(
                         cx,
                         tooltip::TooltipAnchor {
                             rect: Rect {
                                 pos: dvec2(
-                                    rect.pos.x + rect.size.x * 0.5,
-                                    rect.pos.y + rect.size.y * 0.5,
+                                    (rect.pos.x + rect.size.x - 180.0).max(rect.pos.x + 16.0),
+                                    rect.pos.y + 12.0,
                                 ),
                                 size: dvec2(1., 1.),
                             },
-                            side: tooltip::TooltipPosition::Top,
+                            side: tooltip::TooltipPosition::Bottom,
                             gap: 0.,
-                            natural_width: Some(320.),
+                            natural_width: Some(340.),
                         },
                     );
                     self.toast_shown = true;
@@ -7432,7 +7487,7 @@ impl PluginPanel for RobotManagerPanel {
                             "local model folder was not found automatically; click Choose to pick it.",
                         )
                     );
-                    self.notice(cx, &msg);
+                    self.notice_error(cx, &msg);
                 }
                 return true;
             }
@@ -7478,7 +7533,7 @@ impl PluginPanel for RobotManagerPanel {
                             "Ensure URDF and mesh assets are valid before running physics simulation.",
                         )
                         .to_string();
-                    self.notice(cx, &msg);
+                    self.notice_error(cx, &msg);
                 } else {
                     match self.sim_runner.start(s.data_root.clone(), asset) {
                         Ok(()) => {
@@ -7492,7 +7547,7 @@ impl PluginPanel for RobotManagerPanel {
                                 .to_string();
                             self.notice(cx, &msg);
                         }
-                        Err(e) => self.notice(cx, &diagnostic(&e, self.language)),
+                        Err(e) => self.notice_error(cx, &diagnostic(&e, self.language)),
                     }
                 }
             }
@@ -7579,7 +7634,7 @@ impl PluginPanel for RobotManagerPanel {
                 let name = self.input("meta_name");
                 let profile = self.input("meta_profile");
                 if name.is_empty() {
-                    self.notice(
+                    self.notice_error(
                         cx,
                         self.tr("请填写本体显示名称。", "Enter a robot display name."),
                     );
@@ -7606,14 +7661,14 @@ impl PluginPanel for RobotManagerPanel {
         if self.clicked(cx, ids!(rm_import), a) {
             match self.import_request(&s) {
                 Ok(i) => self.confirm(cx, i),
-                Err(e) => self.notice(cx, &e),
+                Err(e) => self.notice_error(cx, &e),
             }
             return true;
         }
         if self.clicked(cx, ids!(rm_configure), a) {
             match self.config_request() {
                 Ok(i) => self.confirm(cx, i),
-                Err(e) => self.notice(cx, &e),
+                Err(e) => self.notice_error(cx, &e),
             }
             return true;
         }
@@ -7737,7 +7792,7 @@ impl PluginPanel for RobotManagerPanel {
                             "Choose a saved single-robot scene.",
                         )
                         .to_string();
-                    self.notice(cx, &text);
+                    self.notice_error(cx, &text);
                 }
                 return true;
             }
@@ -7765,9 +7820,12 @@ impl PluginPanel for RobotManagerPanel {
             return true;
         }
         if self.clicked(cx, ids!(rm_refresh), a) {
+            self.refresh_spin_started = Some(Instant::now());
             backend.dispatch(Intent::Robotics(RoboticsIntent::Refresh));
+            self.list_signature.clear();
             self.preview_key.clear();
             self.refresh_preview(cx, &s);
+            self.root.widget(cx, ids!(rm_refresh)).redraw(cx);
             return true;
         }
         false
@@ -7776,7 +7834,7 @@ impl PluginPanel for RobotManagerPanel {
         self.navigation.take()
     }
     fn on_navigation_error(&mut self, cx: &mut Cx, message: &str) {
-        self.notice(cx, message);
+        self.notice_error(cx, message);
     }
     fn on_disable(&mut self, cx: &mut Cx) {
         self.pending = None;

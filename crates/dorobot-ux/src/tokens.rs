@@ -191,10 +191,10 @@ script_mod! {
     mod.widgets.nx.ESTOP_BG_L = #xC62828
     mod.widgets.nx.ESTOP_FG = #xFFFFFF
 
-    // Makepad uses cap-height metrics, not the rendered glyph bounds. PingFang
-    // still sits low in compact faces; this optical correction is measured
-    // against the rasterized labels, including symbols and descenders.
-    mod.widgets.Button.draw_text.temp_y_shift = #(if cfg!(target_os = "macos") { -0.12f64 } else { 0.0f64 })
+    // Makepad uses cap-height metrics, not the rendered glyph bounds. With
+    // `ink_centered = true` already active, a gentle optical nudge keeps
+    // PingFang button labels centered alongside `Label` pills on macOS.
+    mod.widgets.Button.draw_text.temp_y_shift = #(if cfg!(target_os = "macos") { -0.04f64 } else { 0.0f64 })
     mod.widgets.Button.draw_text.ink_centered = true
 
     // ----------------------------------------------------------------- type --

@@ -574,7 +574,7 @@ script_mod! {
         }}
     }
     mod.widgets.robotics.Action=mod.widgets.nx.NxBtn{height:32 min_height:32 min_width:32 margin:0.0 align:Align{x:0.5 y:0.5} padding:Inset{left:12 right:12 top:0 bottom:0}
-        draw_text +:{text_style:mod.widgets.robotics.Text{font_size:10.5} get_color:fn(){return mix(mix(mix(#xEEF2F7,#x1A202C,self.light),#xFFFFFF,self.on),mix(#x7A8390,#x525C6A,self.light),self.disabled)}}
+        draw_text +:{temp_y_shift:0.0 ink_centered:true text_style:mod.widgets.robotics.Text{font_size:10.5} get_color:fn(){return mix(mix(mix(#xEEF2F7,#x1A202C,self.light),#xFFFFFF,self.on),mix(#x7A8390,#x525C6A,self.light),self.disabled)}}
         draw_bg +:{pixel:fn(){
             let sdf=Sdf2d.viewport(self.pos*self.rect_size)
             sdf.box(0.5,0.5,self.rect_size.x-1.0,self.rect_size.y-1.0,4.0)
@@ -736,7 +736,7 @@ script_mod! {
             mark_color_active:#xFFFFFF mark_color_active_hover:#xFFFFFF mark_color_focus:#xFFFFFF
         }
     }
-    mod.widgets.robotics.FilterChip=mod.widgets.robotics.Action{width:Fit height:24 min_height:24 min_width:28 padding:Inset{left:8 right:8 top:0 bottom:0}
+    mod.widgets.robotics.FilterChip=mod.widgets.robotics.Action{width:Fit height:28 min_height:28 min_width:28 padding:Inset{left:10 right:10 top:0 bottom:0}
         draw_text +:{text_style:mod.widgets.robotics.Text{font_size:9.5} get_color:fn(){return mix(mix(mix(#xCBD5E1,#x334155,self.light),#xFFFFFF,self.on),mix(#x7A8390,#x525C6A,self.light),self.disabled)}}
         draw_bg +:{pixel:fn(){
             let sdf=Sdf2d.viewport(self.pos*self.rect_size)
@@ -804,6 +804,8 @@ script_mod! {
         }}
     }
     mod.widgets.robotics.ResourceRow=mod.widgets.robotics.Action{width:Fill align:Align{x:0.0 y:0.5}
+        label_walk:Walk{width:Fill height:Fit}
+        draw_text +:{max_lines:1 text_overflow:Ellipsis}
         draw_bg +:{pixel:fn(){
             let sdf=Sdf2d.viewport(self.pos*self.rect_size)
             sdf.box(0.0,0.0,self.rect_size.x,self.rect_size.y,0.0)
@@ -870,15 +872,15 @@ script_mod! {
         sdf.fill(arrow)
         return sdf.result
     }} draw_text +:{text_style:mod.widgets.robotics.Text{font_size:10.5}}}
-    mod.widgets.robotics.TextLabel=Label{draw_text +:{light:instance(1.0) muted:instance(0.0) get_color:fn(){return mix(mix(#xE6EDF3,#x111827,self.light),mix(#x8B949E,#x5D6878,self.light),self.muted)}}}
+    mod.widgets.robotics.TextLabel=Label{padding:0.0 draw_text +:{light:instance(1.0) muted:instance(0.0) get_color:fn(){return mix(mix(#xE6EDF3,#x111827,self.light),mix(#x8B949E,#x5D6878,self.light),self.muted)}}}
     mod.widgets.robotics.Title=mod.widgets.robotics.TextLabel{width:Fill max_lines:1 text_overflow:Ellipsis draw_text +:{text_style:mod.widgets.robotics.Heading{font_size:11.0}}}
     mod.widgets.robotics.Section=mod.widgets.robotics.TextLabel{width:Fill max_lines:1 text_overflow:Ellipsis draw_text +:{text_style:mod.widgets.robotics.Heading{font_size:11.0}}}
     mod.widgets.robotics.Body=mod.widgets.robotics.TextLabel{width:Fill max_lines:4 draw_text +:{text_style:mod.widgets.robotics.Text{font_size:10.5}}}
-    mod.widgets.robotics.PinValue=Label{width:Fit max_lines:1 draw_text +:{light:instance(1.0) text_style:mod.widgets.robotics.Heading{font_size:15.0} get_color:fn(){return mix(#xEAF2FF,#x102A54,self.light)}}}
-    mod.widgets.robotics.ShortUrlText=Label{width:Fill max_lines:2 text_overflow:Ellipsis draw_text +:{light:instance(1.0) text_style:mod.widgets.robotics.Heading{font_size:10.5} get_color:fn(){return mix(#xEAF2FF,#x102A54,self.light)}}}
+    mod.widgets.robotics.PinValue=Label{width:Fit padding:0.0 max_lines:1 draw_text +:{light:instance(1.0) text_style:mod.widgets.robotics.Heading{font_size:15.0} get_color:fn(){return mix(#xEAF2FF,#x102A54,self.light)}}}
+    mod.widgets.robotics.ShortUrlText=Label{width:Fill padding:0.0 max_lines:2 text_overflow:Ellipsis draw_text +:{light:instance(1.0) text_style:mod.widgets.robotics.Heading{font_size:10.5} get_color:fn(){return mix(#xEAF2FF,#x102A54,self.light)}}}
     mod.widgets.robotics.FieldLabel=mod.widgets.robotics.TextLabel{width:Fill max_lines:2 draw_text +:{text_style:mod.widgets.robotics.Text{font_size:9.5} get_color:fn(){return mix(#xB0BAC7,#x434D5B,self.light)}}}
     mod.widgets.robotics.Caption=mod.widgets.robotics.TextLabel{width:Fill max_lines:3 draw_text +:{muted:1.0 text_style:mod.widgets.robotics.Text{font_size:9.0}}}
-    mod.widgets.robotics.Notice=Label{width:Fill max_lines:4 draw_text +:{
+    mod.widgets.robotics.Notice=Label{width:Fill padding:0.0 max_lines:4 draw_text +:{
         light:instance(1.0) error:instance(0.0)
         text_style:mod.widgets.robotics.Text{font_size:10.5}
         get_color:fn(){return mix(mix(#xECEFF4,#x20242A,self.light),mix(#xFF6961,#xB42318,self.light),self.error)}

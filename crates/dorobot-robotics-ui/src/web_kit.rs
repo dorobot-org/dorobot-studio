@@ -20,6 +20,7 @@ pub const ICON_SHIELD_CHECK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" 
 pub const ICON_LAYERS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>"##;
 pub const ICON_ACTIVITY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>"##;
 pub const ICON_RADIO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>"##;
+pub const ICON_ROTATE_CW: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>"##;
 
 pub fn hex_vec4f(rgb: u32) -> Vec4f {
     vec4(
@@ -115,8 +116,9 @@ script_mod! {
     // Monospace ID badge label (`RobotoMono-Regular.ttf` bundled in `dorobot-ux`).
     // Uses `robotics.Page` base so live Light/Dark toggles keep bg + text in sync (`P1-3`).
     mod.widgets.web.MonoChip = mod.widgets.robotics.Page{
-        width: Fit max_width: 196.0 height: 22 flow: Right align: Align{y: 0.5}
-        padding: Inset{left: 7.0 right: 7.0 top: 1.0 bottom: 1.5}
+        width: Fit max_width: 196.0 height: 22 flow: Right align: Align{x: 0.5 y: 0.5}
+        padding: Inset{left: 8.0 right: 8.0 top: 0.0 bottom: 0.0}
+        clip_x: true
         show_bg: true
         draw_bg +: {
             pixel: fn() {
@@ -128,7 +130,7 @@ script_mod! {
             }
         }
         mono_text := Label{
-            width: Fit max_lines: 1 text_overflow: Ellipsis text: ""
+            width: Fit max_width: 180.0 padding: 0.0 max_lines: 1 text_overflow: Ellipsis text: ""
             draw_text +: {
                 light: instance(1.0)
                 text_style: mod.widgets.nx.FONT_MONO{font_size: 8.5}
@@ -139,8 +141,8 @@ script_mod! {
 
     // Compact outline tag chip (e.g. URDF / MJCF / 23 DoF / 浮动基座).
     mod.widgets.web.OutlineTag = mod.widgets.robotics.Page{
-        width: Fit height: 22 flow: Right align: Align{y: 0.5}
-        padding: Inset{left: 7.0 right: 7.0 top: 1.0 bottom: 1.5}
+        width: Fit height: 22 flow: Right align: Align{x: 0.5 y: 0.5}
+        padding: Inset{left: 8.0 right: 8.0 top: 0.0 bottom: 0.0}
         show_bg: true
         draw_bg +: {
             pixel: fn() {
@@ -152,7 +154,7 @@ script_mod! {
             }
         }
         tag_text := Label{
-            width: Fit max_lines: 1 text: ""
+            width: Fit padding: 0.0 max_lines: 1 text: ""
             draw_text +: {
                 light: instance(1.0)
                 text_style: mod.widgets.robotics.Text{font_size: 8.5}
@@ -167,10 +169,10 @@ script_mod! {
         padding: Inset{left: 14.0 right: 14.0 top: 12.0 bottom: 12.0}
         align: Align{y: 0.5}
         View{
-            width: Fill height: Fit flow: Down spacing: 3.0
-            kpi_label := mod.widgets.robotics.Caption{max_lines: 1 text: ""}
+            width: Fill height: Fit flow: Down spacing: 6.0
+            kpi_label := mod.widgets.robotics.Caption{padding: 0.0 max_lines: 1 text: ""}
             kpi_value := Label{
-                width: Fit max_lines: 1 text: "0"
+                width: Fit padding: 0.0 max_lines: 1 text: "0"
                 draw_text +: {
                     light: instance(1.0)
                     text_style: mod.widgets.robotics.Heading{font_size: 18.0}
@@ -183,7 +185,7 @@ script_mod! {
 
     // Horizontal 12px-rounded card header for pages/panels.
     mod.widgets.web.PageTitle = Label{
-        width: Fit max_lines: 1 text_overflow: Ellipsis text: ""
+        width: Fit padding: 0.0 max_lines: 1 text_overflow: Ellipsis text: ""
         draw_text +: {
             light: instance(1.0)
             text_style: mod.widgets.robotics.Heading{font_size: 15.0}

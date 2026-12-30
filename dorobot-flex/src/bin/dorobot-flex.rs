@@ -25,6 +25,558 @@ use makepad_widgets::*;
 /// against that clock rather than counting frames of its own.
 const PLAYBACK_TIMER_FPS: f64 = 60.0;
 
+/// Minimum usable logical inner dimensions for the primary workbench window and
+/// the secondary replay window. Enforced natively via `NSWindow.setContentMinSize:`
+/// on macOS, native `WM_NORMAL_HINTS` (`PMinSize`) on Linux X11, and
+/// `WindowGeomChange` clamping on Windows. (Native Linux Wayland requires
+/// Makepad HAL `xdg_toplevel.set_min_size` support and is skipped to avoid
+/// Mutter frame stalls.)
+const MIN_MAIN_WINDOW_SIZE: Vec2d = Vec2d { x: 1024.0, y: 680.0 };
+const MIN_REPLAY_WINDOW_SIZE: Vec2d = Vec2d { x: 800.0, y: 560.0 };
+
+fn clamp_window_min_size(inner: Vec2d, min: Vec2d) -> Option<Vec2d> {
+    if !inner.x.is_finite() || !inner.y.is_finite() || inner.x <= 1.0 || inner.y <= 1.0 {
+        return None;
+    }
+    if inner.x + 0.5 < min.x || inner.y + 0.5 < min.y {
+        Some(dvec2(inner.x.max(min.x), inner.y.max(min.y)))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_native_min_window_sizes() {
+    use std::ffi::c_void;
+
+    extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    extern "C" fn apply_on_main_thread(_ctx: *mut c_void) {
+        use std::ffi::{c_char, CStr};
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGSize {
+            width: f64,
+            height: f64,
+        }
+
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+            fn sel_registerName(name: *const c_char) -> *mut c_void;
+            fn objc_msgSend();
+        }
+
+        const NS_WINDOW_STYLE_MASK_RESIZABLE: usize = 1 << 3;
+
+        unsafe {
+            let msg_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_usize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_obj_at: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_cstr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+                std::mem::transmute(objc_msgSend as *const ());
+            let msg_set_min_size: unsafe extern "C" fn(*mut c_void, *mut c_void, CGSize) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+            if ns_app_cls.is_null() {
+                return;
+            }
+            let app = msg_ptr(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+            if app.is_null() {
+                return;
+            }
+            let windows = msg_ptr(app, sel_registerName(c"windows".as_ptr()));
+            if windows.is_null() {
+                return;
+            }
+            let count = msg_usize(windows, sel_registerName(c"count".as_ptr()));
+            let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+            let sel_style_mask = sel_registerName(c"styleMask".as_ptr());
+            let sel_title = sel_registerName(c"title".as_ptr());
+            let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
+            let sel_set_min = sel_registerName(c"setContentMinSize:".as_ptr());
+
+            for idx in 0..count {
+                let win = msg_obj_at(windows, sel_obj_at, idx);
+                if win.is_null() {
+                    continue;
+                }
+                if (msg_usize(win, sel_style_mask) & NS_WINDOW_STYLE_MASK_RESIZABLE) == 0 {
+                    continue;
+                }
+                let title_obj = msg_ptr(win, sel_title);
+                let title = if !title_obj.is_null() {
+                    let cptr = msg_cstr(title_obj, sel_utf8);
+                    if !cptr.is_null() {
+                        CStr::from_ptr(cptr).to_string_lossy()
+                    } else {
+                        std::borrow::Cow::Borrowed("")
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed("")
+                };
+                if !title.contains("DoRobot") {
+                    continue;
+                }
+                let min = if title.contains("Replay") {
+                    MIN_REPLAY_WINDOW_SIZE
+                } else {
+                    MIN_MAIN_WINDOW_SIZE
+                };
+                msg_set_min_size(
+                    win,
+                    sel_set_min,
+                    CGSize {
+                        width: min.x,
+                        height: min.y,
+                    },
+                );
+            }
+        }
+    }
+
+    unsafe {
+        dispatch_async_f(&_dispatch_main_q, std::ptr::null_mut(), apply_on_main_thread);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_macos_native_min_window_sizes() {}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct X11HintAttempt {
+    dpi_bits: u32,
+    applied: bool,
+    attempts: u8,
+    last_try: std::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_X11_MIN_HINTS_APPLIED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, X11HintAttempt>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn invalidate_linux_x11_min_window_cache(window_id: WindowId) {
+    if let Some(cache) = LINUX_X11_MIN_HINTS_APPLIED.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.remove(&window_id.id());
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn invalidate_linux_x11_min_window_cache(_window_id: WindowId) {}
+
+#[cfg(target_os = "linux")]
+fn apply_linux_x11_native_min_window_sizes(
+    window_id: WindowId,
+    dpi_factor: f64,
+    expect_replay: bool,
+) {
+    use std::collections::HashMap;
+    use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    let dpi = if dpi_factor.is_finite() && dpi_factor > 0.0 {
+        dpi_factor
+    } else {
+        1.0
+    };
+    let dpi_bits = (dpi as f32).to_bits();
+    let win_key = window_id.id();
+    let now = Instant::now();
+    const MAX_ATTEMPTS: u8 = 4;
+    const RETRY_COOLDOWN: Duration = Duration::from_millis(250);
+
+    let cache = LINUX_X11_MIN_HINTS_APPLIED.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(&win_key) {
+            if entry.dpi_bits == dpi_bits {
+                if entry.applied
+                    || entry.attempts >= MAX_ATTEMPTS
+                    || now.duration_since(entry.last_try) < RETRY_COOLDOWN
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct XSizeHints {
+        flags: c_long,
+        x: c_int,
+        y: c_int,
+        width: c_int,
+        height: c_int,
+        min_width: c_int,
+        min_height: c_int,
+        max_width: c_int,
+        max_height: c_int,
+        width_inc: c_int,
+        height_inc: c_int,
+        min_aspect_x: c_int,
+        min_aspect_y: c_int,
+        max_aspect_x: c_int,
+        max_aspect_y: c_int,
+        base_width: c_int,
+        base_height: c_int,
+        win_gravity: c_int,
+    }
+
+    const RTLD_LAZY: c_int = 1;
+    const P_MIN_SIZE: c_long = 1 << 4;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+
+    unsafe extern "C" fn ignore_x11_error(_dpy: *mut c_void, _err: *mut c_void) -> c_int {
+        0
+    }
+
+    type XErrorHandlerFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type XSetErrorHandlerFn =
+        unsafe extern "C" fn(Option<XErrorHandlerFn>) -> Option<XErrorHandlerFn>;
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type XDefaultRootWindowFn = unsafe extern "C" fn(*mut c_void) -> c_ulong;
+    type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+    type XGetWindowPropertyFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_ulong,
+        c_long,
+        c_long,
+        c_int,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut *mut c_uchar,
+    ) -> c_int;
+    type XQueryTreeFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut *mut c_ulong,
+        *mut c_uint,
+    ) -> c_int;
+    type XAllocSizeHintsFn = unsafe extern "C" fn() -> *mut XSizeHints;
+    type XGetWMNormalHintsFn =
+        unsafe extern "C" fn(*mut c_void, c_ulong, *mut XSizeHints, *mut c_long) -> c_int;
+    type XSetWMNormalHintsFn = unsafe extern "C" fn(*mut c_void, c_ulong, *mut XSizeHints);
+    type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    #[derive(Clone, Copy)]
+    struct X11MinSizeApi {
+        open: XOpenDisplayFn,
+        close: XCloseDisplayFn,
+        sync: XSyncFn,
+        root: XDefaultRootWindowFn,
+        intern: XInternAtomFn,
+        get_prop: XGetWindowPropertyFn,
+        query_tree: XQueryTreeFn,
+        alloc_hints: XAllocSizeHintsFn,
+        get_hints: XGetWMNormalHintsFn,
+        set_hints: XSetWMNormalHintsFn,
+        free: XFreeFn,
+        set_error_handler: XSetErrorHandlerFn,
+    }
+
+    static X11_API: OnceLock<Option<X11MinSizeApi>> = OnceLock::new();
+    let Some(api) = *X11_API.get_or_init(|| unsafe {
+        let lib = dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY);
+        if lib.is_null() {
+            return None;
+        }
+        let open_sym = dlsym(lib, c"XOpenDisplay".as_ptr());
+        let close_sym = dlsym(lib, c"XCloseDisplay".as_ptr());
+        let sync_sym = dlsym(lib, c"XSync".as_ptr());
+        let root_sym = dlsym(lib, c"XDefaultRootWindow".as_ptr());
+        let intern_sym = dlsym(lib, c"XInternAtom".as_ptr());
+        let prop_sym = dlsym(lib, c"XGetWindowProperty".as_ptr());
+        let tree_sym = dlsym(lib, c"XQueryTree".as_ptr());
+        let alloc_sym = dlsym(lib, c"XAllocSizeHints".as_ptr());
+        let get_hints_sym = dlsym(lib, c"XGetWMNormalHints".as_ptr());
+        let set_hints_sym = dlsym(lib, c"XSetWMNormalHints".as_ptr());
+        let free_sym = dlsym(lib, c"XFree".as_ptr());
+        let err_sym = dlsym(lib, c"XSetErrorHandler".as_ptr());
+        if [
+            open_sym,
+            close_sym,
+            sync_sym,
+            root_sym,
+            intern_sym,
+            prop_sym,
+            tree_sym,
+            alloc_sym,
+            get_hints_sym,
+            set_hints_sym,
+            free_sym,
+            err_sym,
+        ]
+        .iter()
+        .any(|p| p.is_null())
+        {
+            dlclose(lib);
+            return None;
+        }
+        Some(X11MinSizeApi {
+            open: std::mem::transmute(open_sym),
+            close: std::mem::transmute(close_sym),
+            sync: std::mem::transmute(sync_sym),
+            root: std::mem::transmute(root_sym),
+            intern: std::mem::transmute(intern_sym),
+            get_prop: std::mem::transmute(prop_sym),
+            query_tree: std::mem::transmute(tree_sym),
+            alloc_hints: std::mem::transmute(alloc_sym),
+            get_hints: std::mem::transmute(get_hints_sym),
+            set_hints: std::mem::transmute(set_hints_sym),
+            free: std::mem::transmute(free_sym),
+            set_error_handler: std::mem::transmute(err_sym),
+        })
+    }) else {
+        return;
+    };
+
+    unsafe {
+        let dpy = (api.open)(std::ptr::null());
+        if dpy.is_null() {
+            return;
+        }
+
+        let prev_handler = (api.set_error_handler)(Some(ignore_x11_error));
+        let root = (api.root)(dpy);
+        let atom_clients = (api.intern)(dpy, c"_NET_CLIENT_LIST".as_ptr(), 1);
+        let atom_pid = (api.intern)(dpy, c"_NET_WM_PID".as_ptr(), 1);
+        let atom_name = (api.intern)(dpy, c"_NET_WM_NAME".as_ptr(), 1);
+        let atom_wm_name = (api.intern)(dpy, c"WM_NAME".as_ptr(), 1);
+        let my_pid = std::process::id() as c_ulong;
+
+        // Prefer EWMH `_NET_CLIENT_LIST`, falling back to `XQueryTree` on
+        // non-EWMH window managers so bare/minimal WMs are supported too.
+        let mut candidates: Vec<c_ulong> = Vec::new();
+        if atom_clients != 0 {
+            let mut actual_type: c_ulong = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut prop: *mut c_uchar = std::ptr::null_mut();
+            let ok = (api.get_prop)(
+                dpy,
+                root,
+                atom_clients,
+                0,
+                1024,
+                0,
+                0,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            ) == 0;
+            if ok && !prop.is_null() && actual_format == 32 {
+                candidates.extend_from_slice(std::slice::from_raw_parts(
+                    prop as *const c_ulong,
+                    nitems as usize,
+                ));
+            }
+            if !prop.is_null() {
+                (api.free)(prop as *mut c_void);
+            }
+        }
+        if candidates.is_empty() {
+            let mut root_ret: c_ulong = 0;
+            let mut parent_ret: c_ulong = 0;
+            let mut children: *mut c_ulong = std::ptr::null_mut();
+            let mut nchildren: c_uint = 0;
+            if (api.query_tree)(
+                dpy,
+                root,
+                &mut root_ret,
+                &mut parent_ret,
+                &mut children,
+                &mut nchildren,
+            ) != 0
+                && !children.is_null()
+            {
+                candidates.extend_from_slice(std::slice::from_raw_parts(
+                    children,
+                    nchildren as usize,
+                ));
+            }
+            if !children.is_null() {
+                (api.free)(children as *mut c_void);
+            }
+        }
+
+        let mut applied_target = false;
+        if atom_pid != 0 {
+            for win in candidates {
+                let mut pid_type: c_ulong = 0;
+                let mut pid_fmt: c_int = 0;
+                let mut pid_items: c_ulong = 0;
+                let mut pid_after: c_ulong = 0;
+                let mut pid_prop: *mut c_uchar = std::ptr::null_mut();
+                let is_ours = (api.get_prop)(
+                    dpy,
+                    win,
+                    atom_pid,
+                    0,
+                    1,
+                    0,
+                    0,
+                    &mut pid_type,
+                    &mut pid_fmt,
+                    &mut pid_items,
+                    &mut pid_after,
+                    &mut pid_prop,
+                ) == 0
+                    && !pid_prop.is_null()
+                    && pid_fmt == 32
+                    && pid_items >= 1
+                    && *(pid_prop as *const c_ulong) == my_pid;
+                if !pid_prop.is_null() {
+                    (api.free)(pid_prop as *mut c_void);
+                }
+                if !is_ours {
+                    continue;
+                }
+
+                let mut is_dorobot = false;
+                let mut is_replay = false;
+                for name_atom in [atom_name, atom_wm_name] {
+                    if name_atom == 0 || is_dorobot {
+                        continue;
+                    }
+                    let mut name_type: c_ulong = 0;
+                    let mut name_fmt: c_int = 0;
+                    let mut name_items: c_ulong = 0;
+                    let mut name_after: c_ulong = 0;
+                    let mut name_prop: *mut c_uchar = std::ptr::null_mut();
+                    if (api.get_prop)(
+                        dpy,
+                        win,
+                        name_atom,
+                        0,
+                        256,
+                        0,
+                        0,
+                        &mut name_type,
+                        &mut name_fmt,
+                        &mut name_items,
+                        &mut name_after,
+                        &mut name_prop,
+                    ) == 0
+                        && !name_prop.is_null()
+                        && name_fmt == 8
+                    {
+                        let bytes =
+                            std::slice::from_raw_parts(name_prop as *const u8, name_items as usize);
+                        if let Ok(title) = std::str::from_utf8(bytes) {
+                            is_dorobot = title.contains("DoRobot");
+                            is_replay = title.contains("Replay");
+                        }
+                    }
+                    if !name_prop.is_null() {
+                        (api.free)(name_prop as *mut c_void);
+                    }
+                }
+                if !is_dorobot {
+                    continue;
+                }
+
+                let min = if is_replay {
+                    MIN_REPLAY_WINDOW_SIZE
+                } else {
+                    MIN_MAIN_WINDOW_SIZE
+                };
+                let hints = (api.alloc_hints)();
+                if !hints.is_null() {
+                    let mut supplied: c_long = 0;
+                    let _ = (api.get_hints)(dpy, win, hints, &mut supplied);
+                    (*hints).flags |= P_MIN_SIZE;
+                    (*hints).min_width = (min.x * dpi).round() as c_int;
+                    (*hints).min_height = (min.y * dpi).round() as c_int;
+                    (api.set_hints)(dpy, win, hints);
+                    (api.free)(hints as *mut c_void);
+                    if is_replay == expect_replay {
+                        applied_target = true;
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut guard) = cache.lock() {
+            let prev_attempts = guard
+                .get(&win_key)
+                .filter(|e| e.dpi_bits == dpi_bits)
+                .map(|e| e.attempts)
+                .unwrap_or(0);
+            guard.insert(
+                win_key,
+                X11HintAttempt {
+                    dpi_bits,
+                    applied: applied_target,
+                    attempts: prev_attempts.saturating_add(1),
+                    last_try: now,
+                },
+            );
+        }
+        let _ = (api.sync)(dpy, 0);
+        let _ = (api.set_error_handler)(prev_handler);
+        let _ = (api.close)(dpy);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_linux_x11_native_min_window_sizes(
+    _window_id: WindowId,
+    _dpi_factor: f64,
+    _expect_replay: bool,
+) {}
+
+fn should_clamp_window_via_resize_op() -> bool {
+    // On Wayland, `CxOsOp::ResizeWindow` stalls Mutter's frame callbacks and
+    // closes the window. On Linux X11, calling `XMoveWindow`/`XResizeWindow`
+    // mid-drag fights the WM and makes the window jump around; native
+    // `WM_NORMAL_HINTS` (`PMinSize`) enforces a smooth hard stop instead.
+    // On macOS, native `NSWindow.setContentMinSize:` enforces a hard stop.
+    // Keep the resize-op clamp for Windows.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        true
+    }
+}
+
 app_main!(App, font_set: System, font_assets: [INTER_FONT_ASSET]);
 
 // Focused buttons own Space/Return; playback shortcuts must not perform a
@@ -241,7 +793,7 @@ script_mod! {
     //
     // 都是单行/限行的 Label，不建子面板：状态条要薄，不能把主画面挤掉。文字颜色
     // 与 strip 背景同源，用同一个 `light` 实例取值，明暗切换时一起走。
-    let StripText = Label{width: Fit text: "" max_lines: 1 text_overflow: Ellipsis
+    let StripText = Label{width: Fit padding: 0.0 text: "" max_lines: 1 text_overflow: Ellipsis
         draw_text +: {
             light: instance(0.0)
             text_style: mod.widgets.ux.TEXT_META{}
@@ -390,7 +942,7 @@ script_mod! {
                             }
                             Label{width: Fit padding: 0.0 text: "DoRobot"
                                 draw_text +: {color: mod.theme.color_text text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 12.5}}}
-                            brand_tag := View{width: Fit height: 18 align: Align{y: 0.5} padding: Inset{left: 5. right: 5.} show_bg: true
+                            brand_tag := View{width: Fit height: 18 align: Align{x: 0.5 y: 0.5} padding: Inset{left: 5. right: 5. top: 0. bottom: 0.} show_bg: true
                                 draw_bg +: {light: instance(1.0) pixel: fn() {
                                     let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                                     sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 3.0)
@@ -406,10 +958,6 @@ script_mod! {
                                     }}
                             }
                         }
-                        View{width: Fill height: Fit padding: Inset{left: 10. top: 2.}
-                            Label{padding: 0.0 text: "Plugins"
-                                draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}}}
-                        }
                         sidebar_scroll := ScrollYView{width: Fill height: Fill flow: Down
                             View{width: Fill height: Fit flow: Down spacing: 4. padding: Inset{right: 4.}
                                 plugin_tools := View{width: Fill height: Fit flow: Down spacing: 4.}
@@ -421,7 +969,7 @@ script_mod! {
                                             get_color: fn() { return mix(#x8B949E, #x5D6878, self.light) }
                                             text_style: mod.widgets.ux.FONT_MEDIUM{font_size: 8.5}
                                         }}
-                                    subnav_btn_0 := mod.widgets.ux.QuietButton{width: Fill height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
+                                    subnav_btn_0 := mod.widgets.ux.QuietButton{width: Fill height: 30 min_height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
                                         draw_bg +: {light: instance(1.0) on: instance(0.0) pixel: fn(){
                                             let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                                             sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
@@ -440,7 +988,7 @@ script_mod! {
                                             return mix(idle, act, self.on)
                                         }}
                                     }
-                                    subnav_btn_1 := mod.widgets.ux.QuietButton{width: Fill height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
+                                    subnav_btn_1 := mod.widgets.ux.QuietButton{width: Fill height: 30 min_height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
                                         draw_bg +: {light: instance(1.0) on: instance(0.0) pixel: fn(){
                                             let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                                             sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
@@ -459,7 +1007,7 @@ script_mod! {
                                             return mix(idle, act, self.on)
                                         }}
                                     }
-                                    subnav_btn_2 := mod.widgets.ux.QuietButton{width: Fill height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
+                                    subnav_btn_2 := mod.widgets.ux.QuietButton{width: Fill height: 30 min_height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
                                         draw_bg +: {light: instance(1.0) on: instance(0.0) pixel: fn(){
                                             let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                                             sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
@@ -478,7 +1026,7 @@ script_mod! {
                                             return mix(idle, act, self.on)
                                         }}
                                     }
-                                    subnav_btn_3 := mod.widgets.ux.QuietButton{width: Fill height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
+                                    subnav_btn_3 := mod.widgets.ux.QuietButton{width: Fill height: 30 min_height: 30 align: Align{x: 0.0 y: 0.5} padding: Inset{left: 14. right: 8.} text: ""
                                         draw_bg +: {light: instance(1.0) on: instance(0.0) pixel: fn(){
                                             let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                                             sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 4.0)
@@ -529,18 +1077,26 @@ script_mod! {
                                 }}
                         }
                         sidebar_tools_sep := View{width: Fill height: 1 show_bg: true draw_bg +: {light: instance(1.0) pixel: fn() { return mix(#x2A313C, #xE2E6ED, self.light) }}}
-                        sidebar_tools := View{width: Fill height: 30 flow: Right spacing: 4.
+                        sidebar_tools := View{width: Fill height: 30 flow: Right spacing: 4. align: Align{y: 0.5}
                             language_toggle := mod.widgets.ux.QuietButton{
-                                width: 34 height: 30 padding: 0. text: "EN"
+                                width: 34 height: 30 min_height: 30 padding: 0. text: "EN"
                                 a11y_name: "Switch language: English / 简体中文"
                                 draw_bg +: {radius: 4.0}
                             }
-                            appearance := mod.widgets.ux.QuietButton{width: Fill height: 30 text: "Light appearance"
+                            appearance := mod.widgets.ux.QuietButton{width: Fill height: 30 min_height: 30 text: "Light appearance"
                                 draw_bg +: {radius: 4.0}
                             }
                         }
                     }
-                    sidebar_resize := View{width: 8 height: Fill cursor: MouseCursor.ColResize}
+                    sidebar_resize := View{width: 1 height: Fill cursor: MouseCursor.ColResize show_bg: true
+                        draw_bg +: {
+                            light: instance(1.0)
+                            active: instance(0.0)
+                            pixel: fn() {
+                                return mix(mix(#x2A313C, #xE2E6ED, self.light), mix(#x60A5FA, #x2563EB, self.light), self.active)
+                            }
+                        }
+                    }
                     workspace := View{
                         width: Fill height: Fill flow: Down
                         page_header := View{
@@ -562,7 +1118,7 @@ script_mod! {
                                 status := Label{width: Fill height: Fit padding: 0.0 max_lines: 1 text_overflow: Ellipsis text: ""
                                     draw_text +: {color: mod.theme.color_text_disabled text_style: mod.widgets.ux.TEXT_META{}} }
                             }
-                            header_mode_pill := mod.widgets.ux.QuietButton{width: Fit height: 28 padding: Inset{left: 10. right: 10.} text: "● 仿真模式"
+                            header_mode_pill := mod.widgets.ux.QuietButton{width: Fit height: 28 min_height: 28 padding: Inset{left: 10. right: 10. top: 0. bottom: 0.} text: "● 仿真模式"
                                 draw_bg +: {
                                     light: instance(1.0)
                                     real_mode: instance(0.0)
@@ -589,7 +1145,7 @@ script_mod! {
                                     }
                                 }
                             }
-                            header_safety_pill := View{width: Fit height: 28 align: Align{y: 0.5} padding: Inset{left: 10. right: 10.} show_bg: true
+                            header_safety_pill := View{width: Fit height: 28 align: Align{x: 0.5 y: 0.5} padding: Inset{left: 10. right: 10. top: 0. bottom: 0.} show_bg: true
                                 draw_bg +: {
                                     light: instance(1.0)
                                     latched: instance(0.0)
@@ -880,19 +1436,19 @@ script_mod! {
                                 padding: Inset{left: 14. right: 10. top: 0. bottom: 0.}
                                 // 折叠状态下唯一能说明「这一条是什么」的文字。没有
                                 // 它，用户看到的是一排数字与按钮，不知道入口叫节点状态。
-                                strip_title := Label{width: Fit text: "Node status"
+                                strip_title := Label{width: Fit padding: 0.0 text: "Node status"
                                     draw_text +: {
                                         light: instance(0.0)
                                         text_style: mod.widgets.ux.TEXT_TITLE{}
                                         get_color: fn() { return mix(#xF2F2F5, #x1C1C1E, self.light) }
                                     }}
-                                strip_badge := Label{width: Fit text: ""
+                                strip_badge := Label{width: Fit padding: 0.0 text: ""
                                     draw_text +: {
                                         light: instance(0.0)
                                         text_style: mod.widgets.ux.TEXT_CHIP{}
                                         get_color: fn() { return mix(#xB0B0B8, #x5B5B63, self.light) }
                                     }}
-                                strip_device := Label{width: Fit text: ""
+                                strip_device := Label{width: Fit padding: 0.0 text: ""
                                     draw_text +: {
                                         light: instance(0.0)
                                         text_style: mod.widgets.ux.TEXT_META{}
@@ -900,7 +1456,7 @@ script_mod! {
                                     }}
                                 strip_run := StripText{}
                                 strip_summary := StripText{}
-                                strip_toggle := mod.widgets.ux.ToolButton{text: "Expand"}
+                                strip_toggle := mod.widgets.ux.ToolButton{height: 26 min_height: 26 text: "Expand"}
                             }
                             // 故障与链路说明各占一行：一个是「这次运行里出了什么」，
                             // 一个是「这条链路本身怎么了」。混成一句会让人以为是
@@ -1314,6 +1870,8 @@ pub struct App {
     sidebar_width: f64,
     #[rust]
     resizing_sidebar: bool,
+    #[rust]
+    sidebar_resize_hovered: bool,
     #[rust(Screen::Library)]
     data_screen: Screen,
 
@@ -1945,6 +2503,10 @@ impl App {
             if !st_sep.is_empty() {
                 script_apply_eval!(cx, st_sep, { draw_bg +: { light: #(light) } });
             }
+            let mut sb_resize = self.ui.widget(cx, ids!(sidebar_resize));
+            if !sb_resize.is_empty() {
+                script_apply_eval!(cx, sb_resize, { draw_bg +: { light: #(light) } });
+            }
             let mut brand_tag = self.ui.widget(cx, ids!(brand_tag));
             if !brand_tag.is_empty() {
                 script_apply_eval!(cx, brand_tag, { draw_bg +: { light: #(light) } });
@@ -2449,6 +3011,9 @@ impl App {
 
     fn hide_monitor(&mut self, cx: &mut Cx) {
         self.monitor_open = false;
+        if let Some(wid) = self.ui.window(cx, ids!(replay_window)).window_id() {
+            invalidate_linux_x11_min_window_cache(wid);
+        }
         self.ui
             .window(cx, ids!(replay_window))
             .set_visible(cx, false);
@@ -2931,7 +3496,7 @@ mod navigation_tests {
             backend, plugins, started: false, rig_editing: false, external_stream: false,
             workflow_help: false, workflow_more: false, playback_timer: Timer::default(),
             last_tick: None, last_refresh: None, hub_upload: None, folder_request: None,
-            monitor_open: false, sidebar_width: 268.0, resizing_sidebar: false, data_screen: Screen::Play,
+            monitor_open: false, sidebar_width: 268.0, resizing_sidebar: false, sidebar_resize_hovered: false, data_screen: Screen::Play,
             // 产品路径靠 `#[rust(..)]` 的默认值构造，测试这里是字面量，必须逐个写明；
             // 否则 `--tests` 构建缺字段，而 `--bin` 构建照样通过。
             strip: StripSession::new(), strip_view: StripView::Collapsed,
@@ -3150,7 +3715,7 @@ mod navigation_tests {
             backend, plugins, started: false, rig_editing: false, external_stream: false,
             workflow_help: false, workflow_more: false, playback_timer: Timer::default(),
             last_tick: None, last_refresh: None, hub_upload: None, folder_request: None,
-            monitor_open: false, sidebar_width: 268.0, resizing_sidebar: false, data_screen: Screen::Library,
+            monitor_open: false, sidebar_width: 268.0, resizing_sidebar: false, sidebar_resize_hovered: false, data_screen: Screen::Library,
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
             chrome_pill_sig: None,
@@ -5339,32 +5904,144 @@ impl AppMain for App {
         if matches!(event, Event::Shutdown | Event::WindowClosed(_)) {
             self.save_session();
         }
-        match event {
-            Event::MouseDown(e)
-                if Some(e.window_id) == self.ui.window(cx, ids!(main_window)).window_id() =>
-            {
-                self.resizing_sidebar = self
-                    .ui
-                    .widget(cx, ids!(sidebar_resize))
-                    .area()
-                    .rect(cx)
-                    .contains(e.abs);
+        // Bias the 6px grab zone to the right of the 1px divider (`[x, x + 6]`) so
+        // it never steals pointer clicks from `sidebar_scroll`'s flush-right 6px scrollbar.
+        let hit_sidebar_resize = |rect: Rect, pos: DVec2| -> bool {
+            rect.size.x >= 0.5
+                && rect.size.y >= 1.0
+                && pos.x >= rect.pos.x
+                && pos.x <= rect.pos.x + rect.size.x + 5.0
+                && pos.y >= rect.pos.y
+                && pos.y <= rect.pos.y + rect.size.y
+        };
+        let set_sidebar_resize_active = |ui: &WidgetRef, cx: &mut Cx, slot: &mut bool, active: bool| {
+            if *slot == active {
+                return;
             }
-            Event::MouseMove(e) if self.resizing_sidebar => {
-                self.sidebar_width = e.abs.x.clamp(176.0, 340.0);
-                if let Some(mut sidebar) = self.ui.widget(cx, ids!(sidebar)).borrow_mut::<View>() {
-                    sidebar.walk.width = Size::Fixed(self.sidebar_width);
+            let was = *slot;
+            *slot = active;
+            if was && !active {
+                cx.set_cursor(MouseCursor::Default);
+            }
+            let val = if active { 1.0_f64 } else { 0.0_f64 };
+            let mut sb = ui.widget(cx, ids!(sidebar_resize));
+            if !sb.is_empty() {
+                script_apply_eval!(cx, sb, { draw_bg +: { active: #(val) } });
+                sb.redraw(cx);
+            }
+        };
+        let modal_open = self.any_modal_open(cx);
+        let mut consumed_sidebar_resize = false;
+        if modal_open && (self.resizing_sidebar || self.sidebar_resize_hovered) {
+            self.resizing_sidebar = false;
+            set_sidebar_resize_active(&self.ui, cx, &mut self.sidebar_resize_hovered, false);
+        }
+        if !modal_open {
+            match event {
+                Event::MouseDown(e)
+                    if Some(e.window_id) == self.ui.window(cx, ids!(main_window)).window_id() =>
+                {
+                    let rect = self.ui.widget(cx, ids!(sidebar_resize)).area().rect(cx);
+                    self.resizing_sidebar = hit_sidebar_resize(rect, e.abs);
+                    if self.resizing_sidebar {
+                        consumed_sidebar_resize = true;
+                        set_sidebar_resize_active(
+                            &self.ui,
+                            cx,
+                            &mut self.sidebar_resize_hovered,
+                            true,
+                        );
+                        cx.set_cursor(MouseCursor::ColResize);
+                    }
                 }
-                self.ui.redraw(cx);
+                Event::MouseMove(e) if self.resizing_sidebar => {
+                    consumed_sidebar_resize = true;
+                    cx.set_cursor(MouseCursor::ColResize);
+                    self.sidebar_width = e.abs.x.clamp(176.0, 340.0);
+                    if let Some(mut sidebar) =
+                        self.ui.widget(cx, ids!(sidebar)).borrow_mut::<View>()
+                    {
+                        sidebar.walk.width = Size::Fixed(self.sidebar_width);
+                    }
+                    self.ui.redraw(cx);
+                }
+                Event::MouseMove(e)
+                    if Some(e.window_id) == self.ui.window(cx, ids!(main_window)).window_id() =>
+                {
+                    let rect = self.ui.widget(cx, ids!(sidebar_resize)).area().rect(cx);
+                    let hovering = hit_sidebar_resize(rect, e.abs);
+                    set_sidebar_resize_active(
+                        &self.ui,
+                        cx,
+                        &mut self.sidebar_resize_hovered,
+                        hovering,
+                    );
+                    if hovering {
+                        cx.set_cursor(MouseCursor::ColResize);
+                    }
+                }
+                Event::MouseUp(_) | Event::MouseLeave(_) | Event::WindowLostFocus(_)
+                    if self.resizing_sidebar || self.sidebar_resize_hovered =>
+                {
+                    let was_resizing = self.resizing_sidebar;
+                    consumed_sidebar_resize = was_resizing && matches!(event, Event::MouseUp(_));
+                    self.resizing_sidebar = false;
+                    set_sidebar_resize_active(
+                        &self.ui,
+                        cx,
+                        &mut self.sidebar_resize_hovered,
+                        false,
+                    );
+                    if was_resizing {
+                        self.save_session();
+                    }
+                }
+                _ => {}
             }
-            Event::MouseUp(_) if self.resizing_sidebar => {
-                self.resizing_sidebar = false;
-                self.save_session();
+        }
+        match event {
+            Event::Startup => apply_macos_native_min_window_sizes(),
+            Event::WindowGeomChange(e)
+                if e.old_geom.inner_size.x <= 1.0
+                    || e.old_geom.inner_size.y <= 1.0
+                    || e.old_geom.dpi_factor != e.new_geom.dpi_factor =>
+            {
+                apply_macos_native_min_window_sizes();
             }
             _ => {}
         }
+        if let Event::WindowGeomChange(e) = event {
+            let is_main = Some(e.window_id) == self.ui.window(cx, ids!(main_window)).window_id();
+            let is_replay =
+                Some(e.window_id) == self.ui.window(cx, ids!(replay_window)).window_id();
+            if is_main || is_replay {
+                apply_linux_x11_native_min_window_sizes(
+                    e.window_id,
+                    e.new_geom.dpi_factor,
+                    is_replay,
+                );
+            }
+            if !e.new_geom.is_fullscreen
+                && e.new_geom.inner_size != e.old_geom.inner_size
+                && should_clamp_window_via_resize_op()
+            {
+                let min_size = if is_main {
+                    Some(MIN_MAIN_WINDOW_SIZE)
+                } else if is_replay {
+                    Some(MIN_REPLAY_WINDOW_SIZE)
+                } else {
+                    None
+                };
+                if let Some(clamped) =
+                    min_size.and_then(|min| clamp_window_min_size(e.new_geom.inner_size, min))
+                {
+                    cx.push_unique_platform_op(CxOsOp::ResizeWindow(e.window_id, clamped));
+                }
+            }
+        }
         if let Event::WindowCloseRequested(e) = event {
             if Some(e.window_id) == self.ui.window(cx, ids!(replay_window)).window_id() {
+                invalidate_linux_x11_min_window_cache(e.window_id);
                 e.accept_close.set(false);
                 self.hide_monitor(cx);
             }
@@ -5372,7 +6049,12 @@ impl AppMain for App {
         self.match_event(cx, event);
         let host_modal_open = self.any_modal_open(cx);
         dorobot_studio_core::whole_body::set_host_modal_open(host_modal_open);
-        self.ui.handle_event(cx, event, &mut Scope::empty());
+        if !consumed_sidebar_resize {
+            self.ui.handle_event(cx, event, &mut Scope::empty());
+            if self.sidebar_resize_hovered && matches!(event, Event::MouseMove(_)) {
+                cx.set_cursor(MouseCursor::ColResize);
+            }
+        }
         if WaylandAsciiFallback::enabled() {
             let now = std::time::Instant::now();
             let synth_char = match event {
@@ -6482,6 +7164,42 @@ mod host_cloud_security_tests {
                 "host_gs_pass := WorkflowInput{width: Fill height: 34 min_height: 34 is_password: true"
             ),
             "V-08: host_gs_pass must enable is_password: true"
+        );
+    }
+
+    #[test]
+    fn window_min_size_clamps_line_and_tiny_box_but_ignores_minimized() {
+        use crate::{clamp_window_min_size, dvec2, MIN_MAIN_WINDOW_SIZE, MIN_REPLAY_WINDOW_SIZE};
+        // Crushed to a thin horizontal/vertical line (e.g. Windows drag to 1px).
+        assert_eq!(
+            clamp_window_min_size(dvec2(1400.0, 4.0), MIN_MAIN_WINDOW_SIZE),
+            Some(dvec2(1400.0, 680.0))
+        );
+        assert_eq!(
+            clamp_window_min_size(dvec2(8.0, 900.0), MIN_MAIN_WINDOW_SIZE),
+            Some(dvec2(1024.0, 900.0))
+        );
+        // Crushed to a tiny square (e.g. macOS unrestricted resize).
+        assert_eq!(
+            clamp_window_min_size(dvec2(180.0, 120.0), MIN_MAIN_WINDOW_SIZE),
+            Some(dvec2(1024.0, 680.0))
+        );
+        assert_eq!(
+            clamp_window_min_size(dvec2(300.0, 200.0), MIN_REPLAY_WINDOW_SIZE),
+            Some(dvec2(800.0, 560.0))
+        );
+        // Minimized 0x0 or already valid sizes must not trigger resize.
+        assert_eq!(
+            clamp_window_min_size(dvec2(0.0, 0.0), MIN_MAIN_WINDOW_SIZE),
+            None
+        );
+        assert_eq!(
+            clamp_window_min_size(dvec2(1024.0, 680.0), MIN_MAIN_WINDOW_SIZE),
+            None
+        );
+        assert_eq!(
+            clamp_window_min_size(dvec2(1536.0, 1024.0), MIN_MAIN_WINDOW_SIZE),
+            None
         );
     }
 }
