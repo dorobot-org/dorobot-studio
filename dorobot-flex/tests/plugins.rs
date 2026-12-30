@@ -225,14 +225,12 @@ fn toolbox_has_one_entry_per_plugin_instead_of_one_per_panel() {
     let labels: Vec<_> = children.iter().map(|(_, child)| child.text()).collect();
     assert_eq!(labels, [
         "Robot Library",
-        "Robot control",
-        "Data collection",
-        "Training & inference",
+        "Scenes",
+        "Training",
+        "Assembly",
         "AISLE Studio",
         "Dviz",
         "SLAM Nav",
-        "Training",
-        "Assembly",
         "Run diagnostics",
         "Component debug",
     ]);
@@ -260,6 +258,94 @@ fn node_status_leaves_the_toolbox_but_keeps_its_panel() {
     let instance = cx
         .with_vm(|vm| registry.create_instance("node_status", vm))
         .expect("底部「详情」要能创建这个面板");
+    assert!(!instance.root().is_empty());
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn policy_leaves_the_toolbox_but_keeps_its_panels() {
+    let (mut cx, mut registry) = setup();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount_toolbox(&mut cx, &container).unwrap();
+    let children = container.borrow::<View>().unwrap().children.clone();
+    assert!(
+        !children.iter().any(|(_, w)| w.text() == "Training & inference"),
+        "merged Training & inference entry must be hidden from toolbox"
+    );
+    for panel in ["nexus_train", "nexus_rollout"] {
+        assert_eq!(registry.panel_owner(panel), Some("dorobot.policy"));
+        let instance = cx
+            .with_vm(|vm| registry.create_instance(panel, vm))
+            .expect("policy panel must remain instantiable");
+        assert!(!instance.root().is_empty());
+    }
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn collection_leaves_the_toolbox_but_keeps_its_panel() {
+    let (mut cx, mut registry) = setup();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount_toolbox(&mut cx, &container).unwrap();
+    let children = container.borrow::<View>().unwrap().children.clone();
+    assert!(
+        !children.iter().any(|(_, w)| w.text() == "Data collection"),
+        "merged Data collection entry must be hidden from toolbox"
+    );
+    assert_eq!(registry.panel_owner("page_record"), Some("dorobot.collection"));
+    let instance = cx
+        .with_vm(|vm| registry.create_instance("page_record", vm))
+        .expect("collection panel must remain instantiable");
+    assert!(!instance.root().is_empty());
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn control_leaves_the_toolbox_but_keeps_its_panels() {
+    let (mut cx, mut registry) = setup();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount_toolbox(&mut cx, &container).unwrap();
+    let children = container.borrow::<View>().unwrap().children.clone();
+    assert!(
+        !children.iter().any(|(_, w)| w.text() == "Robot control"),
+        "merged Robot control entry must be hidden from toolbox"
+    );
+    for panel in ["page_hardware", "hardware_teleop", "nexus_setup", "hardware_live_mirror"] {
+        assert_eq!(registry.panel_owner(panel), Some("dorobot.control"));
+        let instance = cx
+            .with_vm(|vm| registry.create_instance(panel, vm))
+            .expect("control panel must remain instantiable");
+        assert!(!instance.root().is_empty());
+    }
+    cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+}
+
+#[test]
+fn orchestration_leaves_the_toolbox_but_keeps_its_panel() {
+    let (mut cx, mut registry) = setup();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount_toolbox(&mut cx, &container).unwrap();
+    let children = container.borrow::<View>().unwrap().children.clone();
+    assert!(
+        !children.iter().any(|(_, w)| w.text() == "Live teleop capture"),
+        "sidebar should no longer show overlapping Live teleop capture entry"
+    );
+    assert_eq!(registry.panel_owner("orchestration"), Some("dorobot.orchestration"));
+    let instance = cx
+        .with_vm(|vm| registry.create_instance("orchestration", vm))
+        .expect("hidden orchestration panel must remain instantiable");
     assert!(!instance.root().is_empty());
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
 }
@@ -878,10 +964,24 @@ fn plugin_tabs_follow_navigation_and_group_entries_restore_the_last_tab() {
         registry.tab_selection(&operate_click).is_none(),
         "隐藏标签不能触发跳转"
     );
-    let control = root.widget(&cx, &[LiveId::from_str("toolbox_dorobot.control")]);
+    registry.select("dviz_view").unwrap();
+    registry.sync_navigation(&mut cx, Screen::Play);
+    let dviz_nav = root.widget(&cx, ids!(plugin_tab_dviz_nav));
+    let nav_click = cx.capture_actions(|cx| {
+        cx.widget_action(
+            dviz_nav.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert_eq!(registry.tab_selection(&nav_click).unwrap().id, "dviz_nav");
+    registry.select("dviz_nav").unwrap();
+    registry.sync_navigation(&mut cx, Screen::Play);
+    registry.select("robot_manager").unwrap();
+    registry.sync_navigation(&mut cx, Screen::Play);
+    let dviz = root.widget(&cx, &[LiveId::from_str("toolbox_dorobot.dviz")]);
     let group_click = cx.capture_actions(|cx| {
         cx.widget_action(
-            control.widget_uid(),
+            dviz.widget_uid(),
             ButtonAction::Clicked(KeyModifiers::default()),
         )
     });
@@ -890,7 +990,7 @@ fn plugin_tabs_follow_navigation_and_group_entries_restore_the_last_tab() {
             .toolbox_selection(&mut cx, &group_click)
             .unwrap()
             .id,
-        "hardware_teleop"
+        "dviz_nav"
     );
     registry.sync_navigation(&mut cx, Screen::Play);
     assert!(!setup.visible() && !operate.visible() && !record.visible());
@@ -1248,6 +1348,58 @@ fn one_policy_plugin_contains_training_and_rollout_with_native_actions() {
     ] {
         let panel = cx.with_vm(|vm| registry.create_instance(id, vm)).unwrap();
         assert!(!panel.root().button(&mut cx, action).is_empty());
+    }
+}
+
+#[test]
+fn sidebar_hides_merged_legacy_plugins_and_keeps_primary_and_teammate_entries() {
+    let (mut cx, mut registry) = setup();
+    let container = cx.with_vm(|vm| {
+        let value = script_eval!(vm, {
+            use mod.prelude.widgets.* use mod.widgets.*
+            View{width:Fill height:Fit flow:Down}
+        });
+        WidgetRef::script_from_value(vm, value)
+    });
+    registry.mount_toolbox(&mut cx, &container).unwrap();
+    let view = container.borrow::<View>().unwrap();
+    let mounted_ids: Vec<LiveId> = view.children.iter().map(|(id, _)| *id).collect();
+    let labels: Vec<String> = view
+        .children
+        .iter()
+        .map(|(_, w)| w.text())
+        .collect();
+    assert!(!mounted_ids.is_empty());
+    for hidden_label in [
+        "Robot control",
+        "机器人控制",
+        "Data collection",
+        "数据采集",
+        "Training & inference",
+        "训练与推理",
+        "Task orchestration",
+        "任务编排",
+    ] {
+        assert!(
+            !labels.iter().any(|l| l.contains(hidden_label)),
+            "expected {hidden_label} hidden from toolbox, got {labels:?}"
+        );
+    }
+    for visible_label in [
+        "Robot Library",
+        "Scenes",
+        "Training",
+        "Assembly",
+        "AISLE Studio",
+        "Dviz",
+        "SLAM Nav",
+        "Run diagnostics",
+        "Component debug",
+    ] {
+        assert!(
+            labels.iter().any(|l| l == visible_label),
+            "expected {visible_label} visible in toolbox, got {labels:?}"
+        );
     }
 }
 
@@ -1853,23 +2005,34 @@ fn dora_cli_panel_page_switch_stops_a_running_stream() {
     assert!(registry.handle_actions(&mut cx, &actions, &mut MockBackend::new()));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline && !pid_file.exists() {
+    let pid = loop {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                break trimmed.to_string();
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            break std::fs::read_to_string(&pid_file)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+        }
         registry.sync(&mut cx, &context);
         std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
-    assert!(alive(pid.trim()), "echo child was not started");
+    };
+    assert!(alive(&pid), "echo child was not started (pid={pid:?})");
 
     // Leaving the panel for another page must call on_disable via
     // PluginHost::sync and stop the stream.
     registry.select("page_record").unwrap();
     registry.sync(&mut cx, &context);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::time::Instant::now() < deadline && alive(pid.trim()) {
+    while std::time::Instant::now() < deadline && alive(&pid) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(
-        !alive(pid.trim()),
+        !alive(&pid),
         "echo child survived switching from page_dora_cli to page_record"
     );
 }
@@ -3629,7 +3792,7 @@ fn review_appearance_navigation_keeps_sidebar_and_tab_templates() {
     use dorobot_flex::api::Screen;
 
     dorobot_flex::ui::frame::set_light_mode(1.0);
-    let mut host = Drawn::new("nexus_rollout");
+    let mut host = Drawn::new("dviz_nav");
     let chrome = host.cx.with_vm(|vm| {
         let value = script_eval!(vm, {
             use mod.prelude.widgets.* use mod.widgets.*
@@ -3642,9 +3805,9 @@ fn review_appearance_navigation_keeps_sidebar_and_tab_templates() {
     host.registry.mount_toolbox(&mut host.cx, &toolbox).unwrap();
     host.registry.mount_tabs(&mut host.cx, &tabs).unwrap();
     host.registry.sync_navigation(&mut host.cx, Screen::Play);
-    let sidebar_path = [LiveId::from_str("toolbox_dorobot.policy")];
+    let sidebar_path = [LiveId::from_str("toolbox_dorobot.dviz")];
     let sidebar = chrome.widget(&host.cx, &sidebar_path);
-    let tab = chrome.widget(&host.cx, ids!(plugin_tab_nexus_rollout));
+    let tab = chrome.widget(&host.cx, ids!(plugin_tab_dviz_nav));
     let sidebar_uid = sidebar.widget_uid();
     let tab_uid = tab.widget_uid();
     let sidebar_text = sidebar.as_button().text();
@@ -3660,7 +3823,7 @@ fn review_appearance_navigation_keeps_sidebar_and_tab_templates() {
         host.registry.mount_tabs(&mut host.cx, &tabs).unwrap();
         host.registry.sync_navigation(&mut host.cx, Screen::Play);
         let sidebar = chrome.widget(&host.cx, &sidebar_path);
-        let tab = chrome.widget(&host.cx, ids!(plugin_tab_nexus_rollout));
+        let tab = chrome.widget(&host.cx, ids!(plugin_tab_dviz_nav));
         assert_eq!(sidebar.widget_uid(), sidebar_uid);
         assert_eq!(tab.widget_uid(), tab_uid);
         assert_eq!(sidebar.as_button().text(), sidebar_text);
@@ -3672,11 +3835,11 @@ fn review_appearance_navigation_keeps_sidebar_and_tab_templates() {
         assert!(matches!(tab_walk.width, Size::Fit { .. }));
         assert_eq!(tab_walk.height, Size::Fixed(38.0));
         assert_appearance_button(&mut host.cx, &chrome, &sidebar_path, if light { 1.0 } else { 0.0 });
-        assert_appearance_button(&mut host.cx, &chrome, ids!(plugin_tab_nexus_rollout), if light { 1.0 } else { 0.0 });
+        assert_appearance_button(&mut host.cx, &chrome, ids!(plugin_tab_dviz_nav), if light { 1.0 } else { 0.0 });
         let actions = host.cx.capture_actions(|cx| {
             cx.widget_action(sidebar_uid, ButtonAction::Clicked(KeyModifiers::default()))
         });
-        assert_eq!(host.registry.toolbox_selection(&mut host.cx, &actions).unwrap().id, "nexus_rollout");
+        assert_eq!(host.registry.toolbox_selection(&mut host.cx, &actions).unwrap().id, "dviz_nav");
         host.cx.with_vm(|vm| {
             let errors = vm.take_errors();
             assert!(errors.is_empty(), "navigation reload: {errors:?}");
@@ -4261,8 +4424,13 @@ fn robot_manager_cfg_section_stays_top_aligned_and_accepts_typed_text() {
         );
     };
 
-    // Select first robot asset in left list
+    // Switch to the Sim Library tab (rm_models_page) before selecting the first robot asset.
     let root = pages.widget(&cx, ids!(robot_manager));
+    let tab_rect = root.widget(&cx, ids!(rm_tab_models)).area().rect(&cx);
+    click_at(&mut cx, tab_rect.pos.x + tab_rect.size.x / 2.0, tab_rect.pos.y + tab_rect.size.y / 2.0, 0.5);
+    sync_and_draw(&mut cx, &reg_rc, &host_root, &mut target, &backend, &mut localizer);
+
+    // Select first robot asset in left list
     let asset_rect = root.widget(&cx, ids!(rm_assets.rm_asset_0.btn)).area().rect(&cx);
     click_at(&mut cx, asset_rect.pos.x + asset_rect.size.x / 2.0, asset_rect.pos.y + asset_rect.size.y / 2.0, 1.0);
     sync_and_draw(&mut cx, &reg_rc, &host_root, &mut target, &backend, &mut localizer);

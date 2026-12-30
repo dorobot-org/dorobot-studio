@@ -1501,6 +1501,92 @@ impl WorkerState {
         self.active_sequence = Some(active);
     }
 
+    fn trigger_estop_internal(&mut self) -> Result<(), UnifiedOrchError> {
+        let stop_id = new_stop_id();
+        self.snap.last_stop_id = Some(stop_id.clone());
+        self.rearm_fence = None;
+        self.snap.pending_next_episode = false;
+        self.review_ready_since = None;
+        self.snap.review_settle_remaining_ms = 0;
+        self.snap.vr_pose.left_grip_held = false;
+        self.snap.vr_pose.right_grip_held = false;
+        self.snap.vr_pose.calibrated = false;
+        self.prev_left_grip_held = false;
+        self.prev_right_grip_held = false;
+        self.snap.heartbeat_ok = false;
+        self.snap.capture_stage = CaptureStage::Idle;
+        self.refresh_start_gate_authority();
+        if self.active_sequence.take().is_some()
+            || self.snap.sequence_run.phase == SequenceRunPhase::Running
+        {
+            self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
+            self.snap.sequence_run.error = Some("Halted by E-STOP".into());
+        }
+        self.publish_gesture(SimVrGesture::BothPalmsStop);
+        let mut unconfirmed_reasons: Vec<String> = Vec::new();
+        let mut had_backend = false;
+        if let Some(arp) = &mut self.arp {
+            had_backend = true;
+            if let Err(e) = arp.operator_stop(&stop_id, None) {
+                unconfirmed_reasons.push(format!("ARP: {e}"));
+            }
+            self.snap.arp_state = ArpState::Estopped;
+        } else {
+            self.snap.arp_state = ArpState::Estopped;
+        }
+        if let Some(dsim) = &mut self.dsim {
+            had_backend = true;
+            match dsim.send_control(ControlAction::Estop) {
+                Ok(resp) => {
+                    self.snap.dsim_phase = resp.snapshot.phase;
+                    self.snap.dsim_sim_tick = resp.snapshot.sim_tick;
+                    self.snap.dsim_control_epoch = resp.snapshot.control_epoch;
+                    if !resp.ok || !resp.snapshot.estop_latched {
+                        unconfirmed_reasons.push(
+                            "DSIM returned ok=false or estop_latched=false".into(),
+                        );
+                    }
+                }
+                Err(e) => {
+                    unconfirmed_reasons.push(format!("DSIM: {e}"));
+                }
+            }
+        }
+        if !had_backend && !self.snap.stop_confirmed {
+            unconfirmed_reasons.push(
+                "previous backend stop remains unconfirmed (STOP_UNVERIFIED)".into(),
+            );
+        }
+        self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
+        if unconfirmed_reasons.is_empty() {
+            self.snap.stop_confirmed = true;
+            self.clear_error();
+            self.snap.status = if had_backend {
+                format!("E-STOP latched & confirmed ({stop_id})")
+            } else {
+                format!(
+                    "E-STOP latched ({stop_id}, local idle — no active robot/sim backend connected)"
+                )
+            };
+            self.push_trace(format!(
+                "E-STOP latched id={stop_id} confirmed=true had_backend={had_backend}"
+            ));
+            self.dirty = true;
+            Ok(())
+        } else {
+            self.snap.stop_confirmed = false;
+            let detail = unconfirmed_reasons.join("; ");
+            let err = self.set_error(UnifiedOrchError::StopUnconfirmed(format!(
+                "stop_id={stop_id}: {detail}"
+            )));
+            self.snap.status = format!(
+                "E-STOP latched (STOP UNCONFIRMED — verify physical remote): {detail}"
+            );
+            self.dirty = true;
+            Err(err)
+        }
+    }
+
     fn handle_intent(&mut self, intent: UnifiedOrchIntent) -> Result<(), UnifiedOrchError> {
         match intent {
             UnifiedOrchIntent::SelectEngine(engine) => {
@@ -2126,94 +2212,15 @@ impl WorkerState {
                 timeout_sim_s,
             } => self.start_skill_sequence(name, steps, timeout_sim_s),
             UnifiedOrchIntent::CancelSkillSequence => self.cancel_skill_sequence(),
-            UnifiedOrchIntent::TriggerEstop => {
-                let stop_id = new_stop_id();
-                self.snap.last_stop_id = Some(stop_id.clone());
-                self.rearm_fence = None;
-                self.snap.pending_next_episode = false;
-                self.review_ready_since = None;
-                self.snap.review_settle_remaining_ms = 0;
-                self.snap.vr_pose.left_grip_held = false;
-                self.snap.vr_pose.right_grip_held = false;
-                self.snap.vr_pose.calibrated = false;
-                self.prev_left_grip_held = false;
-                self.prev_right_grip_held = false;
-                self.snap.heartbeat_ok = false;
-                self.snap.capture_stage = CaptureStage::Idle;
-                self.refresh_start_gate_authority();
-                if self.active_sequence.take().is_some()
-                    || self.snap.sequence_run.phase == SequenceRunPhase::Running
-                {
-                    self.snap.sequence_run.phase = SequenceRunPhase::Cancelled;
-                    self.snap.sequence_run.error = Some("Halted by E-STOP".into());
-                }
-                self.publish_gesture(SimVrGesture::BothPalmsStop);
-                let mut unconfirmed_reasons: Vec<String> = Vec::new();
-                let mut had_backend = false;
-                if let Some(arp) = &mut self.arp {
-                    had_backend = true;
-                    if let Err(e) = arp.operator_stop(&stop_id, None) {
-                        unconfirmed_reasons.push(format!("ARP: {e}"));
+            UnifiedOrchIntent::TriggerEstop => self.trigger_estop_internal(),
+            UnifiedOrchIntent::RearmAndReset
+            | UnifiedOrchIntent::RearmWithHostEpoch { .. } => {
+                let authorized_host_epoch = match intent {
+                    UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch } => {
+                        Some(expected_epoch)
                     }
-                    self.snap.arp_state = ArpState::Estopped;
-                } else {
-                    self.snap.arp_state = ArpState::Estopped;
-                }
-                if let Some(dsim) = &mut self.dsim {
-                    had_backend = true;
-                    match dsim.send_control(ControlAction::Estop) {
-                        Ok(resp) => {
-                            self.snap.dsim_phase = resp.snapshot.phase;
-                            self.snap.dsim_sim_tick = resp.snapshot.sim_tick;
-                            self.snap.dsim_control_epoch = resp.snapshot.control_epoch;
-                            if !resp.ok || !resp.snapshot.estop_latched {
-                                unconfirmed_reasons.push(
-                                    "DSIM returned ok=false or estop_latched=false".into(),
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            unconfirmed_reasons.push(format!("DSIM: {e}"));
-                        }
-                    }
-                }
-                if !had_backend {
-                    if !self.snap.stop_confirmed {
-                        unconfirmed_reasons.push(
-                            "previous backend stop remains unconfirmed (STOP_UNVERIFIED)".into(),
-                        );
-                    }
-                }
-                self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
-                if unconfirmed_reasons.is_empty() {
-                    self.snap.stop_confirmed = true;
-                    self.clear_error();
-                    self.snap.status = if had_backend {
-                        format!("E-STOP latched & confirmed ({stop_id})")
-                    } else {
-                        format!(
-                            "E-STOP latched ({stop_id}, local idle — no active robot/sim backend connected)"
-                        )
-                    };
-                    self.push_trace(format!(
-                        "E-STOP latched id={stop_id} confirmed=true had_backend={had_backend}"
-                    ));
-                    self.dirty = true;
-                    Ok(())
-                } else {
-                    self.snap.stop_confirmed = false;
-                    let detail = unconfirmed_reasons.join("; ");
-                    let err = self.set_error(UnifiedOrchError::StopUnconfirmed(format!(
-                        "stop_id={stop_id}: {detail}"
-                    )));
-                    self.snap.status = format!(
-                        "E-STOP latched (STOP UNCONFIRMED — verify physical remote): {detail}"
-                    );
-                    self.dirty = true;
-                    Err(err)
-                }
-            }
-            UnifiedOrchIntent::RearmAndReset => {
+                    _ => None,
+                };
                 // Synchronize any vendor heartbeat failure that tripped between ticks BEFORE
                 // checking `stop_confirmed` or invoking `rearm_disarmed` so a racing rearm never
                 // no-ops over an unconfirmed heartbeat-loss E-STOP.
@@ -2236,8 +2243,15 @@ impl WorkerState {
                         "Cannot rearm before backend confirms E-STOP; retry E-STOP or verify physical remote".into(),
                     )));
                 }
-                let host_estop_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
-                if host_estop_latched
+                let mut host_estop_latched =
+                    dorobot_studio_core::whole_body::is_host_estop_latched();
+                if let Some(expected_epoch) = authorized_host_epoch {
+                    if host_estop_latched
+                        && dorobot_studio_core::whole_body::host_estop_epoch() != expected_epoch
+                    {
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                } else if host_estop_latched
                     && (self.snap.sim_loopback_active || self.dsim.is_some() || self.arp.is_some())
                 {
                     return Err(self.set_error(UnifiedOrchError::EstopLatched));
@@ -2302,6 +2316,18 @@ impl WorkerState {
                         Vec::new()
                     };
                     self.apply_robot_state_updates(pending);
+                    if self.snap.arp_state == ArpState::Estopped {
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    if let Some(expected_epoch) = authorized_host_epoch {
+                        if dorobot_studio_core::whole_body::is_host_estop_latched()
+                            && !dorobot_studio_core::whole_body::clear_host_estop_if_epoch(
+                                expected_epoch,
+                            )
+                        {
+                            return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                        }
+                    }
                     return Ok(());
                 }
                 // Record freshness baseline from pre-rearm samples only. Frames with
@@ -2365,6 +2391,35 @@ impl WorkerState {
                     }
                 } else {
                     self.rearm_fence = None;
+                }
+                if let Some(expected_epoch) = authorized_host_epoch {
+                    if dorobot_studio_core::whole_body::is_host_estop_latched() {
+                        if dorobot_studio_core::whole_body::clear_host_estop_if_epoch(
+                            expected_epoch,
+                        ) {
+                            host_estop_latched = false;
+                        } else {
+                            let stop_res = self.trigger_estop_internal();
+                            self.push_trace(format!(
+                                "rearm aborted: host E-STOP epoch changed during RPC (expected={expected_epoch}, stop_confirmed={})",
+                                self.snap.stop_confirmed
+                            ));
+                            match stop_res {
+                                Err(err) => return Err(err),
+                                Ok(()) => {
+                                    let err = self.set_error(UnifiedOrchError::EstopLatched);
+                                    self.snap.status = format!(
+                                        "[E_ESTOP_LATCHED] Rearm aborted: newer host E-STOP confirmed ({})",
+                                        self.snap.last_stop_id.as_deref().unwrap_or("unknown")
+                                    );
+                                    self.dirty = true;
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    } else {
+                        host_estop_latched = false;
+                    }
                 }
                 // Always invalidate calibration on rearm and NEVER overwrite real tracking LOST with OK!
                 self.snap.vr_pose.calibrated = false;
@@ -3730,6 +3785,7 @@ fn run_worker(
                     | UnifiedOrchIntent::HomeRobot
                     | UnifiedOrchIntent::SendDsimControl(_)
                     | UnifiedOrchIntent::RearmAndReset
+                    | UnifiedOrchIntent::RearmWithHostEpoch { .. }
                     | UnifiedOrchIntent::ConnectExternal { .. }
                     | UnifiedOrchIntent::StartSimLoopback { .. }
             );

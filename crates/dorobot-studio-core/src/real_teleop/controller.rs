@@ -441,6 +441,15 @@ impl RealCaptureController {
         res
     }
 
+    /// True while an E-STOP is still awaiting confirmation from the gateway/robot,
+    /// unconfirmed, or undergoing recovery confirmation.
+    pub fn has_pending_or_unconfirmed_stop(&self) -> bool {
+        self.memory.stop_unconfirmed()
+            || self.memory.stop_awaited()
+            || self.confirming_stop
+            || (self.estopped && self.control_busy)
+    }
+
     pub fn clear_estop_if_active(&mut self) {
         if self.estopped || self.arp == ArpState::Estopped {
             self.estopped = false;
@@ -1396,5 +1405,15 @@ mod tests {
         assert_eq!(ctrl.reconciled_records.len(), 1);
         assert!(ctrl.reviewer_url().contains(&claimed.dataset_id));
         srv.stop();
+    }
+
+    #[test]
+    fn emergency_stop_marks_pending_or_unconfirmed_even_before_stop_unconfirmed() {
+        let mut ctrl = RealCaptureController::default();
+        assert!(!ctrl.has_pending_or_unconfirmed_stop());
+        let now = Instant::now();
+        let _ = ctrl.emergency_stop(now);
+        assert!(!ctrl.facts(now).stop_unconfirmed);
+        assert!(ctrl.has_pending_or_unconfirmed_stop());
     }
 }

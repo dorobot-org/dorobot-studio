@@ -528,6 +528,10 @@ impl RobotMemory {
         self.unconfirmed_since.is_some()
     }
 
+    pub fn stop_awaited(&self) -> bool {
+        self.stop_awaited
+    }
+
     /// A Stand / Reset got through after `at`.
     pub fn was_reset_since(&self, at: Instant) -> bool {
         self.reset_at.is_some_and(|reset| reset >= at)

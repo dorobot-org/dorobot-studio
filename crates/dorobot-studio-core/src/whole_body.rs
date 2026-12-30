@@ -6,7 +6,7 @@ use crate::api::robotics::RobotContract;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub const STILLNESS_MIN_WINDOW_NS: u64 = 200 * 1_000_000;
@@ -363,10 +363,19 @@ pub fn compute_nav_to_locomotion_cmd_vel(
     )
 }
 
-static HOST_ESTOP_LATCHED: AtomicBool = AtomicBool::new(false);
-static HOST_ESTOP_EPOCH: AtomicU64 = AtomicU64::new(0);
-static HOST_ESTOP_CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
-static HOST_ESTOP_REASON: Mutex<String> = Mutex::new(String::new());
+struct HostEstopState {
+    latched: bool,
+    epoch: u64,
+    clear_epoch: u64,
+    reason: String,
+}
+
+static HOST_ESTOP: Mutex<HostEstopState> = Mutex::new(HostEstopState {
+    latched: false,
+    epoch: 0,
+    clear_epoch: 0,
+    reason: String::new(),
+});
 static HOST_MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_host_modal_open(open: bool) {
@@ -378,36 +387,53 @@ pub fn is_host_modal_open() -> bool {
 }
 
 pub fn trigger_host_estop(reason: &str) -> u64 {
-    HOST_ESTOP_LATCHED.store(true, Ordering::SeqCst);
-    let epoch = HOST_ESTOP_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Ok(mut g) = HOST_ESTOP_REASON.lock() {
-        *g = reason.to_string();
-    }
-    epoch
+    let mut g = HOST_ESTOP.lock().unwrap_or_else(|e| e.into_inner());
+    g.latched = true;
+    g.epoch = g.epoch.saturating_add(1);
+    g.reason = reason.to_string();
+    g.epoch
 }
 
 pub fn clear_host_estop() {
-    HOST_ESTOP_LATCHED.store(false, Ordering::SeqCst);
-    HOST_ESTOP_CLEAR_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let mut g = HOST_ESTOP.lock().unwrap_or_else(|e| e.into_inner());
+    g.latched = false;
+    g.clear_epoch = g.clear_epoch.saturating_add(1);
+}
+
+/// Atomically clear the global host E-STOP latch ONLY if it is currently latched
+/// and its epoch still equals `expected_epoch`. Returns `true` iff cleared.
+pub fn clear_host_estop_if_epoch(expected_epoch: u64) -> bool {
+    let mut g = HOST_ESTOP.lock().unwrap_or_else(|e| e.into_inner());
+    if g.latched && g.epoch == expected_epoch {
+        g.latched = false;
+        g.clear_epoch = g.clear_epoch.saturating_add(1);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn is_host_estop_latched() -> bool {
-    HOST_ESTOP_LATCHED.load(Ordering::SeqCst)
+    HOST_ESTOP.lock().unwrap_or_else(|e| e.into_inner()).latched
 }
 
 pub fn host_estop_epoch() -> u64 {
-    HOST_ESTOP_EPOCH.load(Ordering::SeqCst)
+    HOST_ESTOP.lock().unwrap_or_else(|e| e.into_inner()).epoch
 }
 
 pub fn host_estop_clear_epoch() -> u64 {
-    HOST_ESTOP_CLEAR_EPOCH.load(Ordering::SeqCst)
+    HOST_ESTOP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_epoch
 }
 
 pub fn host_estop_reason() -> String {
-    HOST_ESTOP_REASON
+    HOST_ESTOP
         .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner())
+        .reason
+        .clone()
 }
 
 pub const OCTOS_BUILD_COMMAND: &str =
@@ -631,5 +657,15 @@ mod tests {
         clear_host_estop();
         assert!(!is_host_estop_latched());
         assert!(host_estop_clear_epoch() > c0);
+
+        let e2 = trigger_host_estop("epoch_guard_1");
+        let e3 = trigger_host_estop("epoch_guard_2");
+        let c1 = host_estop_clear_epoch();
+        assert!(!clear_host_estop_if_epoch(e2));
+        assert!(is_host_estop_latched());
+        assert_eq!(host_estop_clear_epoch(), c1);
+        assert!(clear_host_estop_if_epoch(e3));
+        assert!(!is_host_estop_latched());
+        assert_eq!(host_estop_clear_epoch(), c1 + 1);
     }
 }

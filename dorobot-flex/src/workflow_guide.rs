@@ -80,25 +80,19 @@ pub const REAL_STEPS: [WorkflowStepSpec; STEP_COUNT] = [
         index: 0,
         label_en: "1. Connect Robot",
         label_zh: "① 连接真机",
-        target: WorkflowTarget::Screen {
-            screen: Screen::Hardware,
-            simulation: false,
-        },
+        target: WorkflowTarget::Panel("robot_manager"),
     },
     WorkflowStepSpec {
         index: 1,
         label_en: "2. Capture Data",
         label_zh: "② 采集数据",
-        target: WorkflowTarget::Screen {
-            screen: Screen::Record,
-            simulation: false,
-        },
+        target: WorkflowTarget::Panel("robotics_training_lab"),
     },
     WorkflowStepSpec {
         index: 2,
         label_en: "3. Train Policy",
         label_zh: "③ 训练模型",
-        target: WorkflowTarget::Panel("nexus_train"),
+        target: WorkflowTarget::Panel("robotics_training_lab"),
     },
     WorkflowStepSpec {
         index: 3,
@@ -176,17 +170,36 @@ pub fn resolve(
     screen: Screen,
     workflow_simulation: bool,
 ) -> (WorkflowTrack, Option<usize>) {
+    resolve_with_real_capture(preferred, selected_panel, screen, workflow_simulation, false)
+}
+
+/// Same as [`resolve`], but highlights `REAL_STEPS[1]` (`2. Real Capture`) when
+/// `robotics_training_lab` is currently showing `Training -> Capture` in `Real` mode.
+pub fn resolve_with_real_capture(
+    preferred: WorkflowTrack,
+    selected_panel: Option<&str>,
+    screen: Screen,
+    workflow_simulation: bool,
+    real_capture_active: bool,
+) -> (WorkflowTrack, Option<usize>) {
     if let Some(panel) = selected_panel {
         return match panel {
-            "robot_manager" => (WorkflowTrack::Sim, Some(0)),
-            "robotics_training_lab" | "aisle_task" | "aisle_scene" | "nexus_setup" => {
-                (WorkflowTrack::Sim, Some(1))
+            "robot_manager" | "robotics_scene_lab" => (preferred, Some(0)),
+            "robotics_training_lab" => {
+                if real_capture_active {
+                    (WorkflowTrack::Real, Some(1))
+                } else {
+                    match preferred {
+                        WorkflowTrack::Real => (WorkflowTrack::Real, Some(2)),
+                        WorkflowTrack::Sim => (WorkflowTrack::Sim, Some(1)),
+                    }
+                }
             }
-            "robotics_assembly_lab" | "aisle_run" => (WorkflowTrack::Sim, Some(2)),
+            "aisle_task" | "aisle_scene" | "nexus_setup" => (WorkflowTrack::Sim, Some(1)),
+            "robotics_assembly_lab" => (preferred, Some(2)),
+            "aisle_run" => (WorkflowTrack::Sim, Some(2)),
             "dviz_view" | "dviz_nav" | "aisle_evidence" => (WorkflowTrack::Sim, Some(3)),
-            "node_status" | "hardware_live_mirror" | "slam_nav_console" => {
-                (WorkflowTrack::Real, Some(3))
-            }
+            "node_status" | "hardware_live_mirror" => (WorkflowTrack::Real, Some(3)),
             "nexus_train" | "nexus_rollout" => (preferred, Some(2)),
             "page_diagnostics" => (preferred, Some(3)),
             _ => (preferred, None),
@@ -230,11 +243,15 @@ mod tests {
     fn sim_panels_resolve_to_sim_track_and_ordered_steps() {
         assert_eq!(
             resolve(WorkflowTrack::Real, Some("robot_manager"), Screen::Library, false),
+            (WorkflowTrack::Real, Some(0))
+        );
+        assert_eq!(
+            resolve(WorkflowTrack::Sim, Some("robot_manager"), Screen::Library, false),
             (WorkflowTrack::Sim, Some(0))
         );
         assert_eq!(
             resolve(
-                WorkflowTrack::Real,
+                WorkflowTrack::Sim,
                 Some("robotics_training_lab"),
                 Screen::Library,
                 false
@@ -247,6 +264,15 @@ mod tests {
                 Some("robotics_assembly_lab"),
                 Screen::Library,
                 false
+            ),
+            (WorkflowTrack::Real, Some(2))
+        );
+        assert_eq!(
+            resolve(
+                WorkflowTrack::Sim,
+                Some("robotics_assembly_lab"),
+                Screen::Library,
+                true
             ),
             (WorkflowTrack::Sim, Some(2))
         );
@@ -265,6 +291,15 @@ mod tests {
         assert_eq!(
             resolve(WorkflowTrack::Sim, None, Screen::Record, false),
             (WorkflowTrack::Real, Some(1))
+        );
+        assert_eq!(
+            resolve(
+                WorkflowTrack::Real,
+                Some("robotics_training_lab"),
+                Screen::Library,
+                false
+            ),
+            (WorkflowTrack::Real, Some(2))
         );
         assert_eq!(
             resolve(WorkflowTrack::Real, Some("nexus_train"), Screen::Library, false),
@@ -309,6 +344,107 @@ mod tests {
             if let WorkflowTarget::Screen { simulation, .. } = step.target {
                 assert!(!simulation, "real workflow step must explicitly set simulation=false");
             }
+        }
+        assert_eq!(
+            REAL_STEPS[0].target,
+            WorkflowTarget::Panel("robot_manager")
+        );
+        assert_eq!(
+            REAL_STEPS[1].target,
+            WorkflowTarget::Panel("robotics_training_lab")
+        );
+    }
+
+    #[test]
+    fn real_training_lab_highlights_step_1_when_real_capture_active() {
+        assert_eq!(
+            resolve_with_real_capture(
+                WorkflowTrack::Real,
+                Some("robotics_training_lab"),
+                Screen::Library,
+                false,
+                true,
+            ),
+            (WorkflowTrack::Real, Some(1))
+        );
+        assert_eq!(
+            resolve_with_real_capture(
+                WorkflowTrack::Real,
+                Some("robotics_training_lab"),
+                Screen::Library,
+                false,
+                false,
+            ),
+            (WorkflowTrack::Real, Some(2))
+        );
+    }
+
+    #[test]
+    fn flow_bar_switches_to_real_and_back_when_capture_mode_toggles() {
+        assert_eq!(
+            resolve_with_real_capture(
+                WorkflowTrack::Sim,
+                Some("robotics_training_lab"),
+                Screen::Library,
+                true,
+                true,
+            ),
+            (WorkflowTrack::Real, Some(1))
+        );
+        assert_eq!(
+            resolve_with_real_capture(
+                WorkflowTrack::Sim,
+                Some("robotics_training_lab"),
+                Screen::Library,
+                true,
+                false,
+            ),
+            (WorkflowTrack::Sim, Some(1))
+        );
+    }
+
+    #[test]
+    fn slam_nav_console_preserves_preferred_sim_track() {
+        assert_eq!(
+            resolve(
+                WorkflowTrack::Sim,
+                Some("slam_nav_console"),
+                Screen::Library,
+                true
+            ),
+            (WorkflowTrack::Sim, None)
+        );
+        assert_eq!(
+            resolve(
+                WorkflowTrack::Real,
+                Some("slam_nav_console"),
+                Screen::Library,
+                false
+            ),
+            (WorkflowTrack::Real, None)
+        );
+    }
+
+    #[test]
+    fn primary_labs_preserve_real_track_for_in_place_switching() {
+        for panel in ["robot_manager", "robotics_scene_lab", "robotics_assembly_lab"] {
+            let (track, _) = resolve(WorkflowTrack::Real, Some(panel), Screen::Library, false);
+            assert_eq!(track, WorkflowTrack::Real, "{panel} must preserve Real track");
+            let (sim_track, _) = resolve(WorkflowTrack::Sim, Some(panel), Screen::Library, true);
+            assert_eq!(sim_track, WorkflowTrack::Sim, "{panel} must preserve Sim track");
+        }
+    }
+
+    #[test]
+    fn real_workflow_labels_and_badges_never_hardcode_20t() {
+        for step in REAL_STEPS {
+            assert!(!step.label_en.contains("20T"), "{}", step.label_en);
+            assert!(!step.label_zh.contains("20T"), "{}", step.label_zh);
+        }
+        for lang in [Language::Chinese, Language::English] {
+            assert!(!WorkflowTrack::Real.mode_label(lang).contains("20T"));
+            assert!(!WorkflowTrack::Real.source_badge(Some(0), lang).contains("20T"));
+            assert!(!WorkflowTrack::Real.source_badge(Some(3), lang).contains("20T"));
         }
     }
 }
