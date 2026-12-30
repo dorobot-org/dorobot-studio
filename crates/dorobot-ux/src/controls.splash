@@ -6,3 +6,54 @@ mod.widgets.Button.padding = mod.turtle.Inset{left: 14.0 right: 14.0 top: 8.0 bo
 mod.widgets.Button.margin = 0.0
 mod.widgets.Button.align = mod.turtle.Align{x: 0.5 y: 0.5}
 mod.widgets.Button.draw_text.ink_centered = true
+
+// Keep scrollbar handles interactive for mouse-drag and touch while hiding the
+// resting/wheel bar completely; a slim 4px translucent pill sits flush against
+// the container edge (1px inset) only when directly hovered or dragged.
+mod.widgets.ScrollBar.show_handle = true
+mod.widgets.ScrollBar.auto_hide = true
+mod.widgets.ScrollBar.hide_delay = 0.6
+mod.widgets.ScrollBar.bar_size = 6.0
+mod.widgets.ScrollBar.bar_side_margin = 0.0
+mod.widgets.ScrollBar.draw_bg.size = 4.0
+mod.widgets.ScrollBar.draw_bg.border_radius = 2.0
+mod.widgets.ScrollBar.draw_bg.border_size = 0.0
+mod.widgets.ScrollBar.draw_bg.color = #x00000000
+mod.widgets.ScrollBar.draw_bg.color_hover = #x94A3B866
+mod.widgets.ScrollBar.draw_bg.color_drag = #x64748B99
+
+mod.widgets.ScrollBars.scroll_bar_x.show_handle = true
+mod.widgets.ScrollBars.scroll_bar_x.auto_hide = true
+mod.widgets.ScrollBars.scroll_bar_x.hide_delay = 0.6
+mod.widgets.ScrollBars.scroll_bar_x.bar_size = 6.0
+mod.widgets.ScrollBars.scroll_bar_x.bar_side_margin = 0.0
+mod.widgets.ScrollBars.scroll_bar_x.draw_bg.size = 4.0
+mod.widgets.ScrollBars.scroll_bar_x.draw_bg.border_radius = 2.0
+mod.widgets.ScrollBars.scroll_bar_x.draw_bg.border_size = 0.0
+mod.widgets.ScrollBars.scroll_bar_x.draw_bg.color = #x00000000
+mod.widgets.ScrollBars.scroll_bar_x.draw_bg.color_hover = #x94A3B866
+mod.widgets.ScrollBars.scroll_bar_x.draw_bg.color_drag = #x64748B99
+
+mod.widgets.ScrollBars.scroll_bar_y.show_handle = true
+mod.widgets.ScrollBars.scroll_bar_y.auto_hide = true
+mod.widgets.ScrollBars.scroll_bar_y.hide_delay = 0.6
+mod.widgets.ScrollBars.scroll_bar_y.bar_size = 6.0
+mod.widgets.ScrollBars.scroll_bar_y.bar_side_margin = 0.0
+mod.widgets.ScrollBars.scroll_bar_y.draw_bg.size = 4.0
+mod.widgets.ScrollBars.scroll_bar_y.draw_bg.border_radius = 2.0
+mod.widgets.ScrollBars.scroll_bar_y.draw_bg.border_size = 0.0
+mod.widgets.ScrollBars.scroll_bar_y.draw_bg.color = #x00000000
+mod.widgets.ScrollBars.scroll_bar_y.draw_bg.color_hover = #x94A3B866
+mod.widgets.ScrollBars.scroll_bar_y.draw_bg.color_drag = #x64748B99
+
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.show_handle = true
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.auto_hide = true
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.hide_delay = 0.6
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.bar_size = 6.0
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.bar_side_margin = 0.0
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.draw_bg.size = 4.0
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.draw_bg.border_radius = 2.0
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.draw_bg.border_size = 0.0
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.draw_bg.color = #x00000000
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.draw_bg.color_hover = #x94A3B866
+mod.widgets.ScrollYView.scroll_bars.scroll_bar_y.draw_bg.color_drag = #x64748B99

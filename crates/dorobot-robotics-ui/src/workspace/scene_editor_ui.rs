@@ -1980,10 +1980,24 @@ impl RoboticsPanel {
             Self::append(cx, &card, &format!("scene_card_body_{i}"), card_body);
             let hl = crate::web_kit::make_web_hairline(cx, light);
             Self::append(cx, &card, &format!("scene_card_hl_{i}"), hl);
-            let row = cx.with_vm(|vm| {
+            let acts_col = cx.with_vm(|vm| {
                 let v = script_eval!(vm, {
                     use mod.prelude.widgets.* use mod.widgets.*
-                    View{width:Fill height:Fit flow:Right{wrap:true} spacing:6 align:Align{y:0.5}}
+                    View{width:Fill height:Fit flow:Down spacing:8}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            let primary_row = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:Fit flow:Right spacing:8 align:Align{y:0.5}}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            let util_row = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:Fit flow:Right{wrap:true} spacing:4 align:Align{y:0.5}}
                 });
                 WidgetRef::script_from_value(vm, v)
             });
@@ -1995,9 +2009,20 @@ impl RoboticsPanel {
                 WidgetRef::script_from_value(vm, v)
             });
             b_open.set_text(cx, self.tr("进入 3D 场景编辑", "Open 3D Editor"));
-            let b_insp = se_btn(cx, self.tr("查看详情", "Inspect"));
-            let b_task = se_btn(cx, self.tr("以此创建任务", "Create Task"));
-            let b_copy = se_ghost_btn(cx, self.tr("复制ID", "Copy ID"));
+            let mk_card_action = |cx: &mut Cx, label: &str| {
+                let b = cx.with_vm(|vm| {
+                    let v = script_eval!(vm, {
+                        use mod.prelude.widgets.* use mod.widgets.*
+                        mod.widgets.robotics.Action{width:Fit height:28 min_height:28 padding:Inset{left:10 right:10 top:0 bottom:0}}
+                    });
+                    WidgetRef::script_from_value(vm, v)
+                });
+                b.set_text(cx, label);
+                b
+            };
+            let b_insp = mk_card_action(cx, self.tr("查看详情", "Inspect"));
+            let b_task = mk_card_action(cx, self.tr("以此创建任务", "Create Task"));
+            let b_copy = se_ghost_btn(cx, self.tr("复制 ID", "Copy ID"));
             let b_clone = se_ghost_btn(cx, self.tr("克隆", "Clone"));
             let b_ren = se_ghost_btn(cx, self.tr("改名", "Rename"));
             let b_arch = se_ghost_btn(
@@ -2008,20 +2033,37 @@ impl RoboticsPanel {
                     self.tr("归档", "Archive")
                 },
             );
-            let b_del = se_soft_danger_btn(cx, self.tr("删除", "Delete"));
+            let b_del = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    mod.widgets.robotics.SoftDanger{width:Fit height:28 min_height:28 padding:Inset{left:10 right:10 top:0 bottom:0}}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            b_del.set_text(cx, self.tr("删除", "Delete"));
+            for (sid, b) in [("open", &b_open), ("insp", &b_insp), ("task", &b_task)] {
+                Self::append(cx, &primary_row, &format!("scene_card_{sid}_{i}"), b.clone());
+            }
+            let primary_spacer = cx.with_vm(|vm| {
+                let v = script_eval!(vm, {
+                    use mod.prelude.widgets.* use mod.widgets.*
+                    View{width:Fill height:1}
+                });
+                WidgetRef::script_from_value(vm, v)
+            });
+            Self::append(cx, &primary_row, &format!("scene_card_spacer_{i}"), primary_spacer);
+            Self::append(cx, &primary_row, &format!("scene_card_del_{i}"), b_del.clone());
             for (sid, b) in [
-                ("open", &b_open),
-                ("insp", &b_insp),
-                ("task", &b_task),
                 ("copy", &b_copy),
                 ("clone", &b_clone),
                 ("ren", &b_ren),
                 ("arch", &b_arch),
-                ("del", &b_del),
             ] {
-                Self::append(cx, &row, &format!("scene_card_{sid}_{i}"), b.clone());
+                Self::append(cx, &util_row, &format!("scene_card_{sid}_{i}"), b.clone());
             }
-            Self::append(cx, &card, &format!("scene_card_acts_{i}"), row);
+            Self::append(cx, &acts_col, &format!("scene_card_primary_{i}"), primary_row);
+            Self::append(cx, &acts_col, &format!("scene_card_utils_{i}"), util_row);
+            Self::append(cx, &card, &format!("scene_card_acts_{i}"), acts_col);
             grid_cards.push(card);
 
             self.scene_editor_ui.scene_inspect_btns.push((b_insp, sc.meta.reference.clone()));

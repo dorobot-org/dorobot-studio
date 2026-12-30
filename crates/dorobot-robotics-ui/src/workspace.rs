@@ -883,16 +883,16 @@ impl RoboticsPanel {
         script_eval!(vm,{
             use mod.prelude.widgets.* use mod.widgets.*
             mod.widgets.robotics.Page{flow:Down spacing:0
-                robotics_steps := mod.widgets.robotics.PillRail{width:Fill height:Fit flow:Right{wrap:true} spacing:3}
-                robotics_substeps := mod.widgets.robotics.SubFeatureBar{width:Fill height:Fit visible:false flow:Right{wrap:true} spacing:4 padding:Inset{left:6 right:6 top:3 bottom:3}}
-                robotics_toolbar := View{width:Fill height:Fit min_height:32 flow:Right spacing:4 align:Align{y:0.5}
+                robotics_steps := mod.widgets.robotics.PillRail{width:Fill height:Fit flow:Right{wrap:true} spacing:4 margin:Inset{left:12 right:12 top:8 bottom:0} padding:4.0}
+                robotics_substeps := mod.widgets.robotics.SubFeatureBar{width:Fill height:Fit visible:false flow:Right{wrap:true} spacing:6 margin:Inset{left:12 right:12 top:6 bottom:0} padding:Inset{left:10 right:10 top:5 bottom:5}}
+                robotics_toolbar := View{width:Fill height:Fit min_height:36 flow:Right spacing:8 padding:Inset{left:12 right:12 top:8 bottom:6} align:Align{y:0.5}
                     robotics_sections := mod.widgets.robotics.Pick{visible:false width:0 height:0}
-                    robotics_toolbar_left := View{width:Fill height:30 flow:Right spacing:4 align:Align{y:0.5}
+                    robotics_toolbar_left := View{width:Fill height:36 flow:Right spacing:8 align:Align{y:0.5}
                         robotics_resources := mod.widgets.robotics.Action{text:"资源"}
                     robotics_layout := mod.widgets.robotics.Pick{width:Fit labels:["停靠四视图","三摄在左","三摄比较","单视图","右侧浮条"]}
                     robotics_single_camera := mod.widgets.robotics.Pick{width:Fit visible:false labels:["总览","头部","左腕","右腕"]}
                     }
-                    robotics_toolbar_right := View{width:Fit height:30 flow:Right spacing:4 align:Align{x:1.0 y:0.5}
+                    robotics_toolbar_right := View{width:Fit height:36 flow:Right spacing:8 align:Align{x:1.0 y:0.5}
                         robotics_module_menu := mod.widgets.robotics.Action{width:Fit text:"更多操作"}
                         robotics_language := mod.widgets.robotics.Action{text:"EN" visible:false width:0 height:0}
                         robotics_appearance := mod.widgets.robotics.Action{text:"日 / 夜" visible:false width:0 height:0}
@@ -906,7 +906,7 @@ impl RoboticsPanel {
                         robotics_global_rearm := mod.widgets.robotics.Action{width:Fit height:28 visible:false text:"恢复待命" enabled:false}
                     }
                 }
-                robotics_real_estop_bar := mod.widgets.robotics.Card{width:Fill height:Fit visible:false flow:Down padding:Inset{left:8 right:8 top:3 bottom:3} spacing:2
+                robotics_real_estop_bar := mod.widgets.robotics.Card{width:Fill height:Fit visible:false flow:Down margin:Inset{left:12 right:12 top:2 bottom:4} padding:Inset{left:10 right:10 top:6 bottom:6} spacing:4
                     View{width:Fill height:Fit flow:Right spacing:6 align:Align{y:0.5}
                         real_estop_btn := mod.widgets.robotics.Danger{width:Fit height:28 min_width:96 visible:true text:"■ 急停"}
                         real_safety_line := mod.widgets.robotics.Body{width:Fill max_lines:2 text:""}
@@ -917,7 +917,7 @@ impl RoboticsPanel {
                         real_recover_hint_text := mod.widgets.robotics.Body{width:Fill max_lines:2 text:""}
                     }
                 }
-                robotics_principal_robot := mod.widgets.robotics.Caption{width:Fill max_lines:2 text:""}
+                robotics_principal_robot := mod.widgets.robotics.Caption{width:Fill padding:Inset{left:14 right:14 top:2 bottom:8} max_lines:2 text:""}
                 View{width:Fill height:Fill flow:Right spacing:0
                     robotics_master_list := mod.widgets.robotics.Page{
                         width:Fill height:Fill visible:false flow:Down padding:14 spacing:10
@@ -991,16 +991,16 @@ impl RoboticsPanel {
                                 }
                             }
                         }
-                        View{width:Fill height:Fill flow:Overlay padding:8 align:Align{x:0.0 y:0.0}
-                            View{width:Fit height:Fit flow:Down spacing:6
-                                robotics_scene_tools := mod.widgets.robotics.FloatSurface{width:300 height:Fit flow:Down
-                                    View{width:Fill height:Fit flow:Right{wrap:true} spacing:4
+                        View{width:Fill height:Fill flow:Overlay padding:12 align:Align{x:0.0 y:0.0}
+                            View{width:Fit height:Fit flow:Down spacing:8
+                                robotics_scene_tools := mod.widgets.robotics.FloatSurface{width:312 height:Fit flow:Down padding:10 spacing:6
+                                    View{width:Fill height:Fit flow:Right{wrap:true} spacing:6
                                         robotics_camera_back := mod.widgets.robotics.Action{text:"返回场景" visible:false}
                                         robotics_fit := mod.widgets.robotics.Action{text:"聚焦 F"}
                                         robotics_reset_view := mod.widgets.robotics.Action{text:"重置视角 R"}
                                         robotics_load_scene := mod.widgets.robotics.Action{text:"加载所选场景" enabled:false}
                                     }
-                                    robotics_view_heading := mod.widgets.robotics.Caption{width:300 max_lines:2 text:"未加载场景"}
+                                    robotics_view_heading := mod.widgets.robotics.Caption{width:292 max_lines:2 text:"未加载场景"}
                                 }
                                 robotics_workflow_panel := mod.widgets.robotics.FloatSurface{visible:false width:280 height:Fit flow:Down
                                     robotics_workflow_toggle := mod.widgets.robotics.Disclosure{width:Fill text:"顺序步骤"}
@@ -1038,10 +1038,10 @@ impl RoboticsPanel {
                             }
                         }
                     }
-                    robotics_inspector := mod.widgets.robotics.Page{width:360 height:Fill padding:Inset{left:10 right:12 top:6 bottom:6} spacing:6
+                    robotics_inspector := mod.widgets.robotics.Page{width:360 height:Fill padding:Inset{left:14 right:14 top:12 bottom:10} spacing:10
                         robotics_section_heading := mod.widgets.robotics.Title{text:"训练"}
                         robotics_form_scroll := ScrollYView{width:Fill height:Fill flow:Down
-                            robotics_form := View{width:Fill height:Fit flow:Down spacing:8 padding:Inset{left:0 right:8 top:0 bottom:18}}
+                            robotics_form := View{width:Fill height:Fit flow:Down spacing:10 padding:Inset{left:0 right:4 top:0 bottom:18}}
                         }
                         robotics_notice := mod.widgets.robotics.Notice{max_lines:3 text_overflow:Ellipsis text:""}
                         robotics_legacy_footer_toggle := mod.widgets.robotics.Disclosure{visible:false width:Fill text:"▸ 旧版资源作业 / Legacy Resource Workflow"}
