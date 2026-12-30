@@ -10,11 +10,11 @@ impl StudioPlugin for RobotManagerPlugin {
     fn descriptor(&self) -> PluginDescriptor {
         PluginDescriptor {
             id: "dorobot.robot_manager",
-            title: "Robots",
+            title: "Robot Library",
             api_version: API_VERSION,
             panels: &[PanelDescriptor {
                 id: "robot_manager",
-                title: "Robots",
+                title: "Robot Library",
                 legacy_screen: None,
             }],
         }

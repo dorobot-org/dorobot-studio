@@ -44,6 +44,129 @@ fn focused_control(root: &WidgetRef, cx: &Cx) -> bool {
     found
 }
 
+fn focused_text_input(root: &WidgetRef, cx: &Cx) -> bool {
+    if let Some(input) = root.borrow::<TextInput>() {
+        if !input.is_read_only() && cx.has_key_focus(root.area()) {
+            return true;
+        }
+    }
+    let mut found = false;
+    root.try_children(&mut |_, child| {
+        if !found {
+            found = focused_text_input(&child, cx);
+        }
+    });
+    found
+}
+
+/// Workaround for Makepad HAL Wayland (`wayland/input.rs`): when `zwp_text_input_v3`
+/// is active (e.g. GNOME/Wayland + IBus), Chinese commits arrive via `Ime::CommitString`
+/// while plain ASCII/English keys come via `wl_keyboard::Key` whose text output HAL
+/// drops early. Buffer printable `KeyDown` chars and flush them as `Event::TextInput`
+/// on `KeyUp`, next `KeyDown`, or after 15 ms — unless a real `Event::TextInput` arrives
+/// first (which cancels the pending char to guarantee zero double-typing).
+#[derive(Default)]
+struct WaylandAsciiFallback {
+    pending: Option<(char, std::time::Instant)>,
+    shift_held: bool,
+    caps_lock: bool,
+}
+
+impl WaylandAsciiFallback {
+    fn enabled() -> bool {
+        cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+        self.shift_held = false;
+    }
+
+    fn on_text_input(&mut self) {
+        self.pending = None;
+    }
+
+    fn is_letter(code: KeyCode) -> bool {
+        matches!(
+            code,
+            KeyCode::KeyA
+                | KeyCode::KeyB
+                | KeyCode::KeyC
+                | KeyCode::KeyD
+                | KeyCode::KeyE
+                | KeyCode::KeyF
+                | KeyCode::KeyG
+                | KeyCode::KeyH
+                | KeyCode::KeyI
+                | KeyCode::KeyJ
+                | KeyCode::KeyK
+                | KeyCode::KeyL
+                | KeyCode::KeyM
+                | KeyCode::KeyN
+                | KeyCode::KeyO
+                | KeyCode::KeyP
+                | KeyCode::KeyQ
+                | KeyCode::KeyR
+                | KeyCode::KeyS
+                | KeyCode::KeyT
+                | KeyCode::KeyU
+                | KeyCode::KeyV
+                | KeyCode::KeyW
+                | KeyCode::KeyX
+                | KeyCode::KeyY
+                | KeyCode::KeyZ
+        )
+    }
+
+    fn on_key_down(&mut self, e: &KeyEvent, now: std::time::Instant) -> Option<char> {
+        if e.key_code == KeyCode::Shift {
+            self.shift_held = true;
+            return None;
+        }
+        if e.key_code == KeyCode::Capslock {
+            if !e.is_repeat {
+                self.caps_lock = !self.caps_lock;
+            }
+            return None;
+        }
+        let flushed = self.pending.take().map(|(ch, _)| ch);
+        if e.modifiers.control || e.modifiers.logo || e.modifiers.alt {
+            return flushed;
+        }
+        let shift = e.modifiers.shift || self.shift_held;
+        let uc = if Self::is_letter(e.key_code) {
+            shift ^ self.caps_lock
+        } else {
+            shift
+        };
+        if let Some(ch) = e.key_code.to_char(uc).filter(|c| !c.is_control()) {
+            self.pending = Some((ch, now));
+        }
+        flushed
+    }
+
+    fn on_key_up(&mut self, e: &KeyEvent) -> Option<char> {
+        if e.key_code == KeyCode::Shift {
+            self.shift_held = false;
+            return None;
+        }
+        if e.key_code == KeyCode::Capslock {
+            return None;
+        }
+        self.pending.take().map(|(ch, _)| ch)
+    }
+
+    fn on_timer(&mut self, now: std::time::Instant) -> Option<char> {
+        if self
+            .pending
+            .is_some_and(|(_, at)| now.duration_since(at) >= std::time::Duration::from_millis(15))
+        {
+            return self.pending.take().map(|(ch, _)| ch);
+        }
+        None
+    }
+}
+
 /// `--dataset <dir>` opens a dataset or library. Fixtures require `--demo`.
 fn make_backend() -> Box<dyn Backend> {
     if std::env::var_os("RUST_LOG").is_some() {
@@ -151,14 +274,14 @@ script_mod! {
             text_style: mod.widgets.ux.TEXT_META{}
             get_color: fn() { return mix(#xE6E6EC, #x1C1C1E, self.light) }
         }}
-    // ---- 顶栏双流程引导条（SIM 仿真闭环 / REAL 实机与 20T 端侧闭环，ST-21 / ST-17）----
+    // ---- 顶栏双流程引导条（方案三：胶囊切换 + 步进轨道，ST-21 / ST-17）----
     let FlowModeBtn = mod.widgets.ux.ToolButton{
-        height: 28 min_height: 28
+        height: 24 min_height: 24
         padding: Inset{left: 10. right: 10. top: 0. bottom: 0.}
         draw_text +: {
             text_style: mod.widgets.ux.TEXT_NAV{}
             get_color: fn() {
-                let idle = mix(#xC8CDD6, #x343842, self.light)
+                let idle = mix(#xA8B1C2, #x4B5565, self.light)
                 return mix(idle, #xFFFFFF, self.on)
             }
         }
@@ -166,38 +289,35 @@ script_mod! {
             accent: instance(0.0)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
-                let idle = mix(#x232730, #xFFFFFF, self.light)
-                let hov = mix(#x2D3340, #xF1F4F8, self.light)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 6.0)
+                let idle = vec4(0.0, 0.0, 0.0, 0.0)
+                let hov = mix(vec4(1.0, 1.0, 1.0, 0.06), vec4(0.0, 0.0, 0.0, 0.05), self.light)
                 let sim_on = mix(mod.widgets.nx.SIM_ACTIVE_BG_D, mod.widgets.nx.SIM_ACTIVE_BG_L, self.light)
                 let real_on = mix(mod.widgets.nx.REAL_ACTIVE_BG_D, mod.widgets.nx.REAL_ACTIVE_BG_L, self.light)
                 let active_col = mix(sim_on, real_on, self.accent)
                 let base = mix(mix(idle, hov, self.hover), active_col, self.on)
-                let edge_idle = mix(#x3D4350, #xCED6E0, self.light)
-                let edge = mix(edge_idle, active_col, self.on)
                 let sim_focus = mix(mod.widgets.nx.SIM_FOCUS_D, mod.widgets.nx.SIM_FOCUS_L, self.light)
                 let real_focus = mix(mod.widgets.nx.REAL_FOCUS_D, mod.widgets.nx.REAL_FOCUS_L, self.light)
                 let focus_idle = mix(sim_focus, real_focus, self.accent)
                 let focus_on = mix(mod.widgets.nx.FOCUS_ACTIVE_D, mod.widgets.nx.FOCUS_ACTIVE_L, self.light)
                 let focus_col = mix(focus_idle, focus_on, self.on)
                 sdf.fill_keep(base)
-                sdf.stroke(mix(edge, focus_col, self.focus), 1.0)
+                sdf.stroke(mix(vec4(0.0, 0.0, 0.0, 0.0), focus_col, self.focus), 1.5)
                 return sdf.result
             }
         }
     }
     let FlowStepBtn = mod.widgets.ux.ToolButton{
-        height: 28 min_height: 28
+        height: 24 min_height: 24
         padding: Inset{left: 10. right: 10. top: 0. bottom: 0.}
         draw_text +: {
             accent: instance(0.0)
             text_style: mod.widgets.ux.TEXT_BODY{}
             get_color: fn() {
-                let idle = mix(#xCDD2DC, #x333842, self.light)
-                let sim_hi = mix(#x8CC8FF, #x004999, self.light)
-                let real_hi = mix(mod.widgets.nx.REAL_FG_D, mod.widgets.nx.REAL_FG_L, self.light)
-                let hi = mix(sim_hi, real_hi, self.accent)
-                return mix(idle, hi, max(self.on, self.hover * 0.5))
+                let idle = mix(#xA8B1C2, #x4B5565, self.light)
+                let hov = mix(#xE5EAF2, #x1B202B, self.light)
+                let base = mix(idle, hov, self.hover)
+                return mix(base, #xFFFFFF, self.on)
             }
         }
         draw_bg +: {
@@ -205,37 +325,37 @@ script_mod! {
             done: instance(0.0)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 5.0)
-                let idle = mix(#x22262E, #xFFFFFF, self.light)
-                let sim_on = mix(#x193757, #xD7E9FF, self.light)
-                let real_on = mix(mod.widgets.nx.REAL_BG_D, mod.widgets.nx.REAL_BG_L, self.light)
+                sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 11.0)
+                let idle = vec4(0.0, 0.0, 0.0, 0.0)
+                let hov = mix(vec4(1.0, 1.0, 1.0, 0.06), vec4(0.0, 0.0, 0.0, 0.04), self.light)
+                let sim_on = mix(mod.widgets.nx.SIM_ACTIVE_BG_D, mod.widgets.nx.SIM_ACTIVE_BG_L, self.light)
+                let real_on = mix(mod.widgets.nx.REAL_ACTIVE_BG_D, mod.widgets.nx.REAL_ACTIVE_BG_L, self.light)
                 let active_fill = mix(sim_on, real_on, self.accent)
-                let sim_done = mix(#x1C2B3C, #xEEF5FF, self.light)
-                let real_done = mix(#x2B2011, #xFFF8EB, self.light)
+                let sim_done = mix(mod.widgets.nx.SIM_BG_D, mod.widgets.nx.SIM_BG_L, self.light)
+                let real_done = mix(mod.widgets.nx.REAL_BG_D, mod.widgets.nx.REAL_BG_L, self.light)
                 let done_fill = mix(sim_done, real_done, self.accent)
-                let base = mix(mix(idle, done_fill, self.done), active_fill, max(self.on, self.hover * 0.45))
-                let edge_idle = mix(#x373C48, #xD4DBE5, self.light)
+                let base = mix(mix(mix(idle, hov, self.hover), done_fill, self.done), active_fill, self.on)
                 let sim_edge = mix(mod.widgets.nx.SIM_EDGE_D, mod.widgets.nx.SIM_EDGE_L, self.light)
                 let real_edge = mix(mod.widgets.nx.REAL_EDGE_D, mod.widgets.nx.REAL_EDGE_L, self.light)
                 let active_edge = mix(sim_edge, real_edge, self.accent)
-                let edge = mix(edge_idle, active_edge, max(self.on, self.done * 0.35))
+                let edge = mix(vec4(0.0, 0.0, 0.0, 0.0), active_edge, self.done * (1.0 - self.on))
                 let sim_focus = mix(mod.widgets.nx.SIM_FOCUS_D, mod.widgets.nx.SIM_FOCUS_L, self.light)
                 let real_focus = mix(mod.widgets.nx.REAL_FOCUS_D, mod.widgets.nx.REAL_FOCUS_L, self.light)
                 let focus_idle = mix(sim_focus, real_focus, self.accent)
                 let focus_on = mix(mod.widgets.nx.FOCUS_ACTIVE_D, mod.widgets.nx.FOCUS_ACTIVE_L, self.light)
                 let focus_col = mix(focus_idle, focus_on, self.on)
                 sdf.fill_keep(base)
-                sdf.stroke(mix(edge, focus_col, self.focus), mix(1.0, 1.5, self.on))
+                sdf.stroke(mix(edge, focus_col, self.focus), mix(1.0, 1.5, self.focus))
                 return sdf.result
             }
         }
     }
     let FlowArrow = Label{
-        width: Fit height: Fit padding: 0.0 text: "→"
+        width: Fit height: Fit padding: Inset{left: 1. right: 1.} text: "›"
         draw_text +: {
             light: instance(0.0)
             text_style: mod.widgets.ux.TEXT_META{}
-            get_color: fn() { return mix(#x737B8C, #x8B94A6, self.light) }
+            get_color: fn() { return mix(#x646D7E, #x9BA5B6, self.light) }
         }
     }
     startup() do #(App::script_component(vm)){
@@ -285,40 +405,77 @@ script_mod! {
                             help_toggle := mod.widgets.ux.QuietButton{text: "Help"}
                         }
                         flow_bar := View{
-                            width: Fill height: 40 flow: Right align: Align{y: 0.5}
-                            padding: Inset{left: 12. right: 12. top: 4. bottom: 4.} spacing: 6.0
+                            width: Fill height: 46 flow: Right align: Align{y: 0.5}
+                            padding: Inset{left: 14. right: 14. top: 6. bottom: 6.} spacing: 12.0
                             show_bg: true
                             draw_bg +: {
                                 light: instance(0.0)
                                 mode: instance(0.0)
                                 pixel: fn() {
-                                    let sim_bg = mix(#x17202B, #xEEF5FD, self.light)
-                                    let real_bg = mix(#x261C0E, #xFFF7E8, self.light)
-                                    let bg = mix(sim_bg, real_bg, self.mode)
-                                    let sim_line = mix(#x283C52, #xC9DEF6, self.light)
-                                    let real_line = mix(#x8A5D16, mod.widgets.nx.REAL_EDGE_L, self.light)
-                                    let line = mix(sim_line, real_line, self.mode)
+                                    let bg = mix(#x1B1F27, #xFFFFFF, self.light)
+                                    let line = mix(#x2D3340, #xDFE3EB, self.light)
                                     let t = step(self.rect_size.y - 1.0, self.pos.y * self.rect_size.y)
                                     return mix(bg, line, t)
                                 }
                             }
-                            flow_mode_sim := FlowModeBtn{text: "SIM Loop" draw_bg +: {accent: 0.0}}
-                            flow_mode_real := FlowModeBtn{text: "REAL / 20T" draw_bg +: {accent: 1.0}}
+                            flow_prefix := Label{
+                                width: Fit height: Fit padding: Inset{left: 0. right: 2.}
+                                text: "操作引导"
+                                draw_text +: {
+                                    light: instance(0.0)
+                                    mode: instance(0.0)
+                                    text_style: mod.widgets.ux.TEXT_META{}
+                                    get_color: fn() {
+                                        return mix(#x8A94A6, #x6E7787, self.light)
+                                    }
+                                }
+                            }
+                            flow_mode_group := View{
+                                width: Fit height: 30 flow: Right align: Align{y: 0.5}
+                                padding: 3. spacing: 2.
+                                show_bg: true
+                                draw_bg +: {
+                                    light: instance(0.0)
+                                    pixel: fn() {
+                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 8.0)
+                                        sdf.fill(mix(#x252B36, #xECEFF4, self.light))
+                                        return sdf.result
+                                    }
+                                }
+                                flow_mode_sim := FlowModeBtn{text: "SIM" draw_bg +: {accent: 0.0}}
+                                flow_mode_real := FlowModeBtn{text: "Real Robot" draw_bg +: {accent: 1.0}}
+                            }
                             flow_divider := View{
-                                width: 1 height: 20 margin: Inset{left: 4. right: 4.}
+                                width: 0 height: 0 visible: false
                                 show_bg: true
                                 draw_bg +: {
                                     light: instance(0.0)
                                     pixel: fn() { return mix(#x3B414E, #xCBD3DF, self.light) }
                                 }
                             }
-                            flow_step_0 := FlowStepBtn{text: "1. Robot URDF"}
-                            flow_arrow_0 := FlowArrow{}
-                            flow_step_1 := FlowStepBtn{text: "2. Sim Train"}
-                            flow_arrow_1 := FlowArrow{}
-                            flow_step_2 := FlowStepBtn{text: "3. Policy Eval"}
-                            flow_arrow_2 := FlowArrow{}
-                            flow_step_3 := FlowStepBtn{text: "4. 3D Replay"}
+                            flow_step_track := View{
+                                width: Fit height: 30 flow: Right align: Align{y: 0.5}
+                                padding: Inset{left: 5. right: 5. top: 3. bottom: 3.} spacing: 3.
+                                show_bg: true
+                                draw_bg +: {
+                                    light: instance(0.0)
+                                    pixel: fn() {
+                                        let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+                                        sdf.box(0.5, 0.5, self.rect_size.x - 1.0, self.rect_size.y - 1.0, 15.0)
+                                        sdf.fill_keep(mix(#x222731, #xF5F7FA, self.light))
+                                        sdf.stroke(mix(#x333A48, #xDFE4EC, self.light), 1.0)
+                                        return sdf.result
+                                    }
+                                }
+                                flow_step_0 := FlowStepBtn{text: "1. Robot URDF"}
+                                flow_arrow_0 := FlowArrow{}
+                                flow_step_1 := FlowStepBtn{text: "2. Sim Train"}
+                                flow_arrow_1 := FlowArrow{}
+                                flow_step_2 := FlowStepBtn{text: "3. Policy Eval"}
+                                flow_arrow_2 := FlowArrow{}
+                                flow_step_3 := FlowStepBtn{text: "4. 3D Replay"}
+                            }
                             Filler{}
                             flow_badge := View{
                                 width: Fit height: 26 align: Align{y: 0.5}
@@ -690,6 +847,9 @@ pub struct App {
     /// 上一次同步工作流与实机控制条的状态快照；未变化时跳过无谓的 `script_apply_eval!` 重绘。
     #[rust]
     live_controls_drawn: Option<LiveControlsSnapshot>,
+    /// Wayland + IBus 场景下 `makepad-hal` 丢弃英文 `wl_keyboard` 字符的兜底缓冲。
+    #[rust]
+    wayland_ascii: WaylandAsciiFallback,
 }
 
 impl App {
@@ -742,9 +902,15 @@ impl App {
         script_apply_eval!(cx, bar, {
             draw_bg +: { light: #(light) mode: #(mode) }
         });
-        let mut divider = self.ui.widget(cx, ids!(flow_bar.flow_divider));
-        if !divider.is_empty() {
-            script_apply_eval!(cx, divider, { draw_bg +: { light: #(light) } });
+        for path in [
+            ids!(flow_bar.flow_mode_group) as &[LiveId],
+            ids!(flow_bar.flow_step_track),
+            ids!(flow_bar.flow_divider),
+        ] {
+            let mut w = self.ui.widget(cx, path);
+            if !w.is_empty() {
+                script_apply_eval!(cx, w, { draw_bg +: { light: #(light) } });
+            }
         }
         for path in [
             ids!(flow_bar.flow_arrow_0) as &[LiveId],
@@ -785,6 +951,10 @@ impl App {
                 });
             }
         }
+        let mut prefix = self.ui.widget(cx, ids!(flow_bar.flow_prefix));
+        script_apply_eval!(cx, prefix, {
+            draw_text +: { light: #(light) mode: #(mode) }
+        });
         let mut badge = self.ui.widget(cx, ids!(flow_bar.flow_badge));
         if !badge.is_empty() {
             script_apply_eval!(cx, badge, {
@@ -804,6 +974,9 @@ impl App {
         }
         self.flow_drawn = Some(key);
 
+        self.ui
+            .label(cx, ids!(flow_bar.flow_prefix))
+            .set_text(cx, WorkflowTrack::guide_prefix(self.language));
         self.ui
             .button(cx, ids!(flow_bar.flow_mode_sim))
             .set_text(cx, WorkflowTrack::Sim.mode_label(self.language));
@@ -831,7 +1004,9 @@ impl App {
             self.data_screen = screen;
         }
         self.ui.label(cx, ids!(page_title)).set_text(cx, plugin.map_or("Data workspace", |p| p.title));
-        self.ui.widget(cx, ids!(workspace_tabs.plugin_tabs)).set_visible(cx, !data);
+        let show_plugin_tabs = !data && plugin.is_some_and(|p| p.panels.len() > 1);
+        self.ui.widget(cx, ids!(workspace_tabs)).set_visible(cx, data || show_plugin_tabs);
+        self.ui.widget(cx, ids!(workspace_tabs.plugin_tabs)).set_visible(cx, show_plugin_tabs);
         self.ui.widget(cx, ids!(workspace_tabs.data_tabs)).set_visible(cx, data);
         let light = frame::light_mode();
         frame::sync_nav_button(cx, &self.ui.widget(cx, ids!(data_workspace)), data, light);
@@ -1572,7 +1747,50 @@ mod navigation_tests {
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
             flow_track: WorkflowTrack::Sim, flow_drawn: None, live_controls_drawn: None,
+            wayland_ascii: WaylandAsciiFallback::default(),
         }
+    }
+
+    #[test]
+    fn wayland_ascii_fallback_flushes_english_keys_without_double_typing_ime() {
+        let mut fb = WaylandAsciiFallback::default();
+        let t0 = std::time::Instant::now();
+        let key = |code, shift| KeyEvent {
+            key_code: code,
+            is_repeat: false,
+            modifiers: KeyModifiers { shift, ..Default::default() },
+            time: 0.0,
+        };
+        // Typing "G1" quickly flushes 'G' on next KeyDown and '1' on KeyUp.
+        assert_eq!(fb.on_key_down(&key(KeyCode::Shift, true), t0), None);
+        assert_eq!(fb.on_key_down(&key(KeyCode::KeyG, true), t0), None);
+        assert_eq!(fb.on_key_up(&key(KeyCode::Shift, false)), None);
+        assert_eq!(fb.on_key_down(&key(KeyCode::Key1, false), t0), Some('G'));
+        assert_eq!(fb.on_key_up(&key(KeyCode::Key1, false)), Some('1'));
+        assert_eq!(fb.on_key_up(&key(KeyCode::Key1, false)), None);
+
+        // CapsLock toggles uppercase letters without shifting digits.
+        assert_eq!(fb.on_key_down(&key(KeyCode::Capslock, false), t0), None);
+        assert_eq!(fb.on_key_down(&key(KeyCode::KeyA, false), t0), None);
+        assert_eq!(fb.on_key_up(&key(KeyCode::KeyA, false)), Some('A'));
+        assert_eq!(fb.on_key_down(&key(KeyCode::Key1, false), t0), None);
+        assert_eq!(fb.on_key_up(&key(KeyCode::Key1, false)), Some('1'));
+        assert_eq!(fb.on_key_down(&key(KeyCode::Capslock, false), t0), None);
+
+        // If a real Event::TextInput arrives (e.g. IME commit or X11/macOS), pending char is cancelled.
+        assert_eq!(fb.on_key_down(&key(KeyCode::KeyA, false), t0), None);
+        fb.on_text_input();
+        assert_eq!(fb.on_key_up(&key(KeyCode::KeyA, false)), None);
+
+        // Control shortcuts never enqueue characters.
+        let ctrl_c = KeyEvent {
+            key_code: KeyCode::KeyC,
+            is_repeat: false,
+            modifiers: KeyModifiers { control: true, ..Default::default() },
+            time: 0.0,
+        };
+        assert_eq!(fb.on_key_down(&ctrl_c, t0), None);
+        assert_eq!(fb.on_key_up(&ctrl_c), None);
     }
 
     #[test]
@@ -1625,6 +1843,7 @@ mod navigation_tests {
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
             flow_track: WorkflowTrack::Sim, flow_drawn: None, live_controls_drawn: None,
+            wayland_ascii: WaylandAsciiFallback::default(),
         };
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -1636,6 +1855,7 @@ mod navigation_tests {
                     flow_bar := View{
                         show_bg: true
                         draw_bg +: { light: instance(0.0) mode: instance(0.0) }
+                        flow_prefix := Label{ draw_text +: { light: instance(0.0) mode: instance(0.0) } }
                         flow_mode_sim := mod.widgets.ux.ToolButton{ draw_bg +: { accent: instance(0.0) } }
                         flow_mode_real := mod.widgets.ux.ToolButton{ draw_bg +: { accent: instance(1.0) } }
                         flow_divider := View{ show_bg: true draw_bg +: { light: instance(0.0) } }
@@ -1664,7 +1884,8 @@ mod navigation_tests {
         assert_eq!(app.flow_track, WorkflowTrack::Real);
         assert_eq!(app.backend.screen(), Screen::Hardware);
         assert!(!app.backend.workflow().simulation);
-        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("REAL 实机/20T [1/4]"));
+        assert_eq!(app.ui.label(&cx, ids!(flow_bar.flow_prefix)).text(), "操作引导");
+        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("真机模式 · 第 1/4 步"));
 
         // Switch to SIM Step 2 (Training Lab) in English and verify SIM badge.
         app.language = Language::English;
@@ -1673,7 +1894,8 @@ mod navigation_tests {
         app.sync_flow_bar(&mut cx);
         assert_eq!(app.flow_track, WorkflowTrack::Sim);
         assert_eq!(app.plugins.selected(), Some("robotics_training_lab"));
-        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("SIM Source [2/4]"));
+        assert_eq!(app.ui.label(&cx, ids!(flow_bar.flow_prefix)).text(), "Guide");
+        assert!(app.ui.label(&cx, ids!(flow_bar.flow_badge.flow_badge_text)).text().contains("SIM · Step 2/4"));
 
         // Re-sync REAL badge under light appearance (`light=1.0`) as well and assert shared tokens.
         frame::set_light_mode(1.0);
@@ -3053,6 +3275,51 @@ impl AppMain for App {
         }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if WaylandAsciiFallback::enabled() {
+            let now = std::time::Instant::now();
+            let synth_char = match event {
+                Event::TextInput(_) => {
+                    self.wayland_ascii.on_text_input();
+                    None
+                }
+                Event::MouseDown(_) | Event::WindowLostFocus(_) => {
+                    self.wayland_ascii.reset();
+                    None
+                }
+                Event::KeyDown(e) => {
+                    if focused_text_input(&self.ui, cx) {
+                        self.wayland_ascii.on_key_down(e, now)
+                    } else {
+                        self.wayland_ascii.reset();
+                        None
+                    }
+                }
+                Event::KeyUp(e) => {
+                    if focused_text_input(&self.ui, cx) {
+                        self.wayland_ascii.on_key_up(e)
+                    } else {
+                        self.wayland_ascii.reset();
+                        None
+                    }
+                }
+                Event::Timer(_) => {
+                    if focused_text_input(&self.ui, cx) {
+                        self.wayland_ascii.on_timer(now)
+                    } else {
+                        self.wayland_ascii.reset();
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(ch) = synth_char {
+                let synth = Event::TextInput(TextInputEvent {
+                    input: ch.to_string(),
+                    ..Default::default()
+                });
+                self.ui.handle_event(cx, &synth, &mut Scope::empty());
+            }
+        }
         if let Event::MouseMove(e) = event {
             let anchor = self.ui.widget(cx, ids!(language_toggle)).area().rect(cx);
             let mut hint = self.ui.tooltip(cx, ids!(language_hint));
