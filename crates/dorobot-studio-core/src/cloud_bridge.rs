@@ -127,6 +127,7 @@ pub struct HostCloudSessionSnapshot {
     pub status_text: String,
     pub status_tone: u8,
     pub revision: u64,
+    pub auth_epoch: u64,
 }
 
 impl std::fmt::Debug for HostCloudSessionSnapshot {
@@ -147,6 +148,7 @@ impl std::fmt::Debug for HostCloudSessionSnapshot {
             .field("status_text", &self.status_text)
             .field("status_tone", &self.status_tone)
             .field("revision", &self.revision)
+            .field("auth_epoch", &self.auth_epoch)
             .finish()
     }
 }
@@ -316,11 +318,23 @@ pub fn publish_session(
 ) -> HostCloudSessionSnapshot {
     let mut g = bridge().lock().unwrap_or_else(|e| e.into_inner());
     let next_url = cloud_url.trim().trim_end_matches('/').to_string();
-    let changed = g.snapshot.cloud_url != next_url
-        || g.snapshot.active_token != active_token
-        || g.snapshot.signed_in_user != signed_in_user
-        || g.snapshot.is_local_test != is_local_test
-        || g.snapshot.use_local_demo_server != use_local_demo_server
+    let prev_auth = (
+        canonical_http_origin(&g.snapshot.cloud_url),
+        g.snapshot.signed_in_user.clone(),
+        g.snapshot.active_token.clone(),
+        g.snapshot.is_local_test,
+        g.snapshot.use_local_demo_server,
+    );
+    let next_auth = (
+        canonical_http_origin(&next_url),
+        signed_in_user.clone(),
+        active_token.clone(),
+        is_local_test,
+        use_local_demo_server,
+    );
+    let auth_changed = prev_auth != next_auth;
+    let changed = auth_changed
+        || g.snapshot.cloud_url != next_url
         || g.snapshot.status_text != status_text
         || g.snapshot.status_tone != status_tone;
     if changed {
@@ -332,6 +346,9 @@ pub fn publish_session(
         g.snapshot.status_text = status_text;
         g.snapshot.status_tone = status_tone;
         g.snapshot.revision = g.snapshot.revision.wrapping_add(1);
+        if auth_changed {
+            g.snapshot.auth_epoch = g.snapshot.auth_epoch.wrapping_add(1);
+        }
     }
     g.snapshot.clone()
 }
@@ -349,6 +366,7 @@ pub fn reset_session(status_text: String) -> HostCloudSessionSnapshot {
     g.snapshot.status_text = status_text;
     g.snapshot.status_tone = 0;
     g.snapshot.revision = g.snapshot.revision.wrapping_add(1);
+    g.snapshot.auth_epoch = g.snapshot.auth_epoch.wrapping_add(1);
     g.snapshot.clone()
 }
 
@@ -398,12 +416,16 @@ pub fn start_local_demo_server() -> Result<(String, String), String> {
             g.snapshot.is_local_test = true;
             g.snapshot.use_local_demo_server = true;
             g.snapshot.revision = g.snapshot.revision.wrapping_add(1);
+            g.snapshot.auth_epoch = g.snapshot.auth_epoch.wrapping_add(1);
         }
         return Ok((srv_url, srv_tok));
     }
     let srv = LocalCloudDemoServer::start()?;
     let info = (srv.base_url().to_string(), srv.token().to_string());
     g.local_demo_server = Some(srv);
+    let auth_changed = canonical_http_origin(&g.snapshot.cloud_url) != canonical_http_origin(&info.0)
+        || !g.snapshot.is_local_test
+        || !g.snapshot.use_local_demo_server;
     if canonical_http_origin(&g.snapshot.cloud_url) != canonical_http_origin(&info.0) {
         g.snapshot.active_token.clear();
         g.snapshot.signed_in_user = None;
@@ -412,6 +434,9 @@ pub fn start_local_demo_server() -> Result<(String, String), String> {
     g.snapshot.is_local_test = true;
     g.snapshot.use_local_demo_server = true;
     g.snapshot.revision = g.snapshot.revision.wrapping_add(1);
+    if auth_changed {
+        g.snapshot.auth_epoch = g.snapshot.auth_epoch.wrapping_add(1);
+    }
     Ok(info)
 }
 
@@ -420,9 +445,13 @@ pub fn stop_local_demo_server() {
     if let Some(mut srv) = g.local_demo_server.take() {
         let stopped_url = srv.base_url().to_string();
         srv.stop();
+        let mut auth_changed = g.snapshot.is_local_test || g.snapshot.use_local_demo_server;
         if canonical_http_origin(&g.snapshot.cloud_url) == canonical_http_origin(&stopped_url)
             || is_ephemeral_local_url(&g.snapshot.cloud_url)
         {
+            auth_changed |= !g.snapshot.active_token.is_empty()
+                || g.snapshot.signed_in_user.is_some()
+                || !g.snapshot.cloud_url.is_empty();
             g.snapshot.cloud_url.clear();
             g.snapshot.active_token.clear();
             g.snapshot.signed_in_user = None;
@@ -430,6 +459,9 @@ pub fn stop_local_demo_server() {
         g.snapshot.is_local_test = false;
         g.snapshot.use_local_demo_server = false;
         g.snapshot.revision = g.snapshot.revision.wrapping_add(1);
+        if auth_changed {
+            g.snapshot.auth_epoch = g.snapshot.auth_epoch.wrapping_add(1);
+        }
     }
 }
 
@@ -740,5 +772,58 @@ mod tests {
         }
         let drained = take_sidebar_sub_nav_commands_for("robotics_training_lab");
         assert_eq!(drained, vec![SidebarSubNavCommand::TrainingTab(1)]);
+    }
+
+    #[test]
+    fn red_green_pr142_fu_auth_epoch_ignores_signed_out_status_and_tracks_relogin() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s0 = publish_session(
+            "http://127.0.0.1:18080".into(),
+            String::new(),
+            None,
+            true,
+            true,
+            "signed out".into(),
+            0,
+        );
+        let s1 = publish_session(
+            "http://127.0.0.1:18080".into(),
+            String::new(),
+            None,
+            true,
+            true,
+            "retrying connection...".into(),
+            2,
+        );
+        assert!(s1.revision > s0.revision);
+        assert_eq!(
+            s1.auth_epoch, s0.auth_epoch,
+            "status-only updates while signed out must not bump auth_epoch"
+        );
+        let s2 = publish_session(
+            "http://127.0.0.1:18080".into(),
+            "tok-alice-1".into(),
+            Some("alice".into()),
+            true,
+            true,
+            "ok".into(),
+            1,
+        );
+        assert!(s2.auth_epoch > s1.auth_epoch);
+        let s3 = reset_session("logged out".into());
+        assert!(s3.auth_epoch > s2.auth_epoch);
+        let s4 = publish_session(
+            "http://127.0.0.1:18080".into(),
+            "tok-alice-1".into(),
+            Some("alice".into()),
+            true,
+            true,
+            "ok".into(),
+            1,
+        );
+        assert!(
+            s4.auth_epoch > s3.auth_epoch,
+            "same-user logout+relogin must advance auth_epoch even with identical token/origin"
+        );
     }
 }

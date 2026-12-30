@@ -1263,6 +1263,13 @@ enum ClosedLoopEvent {
         node_id: String,
         error: TrainingError,
     },
+    DetachedCancelDone {
+        request_id: u64,
+        node_id: String,
+        job_id: String,
+        node_config_gen: u64,
+        result: Result<(), TrainingError>,
+    },
     LocalProbe(crate::managed_services::ManagedServiceStatus),
     ManagedServerAttached {
         child: Option<crate::managed_services::ManagedChild>,
@@ -1280,6 +1287,15 @@ enum ClosedLoopEvent {
     },
 }
 
+struct PendingDetachedCancel {
+    request_id: u64,
+    node_id: String,
+    job_id: String,
+    node_config_gen: u64,
+    error_seq_at_start: u64,
+    rx: Receiver<ClosedLoopEvent>,
+}
+
 /// Host service owning dataset release manifests and background remote 5090 training polling.
 ///
 /// Note: remote training submit/poll/cancel runs on a background thread; dataset hashing in
@@ -1291,6 +1307,9 @@ pub struct ClosedLoopService {
     node_probe_rx: Option<Receiver<ClosedLoopEvent>>,
     node_provision_rx: Option<Receiver<ClosedLoopEvent>>,
     node_reconnect_rx: Option<Receiver<ClosedLoopEvent>>,
+    detached_cancel_rx: Option<PendingDetachedCancel>,
+    next_detached_cancel_req_id: u64,
+    error_seq: u64,
     ssh_tunnels: std::collections::HashMap<String, super::ssh_provision::SshTunnelHandle>,
     node_secrets: std::collections::HashMap<String, NodeRuntimeSecret>,
     node_config_gen: std::collections::HashMap<String, u64>,
@@ -1317,6 +1336,9 @@ impl Default for ClosedLoopService {
             node_probe_rx: None,
             node_provision_rx: None,
             node_reconnect_rx: None,
+            detached_cancel_rx: None,
+            next_detached_cancel_req_id: 1,
+            error_seq: 0,
             ssh_tunnels: std::collections::HashMap::new(),
             node_secrets: std::collections::HashMap::new(),
             node_config_gen: std::collections::HashMap::new(),
@@ -1566,6 +1588,13 @@ impl ClosedLoopService {
             .is_some_and(|j| j.node_id == node_id)
         {
             self.detached_remote_job = None;
+        }
+        if self
+            .detached_cancel_rx
+            .as_ref()
+            .is_some_and(|p| p.node_id == node_id)
+        {
+            self.detached_cancel_rx = None;
         }
         if self
             .state
@@ -2171,18 +2200,58 @@ impl ClosedLoopService {
                             return;
                         }
                     };
-                    match HttpTrainingClient::from_config(&target_cfg)
-                        .and_then(|mut c| c.cancel(&detached.job_id))
-                    {
-                        Ok(()) => {
-                            self.detached_remote_job = None;
-                            self.state.remote_training.last_error = Some(format!(
-                                "Cancel sent for remote job {} after tunnel reconnect",
-                                detached.job_id
-                            ));
-                            self.clear_error();
-                        }
-                        Err(err) => self.set_training_error(&err),
+                    if self.detached_cancel_rx.as_ref().is_some_and(|p| {
+                        p.node_id == detached.node_id
+                            && p.job_id == detached.job_id
+                            && p.node_config_gen == detached.node_config_gen
+                    }) {
+                        self.state.remote_training.last_error = Some(format!(
+                            "Cancel already in flight for remote job {}",
+                            detached.job_id
+                        ));
+                        return;
+                    }
+                    let node_id = detached.node_id.clone();
+                    let job_id = detached.job_id.clone();
+                    let node_config_gen = detached.node_config_gen;
+                    let request_id = self.next_detached_cancel_req_id;
+                    self.next_detached_cancel_req_id =
+                        self.next_detached_cancel_req_id.wrapping_add(1).max(1);
+                    let error_seq_at_start = self.error_seq;
+                    let (tx, rx) = mpsc::channel();
+                    self.detached_cancel_rx = Some(PendingDetachedCancel {
+                        request_id,
+                        node_id: node_id.clone(),
+                        job_id: job_id.clone(),
+                        node_config_gen,
+                        error_seq_at_start,
+                        rx,
+                    });
+                    self.state.remote_training.last_error = Some(format!(
+                        "Sending cancel for remote job {}…",
+                        detached.job_id
+                    ));
+                    let spawn_res = std::thread::Builder::new()
+                        .name("detached-remote-cancel".into())
+                        .spawn(move || {
+                            let result = HttpTrainingClient::from_config(&target_cfg)
+                                .and_then(|mut c| c.cancel(&job_id));
+                            let _ = tx.send(ClosedLoopEvent::DetachedCancelDone {
+                                request_id,
+                                node_id,
+                                job_id,
+                                node_config_gen,
+                                result,
+                            });
+                        });
+                    if let Err(err) = spawn_res {
+                        self.detached_cancel_rx = None;
+                        let msg = format!(
+                            "Failed to spawn detached cancel worker for job {}: {err}",
+                            detached.job_id
+                        );
+                        self.state.remote_training.last_error = Some(msg.clone());
+                        self.set_plain_error(500, "E_INTERNAL", false, msg);
                     }
                 }
             }
@@ -2820,6 +2889,7 @@ impl ClosedLoopService {
         recoverable: bool,
         message: impl Into<String>,
     ) {
+        self.error_seq = self.error_seq.wrapping_add(1);
         self.state.last_error = Some(message.into());
         self.state.last_error_status = Some(status);
         self.state.last_error_code = Some(code.to_string());
@@ -2978,6 +3048,7 @@ impl ClosedLoopService {
         self.active_remote_config = Some(worker.config().clone());
         self.active_remote_node_id = bound_node_id.clone();
         self.detached_remote_job = None;
+        self.detached_cancel_rx = None;
         self.state.active_telemetry = None;
         let req_job_id = request.job_id.clone();
         let initial_phase = if pending_upload.is_some() {
@@ -3773,6 +3844,96 @@ impl ClosedLoopService {
                 _ => {}
             }
         }
+        let cancel_poll = if let Some(pending) = &self.detached_cancel_rx {
+            match pending.rx.try_recv() {
+                Ok(ClosedLoopEvent::DetachedCancelDone {
+                    request_id,
+                    node_id,
+                    job_id,
+                    node_config_gen,
+                    result,
+                }) => Some((
+                    Ok((request_id, node_id, job_id, node_config_gen, result)),
+                    pending.request_id,
+                    pending.node_id.clone(),
+                    pending.job_id.clone(),
+                    pending.node_config_gen,
+                    pending.error_seq_at_start,
+                )),
+                Err(mpsc::TryRecvError::Disconnected) => Some((
+                    Err(()),
+                    pending.request_id,
+                    pending.node_id.clone(),
+                    pending.job_id.clone(),
+                    pending.node_config_gen,
+                    pending.error_seq_at_start,
+                )),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Ok(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some((
+            outcome,
+            expected_req_id,
+            pending_node_id,
+            pending_job_id,
+            pending_gen,
+            error_seq_at_start,
+        )) = cancel_poll
+        {
+            self.detached_cancel_rx = None;
+            match outcome {
+                Ok((request_id, node_id, job_id, node_config_gen, result)) => {
+                    if request_id == expected_req_id {
+                        let matches_detached = self.detached_remote_job.as_ref().is_some_and(|d| {
+                            d.node_id == node_id
+                                && d.job_id == job_id
+                                && d.node_config_gen == node_config_gen
+                        });
+                        let gen_matches = self.node_config_gen.get(&node_id).copied().unwrap_or(0)
+                            == node_config_gen;
+                        if matches_detached && gen_matches {
+                            match result {
+                                Ok(()) => {
+                                    self.detached_remote_job = None;
+                                    self.state.remote_training.last_error = Some(format!(
+                                        "Cancel sent for remote job {job_id} after tunnel reconnect"
+                                    ));
+                                    if self.error_seq == error_seq_at_start {
+                                        self.clear_error();
+                                    }
+                                }
+                                Err(err) => {
+                                    self.set_training_error(&err);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(()) => {
+                    let matches_detached = self.detached_remote_job.as_ref().is_some_and(|d| {
+                        d.node_id == pending_node_id
+                            && d.job_id == pending_job_id
+                            && d.node_config_gen == pending_gen
+                    });
+                    let gen_matches = self
+                        .node_config_gen
+                        .get(&pending_node_id)
+                        .copied()
+                        .unwrap_or(0)
+                        == pending_gen;
+                    if matches_detached && gen_matches {
+                        let msg = format!(
+                            "Detached cancel worker exited unexpectedly for remote job {pending_job_id}"
+                        );
+                        self.state.remote_training.last_error = Some(msg.clone());
+                        self.set_plain_error(500, "E_INTERNAL", false, msg);
+                    }
+                }
+            }
+        }
         if let Some(gw) = &self.local_gateway {
             let tail = gw.active_log_tail();
             if !tail.is_empty() || self.state.busy {
@@ -3834,7 +3995,8 @@ impl ClosedLoopService {
                         | ClosedLoopEvent::NodeTunnelReconnected { .. }
                         | ClosedLoopEvent::NodeTunnelReconnectFailed { .. }
                         | ClosedLoopEvent::NodeDecommissioned { .. }
-                        | ClosedLoopEvent::NodeDecommissionFailed { .. },
+                        | ClosedLoopEvent::NodeDecommissionFailed { .. }
+                        | ClosedLoopEvent::DetachedCancelDone { .. },
                     ) => {}
                     Ok(ClosedLoopEvent::Finished {
                         snapshot,
@@ -3919,6 +4081,7 @@ impl ClosedLoopService {
         self.node_probe_rx = None;
         self.node_provision_rx = None;
         self.node_reconnect_rx = None;
+        self.detached_cancel_rx = None;
         self.detached_remote_job = None;
         for handle in self.retired_workers.drain(..) {
             let _ = handle.join();
@@ -6289,6 +6452,11 @@ mod tests {
         .unwrap();
         svc.poll();
         svc.dispatch(ClosedLoopIntent::CancelRemoteTraining);
+        let cancel_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while svc.detached_cancel_rx.is_some() && std::time::Instant::now() < cancel_deadline {
+            svc.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
         assert!(svc.state.last_error.is_none());
         assert!(!svc.has_detached_remote_job());
@@ -6935,5 +7103,278 @@ mod tests {
         assert_eq!(svc.state.last_error_code.as_deref(), Some("E_UNAUTHORIZED"));
         assert!(svc.has_detached_remote_job_for_node("gpu-auto"));
         assert!(!svc.has_detached_remote_job_for_node("gpu-other"));
+    }
+
+    #[test]
+    fn red_green_pr142_fu_detached_cancel_runs_async_without_blocking_ui_thread() {
+        use super::super::compute_nodes::{DaemonSupervisorKind, NodeAuthKind};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let spawn_sleeper = || {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                std::process::Command::new("sleep")
+                    .arg("30")
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let cancel_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&cancel_hits);
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("/cancel") {
+                            hits_srv.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(350));
+                            let body = r#"{"ok":true}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tok = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6".to_string();
+        let node = ComputeNodeConfig {
+            node_id: "gpu-async-cancel".into(),
+            display_name: "Async Cancel Node".into(),
+            ssh_user: "demo".into(),
+            ssh_host: "host-async.internal".into(),
+            ssh_port: 22,
+            auth: NodeAuthKind::SshAgent,
+            transport_mode: NodeTransportMode::SshLoopbackTunnel,
+            remote_daemon_port: 18592,
+            remote_root_dir: "~/.local/share/dorobot-node".into(),
+            remote_python_override: None,
+            supervisor: DaemonSupervisorKind::SystemdUser,
+            daemon_version: super::super::train_gateway::DAEMON_VERSION.into(),
+            pinned_tls_cert_sha256: None,
+            added_at_utc: "2026-12-30T00:00:00Z".into(),
+        };
+        let mut svc = ClosedLoopService::default();
+        svc.state.compute_nodes.push(node);
+        svc.ssh_tunnels.insert(
+            "gpu-async-cancel".into(),
+            super::super::ssh_provision::SshTunnelHandle::from_child_for_test(
+                spawn_sleeper(),
+                port,
+            ),
+        );
+        svc.node_secrets.insert(
+            "gpu-async-cancel".into(),
+            NodeRuntimeSecret {
+                bearer_token: Some(tok),
+            },
+        );
+        svc.detached_remote_job = Some(DetachedRemoteJob {
+            node_id: "gpu-async-cancel".into(),
+            node_config_gen: 0,
+            job_id: "job-async-1".into(),
+            submission_uncertain: false,
+        });
+
+        let t0 = std::time::Instant::now();
+        svc.dispatch(ClosedLoopIntent::CancelRemoteTraining);
+        let dispatch_elapsed = t0.elapsed();
+        assert!(
+            dispatch_elapsed < Duration::from_millis(120),
+            "detached cancel must return immediately without blocking UI thread, took {dispatch_elapsed:?}"
+        );
+        assert!(svc.detached_cancel_rx.is_some());
+        assert!(svc.has_detached_remote_job());
+
+        // Second click while in-flight must not spawn a duplicate cancel request.
+        svc.dispatch(ClosedLoopIntent::CancelRemoteTraining);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while svc.detached_cancel_rx.is_some() && std::time::Instant::now() < deadline {
+            svc.poll();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+        assert!(!svc.has_detached_remote_job());
+        assert!(svc
+            .state
+            .remote_training
+            .last_error
+            .as_deref()
+            .is_some_and(|s| s.contains("Cancel sent")));
+        assert!(svc.state.last_error.is_none());
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn red_green_pr142_fu_detached_cancel_stale_result_dropped_on_config_change() {
+        let mut svc = ClosedLoopService::default();
+        let (tx, rx) = mpsc::channel();
+        svc.node_config_gen.insert("gpu-stale".into(), 1);
+        svc.detached_remote_job = Some(DetachedRemoteJob {
+            node_id: "gpu-stale".into(),
+            node_config_gen: 1,
+            job_id: "job-stale-1".into(),
+            submission_uncertain: false,
+        });
+        svc.detached_cancel_rx = Some(PendingDetachedCancel {
+            request_id: 7,
+            node_id: "gpu-stale".into(),
+            job_id: "job-stale-1".into(),
+            node_config_gen: 1,
+            error_seq_at_start: svc.error_seq,
+            rx,
+        });
+        // Simulate node config change while cancel was in-flight.
+        svc.node_config_gen.insert("gpu-stale".into(), 2);
+        svc.set_plain_error(409, "E_NODE_CONFIG_CHANGED", false, "newer config error");
+        tx.send(ClosedLoopEvent::DetachedCancelDone {
+            request_id: 7,
+            node_id: "gpu-stale".into(),
+            job_id: "job-stale-1".into(),
+            node_config_gen: 1,
+            result: Ok(()),
+        })
+        .unwrap();
+        svc.poll();
+        assert!(svc.detached_cancel_rx.is_none());
+        assert!(svc.has_detached_remote_job());
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_NODE_CONFIG_CHANGED"));
+    }
+
+    #[test]
+    fn red_green_pr142_fu_detached_cancel_preserves_newer_error_and_reports_disconnect() {
+        let mut svc = ClosedLoopService::default();
+        // (a) Cancel Ok(()) must NOT wipe a newer unrelated error raised while cancel was in flight.
+        let (tx, rx) = mpsc::channel();
+        svc.node_config_gen.insert("gpu-err".into(), 1);
+        svc.detached_remote_job = Some(DetachedRemoteJob {
+            node_id: "gpu-err".into(),
+            node_config_gen: 1,
+            job_id: "job-err-1".into(),
+            submission_uncertain: false,
+        });
+        svc.detached_cancel_rx = Some(PendingDetachedCancel {
+            request_id: 11,
+            node_id: "gpu-err".into(),
+            job_id: "job-err-1".into(),
+            node_config_gen: 1,
+            error_seq_at_start: svc.error_seq,
+            rx,
+        });
+        svc.set_plain_error(400, "E_RELEASE_INVALID", false, "newer release error");
+        tx.send(ClosedLoopEvent::DetachedCancelDone {
+            request_id: 11,
+            node_id: "gpu-err".into(),
+            job_id: "job-err-1".into(),
+            node_config_gen: 1,
+            result: Ok(()),
+        })
+        .unwrap();
+        svc.poll();
+        assert!(!svc.has_detached_remote_job());
+        assert_eq!(svc.state.last_error_status, Some(400));
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_RELEASE_INVALID"));
+        assert_eq!(svc.state.last_error_recoverable, Some(false));
+
+        // (b) Disconnected worker must report 500 / E_INTERNAL / false instead of hanging silently.
+        let (dtx, drx) = mpsc::channel();
+        svc.detached_remote_job = Some(DetachedRemoteJob {
+            node_id: "gpu-err".into(),
+            node_config_gen: 1,
+            job_id: "job-err-2".into(),
+            submission_uncertain: false,
+        });
+        svc.detached_cancel_rx = Some(PendingDetachedCancel {
+            request_id: 12,
+            node_id: "gpu-err".into(),
+            job_id: "job-err-2".into(),
+            node_config_gen: 1,
+            error_seq_at_start: svc.error_seq,
+            rx: drx,
+        });
+        drop(dtx);
+        svc.poll();
+        assert!(svc.detached_cancel_rx.is_none());
+        assert_eq!(svc.state.last_error_status, Some(500));
+        assert_eq!(svc.state.last_error_code.as_deref(), Some("E_INTERNAL"));
+        assert_eq!(svc.state.last_error_recoverable, Some(false));
+        assert!(svc
+            .state
+            .remote_training
+            .last_error
+            .as_deref()
+            .is_some_and(|s| s.contains("exited unexpectedly")));
+
+        // (c) Submitting a new worker clears stale detached_cancel_rx from the prior job.
+        let (_tx2, rx2) = mpsc::channel();
+        svc.detached_remote_job = Some(DetachedRemoteJob {
+            node_id: "gpu-err".into(),
+            node_config_gen: 1,
+            job_id: "job-err-3".into(),
+            submission_uncertain: false,
+        });
+        svc.detached_cancel_rx = Some(PendingDetachedCancel {
+            request_id: 13,
+            node_id: "gpu-err".into(),
+            job_id: "job-err-3".into(),
+            node_config_gen: 1,
+            error_seq_at_start: svc.error_seq,
+            rx: rx2,
+        });
+        let worker = RemoteTrainingWorker::from_http_config(TrainingTargetConfig {
+            host_url: "http://127.0.0.1:19999".into(),
+            transport: TrainingTransport::Http,
+            bearer_token: Some("tok-test-1234567890".into()),
+            allow_local_fallback: false,
+            pinned_tls_cert_sha256: None,
+        })
+        .unwrap();
+        let req = TrainingJobRequest {
+            job_id: "job-new-b".into(),
+            dataset_release_sha256: VALID_DATASET_SHA.into(),
+            dataset_uri: "https://192.168.1.20/rel".into(),
+            robot: RobotProfileId::UnitreeG1Dex1,
+            profile_id: "unitree_g1_23dof_dex1".into(),
+            provenance: EnvironmentMode::Sim,
+            policy_arch: "act".into(),
+            epochs: 1,
+        };
+        svc.spawn_worker(worker, req);
+        assert!(svc.detached_cancel_rx.is_none());
+        assert!(!svc.has_detached_remote_job());
+        svc.shutdown();
     }
 }

@@ -298,6 +298,7 @@ pub(crate) struct TaskUi {
     gs_synced_once: bool,
     gs_account_en: Option<bool>,
     last_bridge_revision: u64,
+    pub(super) last_bridge_auth_epoch: u64,
 }
 
 impl Default for TaskUi {
@@ -460,6 +461,7 @@ impl Default for TaskUi {
             gs_synced_once: false,
             gs_account_en: None,
             last_bridge_revision: 0,
+            last_bridge_auth_epoch: 0,
         }
     }
 }
@@ -1010,7 +1012,10 @@ impl RoboticsPanel {
             dorobot_studio_core::cloud_bridge::canonical_http_origin(&snap.cloud_url),
             next_user.clone(),
         );
-        if prev_key != next_key || next_user.is_none() {
+        let auth_changed =
+            prev_key != next_key || snap.auth_epoch != self.task_ui.last_bridge_auth_epoch;
+        self.task_ui.last_bridge_auth_epoch = snap.auth_epoch;
+        if auth_changed {
             self.clear_cloud_task_cache_and_bump_gen();
         }
         self.cloud_session.active_cloud_url = snap.cloud_url.clone();
@@ -6747,7 +6752,9 @@ mod tests {
 
     #[test]
     fn g16_cloud_task_cards_render_and_track_selection() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
         let (mut cx, mut panel, mut backend) = setup_panel();
+        panel.task_ui.last_bridge_revision = dorobot_studio_core::cloud_bridge::snapshot().revision;
         let snap = RoboticsSnapshot::default();
         panel.build_for_test(&mut cx, &snap);
         panel.task_ui.cloud_tasks = vec![
