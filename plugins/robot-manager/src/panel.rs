@@ -2065,12 +2065,7 @@ impl RobotManagerPanel {
         estop_btn.set_visible(cx, active);
         estop_btn.set_text(cx, self.tr("■ 急停", "■ E-STOP"));
         let host_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
-        let host_reason = dorobot_studio_core::whole_body::host_estop_reason();
-        let can_clear_host = matches!(
-            host_reason.as_str(),
-            "robot_manager_teleop" | "host_hotkey_estop"
-        );
-        let show_halted = self.teleop.state().estop_latched || (host_latched && can_clear_host);
+        let show_halted = self.teleop.state().estop_latched || host_latched;
         let light = dorobot_studio_core::ui::frame::light_mode() > 0.5;
         let badge = self.root.widget(cx, ids!(rm_header_estop_badge));
         if !badge.is_empty() {
@@ -3828,11 +3823,6 @@ impl RobotManagerPanel {
         self.root
             .button(cx, ids!(rm_teleop_rotate_pin_btn))
             .set_enabled(cx, st.running && st.pairing_pin.is_some());
-        let host_reason = dorobot_studio_core::whole_body::host_estop_reason();
-        let can_clear_host = matches!(
-            host_reason.as_str(),
-            "robot_manager_teleop" | "host_hotkey_estop"
-        );
         let teleop_rearm = self.root.button(cx, ids!(rm_teleop_rearm_btn));
         teleop_rearm.set_visible(cx, false);
         self.root
@@ -6310,13 +6300,10 @@ impl PluginPanel for RobotManagerPanel {
         if self.clicked(cx, ids!(rm_header_rearm_btn), a)
             || self.clicked(cx, ids!(rm_teleop_rearm_btn), a)
         {
-            if dorobot_studio_core::whole_body::is_host_estop_latched()
-                && matches!(
-                    dorobot_studio_core::whole_body::host_estop_reason().as_str(),
-                    "robot_manager_teleop" | "host_hotkey_estop"
-                )
-            {
-                match dorobot_robotics_ui::request_authorized_host_rearm() {
+            if dorobot_studio_core::whole_body::is_host_estop_latched() {
+                match dorobot_robotics_ui::request_authorized_host_rearm(
+                    self.last_host_estop_epoch,
+                ) {
                     Ok(true) => {
                         self.last_host_estop_clear_epoch =
                             dorobot_studio_core::whole_body::host_estop_clear_epoch();
@@ -9771,5 +9758,38 @@ mod tests {
             whole_body::is_host_estop_latched(),
             "robot-manager rearm must not bypass unconfirmed real-capture stop"
         );
+    }
+
+    #[test]
+    fn red_green_pr142_fu_panel_rearm_uses_observed_epoch_and_no_reason_bypass() {
+        use dorobot_studio_core::whole_body;
+        let _estop_guard = RmEstopTestGuard::acquire();
+        let (mut cx, mut panel, mut backend) = setup();
+        panel.language = Language::Chinese;
+        panel.physical.tab = crate::physical_tab::RobotManagerTab::TeleopTest;
+
+        // Reason "workspace_estop" (not robot_manager_teleop/host_hotkey_estop) still displays
+        // Resume and routes through request_authorized_host_rearm using panel's observed epoch.
+        let e1 = whole_body::trigger_host_estop("workspace_estop");
+        panel.last_host_estop_epoch = e1;
+        panel.sync_header_estop(&mut cx, &backend);
+        assert!(
+            panel.root.button(&cx, ids!(rm_header_rearm_btn)).visible(),
+            "rm_header_rearm_btn must be visible regardless of host E-STOP reason string"
+        );
+
+        // Concurrent newer E-STOP arrives without panel observing it -> stale epoch rejected.
+        let e2 = whole_body::trigger_host_estop("workspace_estop_newer");
+        assert!(e2 > e1);
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
+        assert!(
+            whole_body::is_host_estop_latched(),
+            "stale observed epoch must fail closed and keep host latch"
+        );
+
+        // Once panel observes e2, rearm succeeds cleanly.
+        panel.last_host_estop_epoch = e2;
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
+        assert!(!whole_body::is_host_estop_latched());
     }
 }

@@ -2319,15 +2319,49 @@ impl WorkerState {
                     if self.snap.arp_state == ArpState::Estopped {
                         return Err(self.set_error(UnifiedOrchError::EstopLatched));
                     }
+                    if !self.snap.stop_confirmed {
+                        return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
+                            "Cannot clear host E-STOP before backend confirms E-STOP".into(),
+                        )));
+                    }
+                    if host_estop_latched
+                        && matches!(
+                            self.snap.arp_state,
+                            ArpState::TeleopEnabled | ArpState::LeaseHeld | ArpState::ReleasePending
+                        )
+                    {
+                        self.trigger_estop_internal()?;
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    self.snap.vr_pose.calibrated = false;
+                    self.snap.vr_pose.left_grip_held = false;
+                    self.snap.vr_pose.right_grip_held = false;
+                    self.prev_left_grip_held = false;
+                    self.prev_right_grip_held = false;
                     if let Some(expected_epoch) = authorized_host_epoch {
-                        if dorobot_studio_core::whole_body::is_host_estop_latched()
-                            && !dorobot_studio_core::whole_body::clear_host_estop_if_epoch(
+                        if dorobot_studio_core::whole_body::is_host_estop_latched() {
+                            if dorobot_studio_core::whole_body::clear_host_estop_if_epoch(
                                 expected_epoch,
-                            )
-                        {
-                            return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                            ) {
+                                host_estop_latched = false;
+                            } else {
+                                self.trigger_estop_internal()?;
+                                return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                            }
+                        } else {
+                            host_estop_latched = false;
                         }
                     }
+                    let kept_tracking = self.snap.vr_pose.tracking_state;
+                    let safety = if host_estop_latched {
+                        SafetyState::Estopped
+                    } else if kept_tracking == TrackingState::Ok {
+                        SafetyState::Active
+                    } else {
+                        SafetyState::FrozenLost
+                    };
+                    self.publish_tracking(kept_tracking, safety);
+                    self.dirty = true;
                     return Ok(());
                 }
                 // Record freshness baseline from pre-rearm samples only. Frames with

@@ -6781,3 +6781,55 @@ fn red_green_pr142_estop_visible_on_lease_held_release_pending_and_real_capture_
     assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
     dorobot_studio_core::whole_body::clear_host_estop();
 }
+
+#[test]
+fn red_green_pr142_fu_rearm_rejects_stale_ui_observed_epoch_aba() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    let shared = crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt.clone());
+    let mut cx = Cx::new(Box::new(|_, _| {}));
+    cx.init_cx_os();
+    let mut panel = cx.with_vm(|vm| {
+        dorobot_studio_core::register_ui(vm);
+        crate::register(vm);
+        assert!(vm.take_errors().is_empty());
+        RoboticsPanel::create(vm, Lab::Assembly)
+    });
+    panel.set_runtime(shared);
+    let snap = RoboticsSnapshot::default();
+    panel.build_for_test(&mut cx, &snap);
+
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("aba_initial");
+    panel.last_host_estop_epoch = e1;
+    // Concurrent newer E-STOP arrives AFTER UI rendered, BEFORE operator clicked rearm.
+    let e2 = dorobot_studio_core::whole_body::trigger_host_estop("aba_newer");
+    assert!(e2 > e1);
+
+    let mut backend = UiRecorder {
+        inner: MockBackend::new(),
+        intents: vec![],
+        snapshot: Some(snap),
+    };
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_global_rearm));
+    assert!(
+        dorobot_studio_core::whole_body::is_host_estop_latched(),
+        "stale UI-observed epoch must fail closed and keep host E-STOP latched"
+    );
+    assert!(panel.notice_error);
+    assert!(
+        panel.notice.contains("E_ESTOP_LATCHED"),
+        "expected E_ESTOP_LATCHED notice, got: {}",
+        panel.notice
+    );
+    assert!(
+        mock_rt.lock().unwrap().orch_intents.is_empty(),
+        "must not dispatch Rearm when UI-observed epoch is stale"
+    );
+
+    // Once UI observes e2, rearm succeeds and clears latch.
+    panel.last_host_estop_epoch = e2;
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_global_rearm));
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+}

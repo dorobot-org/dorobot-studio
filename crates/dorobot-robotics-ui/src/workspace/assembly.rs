@@ -2031,6 +2031,62 @@ mod tests {
             "slot badge refresh must not clobber unsaved prompt input"
         );
     }
+
+    #[test]
+    fn red_green_pr142_fu_assembly_nl_blocked_when_arp_estopped_even_without_host_latch() {
+        let _estop_guard = crate::HostEstopTestGuard::acquire();
+        let mut s = RoboticsSnapshot::default();
+        s.worker_available = true;
+        dorobot_studio_core::api::robotics::migrate_and_seed_v2(
+            &mut s.resources,
+            std::path::Path::new("relative-no-fs"),
+        );
+        let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::plugin_runtime::MockPluginRuntime::default(),
+        ));
+        mock_rt.lock().unwrap().unified.arp_state =
+            dorobot_studio_core::arp_backend::ArpState::Estopped;
+        let shared = crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut panel = cx.with_vm(|vm| {
+            vm.capture_errors();
+            dorobot_studio_core::register_ui(vm);
+            crate::register(vm);
+            RoboticsPanel::create(vm, Lab::Assembly)
+        });
+        panel.set_runtime(shared);
+        panel.section = Section::Device;
+        panel.build(&mut cx, &s);
+        panel.assembly_sync(&mut cx, &s);
+        let open_btn = panel
+            .assembly_visual
+            .proj_open_btns
+            .iter()
+            .find(|(_, r)| r.id == "g1-wholebody-warehouse-octos")
+            .unwrap()
+            .0
+            .clone();
+        let mut backend = dorobot_studio_core::api::mock::MockBackend::new();
+        let open_acts = cx.capture_actions(|cx| {
+            cx.widget_action(open_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_assembly_project_actions(&mut cx, &open_acts, &mut backend, &s));
+        panel.assembly_sync(&mut cx, &s);
+
+        assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+        let run_btn = panel.assembly_visual.ws_btn_run_nl.as_ref().unwrap().clone();
+        let run_acts = cx.capture_actions(|cx| {
+            cx.widget_action(run_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_assembly_project_actions(&mut cx, &run_acts, &mut backend, &s));
+        assert!(panel.assembly_visual.ws_banner_error);
+        assert!(
+            panel.assembly_visual.ws_banner_msg.contains("E_ESTOP_LATCHED"),
+            "expected E_ESTOP_LATCHED banner, got: {}",
+            panel.assembly_visual.ws_banner_msg
+        );
+    }
 }
 
 fn measured_rules() -> Value {
@@ -6177,6 +6233,19 @@ impl RoboticsPanel {
                     .tr(
                         "急停已锁存 (RUN_LATCHED)：请先解除急停再下发自然语言指令。",
                         "E-STOP latched (RUN_LATCHED): clear E-STOP before dispatching instructions.",
+                    )
+                    .into();
+                self.assembly_visual.ws_banner_error = true;
+                return true;
+            }
+            let orch_snap = self.runtime.orch_snapshot();
+            if orch_snap.arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+                || orch_snap.dsim_phase == "estopped"
+            {
+                self.assembly_visual.ws_banner_msg = self
+                    .tr(
+                        "后端处于急停锁存态 (E_ESTOP_LATCHED)：请先完成复位确认再下发自然语言指令。",
+                        "Backend E-STOP is latched (E_ESTOP_LATCHED): confirm rearm before dispatching instructions.",
                     )
                     .into();
                 self.assembly_visual.ws_banner_error = true;

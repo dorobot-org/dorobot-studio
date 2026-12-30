@@ -11559,7 +11559,10 @@ impl RoboticsPanel {
 
     pub(super) fn request_host_rearm(&mut self, cx: &mut Cx) {
         self.clear_feedback(cx);
-        match self.runtime.request_authorized_host_rearm() {
+        match self
+            .runtime
+            .request_authorized_host_rearm(self.last_host_estop_epoch)
+        {
             Ok(true) => {
                 self.last_host_estop_clear_epoch =
                     dorobot_studio_core::whole_body::host_estop_clear_epoch();
@@ -11579,6 +11582,12 @@ impl RoboticsPanel {
                     self.tr(
                         "急停尚未收到后端确认，禁止解除全局急停 (E_STOP_UNCONFIRMED)",
                         "Cannot clear host E-STOP before stop is confirmed (E_STOP_UNCONFIRMED)",
+                    )
+                    .into()
+                } else if err.contains("E_ESTOP_LATCHED") {
+                    self.tr(
+                        "检测到新的急停事件，已拒绝本次复位，请重新确认后再解除急停 (E_ESTOP_LATCHED)",
+                        "A newer E-STOP occurred; rearm rejected. Review and retry (E_ESTOP_LATCHED)",
                     )
                     .into()
                 } else {
