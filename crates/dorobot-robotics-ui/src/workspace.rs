@@ -6756,6 +6756,15 @@ impl RoboticsPanel {
         }
         primary.set_text(cx, self.tr(zh, en));
     }
+    pub(super) fn is_any_estop_latched(&self) -> bool {
+        if dorobot_studio_core::whole_body::is_host_estop_latched() {
+            return true;
+        }
+        let orch = self.runtime.orch_snapshot();
+        orch.arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+            || orch.dsim_phase == "estopped"
+    }
+
     fn run_command(
         &mut self,
         cx: &mut Cx,
@@ -6768,7 +6777,7 @@ impl RoboticsPanel {
             .robotics()
             .ok_or("Studio robotics service unavailable")?
             .clone();
-        if self.runtime.orch_snapshot().arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+        if self.is_any_estop_latched()
             && matches!(
             command,
             Command::Job(
@@ -9982,6 +9991,37 @@ impl PluginPanel for RoboticsPanel {
         let Some(s) = backend.robotics().cloned() else {
             return false;
         };
+        if self.is_any_estop_latched() {
+            let before = self.task_ui.pending_backend_intents.len();
+            self.task_ui.pending_backend_intents.retain(|intent| {
+                !matches!(
+                    intent,
+                    Intent::Robotics(RoboticsIntent::SubmitJob(req))
+                        if matches!(
+                            req.operation,
+                            JobOperation::TestAgent
+                                | JobOperation::InvokeSkill
+                                | JobOperation::RunOrchestration
+                                | JobOperation::RunModel
+                                | JobOperation::TestModel
+                                | JobOperation::Collect
+                        )
+                )
+            });
+            if self.task_ui.pending_backend_intents.len() < before {
+                self.assembly_visual.invalidate_activation();
+                let msg: String = self
+                    .tr(
+                        "急停已锁存 (E_ESTOP_LATCHED)：已拦截待下发运动任务，请先完成复位确认。",
+                        "E-STOP latched (E_ESTOP_LATCHED): blocked queued motion job; confirm rearm first.",
+                    )
+                    .into();
+                self.assembly_visual.ws_banner_msg = msg.clone();
+                self.assembly_visual.ws_banner_error = true;
+                self.notice = msg;
+                self.notice_error = true;
+            }
+        }
         let flushed_task_intents = self.flush_pending_task_intents(backend);
         if !self.pending_nexus_intents.is_empty() {
             for n_intent in self.pending_nexus_intents.drain(..) {

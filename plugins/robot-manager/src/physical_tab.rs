@@ -143,6 +143,7 @@ pub(crate) struct PhysicalTabState {
     pub doctor_output: String,
     pub in_flight: Option<Receiver<PhysicalJobResult>>,
     pub persist_enabled: bool,
+    pub load_error: Option<String>,
 }
 
 impl Default for PhysicalTabState {
@@ -172,6 +173,7 @@ impl Default for PhysicalTabState {
             doctor_output: String::new(),
             in_flight: None,
             persist_enabled: false,
+            load_error: None,
         }
     }
 }
@@ -490,13 +492,56 @@ pub(crate) fn format_probe_outcome_msg(
 }
 
 impl PhysicalTabState {
-    pub fn load_default() -> Self {
+    #[cfg(test)]
+    pub fn load_from_dir(state_dir: &Path) -> Self {
+        let (registry, load_error) = RobotFleetRegistry::load_from_seeded_checked(state_dir);
+        let persist_enabled = load_error.is_none();
+        let status_text = load_error
+            .as_deref()
+            .map(|err| {
+                format!(
+                    "physical_robots.json 读取失败，已锁定写入以保护原文件（请修复或备份后移走原文件再重启）：{err}"
+                )
+            })
+            .unwrap_or_default();
         Self {
-            registry: RobotFleetRegistry::load_default_seeded(),
-            persist_enabled: true,
+            registry,
+            persist_enabled,
             auto_telemetry: true,
+            status_text,
+            load_error,
             ..Default::default()
         }
+    }
+
+    pub fn load_default() -> Self {
+        let (registry, load_error) = RobotFleetRegistry::load_default_seeded_checked();
+        let persist_enabled = load_error.is_none();
+        let status_text = load_error
+            .as_deref()
+            .map(|err| {
+                format!(
+                    "physical_robots.json 读取失败，已锁定写入以保护原文件（请修复或备份后移走原文件再重启）：{err}"
+                )
+            })
+            .unwrap_or_default();
+        Self {
+            registry,
+            persist_enabled,
+            auto_telemetry: true,
+            status_text,
+            load_error,
+            ..Default::default()
+        }
+    }
+
+    fn ensure_writable(&self) -> Result<(), String> {
+        if let Some(err) = &self.load_error {
+            return Err(format!(
+                "E_FLEET_CORRUPT: physical_robots.json 读取失败，写入已锁定以保护原文件（请备份并修复/移走原文件后重启）：{err}"
+            ));
+        }
+        Ok(())
     }
 
     pub fn active_robot(&self) -> Option<&PhysicalRobotRecord> {
@@ -587,6 +632,7 @@ impl PhysicalTabState {
     }
 
     pub fn import_discovered_robot(&mut self, idx: usize) -> Result<String, String> {
+        self.ensure_writable()?;
         let disc = self
             .discovered
             .get(idx)
@@ -708,6 +754,7 @@ impl PhysicalTabState {
         mac_confirmed: bool,
         serial: Option<(&str, &str, &str, &str)>,
     ) -> Result<(), String> {
+        self.ensure_writable()?;
         let name = name.trim();
         if name.is_empty() {
             return Err("请输入设备显示名称".into());
@@ -885,6 +932,7 @@ impl PhysicalTabState {
     }
 
     pub fn set_default_robot(&mut self, robot_id: &str) -> Result<(), String> {
+        self.ensure_writable()?;
         self.registry.set_default(robot_id)?;
         if self.persist_enabled {
             self.registry.save_default()?;
@@ -898,6 +946,7 @@ impl PhysicalTabState {
     }
 
     pub fn delete_robot(&mut self, robot_id: &str) -> Result<(), String> {
+        self.ensure_writable()?;
         let removed = self.registry.remove(robot_id)?;
         if self
             .telemetry_worker
@@ -1506,5 +1555,37 @@ mod tests {
         assert_eq!(r1_edited.device_binding_sha256.as_deref(), Some("sha-first"));
         assert!(r1_edited.builtin_sample);
         assert_eq!(st.registry.robots.len(), 4);
+    }
+
+    #[test]
+    fn red_green_pr142_fu_corrupt_fleet_locks_physical_tab_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir
+            .path()
+            .join(dorobot_studio_core::fleet_registry::PHYSICAL_ROBOTS_FILE);
+        let corrupt = b"{ corrupt fleet json";
+        std::fs::write(&target, corrupt).unwrap();
+
+        let mut st = PhysicalTabState::load_from_dir(dir.path());
+        assert!(st.load_error.is_some());
+        assert!(!st.persist_enabled);
+        assert!(st.status_text.contains("锁定写入"));
+
+        let sample_id = st.registry.robots[0].robot_id.clone();
+        assert!(st.set_default_robot(&sample_id).is_err());
+        assert!(st.delete_robot(&sample_id).is_err());
+        assert!(st
+            .save_onboarding_with_serial(
+                "Blocked Save",
+                "unitree_g1_23dof_dex1_real",
+                0,
+                "eth0",
+                "192.0.2.77",
+                "AA:BB:CC:DD:EE:77",
+                true,
+                None,
+            )
+            .is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), corrupt);
     }
 }

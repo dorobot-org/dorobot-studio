@@ -4428,6 +4428,8 @@ fn red_green_g44_cross_panel_estop_latch_and_rearm_stays_synced() {
     let _ = dorobot_studio_core::whole_body::trigger_host_estop("test_g44_second");
     training.sync(&mut cx, &make_ctx(&backend));
     assert!(training.notice_error);
+    // Assembly must observe the second E-STOP epoch before clicking rearm.
+    assembly.sync(&mut cx, &make_ctx(&backend));
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         shared.poll();
@@ -6633,6 +6635,7 @@ fn red_green_pr142_host_rearm_waits_for_stop_confirmation_and_epoch_match() {
     ));
     panel.runtime = crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt.clone());
     let epoch = dorobot_studio_core::whole_body::trigger_host_estop("test_pr142_unconfirmed");
+    panel.last_host_estop_epoch = epoch;
 
     // 1. Immediately after real-capture emergency_stop, stop_unconfirmed may still be false
     //    while stop_awaited is true: rearm MUST remain blocked with E_STOP_UNCONFIRMED.
@@ -6858,7 +6861,7 @@ fn red_green_pr142_fu_thumbnail_rel_path_blocks_traversal_and_absolute_paths() {
     #[cfg(unix)]
     {
         let link = root.join("thumbs").join("escape.jpg");
-        let _ = std::os::unix::fs::symlink(&outside, &link);
+        std::os::unix::fs::symlink(&outside, &link).expect("create symlink fixture");
         assert!(super::scene_editor_ui::resolve_safe_scene_thumbnail_path(&root, "thumbs/escape.jpg").is_none());
     }
 }
@@ -6871,21 +6874,34 @@ fn red_green_pr142_fu_scene_and_assembly_delete_require_confirm_modal_and_on_dis
         &mut snap.resources,
         std::path::Path::new("relative-no-fs"),
     );
+    panel.lab = Lab::Scene;
+    panel.section = Section::Scene;
+    panel.scene_editor_ui.list_mode = true;
     panel.build_for_test(&mut cx, &snap);
 
-    // 1. Scene delete opens robotics_confirm instead of dispatching DeleteScene immediately.
+    // 1. Scene inspector delete button opens robotics_confirm instead of dispatching DeleteScene immediately.
     let sc_ref = snap.resources.scenes.values().next().unwrap().meta.reference.clone();
     let mut backend = UiRecorder {
         inner: MockBackend::new(),
         intents: vec![],
         snapshot: Some(snap.clone()),
     };
-    panel.open_resource_delete_confirm(
-        &mut cx,
-        super::PendingResourceDelete::Scene(sc_ref.clone()),
-        "Confirm Delete Scene",
-        "Delete?",
-    );
+    panel.scene_editor_ui.inspected_scene = Some(sc_ref.clone());
+    panel.scene_editor_ui.last_scene_list_sig.clear();
+    panel.sync_scene_editor_ui(&mut cx, &snap);
+    let sc_del_btn = panel
+        .scene_editor_ui
+        .scene_insp_del_btn
+        .as_ref()
+        .expect("scene_insp_del_btn mounted")
+        .clone();
+    let sc_del_acts = cx.capture_actions(|cx| {
+        cx.widget_action(
+            sc_del_btn.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_scene_editor_actions(&mut cx, &sc_del_acts, &mut backend, &snap));
     assert!(panel.root.modal(&cx, ids!(robotics_confirm)).is_open());
     assert!(backend.intents.is_empty());
 
@@ -6894,36 +6910,65 @@ fn red_green_pr142_fu_scene_and_assembly_delete_require_confirm_modal_and_on_dis
     assert!(panel.pending_resource_delete.is_none());
     assert!(backend.intents.is_empty());
 
-    // Accept dispatches DeleteScene exactly once.
-    panel.open_resource_delete_confirm(
-        &mut cx,
-        super::PendingResourceDelete::Scene(sc_ref.clone()),
-        "Confirm Delete Scene",
-        "Delete?",
-    );
+    // Re-click real scene delete button and Accept dispatches DeleteScene exactly once.
+    assert!(panel.handle_scene_editor_actions(&mut cx, &sc_del_acts, &mut backend, &snap));
     click(&mut cx, &mut panel, &mut backend, ids!(robotics_confirm_accept));
-    assert!(backend.intents.iter().any(|i| matches!(
-        i,
-        Intent::Robotics(RoboticsIntent::DeleteScene { scene }) if scene == &sc_ref
-    )));
+    let sc_del_count = backend
+        .intents
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                Intent::Robotics(RoboticsIntent::DeleteScene { scene }) if scene == &sc_ref
+            )
+        })
+        .count();
+    assert_eq!(sc_del_count, 1, "expected exactly 1 DeleteScene intent");
 
-    // 2. Assembly project delete confirm dispatches DeleteAssemblyProject on accept.
+    // 2. Assembly project inspector delete button opens robotics_confirm and dispatches exactly once.
     backend.intents.clear();
-    let pref = ResourceRef {
-        id: "proj-del-1".into(),
-        version: 1,
-    };
-    panel.open_resource_delete_confirm(
-        &mut cx,
-        super::PendingResourceDelete::AssemblyProject(pref.clone()),
-        "Confirm Delete Project",
-        "Delete?",
-    );
+    let pref = snap
+        .resources
+        .assembly_projects
+        .values()
+        .next()
+        .unwrap()
+        .meta
+        .reference
+        .clone();
+    panel.lab = Lab::Assembly;
+    panel.section = Section::Device;
+    panel.build_for_test(&mut cx, &snap);
+    panel.assembly_visual.inspected_project = Some(pref.clone());
+    panel.assembly_visual.proj_list_sig.clear();
+    panel.assembly_sync(&mut cx, &snap);
+    let proj_del_btn = panel
+        .assembly_visual
+        .proj_insp_del_btn
+        .as_ref()
+        .expect("proj_insp_del_btn mounted")
+        .clone();
+    let proj_del_acts = cx.capture_actions(|cx| {
+        cx.widget_action(
+            proj_del_btn.widget_uid(),
+            ButtonAction::Clicked(KeyModifiers::default()),
+        )
+    });
+    assert!(panel.handle_assembly_project_actions(&mut cx, &proj_del_acts, &mut backend, &snap));
+    assert!(panel.root.modal(&cx, ids!(robotics_confirm)).is_open());
+    assert!(backend.intents.is_empty());
     click(&mut cx, &mut panel, &mut backend, ids!(robotics_confirm_accept));
-    assert!(backend.intents.iter().any(|i| matches!(
-        i,
-        Intent::Robotics(RoboticsIntent::DeleteAssemblyProject { project }) if project == &pref
-    )));
+    let proj_del_count = backend
+        .intents
+        .iter()
+        .filter(|i| {
+            matches!(
+                i,
+                Intent::Robotics(RoboticsIntent::DeleteAssemblyProject { project }) if project == &pref
+            )
+        })
+        .count();
+    assert_eq!(proj_del_count, 1, "expected exactly 1 DeleteAssemblyProject intent");
 
     // 3. on_disable resets purge_work_history toggle and clears pending_resource_delete.
     panel.sim_vr_ui.cl_node_purge_work_history = true;
@@ -6931,4 +6976,50 @@ fn red_green_pr142_fu_scene_and_assembly_delete_require_confirm_modal_and_on_dis
     panel.on_disable(&mut cx);
     assert!(!panel.sim_vr_ui.cl_node_purge_work_history);
     assert!(panel.pending_resource_delete.is_none());
+}
+
+#[test]
+fn red_green_pr142_fu_run_command_blocked_on_dsim_only_estop_and_flush_filters_motion() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (mut cx, mut panel) = setup();
+    let mut backend = UiRecorder {
+        inner: MockBackend::new(),
+        intents: vec![],
+        snapshot: Some(RoboticsSnapshot::default()),
+    };
+    let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    mock_rt.lock().unwrap().unified.dsim_phase = "estopped".into();
+    panel.runtime = crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt);
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+
+    let res = panel.run_command(&mut cx, &mut backend, Command::Job(JobOperation::TestAgent));
+    assert!(res.is_err());
+
+    // Queued TestAgent motion intent must be stripped before flushing while DSIM is estopped.
+    panel.task_ui.pending_backend_intents.push(Intent::Robotics(
+        RoboticsIntent::SubmitJob(JobRequest {
+            operation: JobOperation::TestAgent,
+            task: None,
+            scene: None,
+            model: None,
+            dataset: None,
+            skill: None,
+            orchestration: None,
+            robot_id: None,
+            parameters: json!({}),
+            agent: None,
+        }),
+    ));
+    let no_acts: &Actions = &[];
+    let _ = panel.handle_actions(&mut cx, no_acts, &mut backend);
+    assert!(panel.task_ui.pending_backend_intents.is_empty());
+    assert!(
+        !backend.intents.iter().any(|i| matches!(
+            i,
+            Intent::Robotics(RoboticsIntent::SubmitJob(r)) if r.operation == JobOperation::TestAgent
+        )),
+        "DSIM-only E-STOP must strip queued TestAgent before flushing backend intents"
+    );
 }

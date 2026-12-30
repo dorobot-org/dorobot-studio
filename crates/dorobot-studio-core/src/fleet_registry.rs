@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub const PHYSICAL_ROBOTS_FILE: &str = "physical_robots.json";
 
 static FLEET_WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+static FLEET_SAVE_LOCK: Mutex<()> = Mutex::new(());
 static FLEET_CACHE: Mutex<Option<CachedFleet>> = Mutex::new(None);
 
 struct CachedFleet {
@@ -645,24 +646,26 @@ impl RobotFleetRegistry {
 
     pub fn load_from_cached(state_dir: &Path) -> Self {
         let target = state_dir.join(PHYSICAL_ROBOTS_FILE);
-        let gen = FLEET_WRITE_GEN.load(Ordering::Acquire);
+        let gen_before = FLEET_WRITE_GEN.load(Ordering::Acquire);
         let stamp = file_stamp(&target);
         {
             let guard = FLEET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.as_ref() {
-                if entry.path == target && entry.write_gen == gen && entry.stamp == stamp {
+                if entry.path == target && entry.write_gen == gen_before && entry.stamp == stamp {
                     return entry.registry.clone();
                 }
             }
         }
         let reg = Self::load_from(state_dir);
         let mut guard = FLEET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(CachedFleet {
-            path: target,
-            write_gen: FLEET_WRITE_GEN.load(Ordering::Acquire),
-            stamp,
-            registry: reg.clone(),
-        });
+        if FLEET_WRITE_GEN.load(Ordering::Acquire) == gen_before {
+            *guard = Some(CachedFleet {
+                path: target,
+                write_gen: gen_before,
+                stamp,
+                registry: reg.clone(),
+            });
+        }
         reg
     }
 
@@ -741,7 +744,7 @@ impl RobotFleetRegistry {
         changed
     }
 
-    pub fn load_from_seeded(state_dir: &Path) -> Self {
+    pub fn load_from_seeded_checked(state_dir: &Path) -> (Self, Option<String>) {
         match Self::load_from_status(state_dir) {
             FleetLoadStatus::NotFound => {
                 let mut reg = Self::default();
@@ -749,7 +752,7 @@ impl RobotFleetRegistry {
                 if seeded {
                     let _ = reg.save_to(state_dir);
                 }
-                reg
+                (reg, None)
             }
             FleetLoadStatus::Loaded(mut reg) => {
                 let seeded = reg.ensure_builtin_samples();
@@ -757,41 +760,80 @@ impl RobotFleetRegistry {
                 if seeded || upgraded {
                     let _ = reg.save_to(state_dir);
                 }
-                reg
+                (reg, None)
             }
             FleetLoadStatus::Corrupt(err) => {
                 log::warn!("Refusing to overwrite unreadable {PHYSICAL_ROBOTS_FILE}: {err}");
                 let mut reg = Self::default();
                 reg.ensure_builtin_samples();
-                reg
+                (reg, Some(err))
             }
         }
     }
 
-    pub fn load_default_seeded() -> Self {
+    pub fn load_from_seeded(state_dir: &Path) -> Self {
+        Self::load_from_seeded_checked(state_dir).0
+    }
+
+    pub fn load_default_seeded_checked() -> (Self, Option<String>) {
         studio_state_dir()
-            .map(|d| Self::load_from_seeded(&d))
+            .map(|d| Self::load_from_seeded_checked(&d))
             .unwrap_or_else(|| {
                 let mut reg = Self::default();
                 reg.ensure_builtin_samples();
-                reg
+                (reg, None)
             })
     }
 
+    pub fn load_default_seeded() -> Self {
+        Self::load_default_seeded_checked().0
+    }
+
     pub fn save_to(&self, state_dir: &Path) -> Result<PathBuf, String> {
+        use std::io::Write;
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("serialize physical_robots: {e}"))?;
         reject_secrets_json(&json)?;
         fs::create_dir_all(state_dir).map_err(|e| format!("create state dir: {e}"))?;
         let target = state_dir.join(PHYSICAL_ROBOTS_FILE);
-        let tmp = state_dir.join(format!("{PHYSICAL_ROBOTS_FILE}.tmp"));
-        fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write physical_robots tmp: {e}"))?;
+        let tmp = state_dir.join(format!(
+            ".{PHYSICAL_ROBOTS_FILE}.{}.{}.tmp",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        fs::rename(&tmp, &target).map_err(|e| format!("commit physical_robots: {e}"))?;
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("create physical_robots tmp: {e}"))?;
+        let write_res = (|| -> Result<(), String> {
+            file.write_all(json.as_bytes())
+                .map_err(|e| format!("write physical_robots tmp: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("sync physical_robots tmp: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("chmod 0600 physical_robots tmp: {e}"))?;
+            }
+            Ok(())
+        })();
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let _save_guard = FLEET_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("commit physical_robots: {e}"));
+        }
         let gen = FLEET_WRITE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let stamp = file_stamp(&target);
         let mut guard = FLEET_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1246,5 +1288,44 @@ mod tests {
         let c2 = RobotFleetRegistry::load_from_cached(dir2.path());
         assert_eq!(c2.robots.len(), 1);
         assert_eq!(c2.robots[0].robot_id, "cache-test-1");
+
+        // Concurrent saves must use unique temp files, leave zero .tmp leftovers, and keep cache == disk.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let p = dir3.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                let mut r = RobotFleetRegistry::default();
+                r.upsert(PhysicalRobotRecord {
+                    robot_id: format!("concurrent-{i}"),
+                    display_name: format!("Concurrent {i}"),
+                    profile_id: "unitree_g1_23dof_dex1".into(),
+                    transport: PhysicalRobotTransport::DirectEthernet {
+                        interface_name: "eth0".into(),
+                        robot_ip: format!("192.0.2.{}", 60 + i),
+                        arp_port: 8090,
+                        zenoh_port: 7447,
+                    },
+                    confirmed_mac: None,
+                    device_binding_sha256: None,
+                    last_seen_utc: None,
+                    builtin_sample: false,
+                })
+                .unwrap();
+                r.save_to(&p).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let leftovers: Vec<_> = fs::read_dir(dir3.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover .tmp files: {leftovers:?}");
+        let disk = RobotFleetRegistry::load_from(dir3.path());
+        let cached = RobotFleetRegistry::load_from_cached(dir3.path());
+        assert_eq!(disk.robots, cached.robots);
     }
 }

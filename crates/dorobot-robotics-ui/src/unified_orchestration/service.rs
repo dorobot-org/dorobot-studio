@@ -343,6 +343,23 @@ impl UnifiedOrchService {
         Self::new_inner(Some(pico4_cert_dir))
     }
 
+    #[cfg(test)]
+    pub(super) fn test_rearm_without_epoch_with_estop_pending(
+        &self,
+    ) -> (Result<(), UnifiedOrchError>, ArpState) {
+        let (tx, _rx) = mpsc::channel();
+        let mut ws_state = WorkerState::new(
+            tx,
+            Arc::clone(&self.shared_snap),
+            Arc::new(AtomicBool::new(false)),
+        );
+        ws_state.snap.arp_state = ArpState::Disconnected;
+        ws_state.snap.stop_confirmed = true;
+        ws_state.estop_pending.store(true, Ordering::SeqCst);
+        let res = ws_state.handle_intent(UnifiedOrchIntent::RearmAndReset);
+        (res, ws_state.snap.arp_state)
+    }
+
     fn new_inner(#[cfg(test)] pico4_test_cert_dir: Option<PathBuf>) -> Self {
         let initial = UnifiedOrchSnapshot::default();
         let shared_snap = Arc::new(RwLock::new(initial.clone()));
@@ -2245,6 +2262,8 @@ impl WorkerState {
                 }
                 let mut host_estop_latched =
                     dorobot_studio_core::whole_body::is_host_estop_latched();
+                let host_latched_before_rpc = host_estop_latched;
+                let host_epoch_before_rpc = dorobot_studio_core::whole_body::host_estop_epoch();
                 if let Some(expected_epoch) = authorized_host_epoch {
                     if host_estop_latched
                         && dorobot_studio_core::whole_body::host_estop_epoch() != expected_epoch
@@ -2331,6 +2350,27 @@ impl WorkerState {
                         )
                     {
                         self.trigger_estop_internal()?;
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    if self.estop_pending.load(Ordering::SeqCst)
+                        || (authorized_host_epoch.is_none()
+                            && (dorobot_studio_core::whole_body::host_estop_epoch()
+                                != host_epoch_before_rpc
+                                || (!host_latched_before_rpc
+                                    && dorobot_studio_core::whole_body::is_host_estop_latched())))
+                    {
+                        self.snap.vr_pose.calibrated = false;
+                        self.snap.vr_pose.left_grip_held = false;
+                        self.snap.vr_pose.right_grip_held = false;
+                        self.prev_left_grip_held = false;
+                        self.prev_right_grip_held = false;
+                        let _ = self.trigger_estop_internal();
+                        self.publish_tracking(
+                            self.snap.vr_pose.tracking_state,
+                            SafetyState::Estopped,
+                        );
+                        self.push_trace("rearm aborted: concurrent E-STOP arrived during no-op rearm");
+                        self.dirty = true;
                         return Err(self.set_error(UnifiedOrchError::EstopLatched));
                     }
                     self.snap.vr_pose.calibrated = false;
@@ -2425,6 +2465,32 @@ impl WorkerState {
                     }
                 } else {
                     self.rearm_fence = None;
+                }
+                if self.estop_pending.load(Ordering::SeqCst)
+                    || (authorized_host_epoch.is_none()
+                        && (dorobot_studio_core::whole_body::host_estop_epoch()
+                            != host_epoch_before_rpc
+                            || (!host_latched_before_rpc
+                                && dorobot_studio_core::whole_body::is_host_estop_latched())))
+                {
+                    self.snap.vr_pose.calibrated = false;
+                    self.snap.vr_pose.left_grip_held = false;
+                    self.snap.vr_pose.right_grip_held = false;
+                    self.prev_left_grip_held = false;
+                    self.prev_right_grip_held = false;
+                    let _ = self.trigger_estop_internal();
+                    self.publish_tracking(
+                        self.snap.vr_pose.tracking_state,
+                        SafetyState::Estopped,
+                    );
+                    self.refresh_start_gate_authority();
+                    self.push_trace("rearm aborted: concurrent E-STOP arrived during RPC");
+                    let err = self.set_error(UnifiedOrchError::EstopLatched);
+                    self.snap.status =
+                        "[E_ESTOP_LATCHED] Rearm aborted: concurrent E-STOP latched during RPC"
+                            .into();
+                    self.dirty = true;
+                    return Err(err);
                 }
                 if let Some(expected_epoch) = authorized_host_epoch {
                     if dorobot_studio_core::whole_body::is_host_estop_latched() {

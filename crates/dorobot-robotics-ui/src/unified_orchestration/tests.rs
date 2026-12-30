@@ -5809,6 +5809,18 @@ fn red_green_pr142_fu_external_arp_non_estopped_resets_calibration_and_blocks_ac
     wait_for(&mut svc, Duration::from_secs(4), "ext connected disarmed", |s| {
         s.arp_state == ArpState::Connected && !dorobot_studio_core::whole_body::is_host_estop_latched()
     });
+    // Re-calibrate and hold grip BEFORE triggering e2 so we genuinely prove skipped_noop_external resets them.
+    svc.dispatch(UnifiedOrchIntent::SimVrTriggerGesture(SimVrGesture::CalibrateXr));
+    let mut held_pose = SimVrPose::default();
+    held_pose.tracking_state = TrackingState::Ok;
+    held_pose.calibrated = true;
+    held_pose.left_grip_held = true;
+    svc.dispatch(UnifiedOrchIntent::SimVrUpdatePose(held_pose));
+    let pre_e2 = wait_for(&mut svc, Duration::from_secs(2), "pre-e2 calibrated", |s| {
+        s.vr_pose.calibrated && s.vr_pose.left_grip_held
+    });
+    assert!(pre_e2.vr_pose.calibrated);
+    assert!(pre_e2.vr_pose.left_grip_held);
     let e2 = dorobot_studio_core::whole_body::trigger_host_estop("ext_connected_latch");
     svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e2 });
     let s2 = wait_for(&mut svc, Duration::from_secs(4), "ext connected rearm", |s| {
@@ -5816,6 +5828,15 @@ fn red_green_pr142_fu_external_arp_non_estopped_resets_calibration_and_blocks_ac
     });
     assert!(!s2.vr_pose.calibrated);
     assert!(!s2.vr_pose.left_grip_held);
+
+    // Case 3: RearmAndReset (without host latch) detects a concurrent host E-STOP that tripped
+    // during/after the RPC check and fails closed with E_ESTOP_LATCHED + stop.
+    let (res, arp_after) = svc.test_rearm_without_epoch_with_estop_pending();
+    assert!(
+        matches!(res, Err(UnifiedOrchError::EstopLatched)),
+        "RearmAndReset must fail closed when estop_pending tripped concurrently, got: {res:?}"
+    );
+    assert_eq!(arp_after, ArpState::Estopped);
 
     dorobot_studio_core::whole_body::clear_host_estop();
     svc.shutdown();

@@ -69,7 +69,7 @@ pub(super) struct SceneEditorUi {
     scene_insp_clone_btn: Option<WidgetRef>,
     scene_insp_rename_btn: Option<WidgetRef>,
     scene_insp_arch_btn: Option<WidgetRef>,
-    scene_insp_del_btn: Option<WidgetRef>,
+    pub(super) scene_insp_del_btn: Option<WidgetRef>,
     scene_rename_row: Option<WidgetRef>,
     scene_rename_input: Option<WidgetRef>,
     btn_scene_rename_save: Option<WidgetRef>,
@@ -420,21 +420,36 @@ pub(crate) fn resolve_safe_scene_thumbnail_path(data_root: &Path, rel: &str) -> 
     }
 }
 
-fn build_cloned_scene(
+fn build_cloned_scene_with_id_gen<F: FnMut() -> String>(
     orig: &SceneDefinition,
     existing: &BTreeMap<String, SceneDefinition>,
     en: bool,
+    mut gen_id: F,
 ) -> SceneDefinition {
     let mut cloned = orig.clone();
-    let base_id = crate::stable_id::generate_stable_id(
-        crate::stable_id::ResourceIdPrefix::Scene,
-        &format!("{}-copy", orig.meta.name),
-    );
-    let mut new_id = base_id.clone();
-    let mut seq = 2u32;
-    while existing.contains_key(&format!("{new_id}@1")) {
-        new_id = format!("{base_id}-{seq}");
-        seq += 1;
+    let id_taken = |candidate: &str| {
+        existing
+            .values()
+            .any(|s| s.meta.reference.id == candidate)
+    };
+    let mut new_id = gen_id();
+    let mut attempts = 0usize;
+    while id_taken(&new_id) && attempts < 32 {
+        new_id = gen_id();
+        attempts += 1;
+    }
+    if id_taken(&new_id) {
+        let stem = new_id
+            .rsplit_once('-')
+            .map(|(prefix, _)| prefix.to_string())
+            .unwrap_or_else(|| "scene-copy".to_string());
+        for seq in 0u16..=u16::MAX {
+            let candidate = format!("{stem}-{seq:04x}");
+            if !id_taken(&candidate) {
+                new_id = candidate;
+                break;
+            }
+        }
     }
     cloned.meta.reference = ResourceRef {
         id: new_id,
@@ -458,6 +473,19 @@ fn build_cloned_scene(
         obj.remove("thumbnail_rel_path");
     }
     cloned
+}
+
+fn build_cloned_scene(
+    orig: &SceneDefinition,
+    existing: &BTreeMap<String, SceneDefinition>,
+    en: bool,
+) -> SceneDefinition {
+    build_cloned_scene_with_id_gen(orig, existing, en, || {
+        crate::stable_id::generate_stable_id(
+            crate::stable_id::ResourceIdPrefix::Scene,
+            &format!("{}-copy", orig.meta.name),
+        )
+    })
 }
 
 impl RoboticsPanel {
@@ -3594,5 +3622,25 @@ mod tests {
             }
         }
         assert_eq!(cloned_ids.len(), 2, "inspector clones must produce unique IDs");
+
+        // 3. Collision against an existing @2 version re-mints a valid stable ID (<prefix>-<slug>-<4hex>).
+        let mut collided = snap.resources.scenes.values().next().unwrap().clone();
+        collided.meta.reference = ResourceRef {
+            id: "scene-dup-copy-aaaa".into(),
+            version: 2,
+        };
+        let mut map = BTreeMap::new();
+        map.insert(collided.meta.reference.key(), collided.clone());
+        let mut seq = 0usize;
+        let cloned_valid = build_cloned_scene_with_id_gen(&collided, &map, true, || {
+            seq += 1;
+            if seq == 1 {
+                "scene-dup-copy-aaaa".into()
+            } else {
+                "scene-dup-copy-bbbb".into()
+            }
+        });
+        assert_eq!(cloned_valid.meta.reference.id, "scene-dup-copy-bbbb");
+        assert!(crate::stable_id::is_valid_stable_id(&cloned_valid.meta.reference.id));
     }
 }

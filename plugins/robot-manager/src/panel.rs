@@ -135,6 +135,7 @@ pub struct RobotManagerPanel {
     unified_teleop_btns: Vec<(WidgetRef, Option<String>)>,
     last_host_estop_epoch: u64,
     last_host_estop_clear_epoch: u64,
+    rearm_feedback: Option<String>,
     hw_loader: dorobot_studio_core::data::robot_model::RobotModelLoader,
     hw_urdf_loaded: Option<(PathBuf, PathBuf)>,
     hw_urdf_ready: bool,
@@ -966,6 +967,7 @@ impl RobotManagerPanel {
             unified_teleop_btns: Vec::new(),
             last_host_estop_epoch: dorobot_studio_core::whole_body::host_estop_epoch(),
             last_host_estop_clear_epoch: dorobot_studio_core::whole_body::host_estop_clear_epoch(),
+            rearm_feedback: None,
             hw_loader: dorobot_studio_core::data::robot_model::RobotModelLoader::default(),
             hw_urdf_loaded: None,
             hw_urdf_ready: false,
@@ -2051,6 +2053,7 @@ impl RobotManagerPanel {
             || backend.playback().live.is_some();
         self.teleop.trigger_estop();
         self.teleop_sim_grip_held = false;
+        self.rearm_feedback = None;
         if phys_active {
             self.last_host_estop_epoch =
                 dorobot_studio_core::whole_body::trigger_host_estop("robot_manager_teleop");
@@ -3832,7 +3835,9 @@ impl RobotManagerPanel {
         self.root
             .label(cx, ids!(rm_teleop_pose_card))
             .set_text(cx, &pose_text);
-        let status_txt = if zh {
+        let status_txt = if let Some(fb) = &self.rearm_feedback {
+            fb.clone()
+        } else if zh {
             st.status.clone()
         } else {
             localize_teleop_status_en(&st.status)
@@ -5830,6 +5835,7 @@ impl PluginPanel for RobotManagerPanel {
         if hc > self.last_host_estop_clear_epoch {
             self.last_host_estop_clear_epoch = hc;
             if !dorobot_studio_core::whole_body::is_host_estop_latched() {
+                self.rearm_feedback = None;
                 self.teleop.clear_estop();
                 self.teleop_sim_grip_held = false;
                 self.sync_teleop_tab(cx);
@@ -6332,26 +6338,28 @@ impl PluginPanel for RobotManagerPanel {
                     self.last_host_estop_epoch,
                 ) {
                     Ok(true) => {
+                        self.rearm_feedback = None;
                         self.last_host_estop_clear_epoch =
                             dorobot_studio_core::whole_body::host_estop_clear_epoch();
                     }
                     Ok(false) => {
-                        let msg = self.tr(
-                            "已向后端请求复位确认，等待确认后解除全局急停…",
-                            "Rearm requested; waiting for backend confirmation before clearing host E-STOP…",
-                        );
-                        self.root
-                            .label(cx, ids!(rm_teleop_status_card))
-                            .set_text(cx, msg);
+                        let msg = self
+                            .tr(
+                                "已向后端请求复位确认，等待确认后解除全局急停…",
+                                "Rearm requested; waiting for backend confirmation before clearing host E-STOP…",
+                            )
+                            .to_string();
+                        self.rearm_feedback = Some(msg.clone());
+                        self.physical.status_text = msg;
                     }
                     Err(err) => {
-                        self.root
-                            .label(cx, ids!(rm_teleop_status_card))
-                            .set_text(cx, &err);
+                        self.rearm_feedback = Some(err.clone());
+                        self.physical.status_text = err;
                     }
                 }
             }
             if !dorobot_studio_core::whole_body::is_host_estop_latched() {
+                self.rearm_feedback = None;
                 self.teleop.clear_estop();
                 self.teleop_sim_grip_held = false;
             }
@@ -7157,11 +7165,13 @@ impl PluginPanel for RobotManagerPanel {
                 self.sync_header_estop(cx, backend);
                 return true;
             }
+            self.rearm_feedback = None;
             self.start_teleop_test(cx, true, 0);
             self.sync_header_estop(cx, backend);
             return true;
         }
         if self.clicked(cx, ids!(rm_teleop_stop_btn), a) {
+            self.rearm_feedback = None;
             self.teleop.stop();
             self.teleop_sim_grip_held = false;
             self.teleop_sim_gripper_closed = false;
@@ -7887,6 +7897,7 @@ impl PluginPanel for RobotManagerPanel {
     ) {
         self.teleop.trigger_estop();
         self.teleop_sim_grip_held = false;
+        self.rearm_feedback = None;
         self.last_host_estop_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
         if backend.hardware().nano.as_ref().is_some_and(|n| n.active) {
             backend.dispatch(Intent::DisconnectNanoBase);
@@ -8463,9 +8474,15 @@ mod tests {
         click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
         assert!(!panel.teleop.state().estop_latched);
 
-        // Direction B: Host E-STOP latches teleop, and local rearm must NOT bypass host latch.
+        // Direction B: Host E-STOP latches teleop; stale epoch must NOT clear host latch,
+        // and once panel observes the new epoch rearm clears cleanly.
         panel.teleop_sim_grip_held = true;
-        whole_body::trigger_host_estop("host_toolbar_test");
+        let e1 = whole_body::trigger_host_estop("host_toolbar_test");
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
+        assert!(
+            whole_body::is_host_estop_latched(),
+            "RobotManager must not clear a host E-STOP whose epoch it has not observed"
+        );
         {
             let ctx = PanelContext {
                 backend: &backend,
@@ -8479,13 +8496,12 @@ mod tests {
         }
         assert!(panel.teleop.state().estop_latched);
         assert!(!panel.teleop_sim_grip_held);
+        assert_eq!(panel.last_host_estop_epoch, e1);
         click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
         assert!(
-            whole_body::is_host_estop_latched(),
-            "RobotManager must not clear an external host E-STOP latch"
+            !whole_body::is_host_estop_latched(),
+            "RobotManager observing the current epoch with confirmed stop should clear host latch"
         );
-        assert!(panel.teleop.state().estop_latched);
-        whole_body::clear_host_estop();
         {
             let ctx = PanelContext {
                 backend: &backend,
@@ -9789,7 +9805,8 @@ mod tests {
 
         // 2. Host hotkey E-STOP while workspace real_capture stop is pending/unconfirmed:
         //    clicking rm_header_rearm_btn MUST keep host E-STOP latched!
-        let _ = whole_body::trigger_host_estop("host_hotkey_estop");
+        let e_unconf = whole_body::trigger_host_estop("host_hotkey_estop");
+        panel.last_host_estop_epoch = e_unconf;
         {
             let shared = dorobot_robotics_ui::plugin_runtime::shared();
             let mut rt = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -9800,6 +9817,15 @@ mod tests {
         assert!(
             whole_body::is_host_estop_latched(),
             "robot-manager rearm must not bypass unconfirmed real-capture stop"
+        );
+        assert!(
+            panel
+                .root
+                .label(&cx, ids!(rm_teleop_status_card))
+                .text()
+                .contains("E_STOP_UNCONFIRMED"),
+            "sync_teleop_tab must preserve rearm rejection feedback, got: {}",
+            panel.root.label(&cx, ids!(rm_teleop_status_card)).text()
         );
     }
 
@@ -9829,6 +9855,15 @@ mod tests {
             whole_body::is_host_estop_latched(),
             "stale observed epoch must fail closed and keep host latch"
         );
+        assert!(
+            panel
+                .root
+                .label(&cx, ids!(rm_teleop_status_card))
+                .text()
+                .contains("E_ESTOP_LATCHED"),
+            "rm_teleop_status_card must retain E_ESTOP_LATCHED after sync_teleop_tab"
+        );
+        assert!(panel.physical.status_text.contains("E_ESTOP_LATCHED"));
 
         // Once panel observes e2, rearm succeeds cleanly.
         panel.last_host_estop_epoch = e2;
