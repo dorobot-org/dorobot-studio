@@ -936,6 +936,39 @@ fn endpoint_host_parser_and_evidence_class_are_honest() {
     );
 }
 
+/// 校验板端上报的 Dora 版本号：
+/// - 若设置非空 `BOARD_E2E_EXPECT_DORA_VERSION`，严格匹配该版本；
+/// - 否则要求上报非空且不为 `"unknown"` 的真实版本号（兼容源码编译 `1.2.0` 等新基线）。
+fn validate_live_dora_version(actual: &str, expected: Option<&str>) -> Result<(), String> {
+    let actual_trimmed = actual.trim();
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if actual_trimmed == exp {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected board dora_version={exp:?}, got {actual_trimmed:?}"
+            ))
+        }
+    } else if !actual_trimmed.is_empty() && actual_trimmed != "unknown" {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected non-empty live board dora_version (not \"unknown\"), got {actual:?}"
+        ))
+    }
+}
+
+#[test]
+fn live_dora_version_validator_handles_default_and_override() {
+    assert!(validate_live_dora_version("1.2.0", None).is_ok());
+    assert!(validate_live_dora_version("1.1.0", None).is_ok());
+    assert!(validate_live_dora_version("1.2.0", Some("  ")).is_ok());
+    assert!(validate_live_dora_version("unknown", None).is_err());
+    assert!(validate_live_dora_version("  ", None).is_err());
+    assert!(validate_live_dora_version("1.2.0", Some("1.2.0")).is_ok());
+    assert!(validate_live_dora_version("1.2.0", Some("1.1.0")).is_err());
+}
+
 #[test]
 #[ignore = "requires live 310B1 board running zenoh_board.py --diagnostics (set BOARD_E2E_* env vars)"]
 fn cross_machine_310b1_f072_e2e() {
@@ -1033,7 +1066,12 @@ fn cross_machine_310b1_f072_e2e() {
         .recv_timeout(Duration::from_secs(5))
         .expect("receive FourLayerMetrics from 310B1");
     assert!(live_metric.layers.hardware.npu.available);
-    assert_eq!(live_metric.layers.middleware.dora_version, "1.1.0");
+    let expected_dora_ver = env::var("BOARD_E2E_EXPECT_DORA_VERSION").ok();
+    validate_live_dora_version(
+        &live_metric.layers.middleware.dora_version,
+        expected_dora_ver.as_deref(),
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
     let npu_verified = live_metric.layers.hardware.npu.available;
 
     // 3. 按设备与时间窗历史查询（以板端样本时间戳为基准消除跨机时钟偏差）
@@ -1101,19 +1139,22 @@ fn cross_machine_310b1_f072_e2e() {
              (restart zenoh_board.py now)"
         );
         let r_deadline = Instant::now() + Duration::from_secs(wait_s);
-        let mut link2_opt = None;
+        let mut recon_pair = None;
         while Instant::now() < r_deadline {
-            if let ZenOpened::Streaming(l) = open_zen(&addr) {
-                link2_opt = Some(l);
-                break;
+            if let ZenOpened::Streaming(mut l) = open_zen(&addr) {
+                if let Some(seed) = snapshot_with_retry(&mut l, 5) {
+                    recon_pair = Some((l, seed));
+                    break;
+                }
+                l.close();
             }
             thread::sleep(Duration::from_millis(250));
         }
-        let mut link2 = link2_opt.unwrap_or_else(|| {
-            panic!("publisher process did not come back within {wait_s}s for reconnect")
+        let (mut link2, recon_seed) = recon_pair.unwrap_or_else(|| {
+            panic!(
+                "publisher process did not come back with #67 snapshot within {wait_s}s for reconnect"
+            )
         });
-        let recon_seed = snapshot_with_retry(&mut link2, SNAPSHOT_RETRY_ATTEMPTS)
-            .expect("reconnected #67 snapshot seed after real publisher restart");
         reconnect_snapshot_runs = recon_seed.runs.len();
         let mut recon_alive = false;
         while Instant::now() < r_deadline && !recon_alive {
