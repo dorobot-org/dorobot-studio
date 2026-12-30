@@ -2,10 +2,10 @@ use super::*;
 use dorobot_studio_core::api::{
     mock::MockBackend, EvalState, HardwareState, LibraryState, PlaybackState, RecordState, Screen,
 };
-struct UiRecorder {
-    inner: MockBackend,
-    intents: Vec<Intent>,
-    snapshot: Option<RoboticsSnapshot>,
+pub(super) struct UiRecorder {
+    pub(super) inner: MockBackend,
+    pub(super) intents: Vec<Intent>,
+    pub(super) snapshot: Option<RoboticsSnapshot>,
 }
 impl Backend for UiRecorder {
     fn screen(&self) -> Screen {
@@ -6832,4 +6832,103 @@ fn red_green_pr142_fu_rearm_rejects_stale_ui_observed_epoch_aba() {
     panel.last_host_estop_epoch = e2;
     click(&mut cx, &mut panel, &mut backend, ids!(robotics_global_rearm));
     assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+}
+
+#[test]
+fn red_green_pr142_fu_thumbnail_rel_path_blocks_traversal_and_absolute_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data_root");
+    let outside = dir.path().join("outside.jpg");
+    std::fs::create_dir_all(root.join("thumbs")).unwrap();
+    std::fs::write(&outside, b"secret").unwrap();
+    let inside = root.join("thumbs").join("ok.jpg");
+    std::fs::write(&inside, b"img").unwrap();
+
+    assert!(super::scene_editor_ui::resolve_safe_scene_thumbnail_path(&root, "thumbs/ok.jpg").is_some());
+    assert!(super::scene_editor_ui::resolve_safe_scene_thumbnail_path(&root, "../outside.jpg").is_none());
+    assert!(super::scene_editor_ui::resolve_safe_scene_thumbnail_path(&root, "thumbs/../../outside.jpg").is_none());
+    assert!(
+        super::scene_editor_ui::resolve_safe_scene_thumbnail_path(
+            &root,
+            &outside.to_string_lossy()
+        )
+        .is_none()
+    );
+    assert!(super::scene_editor_ui::resolve_safe_scene_thumbnail_path(&root, "").is_none());
+    #[cfg(unix)]
+    {
+        let link = root.join("thumbs").join("escape.jpg");
+        let _ = std::os::unix::fs::symlink(&outside, &link);
+        assert!(super::scene_editor_ui::resolve_safe_scene_thumbnail_path(&root, "thumbs/escape.jpg").is_none());
+    }
+}
+
+#[test]
+fn red_green_pr142_fu_scene_and_assembly_delete_require_confirm_modal_and_on_disable_resets_purge() {
+    let (mut cx, mut panel) = setup();
+    let mut snap = RoboticsSnapshot::default();
+    dorobot_studio_core::api::robotics::migrate_and_seed_v2(
+        &mut snap.resources,
+        std::path::Path::new("relative-no-fs"),
+    );
+    panel.build_for_test(&mut cx, &snap);
+
+    // 1. Scene delete opens robotics_confirm instead of dispatching DeleteScene immediately.
+    let sc_ref = snap.resources.scenes.values().next().unwrap().meta.reference.clone();
+    let mut backend = UiRecorder {
+        inner: MockBackend::new(),
+        intents: vec![],
+        snapshot: Some(snap.clone()),
+    };
+    panel.open_resource_delete_confirm(
+        &mut cx,
+        super::PendingResourceDelete::Scene(sc_ref.clone()),
+        "Confirm Delete Scene",
+        "Delete?",
+    );
+    assert!(panel.root.modal(&cx, ids!(robotics_confirm)).is_open());
+    assert!(backend.intents.is_empty());
+
+    // Cancel clears pending delete with zero intents dispatched.
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_confirm_cancel));
+    assert!(panel.pending_resource_delete.is_none());
+    assert!(backend.intents.is_empty());
+
+    // Accept dispatches DeleteScene exactly once.
+    panel.open_resource_delete_confirm(
+        &mut cx,
+        super::PendingResourceDelete::Scene(sc_ref.clone()),
+        "Confirm Delete Scene",
+        "Delete?",
+    );
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_confirm_accept));
+    assert!(backend.intents.iter().any(|i| matches!(
+        i,
+        Intent::Robotics(RoboticsIntent::DeleteScene { scene }) if scene == &sc_ref
+    )));
+
+    // 2. Assembly project delete confirm dispatches DeleteAssemblyProject on accept.
+    backend.intents.clear();
+    let pref = ResourceRef {
+        id: "proj-del-1".into(),
+        version: 1,
+    };
+    panel.open_resource_delete_confirm(
+        &mut cx,
+        super::PendingResourceDelete::AssemblyProject(pref.clone()),
+        "Confirm Delete Project",
+        "Delete?",
+    );
+    click(&mut cx, &mut panel, &mut backend, ids!(robotics_confirm_accept));
+    assert!(backend.intents.iter().any(|i| matches!(
+        i,
+        Intent::Robotics(RoboticsIntent::DeleteAssemblyProject { project }) if project == &pref
+    )));
+
+    // 3. on_disable resets purge_work_history toggle and clears pending_resource_delete.
+    panel.sim_vr_ui.cl_node_purge_work_history = true;
+    panel.pending_resource_delete = Some(super::PendingResourceDelete::Scene(sc_ref));
+    panel.on_disable(&mut cx);
+    assert!(!panel.sim_vr_ui.cl_node_purge_work_history);
+    assert!(panel.pending_resource_delete.is_none());
 }

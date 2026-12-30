@@ -147,6 +147,7 @@ pub struct RobotManagerPanel {
     mirror_model_error: Option<String>,
     operate_localizer: dorobot_studio_core::i18n::Localizer,
     pending_leave: Option<RmPendingLeave>,
+    pending_physical_delete: Option<String>,
     selected_list_item: Option<RmSelectedListItem>,
     unified_inspect_btns: Vec<(WidgetRef, RmSelectedListItem)>,
     list_insp_close_btn: Option<WidgetRef>,
@@ -890,6 +891,12 @@ impl RobotManagerPanel {
         })
     }
     pub fn create(vm: &mut ScriptVm) -> Self {
+        Self::create_with_physical(vm, crate::physical_tab::PhysicalTabState::load_default())
+    }
+    pub(crate) fn create_with_physical(
+        vm: &mut ScriptVm,
+        physical: crate::physical_tab::PhysicalTabState,
+    ) -> Self {
         let value = Self::template(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
@@ -938,7 +945,7 @@ impl RobotManagerPanel {
             sim_play_started: None,
             sim_frame_idx: 0,
             refresh_spin_started: None,
-            physical: crate::physical_tab::PhysicalTabState::load_default(),
+            physical,
             fleet_cards_sig: String::new(),
             fleet_edit_btns: Vec::new(),
             fleet_probe_btns: Vec::new(),
@@ -971,6 +978,7 @@ impl RobotManagerPanel {
             mirror_model_error: None,
             operate_localizer: dorobot_studio_core::i18n::Localizer::default(),
             pending_leave: None,
+            pending_physical_delete: None,
             selected_list_item: None,
             unified_inspect_btns: Vec::new(),
             list_insp_close_btn: None,
@@ -2086,6 +2094,25 @@ impl RobotManagerPanel {
         self.root
             .widget(cx, ids!(rm_header_estop_divider))
             .set_visible(cx, active || show_halted);
+    }
+    fn open_physical_delete_confirm(&mut self, cx: &mut Cx, robot_id: String) {
+        self.pending = None;
+        self.pending_leave = None;
+        self.pending_physical_delete = Some(robot_id.clone());
+        self.reset_confirm_modal(cx);
+        self.root
+            .label(cx, ids!(rm_confirm_title))
+            .set_text(cx, self.tr("确认删除实机记录", "Confirm Delete Physical Robot"));
+        let msg = if self.language == Language::Chinese {
+            format!("确定要删除实体机器人记录 {robot_id} 吗？")
+        } else {
+            format!("Delete physical robot record {robot_id}?")
+        };
+        self.root.label(cx, ids!(rm_confirmation)).set_text(cx, &msg);
+        self.root
+            .button(cx, ids!(rm_accept))
+            .set_text(cx, self.tr("确认删除", "Delete"));
+        self.root.modal(cx, ids!(rm_confirm)).open(cx);
     }
     fn reset_confirm_modal(&mut self, cx: &mut Cx) {
         self.rm_ref_blocked_btns.clear();
@@ -6335,6 +6362,7 @@ impl PluginPanel for RobotManagerPanel {
         if self.root.modal(cx, ids!(rm_confirm)).dismissed(a) {
             self.pending = None;
             self.pending_leave = None;
+            self.pending_physical_delete = None;
             self.reset_confirm_modal(cx);
         }
         if self.root.modal(cx, ids!(rm_confirm)).is_open() {
@@ -6381,6 +6409,7 @@ impl PluginPanel for RobotManagerPanel {
             if self.clicked(cx, ids!(rm_cancel), a) {
                 self.pending = None;
                 self.pending_leave = None;
+                self.pending_physical_delete = None;
                 self.reset_confirm_modal(cx);
                 self.root.modal(cx, ids!(rm_confirm)).close(cx);
             }
@@ -6392,6 +6421,32 @@ impl PluginPanel for RobotManagerPanel {
                     let snap = backend.robotics().cloned();
                     self.apply_pending_leave(cx, snap.as_ref(), target);
                     self.sync_header_estop(cx, backend);
+                } else if let Some(rid) = self.pending_physical_delete.take() {
+                    let was_editing =
+                        self.physical.editing_robot_id.as_deref() == Some(rid.as_str());
+                    if let Err(err) = self.physical.delete_robot(&rid) {
+                        self.physical.status_text = err;
+                    } else {
+                        if was_editing {
+                            self.clear_onboarding_form(cx);
+                        }
+                        if matches!(
+                            &self.selected_list_item,
+                            Some(RmSelectedListItem::Physical(id)) if id == &rid
+                        ) {
+                            self.selected_list_item = None;
+                        }
+                    }
+                    self.unified_list_sig.clear();
+                    self.list_insp_sig.clear();
+                    self.fleet_cards_sig.clear();
+                    if self.physical.tab == crate::physical_tab::RobotManagerTab::UnifiedList {
+                        if let Some(snap) = backend.robotics() {
+                            self.rebuild_unified_robot_cards(cx, snap);
+                        }
+                    } else {
+                        self.sync_physical_tab(cx);
+                    }
                 } else if let Some(intent) = self.pending.take() {
                     if let RoboticsIntent::ConfigureRobot(r) = &intent {
                         self.pending_configuration = Some(r.meta.reference.clone());
@@ -6576,14 +6631,7 @@ impl PluginPanel for RobotManagerPanel {
                 self.open_ref_blocked_modal(cx, &rid, blockers);
                 return true;
             }
-            if let Err(err) = self.physical.delete_robot(&rid) {
-                self.physical.status_text = err;
-            } else {
-                self.selected_list_item = None;
-            }
-            self.unified_list_sig.clear();
-            self.list_insp_sig.clear();
-            self.rebuild_unified_robot_cards(cx, &s);
+            self.open_physical_delete_confirm(cx, rid);
             return true;
         }
         if let Some(copy_val) = self
@@ -7343,13 +7391,7 @@ impl PluginPanel for RobotManagerPanel {
                 self.open_ref_blocked_modal(cx, &robot_id, blockers);
                 return true;
             }
-            let was_editing = self.physical.editing_robot_id.as_deref() == Some(robot_id.as_str());
-            if let Err(err) = self.physical.delete_robot(&robot_id) {
-                self.physical.status_text = err;
-            } else if was_editing {
-                self.clear_onboarding_form(cx);
-            }
-            self.sync_physical_tab(cx);
+            self.open_physical_delete_confirm(cx, robot_id);
             return true;
         }
         if self.clicked(cx, ids!(rm_btn_telemetry_toggle), a) {
@@ -7826,6 +7868,7 @@ impl PluginPanel for RobotManagerPanel {
     fn on_disable(&mut self, cx: &mut Cx) {
         self.pending = None;
         self.pending_leave = None;
+        self.pending_physical_delete = None;
         self.root.modal(cx, ids!(rm_confirm)).close(cx);
         self.root.tooltip(cx, ids!(rm_toast)).hide(cx);
     }
@@ -9791,5 +9834,62 @@ mod tests {
         panel.last_host_estop_epoch = e2;
         click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
         assert!(!whole_body::is_host_estop_latched());
+    }
+
+    #[test]
+    fn red_green_pr142_fu_physical_robot_delete_requires_rm_confirm_modal() {
+        let (mut cx, mut panel, mut backend) = setup();
+        panel.physical.persist_enabled = false;
+        panel
+            .physical
+            .registry
+            .upsert(dorobot_studio_core::fleet_registry::PhysicalRobotRecord {
+                robot_id: "del-test-01".into(),
+                display_name: "Delete Test".into(),
+                profile_id: "unitree_g1_23dof_dex1".into(),
+                transport: dorobot_studio_core::fleet_registry::PhysicalRobotTransport::DirectEthernet {
+                    interface_name: "eth0".into(),
+                    robot_ip: "192.0.2.88".into(),
+                    arp_port: 8090,
+                    zenoh_port: 7447,
+                },
+                confirmed_mac: None,
+                device_binding_sha256: None,
+                last_seen_utc: None,
+                builtin_sample: false,
+            })
+            .unwrap();
+        panel.physical.tab = crate::physical_tab::RobotManagerTab::Physical;
+        panel.sync_physical_tab(&mut cx);
+        let del_btn = panel
+            .fleet_delete_btns
+            .iter()
+            .find(|(_, id)| id == "del-test-01")
+            .unwrap()
+            .0
+            .clone();
+        let del_acts = cx.capture_actions(|cx| {
+            cx.widget_action(del_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_actions(&mut cx, &del_acts, &mut backend));
+        assert!(panel.root.modal(&cx, ids!(rm_confirm)).is_open());
+        assert_eq!(panel.pending_physical_delete.as_deref(), Some("del-test-01"));
+        assert_eq!(panel.physical.registry.robots.len(), 1);
+
+        // Cancel preserves the robot record.
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_cancel));
+        assert!(!panel.root.modal(&cx, ids!(rm_confirm)).is_open());
+        assert!(panel.pending_physical_delete.is_none());
+        assert_eq!(panel.physical.registry.robots.len(), 1);
+
+        // Trigger again and Accept deletes the record.
+        let del_acts2 = cx.capture_actions(|cx| {
+            cx.widget_action(del_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_actions(&mut cx, &del_acts2, &mut backend));
+        assert!(panel.root.modal(&cx, ids!(rm_confirm)).is_open());
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_accept));
+        assert!(panel.pending_physical_delete.is_none());
+        assert!(panel.physical.registry.robots.is_empty());
     }
 }

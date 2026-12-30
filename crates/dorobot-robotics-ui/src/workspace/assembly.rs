@@ -658,8 +658,8 @@ pub(super) struct AssemblyVisualState {
     proj_clone_btns: Vec<(WidgetRef, ResourceRef)>,
     proj_arch_btns: Vec<(WidgetRef, ResourceRef)>,
     proj_del_btns: Vec<(WidgetRef, ResourceRef)>,
-    editing_project: Option<AssemblyProject>,
-    editing_project_key: Option<String>,
+    pub(super) editing_project: Option<AssemblyProject>,
+    pub(super) editing_project_key: Option<String>,
     ws_opts_sig: String,
     ws_slots_sig: String,
     ws_title_lbl: Option<WidgetRef>,
@@ -3129,7 +3129,7 @@ impl RoboticsPanel {
             validate_agent_gate_c(&self.input("endpoint"), &self.input("credential_env"))?;
         }
         if self.assembly_env_mode == crate::closed_loop::EnvironmentMode::Real {
-            let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default();
+            let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached();
             if !fleet.robots.iter().any(|r| r.confirmed_mac.is_some()) {
                 return Err(self
                     .tr(
@@ -3447,7 +3447,7 @@ impl RoboticsPanel {
             .as_ref()
             .and_then(|r| s.resources.scenes.get(&r.key()));
         let fleet = if self.assembly_env_mode == crate::closed_loop::EnvironmentMode::Real {
-            dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default()
+            dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached()
         } else {
             dorobot_studio_core::fleet_registry::RobotFleetRegistry::default()
         };
@@ -4784,7 +4784,7 @@ impl RoboticsPanel {
                     .iter()
                     .any(|p| matches!(p.robot, AssemblyRobotBinding::PhysicalFleet { .. }));
                 let fleet = if needs_fleet {
-                    dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default()
+                    dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached()
                 } else {
                     dorobot_studio_core::fleet_registry::RobotFleetRegistry::default()
                 };
@@ -4997,7 +4997,7 @@ impl RoboticsPanel {
             estop_btn.set_visible(cx, false);
         }
 
-        let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default();
+        let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached();
         let opts_sig = format!(
             "{}|{}|{:?}|{:?}|{:?}|{:?}",
             proj_key,
@@ -6008,11 +6008,18 @@ impl RoboticsPanel {
             .is_some_and(|b| b.as_button().clicked(actions))
         {
             if let Some(pref) = self.assembly_visual.inspected_project.clone() {
-                backend.dispatch(Intent::Robotics(RoboticsIntent::DeleteAssemblyProject {
-                    project: pref,
-                }));
-                self.assembly_visual.inspected_project = None;
-                self.assembly_visual.proj_list_sig.clear();
+                let key = pref.key();
+                let msg = if self.en {
+                    format!("Delete assembly project {key}?")
+                } else {
+                    format!("确定要删除装配项目 {key} 吗？")
+                };
+                self.open_resource_delete_confirm(
+                    cx,
+                    super::PendingResourceDelete::AssemblyProject(pref),
+                    self.tr("确认删除装配项目", "Confirm Delete Project"),
+                    &msg,
+                );
                 return true;
             }
         }
@@ -6069,19 +6076,18 @@ impl RoboticsPanel {
         let del_btns = self.assembly_visual.proj_del_btns.clone();
         for (btn, pref) in del_btns {
             if btn.as_button().clicked(actions) {
-                backend.dispatch(Intent::Robotics(RoboticsIntent::DeleteAssemblyProject {
-                    project: pref.clone(),
-                }));
-                if matches!(
-                    &self.assembly_visual.project_view_mode,
-                    AssemblyViewMode::ProjectWorkspace { project } if project == &pref
-                ) {
-                    self.assembly_visual.project_view_mode = AssemblyViewMode::ProjectList;
-                    self.assembly_visual.editing_project = None;
-                    self.assembly_visual.editing_project_key = None;
-                    self.restore_control_selection(cx);
-                }
-                self.assembly_visual.proj_list_sig.clear();
+                let key = pref.key();
+                let msg = if self.en {
+                    format!("Delete assembly project {key}?")
+                } else {
+                    format!("确定要删除装配项目 {key} 吗？")
+                };
+                self.open_resource_delete_confirm(
+                    cx,
+                    super::PendingResourceDelete::AssemblyProject(pref),
+                    self.tr("确认删除装配项目", "Confirm Delete Project"),
+                    &msg,
+                );
                 return true;
             }
         }
@@ -6210,7 +6216,7 @@ impl RoboticsPanel {
                 return true;
             }
             if let AssemblyRobotBinding::PhysicalFleet { robot_id, .. } = &proj.robot {
-                let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default();
+                let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached();
                 let r1_ok = fleet
                     .robots
                     .iter()

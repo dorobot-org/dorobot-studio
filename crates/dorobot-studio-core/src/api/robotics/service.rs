@@ -613,6 +613,24 @@ fn update_robot_asset_meta(
         .filter(|s| !s.is_empty());
     Ok(())
 }
+fn rename_scene(
+    state: &mut RoboticsSnapshot,
+    scene: &ResourceRef,
+    name: String,
+) -> Result<(), String> {
+    let key = scene.key();
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Scene display name cannot be empty / 场景名称不能为空".into());
+    }
+    let entry = state
+        .resources
+        .scenes
+        .get_mut(&key)
+        .ok_or_else(|| format!("Unknown scene version {key}"))?;
+    entry.meta.name = trimmed.to_string();
+    Ok(())
+}
 fn delete_scene(state: &mut RoboticsSnapshot, scene: &ResourceRef) -> Result<(), String> {
     let key = scene.key();
     if !state.resources.scenes.contains_key(&key) {
@@ -3620,6 +3638,11 @@ fn run_service(
                             state.status = format!("Robot {} metadata updated / 本体元信息已更新", asset.key());
                         })
                     }
+                    RoboticsIntent::RenameScene { scene, name } => {
+                        rename_scene(&mut state, &scene, name).map(|()| {
+                            state.status = format!("Scene {} renamed / 场景已重命名", scene.key());
+                        })
+                    }
                     RoboticsIntent::SetSceneArchived { scene, archived } => {
                         let key = scene.key();
                         if !state.resources.scenes.contains_key(&key) {
@@ -5547,6 +5570,40 @@ mod tests {
         state.resources.devices.remove("dev-arm@1");
         delete_robot_asset(&mut state, &rref).unwrap();
         assert!(!state.resources.robot_assets.contains_key(&rref.key()));
+    }
+
+    #[test]
+    fn red_green_pr142_fu_rename_scene_updates_display_name_in_place_and_rejects_empty() {
+        let mut state = RoboticsSnapshot::default();
+        let sc_ref = ResourceRef {
+            id: "scene-rename-1".into(),
+            version: 1,
+        };
+        let scene = SceneDefinition {
+            meta: ResourceMeta {
+                reference: sc_ref.clone(),
+                name: "Old Name".into(),
+                description: String::new(),
+            },
+            principal_device: ResourceRef {
+                id: "dev-1".into(),
+                version: 1,
+            },
+            contract: contract(),
+            simulator: SimulatorBackend::Mujoco,
+            builtin_sample: false,
+            layout: serde_json::json!({}),
+            props: serde_json::json!({}),
+            robot_initial_pose: RobotInitialPose::default(),
+        };
+        state.resources.scenes.insert(sc_ref.key(), scene);
+        let err = rename_scene(&mut state, &sc_ref, "   ".into()).unwrap_err();
+        assert!(err.contains("empty"));
+        rename_scene(&mut state, &sc_ref, "  New Display Name  ".into()).unwrap();
+        assert_eq!(
+            state.resources.scenes.get(&sc_ref.key()).unwrap().meta.name,
+            "New Display Name"
+        );
     }
 
     #[test]

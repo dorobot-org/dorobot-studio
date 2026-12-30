@@ -2779,7 +2779,12 @@ impl App {
         protect("pages.orchestration");
         // Dual-workflow bar manages its own bilingual labels and active-step provenance badge.
         protect("flow_bar");
-        for pid in ["dorobot.control", "dorobot.collection", "dorobot.policy"] {
+        for pid in [
+            "dorobot.control",
+            "dorobot.collection",
+            "dorobot.policy",
+            "dorobot.training_lab",
+        ] {
             if let Some(uid) = self.plugins.toolbox_widget_uid(pid) {
                 protected.insert(uid);
             }
@@ -2790,6 +2795,15 @@ impl App {
                 self.plugins.set_toolbox_title(cx, pid, title);
             }
         }
+        self.plugins.set_toolbox_title(
+            cx,
+            "dorobot.training_lab",
+            if self.language == Language::Chinese {
+                "采集与训练"
+            } else {
+                "Capture & Training"
+            },
+        );
         self.sync_host_cloud_ui(cx);
         self.sync_leave_guard_modal(cx);
     }
@@ -4351,6 +4365,17 @@ mod navigation_tests {
         assert!(should_follow_navigation_on_screen_change(Some("robotics_training_lab"), true));
         assert!(should_follow_navigation_on_screen_change(Some("page_hardware"), false));
         assert!(should_follow_navigation_on_screen_change(None, false));
+    }
+
+    #[test]
+    fn red_green_pr142_fu_training_i18n_preserves_policy_nexus_train_label() {
+        let zh = include_str!("../../resources/i18n/zh-CN.json");
+        let parsed: serde_json::Value = serde_json::from_str(zh).unwrap();
+        assert_eq!(parsed.get("Training").and_then(|v| v.as_str()), Some("训练"));
+        assert_eq!(
+            parsed.get("Capture & Training").and_then(|v| v.as_str()),
+            Some("采集与训练")
+        );
     }
 
     #[test]

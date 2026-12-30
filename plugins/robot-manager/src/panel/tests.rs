@@ -44,7 +44,10 @@ fn setup() -> (Cx, RobotManagerPanel, Recorder) {
         vm.capture_errors();
         dorobot_studio_core::register_ui(vm);
         style::script_mod(vm);
-        let panel = RobotManagerPanel::create(vm);
+        let panel = RobotManagerPanel::create_with_physical(
+            vm,
+            crate::physical_tab::PhysicalTabState::default(),
+        );
         assert!(vm.take_errors().is_empty());
         panel
     });

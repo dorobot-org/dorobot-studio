@@ -869,7 +869,14 @@ pub struct RoboticsPanel {
     pending_leave_assembly_list: bool,
     pending_leave_assembly_tab: Option<u8>,
     pending_stop_confirmed_leave: Option<(PendingLeaveAction, std::time::Instant)>,
+    pending_resource_delete: Option<PendingResourceDelete>,
     pub(crate) capture_mode_needs_reconcile: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PendingResourceDelete {
+    Scene(ResourceRef),
+    AssemblyProject(ResourceRef),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1307,6 +1314,7 @@ impl RoboticsPanel {
             pending_leave_assembly_list: false,
             pending_leave_assembly_tab: None,
             pending_stop_confirmed_leave: None,
+            pending_resource_delete: None,
             capture_mode_needs_reconcile: false,
         }
     }
@@ -9999,6 +10007,7 @@ impl PluginPanel for RoboticsPanel {
                 .button(cx, ids!(robotics_confirm_accept))
                 .set_text(cx, self.tr("确认", "Confirm"));
             self.task_ui.pending_delete = None;
+            self.pending_resource_delete = None;
             if self.sim_vr_ui.pending_decommission.take().is_some() {
                 self.reset_decommission_purge_toggle(cx);
             }
@@ -10027,6 +10036,7 @@ impl PluginPanel for RoboticsPanel {
                     .button(cx, ids!(robotics_confirm_accept))
                     .set_text(cx, self.tr("确认", "Confirm"));
                 self.task_ui.pending_delete = None;
+                self.pending_resource_delete = None;
                 if self.sim_vr_ui.pending_decommission.take().is_some() {
                     self.reset_decommission_purge_toggle(cx);
                 }
@@ -10089,6 +10099,10 @@ impl PluginPanel for RoboticsPanel {
                 }
                 if let Some(pending) = self.task_ui.pending_delete.take() {
                     self.execute_pending_task_delete(cx, backend, pending);
+                    return true;
+                }
+                if let Some(pending_res) = self.pending_resource_delete.take() {
+                    self.execute_pending_resource_delete(cx, backend, pending_res);
                     return true;
                 }
                 if let Some((data_root, node_id, cancel_confirmed, purge_work_history)) =
@@ -11224,7 +11238,9 @@ impl PluginPanel for RoboticsPanel {
             .widget(cx, ids!(robotics_confirm_accept))
             .set_visible(cx, true);
         self.task_ui.pending_delete = None;
+        self.pending_resource_delete = None;
         self.sim_vr_ui.pending_decommission = None;
+        self.reset_decommission_purge_toggle(cx);
         self.close_cloud_subform_modal(cx);
         self.confirmation = None;
         self.root.tooltip(cx, ids!(robotics_toast)).hide(cx);
@@ -11544,6 +11560,80 @@ impl RoboticsPanel {
         if has_real_hardware {
             let epoch = dorobot_studio_core::whole_body::trigger_host_estop("workspace_estop");
             self.last_host_estop_epoch = epoch;
+        }
+    }
+
+    pub(super) fn open_resource_delete_confirm(
+        &mut self,
+        cx: &mut Cx,
+        target: PendingResourceDelete,
+        title: &str,
+        message: &str,
+    ) {
+        self.pending_resource_delete = Some(target);
+        self.root.label(cx, ids!(robotics_confirm_title)).set_text(cx, title);
+        self.root
+            .label(cx, ids!(robotics_confirm_message))
+            .set_text(cx, message);
+        self.root
+            .widget(cx, ids!(robotics_confirm_accept))
+            .set_visible(cx, true);
+        self.root
+            .button(cx, ids!(robotics_confirm_cancel))
+            .set_text(cx, self.tr("取消", "Cancel"));
+        self.root
+            .button(cx, ids!(robotics_confirm_accept))
+            .set_text(cx, self.tr("确认删除", "Delete"));
+        self.root.modal(cx, ids!(robotics_confirm)).open(cx);
+        self.root.redraw(cx);
+    }
+
+    fn execute_pending_resource_delete(
+        &mut self,
+        cx: &mut Cx,
+        backend: &mut dyn Backend,
+        target: PendingResourceDelete,
+    ) {
+        match target {
+            PendingResourceDelete::Scene(sc_ref) => {
+                backend.dispatch(Intent::Robotics(RoboticsIntent::DeleteScene {
+                    scene: sc_ref.clone(),
+                }));
+                if self.scene_editor_ui.inspected_scene.as_ref() == Some(&sc_ref) {
+                    self.scene_editor_ui.inspected_scene = None;
+                }
+                self.scene_editor_ui.last_scene_list_sig.clear();
+                self.notice = if self.en {
+                    format!("Requested safe delete for scene {}", sc_ref.key())
+                } else {
+                    format!("已请求安全删除场景 {}（若被任务引用将自动阻断）", sc_ref.key())
+                };
+                self.notice_error = false;
+            }
+            PendingResourceDelete::AssemblyProject(pref) => {
+                backend.dispatch(Intent::Robotics(RoboticsIntent::DeleteAssemblyProject {
+                    project: pref.clone(),
+                }));
+                if self.assembly_visual.inspected_project.as_ref() == Some(&pref) {
+                    self.assembly_visual.inspected_project = None;
+                }
+                if matches!(
+                    &self.assembly_visual.project_view_mode,
+                    assembly::AssemblyViewMode::ProjectWorkspace { project } if project == &pref
+                ) {
+                    self.assembly_visual.project_view_mode = assembly::AssemblyViewMode::ProjectList;
+                    self.assembly_visual.editing_project = None;
+                    self.assembly_visual.editing_project_key = None;
+                    self.restore_control_selection(cx);
+                }
+                self.assembly_visual.proj_list_sig.clear();
+                self.notice = if self.en {
+                    format!("Requested delete for assembly project {}", pref.key())
+                } else {
+                    format!("已请求删除装配项目 {}", pref.key())
+                };
+                self.notice_error = false;
+            }
         }
     }
 
