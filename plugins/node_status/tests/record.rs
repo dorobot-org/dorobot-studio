@@ -544,9 +544,11 @@ fn ui_node_text_omits_unobserved_live_metrics_and_hides_stale_snapshot_notice() 
     let live_like = record::load(fixture.path()).unwrap();
     let zh_live = report::node_text_for_ui(&live_like, true, true);
     assert!(zh_live.contains("g1_status"), "{zh_live}");
-    assert!(zh_live.contains("状态未报"), "{zh_live}");
+    assert!(zh_live.contains("仅日志"), "{zh_live}");
     assert!(zh_live.contains("1 条日志"), "{zh_live}");
     assert!(!zh_live.contains("unknown"), "{zh_live}");
+    let en_live = report::node_text_for_ui(&live_like, true, false);
+    assert!(en_live.contains("Log only"), "{en_live}");
 
     let offline_fixture = Fixture::empty();
     offline_fixture
@@ -591,4 +593,52 @@ fn ui_node_text_omits_unobserved_live_metrics_and_hides_stale_snapshot_notice() 
         !report::live_notice_text_for_ui(&run, true).contains("只有节点摘要，没有日志正文"),
         "stale snapshot notice must disappear once live logs arrive"
     );
+}
+
+#[test]
+fn ui_live_node_text_distinguishes_coordinator_running_stopped_and_stdin_log_only() {
+    use dorobot_studio_core::live_status::{parse_snapshot, LiveRun};
+    use std::time::Instant;
+
+    let now = Instant::now();
+    // Coordinator mode: Running -> Stopped via periodic refresh without stale snapshot notice.
+    let coord_running = parse_snapshot(
+        r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{"dataflow_id":"flow-coord","events":2,"nodes":[{"node_id":"g1_status","events":2,"status":"Running"}]}]}"#,
+    )
+    .unwrap();
+    let mut coord_run = LiveRun::new();
+    coord_run.begin("robot-g1-01@192.168.1.100:7447", now);
+    coord_run.refresh_snapshot_run(&coord_running.runs[0], now);
+
+    let rec_running = record::from_live(&coord_run);
+    let zh_running = report::node_text_for_ui(&rec_running, true, true);
+    assert!(zh_running.contains("● g1_status"), "{zh_running}");
+    assert!(zh_running.contains("运行中"), "{zh_running}");
+    assert!(report::live_notice_text_for_ui(&coord_run, true).is_empty());
+
+    let coord_stopped = parse_snapshot(
+        r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{"dataflow_id":"flow-coord","events":2,"nodes":[{"node_id":"g1_status","events":2,"status":"Stopped"}]}]}"#,
+    )
+    .unwrap();
+    coord_run.refresh_snapshot_run(&coord_stopped.runs[0], now);
+    let rec_stopped = record::from_live(&coord_run);
+    let zh_stopped = report::node_text_for_ui(&rec_stopped, true, true);
+    assert!(zh_stopped.contains("○ g1_status"), "{zh_stopped}");
+    assert!(zh_stopped.contains("已停止"), "{zh_stopped}");
+    assert!(report::live_notice_text_for_ui(&coord_run, true).is_empty());
+
+    // Stdin-only mode: no status field -> Unknown -> · 仅日志 / Log only.
+    let stdin_snap = parse_snapshot(
+        r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{"dataflow_id":"flow-stdin","events":5,"nodes":[{"node_id":"g1_status","events":5}]}]}"#,
+    )
+    .unwrap();
+    let mut stdin_run = LiveRun::new();
+    stdin_run.begin("robot-g1-01@192.168.1.100:7447", now);
+    stdin_run.refresh_snapshot_run(&stdin_snap.runs[0], now);
+    let rec_stdin = record::from_live(&stdin_run);
+    let zh_stdin = report::node_text_for_ui(&rec_stdin, true, true);
+    let en_stdin = report::node_text_for_ui(&rec_stdin, true, false);
+    assert!(zh_stdin.contains("· g1_status"), "{zh_stdin}");
+    assert!(zh_stdin.contains("仅日志"), "{zh_stdin}");
+    assert!(en_stdin.contains("Log only"), "{en_stdin}");
 }

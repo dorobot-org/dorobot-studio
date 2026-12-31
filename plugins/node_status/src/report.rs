@@ -572,7 +572,7 @@ pub fn node_text_for_ui(record: &ExportRecord, is_live: bool, zh: bool) -> Strin
                     NodeHealth::Stopped => "已停止".to_owned(),
                     NodeHealth::Unknown => {
                         if is_live {
-                            "状态未报".to_owned()
+                            "仅日志".to_owned()
                         } else if row.status.trim().is_empty() {
                             "未知".to_owned()
                         } else {
@@ -582,9 +582,18 @@ pub fn node_text_for_ui(record: &ExportRecord, is_live: bool, zh: bool) -> Strin
                 }
             } else {
                 match health {
-                    NodeHealth::Unknown if is_live => "Status unreported".to_owned(),
-                    _ if row.status.trim().is_empty() => "Unknown".to_owned(),
-                    _ => row.status.clone(),
+                    NodeHealth::Running => "Running".to_owned(),
+                    NodeHealth::Failed => "Failed".to_owned(),
+                    NodeHealth::Stopped => "Stopped".to_owned(),
+                    NodeHealth::Unknown => {
+                        if is_live {
+                            "Log only".to_owned()
+                        } else if row.status.trim().is_empty() {
+                            "Unknown".to_owned()
+                        } else {
+                            row.status.clone()
+                        }
+                    }
                 }
             };
             let mut metrics = Vec::new();
