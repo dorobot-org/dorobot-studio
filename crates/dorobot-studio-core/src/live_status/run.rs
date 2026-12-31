@@ -51,13 +51,17 @@ pub const STALL_AFTER: Duration = Duration::from_secs(15);
 /// 建链超时。板子不在时不要卡住界面。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 节点状态。实时视图能确认的只有两种：
+/// 节点状态。
 ///
-/// - `Failed`：daemon 写了 `exited with code N`。
-/// - `Unknown`：其余一切。普通日志行**不**证明节点在运行（节点可以先打印再崩，
-///   也可能已经退出但日志还在管道里），所以没有 `Running`。
+/// - `Running`：仅当板端 coordinator 上报权威状态 `Running`/`Active`/`Ready` 时成立；
+///   普通 `dora run` 管道日志行**绝不**伪造 `Running`。
+/// - `Stopped`：仅当板端 coordinator 上报权威状态 `Stopped`/`Finished`/`Exited` 时成立。
+/// - `Failed`：daemon 写了 `exited with code N`，或 coordinator 上报 `Failed`/`Error`/`Crashed`。
+/// - `Unknown`：其余一切（例如仅含管道日志行的 `dora run` 节点）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveHealth {
+    Running,
+    Stopped,
     Failed,
     Unknown,
 }
@@ -66,9 +70,30 @@ impl LiveHealth {
     /// 节点表里显示的状态词，与导出记录的 `status` 字段同形。
     pub fn status(self) -> &'static str {
         match self {
+            Self::Running => "Running",
+            Self::Stopped => "Stopped",
             Self::Failed => "Failed",
             Self::Unknown => "Unknown",
         }
+    }
+}
+
+/// 仅从权威来源（coordinator 节点状态或 daemon 退出码）解析健康度；
+/// `dora run` 管道日志节点没有 `status` 字段时一律保持 `Unknown`，绝不编造 `Running`。
+pub fn parse_authoritative_health(status: Option<&str>, exit_code: Option<i32>) -> LiveHealth {
+    if exit_code.is_some() {
+        return LiveHealth::Failed;
+    }
+    match status
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("failed" | "error" | "crashed") => LiveHealth::Failed,
+        Some("running" | "active" | "ready") => LiveHealth::Running,
+        Some("stopped" | "finished" | "exited") => LiveHealth::Stopped,
+        _ => LiveHealth::Unknown,
     }
 }
 
@@ -743,12 +768,24 @@ impl LiveRun {
         self.valid_lines = self.valid_lines.max(seed.events);
         self.total_lines = self.total_lines.max(seed.events);
         for node in &seed.nodes {
-            self.touch_node(&node.node_id, node.exit_code.is_some(), node.exit_code);
+            let health = parse_authoritative_health(node.status.as_deref(), node.exit_code);
             if let Some(row) = self.nodes.iter_mut().find(|row| row.node == node.node_id) {
-                row.events = node.events.max(1);
+                if !(health == LiveHealth::Unknown && row.health == LiveHealth::Failed) {
+                    row.health = health;
+                }
+                row.exit_code = node.exit_code.or(row.exit_code);
+                row.events = row.events.max(node.events);
                 if let Some(at) = node.at.as_deref() {
                     row.last_at = at.to_string();
                 }
+            } else {
+                self.nodes.push(LiveNode {
+                    node: node.node_id.clone(),
+                    health,
+                    exit_code: node.exit_code,
+                    events: node.events,
+                    last_at: node.at.clone().unwrap_or_default(),
+                });
             }
             // 失败记录的原文在快照里，用实时链路同一条规则取 mismatch：只有在
             // 确实是一句具体断言时才算，纯提到 mismatch 的措辞不算。
@@ -779,6 +816,101 @@ impl LiveRun {
             self.touch(now);
         }
         self.generation += 1;
+    }
+
+    /// 周期性快照刷新：静默同步 coordinator 上报的权威节点状态（例如 `Running` → `Stopped`）、
+    /// 事件计数与退出码，**绝不**写入「从板端快照恢复 · 只有节点摘要，没有日志正文」提示。
+    /// 仅在实际发生变化时递增 `generation` 并返回 `true`。
+    pub fn refresh_snapshot_run(&mut self, seed: &SeedRun, _now: Instant) -> bool {
+        let mut changed = false;
+        if self.dataflow_id.is_none() {
+            self.dataflow_id = Some(seed.dataflow_id.clone());
+            changed = true;
+        }
+        if self.first_event_at.is_none() {
+            if let Some(first) = seed.first_at.as_deref() {
+                self.first_event_at = Some(first.to_string());
+                changed = true;
+            }
+        }
+        if let Some(last) = seed.last_at.as_deref() {
+            if self.last_event_at.as_deref() != Some(last) {
+                self.last_event_at = Some(last.to_string());
+                changed = true;
+            }
+        }
+        if seed.events > self.valid_lines {
+            self.valid_lines = seed.events;
+            changed = true;
+        }
+        if seed.events > self.total_lines {
+            self.total_lines = seed.events;
+            changed = true;
+        }
+        for node in &seed.nodes {
+            let incoming_health =
+                parse_authoritative_health(node.status.as_deref(), node.exit_code);
+            if let Some(row) = self.nodes.iter_mut().find(|row| row.node == node.node_id) {
+                let next_health = if incoming_health == LiveHealth::Unknown
+                    && row.health == LiveHealth::Failed
+                {
+                    LiveHealth::Failed
+                } else {
+                    incoming_health
+                };
+                if row.health != next_health {
+                    row.health = next_health;
+                    changed = true;
+                }
+                let next_exit = node.exit_code.or(row.exit_code);
+                if row.exit_code != next_exit {
+                    row.exit_code = next_exit;
+                    changed = true;
+                }
+                if node.events > row.events {
+                    row.events = node.events;
+                    changed = true;
+                }
+                if let Some(at) = node.at.as_deref() {
+                    if row.last_at.is_empty() {
+                        row.last_at = at.to_string();
+                        changed = true;
+                    }
+                }
+            } else {
+                self.nodes.push(LiveNode {
+                    node: node.node_id.clone(),
+                    health: incoming_health,
+                    exit_code: node.exit_code,
+                    events: node.events,
+                    last_at: node.at.clone().unwrap_or_default(),
+                });
+                changed = true;
+            }
+            if node.exit_code.is_some() && self.mismatch.is_none() {
+                if let Some(message) = node.message.as_deref() {
+                    let event = LiveEvent {
+                        dataflow_id: Some(seed.dataflow_id.clone()),
+                        node_id: Some(node.node_id.clone()),
+                        level: "ERROR".to_string(),
+                        target: Some("daemon".to_string()),
+                        timestamp: node.at.clone(),
+                        message: message.to_string(),
+                    };
+                    if let Some(line) = event
+                        .mismatch_line()
+                        .filter(|line| is_concrete_mismatch(line))
+                    {
+                        self.mismatch = Some(line);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.generation += 1;
+        }
+        changed
     }
 
     /// 把一条不属于任何运行的板端提示记下来（快照里的 `notices`）。
@@ -1060,11 +1192,13 @@ pub struct SeedRun {
     pub nodes: Vec<SeedNode>,
 }
 
-/// 板端快照里的一个节点。`exit_code` 有值即「daemon 说过它异常退出」。
+/// 板端快照里的一个节点。`exit_code` 有值即「daemon 说过它异常退出」；
+/// `status` 仅在 coordinator 模式下携带权威状态（`Running`/`Stopped`/`Failed`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeedNode {
     pub node_id: String,
     pub events: usize,
+    pub status: Option<String>,
     pub exit_code: Option<i32>,
     /// 失败那条记录的板端时间戳原文。
     pub at: Option<String>,
@@ -1132,6 +1266,7 @@ pub fn parse_snapshot(raw: &str) -> Option<SnapshotSeed> {
                     .get("events")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize,
+                status: string_field(node, "status"),
                 exit_code: node
                     .get("exit_code")
                     .and_then(Value::as_i64)
@@ -1835,5 +1970,84 @@ mod tests {
             .notices()
             .iter()
             .any(|notice| notice.contains("快照")));
+    }
+
+    #[test]
+    fn coordinator_snapshot_sets_running_and_refresh_transitions_to_stopped_without_notice() {
+        let now = Instant::now();
+        let running_seed = parse_snapshot(
+            r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{
+                "dataflow_id":"flow-coord-1","events":3,
+                "nodes":[{"node_id":"g1_status","events":3,"status":"Running"}]
+            }]}"#,
+        )
+        .expect("running snapshot");
+        assert_eq!(
+            running_seed.runs[0].nodes[0].status.as_deref(),
+            Some("Running")
+        );
+
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7447", now);
+        assert!(run.refresh_snapshot_run(&running_seed.runs[0], now));
+        assert_eq!(run.nodes().len(), 1);
+        assert_eq!(run.nodes()[0].health(), LiveHealth::Running);
+        assert_eq!(run.nodes()[0].health().status(), "Running");
+        assert!(
+            run.notices().is_empty(),
+            "periodic refresh must not inject stale snapshot notice: {:?}",
+            run.notices()
+        );
+
+        // Identical refresh must be a no-op and leave generation unchanged.
+        let gen_before = run.generation();
+        assert!(!run.refresh_snapshot_run(&running_seed.runs[0], now));
+        assert_eq!(run.generation(), gen_before);
+
+        // Transition Running -> Stopped when coordinator stops the flow.
+        let stopped_seed = parse_snapshot(
+            r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{
+                "dataflow_id":"flow-coord-1","events":3,
+                "nodes":[{"node_id":"g1_status","events":3,"status":"Stopped"}]
+            }]}"#,
+        )
+        .expect("stopped snapshot");
+        assert!(run.refresh_snapshot_run(&stopped_seed.runs[0], now));
+        assert_eq!(run.nodes()[0].health(), LiveHealth::Stopped);
+        assert_eq!(run.nodes()[0].health().status(), "Stopped");
+        assert!(run.generation() > gen_before);
+        assert!(run.notices().is_empty());
+    }
+
+    #[test]
+    fn stdin_snapshot_without_status_stays_unknown_and_never_clears_failed() {
+        let now = Instant::now();
+        let stdin_seed = parse_snapshot(
+            r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{
+                "dataflow_id":"flow-stdin-1","events":5,
+                "nodes":[{"node_id":"g1_status","events":5}]
+            }]}"#,
+        )
+        .expect("stdin snapshot");
+
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7447", now);
+        run.seed(&stdin_seed.runs[0], false, now);
+        assert_eq!(run.nodes()[0].health(), LiveHealth::Unknown);
+
+        // Daemon exit marks the node Failed; subsequent status-less refresh keeps Failed.
+        run.accept_line(
+            &event(
+                "g1_status",
+                "flow-stdin-1",
+                "ERROR",
+                Some("daemon"),
+                "exited with code 2",
+            ),
+            now,
+        );
+        assert_eq!(run.nodes()[0].health(), LiveHealth::Failed);
+        run.refresh_snapshot_run(&stdin_seed.runs[0], now);
+        assert_eq!(run.nodes()[0].health(), LiveHealth::Failed);
     }
 }

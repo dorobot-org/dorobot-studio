@@ -32,6 +32,10 @@ use std::{
 /// 每个连接变成忙循环。
 const PUMP_EVERY: Duration = Duration::from_millis(100);
 
+/// 周期性快照刷新间隔：跟踪 coordinator 权威节点状态变化（如 `Running` → `Stopped`）
+/// 以及中途新启动的数据流，同时不引入高负载查询。
+const SNAPSHOT_REFRESH_EVERY: Duration = Duration::from_secs(2);
+
 /// 一条 flow 的摘要，用来让用户在界面上**明确选择**看哪条运行。
 ///
 /// 每个数字都来自链路上真实收到的记录：没收到任何该 flow 的事件，就不会有这条
@@ -370,6 +374,63 @@ impl Feed {
         inner.link.touch_generation();
     }
 
+    /// 周期性用板端快照静默同步节点权威状态与中途新启的 flow，不注入「只有节点摘要」提示。
+    fn refresh_seed(&self, seed: &SnapshotSeed) -> bool {
+        let now = Instant::now();
+        let mut inner = self.lock();
+        let mut any_changed = false;
+        if let Some(host) = seed.host.as_deref() {
+            let trimmed = host.trim();
+            if !trimmed.is_empty() && inner.link.hostname() != Some(trimmed) {
+                inner.link.set_hostname(trimmed);
+                any_changed = true;
+            }
+        }
+        for notice in &seed.notices {
+            let trimmed = notice.trim();
+            if !trimmed.is_empty()
+                && !inner
+                    .link
+                    .notices()
+                    .iter()
+                    .any(|existing| existing == trimmed)
+            {
+                inner.link.seed_notice(trimmed);
+                any_changed = true;
+            }
+        }
+        let inner_robot = inner.link.robot().map(str::to_string);
+        for run in &seed.runs {
+            let index = match inner
+                .flows
+                .iter()
+                .position(|(id, _)| id == &run.dataflow_id)
+            {
+                Some(index) => index,
+                None => {
+                    let mut fresh = LiveRun::new();
+                    fresh.begin(&self.address, now);
+                    if let Some(host) = seed.host.as_deref() {
+                        fresh.set_hostname(host);
+                    }
+                    if let Some(robot) = inner_robot.as_deref() {
+                        fresh.set_robot(robot);
+                    }
+                    inner.flows.push((run.dataflow_id.clone(), fresh));
+                    any_changed = true;
+                    inner.flows.len() - 1
+                }
+            };
+            if inner.flows[index].1.refresh_snapshot_run(run, now) {
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            inner.link.touch_generation();
+        }
+        any_changed
+    }
+
     /// 同一 endpoint 上有多台板，等用户点明是哪一台。
     ///
     /// 与 [`mark_closed`](Self::mark_closed) 的区别：这不是一条「结束了的链路」，
@@ -622,6 +683,8 @@ fn spawn_pump(weak: Weak<Feed>) {
             None => {}
         }
 
+        let mut last_snapshot_refresh = Instant::now();
+
         loop {
             if feed.is_stopped() {
                 break;
@@ -649,6 +712,12 @@ fn spawn_pump(weak: Weak<Feed>) {
             if let Some(reason) = ended {
                 feed.mark_closed(reason);
                 break;
+            }
+            if last_snapshot_refresh.elapsed() >= SNAPSHOT_REFRESH_EVERY {
+                if let Some(seed) = link.snapshot() {
+                    feed.refresh_seed(&seed);
+                }
+                last_snapshot_refresh = Instant::now();
             }
             feed.tick();
             thread::sleep(PUMP_EVERY);
@@ -891,5 +960,67 @@ mod tests {
             }
         );
         assert_eq!(feed.lock().link.generation(), before, "断开的链路不该再变");
+    }
+
+    #[test]
+    fn periodic_refresh_updates_node_health_and_discovers_mid_session_flows_without_stale_notice() {
+        let feed = bare("robot-g1-01@127.0.0.1:7447");
+        feed.set_robot("robot-g1-01");
+
+        // Initial flow discovered via refresh_seed with authoritative Running status.
+        let seed_running = crate::live_status::parse_snapshot(
+            r#"{
+                "schema": "dorobot-live-status/2",
+                "host": "tdpi",
+                "state": "streaming",
+                "runs": [{
+                    "dataflow_id": "flow-coord-a",
+                    "events": 2,
+                    "nodes": [{"node_id": "g1_status", "events": 2, "status": "Running"}]
+                }]
+            }"#,
+        )
+        .expect("running seed");
+        assert!(feed.refresh_seed(&seed_running));
+        let view_a = feed.view("flow-coord-a").expect("flow-coord-a visible");
+        assert_eq!(view_a.robot(), Some("robot-g1-01"));
+        assert_eq!(view_a.nodes()[0].health(), LiveHealth::Running);
+        assert!(
+            view_a.notices().is_empty(),
+            "refresh_seed must not inject snapshot-only notice"
+        );
+
+        // Flow A transitions to Stopped and Flow B starts mid-session as Running.
+        let seed_restarted = crate::live_status::parse_snapshot(
+            r#"{
+                "schema": "dorobot-live-status/2",
+                "host": "tdpi",
+                "state": "streaming",
+                "runs": [
+                    {
+                        "dataflow_id": "flow-coord-a",
+                        "events": 2,
+                        "nodes": [{"node_id": "g1_status", "events": 2, "status": "Stopped"}]
+                    },
+                    {
+                        "dataflow_id": "flow-coord-b",
+                        "events": 0,
+                        "nodes": [{"node_id": "g1_status", "events": 0, "status": "Running"}]
+                    }
+                ]
+            }"#,
+        )
+        .expect("restarted seed");
+        assert!(feed.refresh_seed(&seed_restarted));
+
+        let flows = feed.flows();
+        assert_eq!(flows.len(), 2);
+        let view_a_after = feed.view("flow-coord-a").expect("flow-coord-a");
+        assert_eq!(view_a_after.nodes()[0].health(), LiveHealth::Stopped);
+        assert!(view_a_after.notices().is_empty());
+
+        let view_b = feed.view("flow-coord-b").expect("flow-coord-b");
+        assert_eq!(view_b.nodes()[0].health(), LiveHealth::Running);
+        assert!(view_b.notices().is_empty());
     }
 }

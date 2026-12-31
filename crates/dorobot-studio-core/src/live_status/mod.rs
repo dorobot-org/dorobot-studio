@@ -39,9 +39,9 @@ pub use diagnostics_history::{
 pub use hub::{open_addresses, subscribe, watch, Feed, FlowSummary, Subscription, Watcher};
 pub use model::{LogLine, MAX_LOG_LINES};
 pub use run::{
-    classify, parse_snapshot, Address, Envelope, Incoming, LiveEvent, LiveHealth, LiveNode,
-    LiveRun, LiveState, SeedNode, SeedRun, SnapshotSeed, CONNECT_TIMEOUT, DEFAULT_PORT, PROTOCOL,
-    STALL_AFTER,
+    classify, parse_authoritative_health, parse_snapshot, Address, Envelope, Incoming, LiveEvent,
+    LiveHealth, LiveNode, LiveRun, LiveState, SeedNode, SeedRun, SnapshotSeed, CONNECT_TIMEOUT,
+    DEFAULT_PORT, PROTOCOL, STALL_AFTER,
 };
 pub use session::{
     clear_details, details_pending, request_details, take_details, DetailsRequest, StripSession,

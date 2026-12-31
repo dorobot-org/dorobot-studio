@@ -326,10 +326,12 @@ fn failure_line(run: &LiveRun) -> Option<String> {
 
 /// 节点行：`● f071_sink · Failed · exit 1`。
 ///
-/// 只有 daemon 的退出记录能写 `Failed`；收到过事件但没有失败记录的节点写
-/// `unknown`——不写 `Running`。
+/// 只有 coordinator 的权威状态能写 `Running`/`Stopped`，daemon 的退出记录写 `Failed`；
+/// 仅收到日志行且没有权威状态的节点写 `unknown`——绝不编造 `Running`。
 fn node_line(node: &super::run::LiveNode) -> String {
     match node.health() {
+        LiveHealth::Running => format!("● {} · Running · {} events", node.node, node.events),
+        LiveHealth::Stopped => format!("○ {} · Stopped · {} events", node.node, node.events),
         LiveHealth::Failed => match node.exit_code {
             Some(code) => format!("● {} · Failed · exit {code}", node.node),
             None => format!("● {} · Failed", node.node),
@@ -727,5 +729,41 @@ mod tests {
         assert!(model.run_label.starts_with("Run "));
         // 8 个字符，不是 8 个字节，也不是半个字符。
         assert_eq!(model.run_label.chars().count(), "Run ".chars().count() + 8);
+    }
+
+    #[test]
+    fn coordinator_running_and_stopped_statuses_render_cleanly_in_strip() {
+        let now = Instant::now();
+        let seed = crate::live_status::parse_snapshot(
+            r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{
+                "dataflow_id":"flow-coord-1","events":4,
+                "nodes":[
+                    {"node_id":"g1_status","events":4,"status":"Running"},
+                    {"node_id":"old_node","events":1,"status":"Stopped"}
+                ]
+            }]}"#,
+        )
+        .expect("seed");
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7447", now);
+        run.set_hostname("tdpi");
+        run.refresh_snapshot_run(&seed.runs[0], now);
+
+        let flows = [flow("flow-coord-1", 2, 0)];
+        let model = StripModel::build(StripInputs {
+            address: Some("tdpi:7447"),
+            view: StripView::Expanded,
+            selection: Some("flow-coord-1"),
+            flows: &flows,
+            run: Some(&run),
+            state: LiveState::Streaming,
+        });
+        assert_eq!(
+            model.nodes,
+            vec![
+                "● g1_status · Running · 4 events",
+                "○ old_node · Stopped · 1 events",
+            ]
+        );
     }
 }
