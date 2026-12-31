@@ -45,6 +45,13 @@ pub fn request_authorized_host_rearm(expected_epoch: u64) -> Result<bool, String
     plugin_runtime::PluginRuntimeHandle::shared_live().request_authorized_host_rearm(expected_epoch)
 }
 
+/// Latest completed backend rearm sequence number and optional `[ERROR_CODE] message` failure,
+/// allowing callers (e.g. Robot Manager) to clear pending "waiting for backend" feedback as soon
+/// as the backend responds.
+pub fn host_rearm_outcome() -> (u64, Option<String>) {
+    plugin_runtime::PluginRuntimeHandle::shared_live().host_rearm_outcome()
+}
+
 pub fn register(vm: &mut ScriptVm) {
     style::script_mod(vm);
     web_kit::script_mod(vm);

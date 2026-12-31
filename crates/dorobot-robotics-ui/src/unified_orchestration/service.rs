@@ -316,6 +316,8 @@ pub struct UnifiedOrchService {
     shared_snap: Arc<RwLock<UnifiedOrchSnapshot>>,
     #[cfg(test)]
     robot_state_rx_count: Arc<AtomicU64>,
+    #[cfg(test)]
+    noop_external_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     estop_pending: Arc<AtomicBool>,
     pending_orbit: Arc<Mutex<Option<PendingDsimOrbit>>>,
     orbit_notified: Arc<AtomicBool>,
@@ -344,20 +346,42 @@ impl UnifiedOrchService {
     }
 
     #[cfg(test)]
-    pub(super) fn test_rearm_without_epoch_with_estop_pending(
+    pub(super) fn dispatch_with_reply(
         &self,
-    ) -> (Result<(), UnifiedOrchError>, ArpState) {
-        let (tx, _rx) = mpsc::channel();
-        let mut ws_state = WorkerState::new(
-            tx,
-            Arc::clone(&self.shared_snap),
-            Arc::new(AtomicBool::new(false)),
-        );
-        ws_state.snap.arp_state = ArpState::Disconnected;
-        ws_state.snap.stop_confirmed = true;
-        ws_state.estop_pending.store(true, Ordering::SeqCst);
-        let res = ws_state.handle_intent(UnifiedOrchIntent::RearmAndReset);
-        (res, ws_state.snap.arp_state)
+        intent: UnifiedOrchIntent,
+    ) -> mpsc::Receiver<Result<UnifiedOrchSnapshot, UnifiedOrchError>> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if matches!(
+            intent,
+            UnifiedOrchIntent::TriggerEstop
+                | UnifiedOrchIntent::SimVrTriggerGesture(SimVrGesture::BothPalmsStop)
+        ) {
+            self.estop_pending.store(true, Ordering::SeqCst);
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(WorkerMsg::Intent {
+                intent,
+                source: "test",
+                reply: Some(reply_tx),
+            });
+        }
+        reply_rx
+    }
+
+    #[cfg(test)]
+    pub(super) fn estop_pending_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.estop_pending)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_noop_external_hook(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .noop_external_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     fn new_inner(#[cfg(test)] pico4_test_cert_dir: Option<PathBuf>) -> Self {
@@ -365,6 +389,9 @@ impl UnifiedOrchService {
         let shared_snap = Arc::new(RwLock::new(initial.clone()));
         #[cfg(test)]
         let robot_state_rx_count = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let noop_external_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+            Arc::new(Mutex::new(None));
         let estop_pending = Arc::new(AtomicBool::new(false));
         let pending_orbit = Arc::new(Mutex::new(None));
         let orbit_notified = Arc::new(AtomicBool::new(false));
@@ -374,6 +401,8 @@ impl UnifiedOrchService {
         let worker_shared = Arc::clone(&shared_snap);
         #[cfg(test)]
         let worker_rx_count = Arc::clone(&robot_state_rx_count);
+        #[cfg(test)]
+        let worker_noop_hook = Arc::clone(&noop_external_hook);
         let worker_estop = Arc::clone(&estop_pending);
         let worker_orbit = Arc::clone(&pending_orbit);
         let worker_orbit_flag = Arc::clone(&orbit_notified);
@@ -392,6 +421,8 @@ impl UnifiedOrchService {
                     pico4_test_cert_dir,
                     #[cfg(test)]
                     worker_rx_count,
+                    #[cfg(test)]
+                    worker_noop_hook,
                 )
             })
             .ok();
@@ -401,6 +432,8 @@ impl UnifiedOrchService {
             shared_snap,
             #[cfg(test)]
             robot_state_rx_count,
+            #[cfg(test)]
+            noop_external_hook,
             estop_pending,
             pending_orbit,
             orbit_notified,
@@ -548,6 +581,8 @@ struct WorkerState {
     last_robot_stop_confirmed: Option<bool>,
     #[cfg(test)]
     robot_state_rx_count: Arc<AtomicU64>,
+    #[cfg(test)]
+    noop_external_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     estop_pending: Arc<AtomicBool>,
     managed_dsim: Option<ManagedChild>,
     pico4_server: Option<Pico4WebXrServer>,
@@ -604,6 +639,8 @@ impl WorkerState {
             last_robot_stop_confirmed: None,
             #[cfg(test)]
             robot_state_rx_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            noop_external_hook: Arc::new(Mutex::new(None)),
             estop_pending,
             managed_dsim: None,
             pico4_server: None,
@@ -1518,6 +1555,333 @@ impl WorkerState {
         self.active_sequence = Some(active);
     }
 
+    fn handle_rearm_intent(
+        &mut self,
+        authorized_host_epoch: Option<u64>,
+    ) -> Result<(), UnifiedOrchError> {
+        // Synchronize any vendor heartbeat failure that tripped between ticks BEFORE
+        // checking `stop_confirmed` or invoking `rearm_disarmed` so a racing rearm never
+        // no-ops over an unconfirmed heartbeat-loss E-STOP.
+        if self.arp.as_ref().is_some_and(|a| a.state() == ArpState::Estopped)
+            && self.snap.arp_state != ArpState::Estopped
+        {
+            self.sync_arp_lease_and_heartbeat();
+            self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
+            self.dirty = true;
+            return Err(if !self.snap.stop_confirmed {
+                self.set_error(UnifiedOrchError::StopUnconfirmed(
+                    "ARP heartbeat loss emergency stop unconfirmed".into(),
+                ))
+            } else {
+                self.set_error(UnifiedOrchError::EstopLatched)
+            });
+        }
+        if !self.snap.stop_confirmed {
+            return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
+                "Cannot rearm before backend confirms E-STOP; retry E-STOP or verify physical remote".into(),
+            )));
+        }
+        let mut host_estop_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+        let host_latched_before_rpc = host_estop_latched;
+        let host_epoch_before_rpc = dorobot_studio_core::whole_body::host_estop_epoch();
+        if let Some(expected_epoch) = authorized_host_epoch {
+            if host_estop_latched
+                && dorobot_studio_core::whole_body::host_estop_epoch() != expected_epoch
+            {
+                return Err(self.set_error(UnifiedOrchError::EstopLatched));
+            }
+        } else if host_estop_latched
+            && (self.snap.sim_loopback_active || self.dsim.is_some() || self.arp.is_some())
+        {
+            return Err(self.set_error(UnifiedOrchError::EstopLatched));
+        }
+        self.clear_error();
+        if let Some(dsim) = &mut self.dsim {
+            match dsim
+                .send_control(ControlAction::Rearm)
+                .and_then(|_| dsim.send_control(ControlAction::Reset))
+            {
+                Ok(resp) => {
+                    self.snap.dsim_phase = resp.snapshot.phase;
+                    self.snap.dsim_frames = resp.snapshot.recorded_frames;
+                    self.snap.dsim_sim_tick = resp.snapshot.sim_tick;
+                    self.snap.dsim_control_epoch = resp.snapshot.control_epoch;
+                }
+                Err(e) => return Err(self.set_error(map_dsim_error(e))),
+            }
+        }
+        let before_rearm = Instant::now();
+        let mut rearmed_at: Option<Instant> = None;
+        let mut skipped_noop_external = false;
+        if let Some(arp) = &mut self.arp {
+            if !self.arp_is_external && self.snap.sim_loopback_active {
+                let mode = select_teleop_mode(arp, &self.snap.profile_id);
+                if let Err(e) = arp
+                    .stand_up_reset()
+                    .and_then(|()| arp.enable_teleop(mode))
+                {
+                    self.snap.arp_state = arp.state();
+                    self.snap.heartbeat_ok = false;
+                    return Err(self.set_error(map_arp_error(e)));
+                }
+                self.snap.arp_state = arp.state();
+                self.snap.heartbeat_ok = true;
+                rearmed_at = Some(Instant::now());
+            } else if arp.state() == ArpState::Estopped
+                || self.snap.arp_state == ArpState::Estopped
+            {
+                // External physical ARP: call backend rearm into disarmed Connected state only.
+                // Never auto-stand or auto-enable teleop; operator must explicitly re-enable.
+                if let Err(e) = arp.rearm_disarmed("Studio operator rearm") {
+                    self.snap.arp_state = arp.state();
+                    self.snap.heartbeat_ok = false;
+                    return Err(self.set_error(map_arp_error(e)));
+                }
+                self.snap.arp_state = arp.state();
+                self.snap.heartbeat_ok = false;
+                rearmed_at = Some(Instant::now());
+            } else {
+                // External ARP is not estopped: never treat no-op rearm_disarmed as a reset
+                // boundary (would otherwise swallow queued remote E-STOP frames).
+                skipped_noop_external = true;
+            }
+        } else {
+            self.snap.arp_state = ArpState::Disconnected;
+        }
+        if skipped_noop_external {
+            #[cfg(test)]
+            if let Some(hook) = self
+                .noop_external_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                hook();
+            }
+            let pending = if let Some((_, inbox)) = &self.robot_state_sub {
+                inbox.lock().unwrap_or_else(|e| e.into_inner()).drain_all()
+            } else {
+                Vec::new()
+            };
+            self.apply_robot_state_updates(pending);
+            if self.snap.arp_state == ArpState::Estopped {
+                return Err(self.set_error(UnifiedOrchError::EstopLatched));
+            }
+            if !self.snap.stop_confirmed {
+                return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
+                    "Cannot clear host E-STOP before backend confirms E-STOP".into(),
+                )));
+            }
+            if host_estop_latched
+                && matches!(
+                    self.snap.arp_state,
+                    ArpState::TeleopEnabled | ArpState::LeaseHeld | ArpState::ReleasePending
+                )
+            {
+                self.trigger_estop_internal()?;
+                return Err(self.set_error(UnifiedOrchError::EstopLatched));
+            }
+            if self.estop_pending.load(Ordering::SeqCst)
+                || (authorized_host_epoch.is_none()
+                    && (dorobot_studio_core::whole_body::host_estop_epoch()
+                        != host_epoch_before_rpc
+                        || (!host_latched_before_rpc
+                            && dorobot_studio_core::whole_body::is_host_estop_latched())))
+            {
+                self.snap.vr_pose.calibrated = false;
+                self.snap.vr_pose.left_grip_held = false;
+                self.snap.vr_pose.right_grip_held = false;
+                self.prev_left_grip_held = false;
+                self.prev_right_grip_held = false;
+                let _ = self.trigger_estop_internal();
+                self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
+                self.push_trace("rearm aborted: concurrent E-STOP arrived during no-op rearm");
+                self.dirty = true;
+                return Err(self.set_error(UnifiedOrchError::EstopLatched));
+            }
+            self.snap.vr_pose.calibrated = false;
+            self.snap.vr_pose.left_grip_held = false;
+            self.snap.vr_pose.right_grip_held = false;
+            self.prev_left_grip_held = false;
+            self.prev_right_grip_held = false;
+            if let Some(expected_epoch) = authorized_host_epoch {
+                if dorobot_studio_core::whole_body::is_host_estop_latched() {
+                    if dorobot_studio_core::whole_body::clear_host_estop_if_epoch(expected_epoch) {
+                        host_estop_latched = false;
+                    } else {
+                        self.trigger_estop_internal()?;
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                } else {
+                    host_estop_latched = false;
+                }
+            }
+            let kept_tracking = self.snap.vr_pose.tracking_state;
+            let safety = if host_estop_latched {
+                SafetyState::Estopped
+            } else if kept_tracking == TrackingState::Ok {
+                SafetyState::Active
+            } else {
+                SafetyState::FrozenLost
+            };
+            self.publish_tracking(kept_tracking, safety);
+            self.dirty = true;
+            return Ok(());
+        }
+        // Record freshness baseline from pre-rearm samples only. Frames with
+        // `received > after_rearm` remain queued for evaluation against `rearm_fence`;
+        // within the RPC window, drain through the LAST candidate post-rearm non-ESTOPPED
+        // marker so `[IDLE(pre), ESTOPPED(pre), IDLE(post)]` does not falsely latch while
+        // any trailing `ESTOPPED(post)` after that marker latches immediately.
+        if let Some(after_rearm) = rearmed_at {
+            let drain = if let Some((_, inbox)) = &self.robot_state_sub {
+                let mut guard = inbox.lock().unwrap_or_else(|e| e.into_inner());
+                guard.drain_pre_rearm(before_rearm, after_rearm)
+            } else {
+                RearmDrainResult {
+                    pre_rearm: Vec::new(),
+                    post_marker_in_rpc: Vec::new(),
+                    post_marker_same_host_at: None,
+                }
+            };
+            for sample in drain.pre_rearm {
+                let release_on = sample.msg.mode.release_stop.text() == Some("on");
+                if self.snap.release_stop_enabled != release_on {
+                    self.snap.release_stop_enabled = release_on;
+                }
+                if let Some(sent) = sample.msg.sent() {
+                    self.last_robot_state_sent = Some(sent.clone());
+                }
+                if let Some(report) = &sample.msg.robot {
+                    self.last_robot_stop_confirmed = Some(report.stop_confirmed);
+                }
+            }
+            if drain.post_marker_in_rpc.is_empty() {
+                self.rearm_fence = Some(RearmFence {
+                    rearmed_at: drain.post_marker_same_host_at.unwrap_or(after_rearm),
+                    last_sent_before_rearm: self.last_robot_state_sent.clone(),
+                    last_stop_confirmed_before_rearm: self.last_robot_stop_confirmed,
+                });
+            } else {
+                // A trailing ESTOPPED arrived strictly after the last non-ESTOPPED marker
+                // inside the RPC window: apply immediately without fencing against after_rearm.
+                self.rearm_fence = None;
+                self.apply_robot_state_updates(drain.post_marker_in_rpc);
+                if self.snap.arp_state == ArpState::Estopped {
+                    self.snap.vr_pose.calibrated = false;
+                    self.snap.vr_pose.left_grip_held = false;
+                    self.snap.vr_pose.right_grip_held = false;
+                    self.prev_left_grip_held = false;
+                    self.prev_right_grip_held = false;
+                    self.publish_tracking(
+                        self.snap.vr_pose.tracking_state,
+                        SafetyState::Estopped,
+                    );
+                    self.refresh_start_gate_authority();
+                    self.push_trace("rearm aborted: E-STOP re-latched inside RPC window");
+                    let err = self.set_error(UnifiedOrchError::EstopLatched);
+                    self.snap.status =
+                        "[E_ESTOP_LATCHED] E-STOP re-latched during rearm · Resolve fault before rearming"
+                            .into();
+                    self.dirty = true;
+                    return Err(err);
+                }
+            }
+        } else {
+            self.rearm_fence = None;
+        }
+        if self.estop_pending.load(Ordering::SeqCst)
+            || (authorized_host_epoch.is_none()
+                && (dorobot_studio_core::whole_body::host_estop_epoch() != host_epoch_before_rpc
+                    || (!host_latched_before_rpc
+                        && dorobot_studio_core::whole_body::is_host_estop_latched())))
+        {
+            self.snap.vr_pose.calibrated = false;
+            self.snap.vr_pose.left_grip_held = false;
+            self.snap.vr_pose.right_grip_held = false;
+            self.prev_left_grip_held = false;
+            self.prev_right_grip_held = false;
+            let _ = self.trigger_estop_internal();
+            self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
+            self.refresh_start_gate_authority();
+            self.push_trace("rearm aborted: concurrent E-STOP arrived during RPC");
+            let err = self.set_error(UnifiedOrchError::EstopLatched);
+            self.snap.status =
+                "[E_ESTOP_LATCHED] Rearm aborted: concurrent E-STOP latched during RPC".into();
+            self.dirty = true;
+            return Err(err);
+        }
+        if let Some(expected_epoch) = authorized_host_epoch {
+            if dorobot_studio_core::whole_body::is_host_estop_latched() {
+                if dorobot_studio_core::whole_body::clear_host_estop_if_epoch(expected_epoch) {
+                    host_estop_latched = false;
+                } else {
+                    let stop_res = self.trigger_estop_internal();
+                    self.push_trace(format!(
+                        "rearm aborted: host E-STOP epoch changed during RPC (expected={expected_epoch}, stop_confirmed={})",
+                        self.snap.stop_confirmed
+                    ));
+                    match stop_res {
+                        Err(err) => return Err(err),
+                        Ok(()) => {
+                            let err = self.set_error(UnifiedOrchError::EstopLatched);
+                            self.snap.status = format!(
+                                "[E_ESTOP_LATCHED] Rearm aborted: newer host E-STOP confirmed ({})",
+                                self.snap.last_stop_id.as_deref().unwrap_or("unknown")
+                            );
+                            self.dirty = true;
+                            return Err(err);
+                        }
+                    }
+                }
+            } else {
+                host_estop_latched = false;
+            }
+        }
+        // Always invalidate calibration on rearm and NEVER overwrite real tracking LOST with OK!
+        self.snap.vr_pose.calibrated = false;
+        self.snap.vr_pose.left_grip_held = false;
+        self.snap.vr_pose.right_grip_held = false;
+        self.prev_left_grip_held = false;
+        self.prev_right_grip_held = false;
+        let kept_tracking = self.snap.vr_pose.tracking_state;
+        let safety = if host_estop_latched {
+            SafetyState::Estopped
+        } else if kept_tracking == TrackingState::Ok {
+            SafetyState::Active
+        } else {
+            SafetyState::FrozenLost
+        };
+        self.publish_tracking(kept_tracking, safety);
+        if let Some(guided) = &mut self.guided {
+            if guided.state() == GuidedState::Error {
+                let _ = guided.discard();
+                self.snap.guided_state = guided.state();
+            }
+        }
+        if let Ok((names, neutral)) = SimVrPose::neutral_joint_state(&self.snap.profile_id) {
+            let feed = self.live_feed.lock().unwrap_or_else(|e| e.into_inner());
+            if feed.measured_joint_names == names
+                && feed.measured_joint_positions.len() == names.len()
+                && feed.measured_joint_positions.iter().all(|v| v.is_finite())
+            {
+                self.last_published_joint = Some(feed.measured_joint_positions.clone());
+            } else {
+                self.last_published_joint = Some(neutral);
+            }
+        } else {
+            self.last_published_joint = None;
+        }
+        self.snap.status = "Rearmed & reset · Re-calibrate XR before moving".into();
+        self.snap.home_seq = self.snap.home_seq.saturating_add(1);
+        self.snap.capture_stage = CaptureStage::Idle;
+        self.refresh_start_gate_authority();
+        self.push_trace("rearm & reset complete (calibration cleared; tracking preserved)");
+        // Never clear the global host E-STOP latch from orchestration.
+        self.dirty = true;
+        Ok(())
+    }
+
     fn trigger_estop_internal(&mut self) -> Result<(), UnifiedOrchError> {
         let stop_id = new_stop_id();
         self.snap.last_stop_id = Some(stop_id.clone());
@@ -2238,332 +2602,14 @@ impl WorkerState {
                     }
                     _ => None,
                 };
-                // Synchronize any vendor heartbeat failure that tripped between ticks BEFORE
-                // checking `stop_confirmed` or invoking `rearm_disarmed` so a racing rearm never
-                // no-ops over an unconfirmed heartbeat-loss E-STOP.
-                if self.arp.as_ref().is_some_and(|a| a.state() == ArpState::Estopped)
-                    && self.snap.arp_state != ArpState::Estopped
-                {
-                    self.sync_arp_lease_and_heartbeat();
-                    self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
-                    self.dirty = true;
-                    return Err(if !self.snap.stop_confirmed {
-                        self.set_error(UnifiedOrchError::StopUnconfirmed(
-                            "ARP heartbeat loss emergency stop unconfirmed".into(),
-                        ))
-                    } else {
-                        self.set_error(UnifiedOrchError::EstopLatched)
-                    });
-                }
-                if !self.snap.stop_confirmed {
-                    return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
-                        "Cannot rearm before backend confirms E-STOP; retry E-STOP or verify physical remote".into(),
-                    )));
-                }
-                let mut host_estop_latched =
-                    dorobot_studio_core::whole_body::is_host_estop_latched();
-                let host_latched_before_rpc = host_estop_latched;
-                let host_epoch_before_rpc = dorobot_studio_core::whole_body::host_estop_epoch();
-                if let Some(expected_epoch) = authorized_host_epoch {
-                    if host_estop_latched
-                        && dorobot_studio_core::whole_body::host_estop_epoch() != expected_epoch
-                    {
-                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
-                    }
-                } else if host_estop_latched
-                    && (self.snap.sim_loopback_active || self.dsim.is_some() || self.arp.is_some())
-                {
-                    return Err(self.set_error(UnifiedOrchError::EstopLatched));
-                }
-                self.clear_error();
-                if let Some(dsim) = &mut self.dsim {
-                    match dsim
-                        .send_control(ControlAction::Rearm)
-                        .and_then(|_| dsim.send_control(ControlAction::Reset))
-                    {
-                        Ok(resp) => {
-                            self.snap.dsim_phase = resp.snapshot.phase;
-                            self.snap.dsim_frames = resp.snapshot.recorded_frames;
-                            self.snap.dsim_sim_tick = resp.snapshot.sim_tick;
-                            self.snap.dsim_control_epoch = resp.snapshot.control_epoch;
-                        }
-                        Err(e) => return Err(self.set_error(map_dsim_error(e))),
-                    }
-                }
-                let before_rearm = Instant::now();
-                let mut rearmed_at: Option<Instant> = None;
-                let mut skipped_noop_external = false;
-                if let Some(arp) = &mut self.arp {
-                    if !self.arp_is_external && self.snap.sim_loopback_active {
-                        let mode = select_teleop_mode(arp, &self.snap.profile_id);
-                        if let Err(e) = arp
-                            .stand_up_reset()
-                            .and_then(|()| arp.enable_teleop(mode))
-                        {
-                            self.snap.arp_state = arp.state();
-                            self.snap.heartbeat_ok = false;
-                            return Err(self.set_error(map_arp_error(e)));
-                        }
-                        self.snap.arp_state = arp.state();
-                        self.snap.heartbeat_ok = true;
-                        rearmed_at = Some(Instant::now());
-                    } else if arp.state() == ArpState::Estopped
-                        || self.snap.arp_state == ArpState::Estopped
-                    {
-                        // External physical ARP: call backend rearm into disarmed Connected state only.
-                        // Never auto-stand or auto-enable teleop; operator must explicitly re-enable.
-                        if let Err(e) = arp.rearm_disarmed("Studio operator rearm") {
-                            self.snap.arp_state = arp.state();
-                            self.snap.heartbeat_ok = false;
-                            return Err(self.set_error(map_arp_error(e)));
-                        }
-                        self.snap.arp_state = arp.state();
-                        self.snap.heartbeat_ok = false;
-                        rearmed_at = Some(Instant::now());
-                    } else {
-                        // External ARP is not estopped: never treat no-op rearm_disarmed as a reset
-                        // boundary (would otherwise swallow queued remote E-STOP frames).
-                        skipped_noop_external = true;
-                    }
-                } else {
-                    self.snap.arp_state = ArpState::Disconnected;
-                }
-                if skipped_noop_external {
-                    let pending = if let Some((_, inbox)) = &self.robot_state_sub {
-                        inbox.lock().unwrap_or_else(|e| e.into_inner()).drain_all()
-                    } else {
-                        Vec::new()
-                    };
-                    self.apply_robot_state_updates(pending);
-                    if self.snap.arp_state == ArpState::Estopped {
-                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
-                    }
-                    if !self.snap.stop_confirmed {
-                        return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
-                            "Cannot clear host E-STOP before backend confirms E-STOP".into(),
-                        )));
-                    }
-                    if host_estop_latched
-                        && matches!(
-                            self.snap.arp_state,
-                            ArpState::TeleopEnabled | ArpState::LeaseHeld | ArpState::ReleasePending
-                        )
-                    {
-                        self.trigger_estop_internal()?;
-                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
-                    }
-                    if self.estop_pending.load(Ordering::SeqCst)
-                        || (authorized_host_epoch.is_none()
-                            && (dorobot_studio_core::whole_body::host_estop_epoch()
-                                != host_epoch_before_rpc
-                                || (!host_latched_before_rpc
-                                    && dorobot_studio_core::whole_body::is_host_estop_latched())))
-                    {
-                        self.snap.vr_pose.calibrated = false;
-                        self.snap.vr_pose.left_grip_held = false;
-                        self.snap.vr_pose.right_grip_held = false;
-                        self.prev_left_grip_held = false;
-                        self.prev_right_grip_held = false;
-                        let _ = self.trigger_estop_internal();
-                        self.publish_tracking(
-                            self.snap.vr_pose.tracking_state,
-                            SafetyState::Estopped,
-                        );
-                        self.push_trace("rearm aborted: concurrent E-STOP arrived during no-op rearm");
-                        self.dirty = true;
-                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
-                    }
-                    self.snap.vr_pose.calibrated = false;
-                    self.snap.vr_pose.left_grip_held = false;
-                    self.snap.vr_pose.right_grip_held = false;
-                    self.prev_left_grip_held = false;
-                    self.prev_right_grip_held = false;
-                    if let Some(expected_epoch) = authorized_host_epoch {
-                        if dorobot_studio_core::whole_body::is_host_estop_latched() {
-                            if dorobot_studio_core::whole_body::clear_host_estop_if_epoch(
-                                expected_epoch,
-                            ) {
-                                host_estop_latched = false;
-                            } else {
-                                self.trigger_estop_internal()?;
-                                return Err(self.set_error(UnifiedOrchError::EstopLatched));
-                            }
-                        } else {
-                            host_estop_latched = false;
-                        }
-                    }
-                    let kept_tracking = self.snap.vr_pose.tracking_state;
-                    let safety = if host_estop_latched {
-                        SafetyState::Estopped
-                    } else if kept_tracking == TrackingState::Ok {
-                        SafetyState::Active
-                    } else {
-                        SafetyState::FrozenLost
-                    };
-                    self.publish_tracking(kept_tracking, safety);
-                    self.dirty = true;
-                    return Ok(());
-                }
-                // Record freshness baseline from pre-rearm samples only. Frames with
-                // `received > after_rearm` remain queued for evaluation against `rearm_fence`;
-                // within the RPC window, drain through the LAST candidate post-rearm non-ESTOPPED
-                // marker so `[IDLE(pre), ESTOPPED(pre), IDLE(post)]` does not falsely latch while
-                // any trailing `ESTOPPED(post)` after that marker latches immediately.
-                if let Some(after_rearm) = rearmed_at {
-                    let drain = if let Some((_, inbox)) = &self.robot_state_sub {
-                        let mut guard = inbox.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.drain_pre_rearm(before_rearm, after_rearm)
-                    } else {
-                        RearmDrainResult {
-                            pre_rearm: Vec::new(),
-                            post_marker_in_rpc: Vec::new(),
-                            post_marker_same_host_at: None,
-                        }
-                    };
-                    for sample in drain.pre_rearm {
-                        let release_on = sample.msg.mode.release_stop.text() == Some("on");
-                        if self.snap.release_stop_enabled != release_on {
-                            self.snap.release_stop_enabled = release_on;
-                        }
-                        if let Some(sent) = sample.msg.sent() {
-                            self.last_robot_state_sent = Some(sent.clone());
-                        }
-                        if let Some(report) = &sample.msg.robot {
-                            self.last_robot_stop_confirmed = Some(report.stop_confirmed);
-                        }
-                    }
-                    if drain.post_marker_in_rpc.is_empty() {
-                        self.rearm_fence = Some(RearmFence {
-                            rearmed_at: drain.post_marker_same_host_at.unwrap_or(after_rearm),
-                            last_sent_before_rearm: self.last_robot_state_sent.clone(),
-                            last_stop_confirmed_before_rearm: self.last_robot_stop_confirmed,
-                        });
-                    } else {
-                        // A trailing ESTOPPED arrived strictly after the last non-ESTOPPED marker
-                        // inside the RPC window: apply immediately without fencing against after_rearm.
-                        self.rearm_fence = None;
-                        self.apply_robot_state_updates(drain.post_marker_in_rpc);
-                        if self.snap.arp_state == ArpState::Estopped {
-                            self.snap.vr_pose.calibrated = false;
-                            self.snap.vr_pose.left_grip_held = false;
-                            self.snap.vr_pose.right_grip_held = false;
-                            self.prev_left_grip_held = false;
-                            self.prev_right_grip_held = false;
-                            self.publish_tracking(
-                                self.snap.vr_pose.tracking_state,
-                                SafetyState::Estopped,
-                            );
-                            self.refresh_start_gate_authority();
-                            self.push_trace("rearm aborted: E-STOP re-latched inside RPC window");
-                            let err = self.set_error(UnifiedOrchError::EstopLatched);
-                            self.snap.status =
-                                "[E_ESTOP_LATCHED] E-STOP re-latched during rearm · Resolve fault before rearming"
-                                    .into();
-                            self.dirty = true;
-                            return Err(err);
-                        }
-                    }
-                } else {
-                    self.rearm_fence = None;
-                }
-                if self.estop_pending.load(Ordering::SeqCst)
-                    || (authorized_host_epoch.is_none()
-                        && (dorobot_studio_core::whole_body::host_estop_epoch()
-                            != host_epoch_before_rpc
-                            || (!host_latched_before_rpc
-                                && dorobot_studio_core::whole_body::is_host_estop_latched())))
-                {
-                    self.snap.vr_pose.calibrated = false;
-                    self.snap.vr_pose.left_grip_held = false;
-                    self.snap.vr_pose.right_grip_held = false;
-                    self.prev_left_grip_held = false;
-                    self.prev_right_grip_held = false;
-                    let _ = self.trigger_estop_internal();
-                    self.publish_tracking(
-                        self.snap.vr_pose.tracking_state,
-                        SafetyState::Estopped,
-                    );
-                    self.refresh_start_gate_authority();
-                    self.push_trace("rearm aborted: concurrent E-STOP arrived during RPC");
-                    let err = self.set_error(UnifiedOrchError::EstopLatched);
-                    self.snap.status =
-                        "[E_ESTOP_LATCHED] Rearm aborted: concurrent E-STOP latched during RPC"
-                            .into();
-                    self.dirty = true;
-                    return Err(err);
-                }
-                if let Some(expected_epoch) = authorized_host_epoch {
-                    if dorobot_studio_core::whole_body::is_host_estop_latched() {
-                        if dorobot_studio_core::whole_body::clear_host_estop_if_epoch(
-                            expected_epoch,
-                        ) {
-                            host_estop_latched = false;
-                        } else {
-                            let stop_res = self.trigger_estop_internal();
-                            self.push_trace(format!(
-                                "rearm aborted: host E-STOP epoch changed during RPC (expected={expected_epoch}, stop_confirmed={})",
-                                self.snap.stop_confirmed
-                            ));
-                            match stop_res {
-                                Err(err) => return Err(err),
-                                Ok(()) => {
-                                    let err = self.set_error(UnifiedOrchError::EstopLatched);
-                                    self.snap.status = format!(
-                                        "[E_ESTOP_LATCHED] Rearm aborted: newer host E-STOP confirmed ({})",
-                                        self.snap.last_stop_id.as_deref().unwrap_or("unknown")
-                                    );
-                                    self.dirty = true;
-                                    return Err(err);
-                                }
-                            }
-                        }
-                    } else {
-                        host_estop_latched = false;
-                    }
-                }
-                // Always invalidate calibration on rearm and NEVER overwrite real tracking LOST with OK!
-                self.snap.vr_pose.calibrated = false;
-                self.snap.vr_pose.left_grip_held = false;
-                self.snap.vr_pose.right_grip_held = false;
-                self.prev_left_grip_held = false;
-                self.prev_right_grip_held = false;
-                let kept_tracking = self.snap.vr_pose.tracking_state;
-                let safety = if host_estop_latched {
-                    SafetyState::Estopped
-                } else if kept_tracking == TrackingState::Ok {
-                    SafetyState::Active
-                } else {
-                    SafetyState::FrozenLost
-                };
-                self.publish_tracking(kept_tracking, safety);
-                if let Some(guided) = &mut self.guided {
-                    if guided.state() == GuidedState::Error {
-                        let _ = guided.discard();
-                        self.snap.guided_state = guided.state();
-                    }
-                }
-                if let Ok((names, neutral)) = SimVrPose::neutral_joint_state(&self.snap.profile_id) {
-                    let feed = self.live_feed.lock().unwrap_or_else(|e| e.into_inner());
-                    if feed.measured_joint_names == names
-                        && feed.measured_joint_positions.len() == names.len()
-                        && feed.measured_joint_positions.iter().all(|v| v.is_finite())
-                    {
-                        self.last_published_joint = Some(feed.measured_joint_positions.clone());
-                    } else {
-                        self.last_published_joint = Some(neutral);
-                    }
-                } else {
-                    self.last_published_joint = None;
-                }
-                self.snap.status =
-                    "Rearmed & reset · Re-calibrate XR before moving".into();
-                self.snap.home_seq = self.snap.home_seq.saturating_add(1);
-                self.snap.capture_stage = CaptureStage::Idle;
-                self.refresh_start_gate_authority();
-                self.push_trace("rearm & reset complete (calibration cleared; tracking preserved)");
-                // Never clear the global host E-STOP latch from orchestration.
+                let res = self.handle_rearm_intent(authorized_host_epoch);
+                self.snap.rearm_seq = self.snap.rearm_seq.wrapping_add(1);
+                self.snap.last_rearm_error = res
+                    .as_ref()
+                    .err()
+                    .map(|e| format!("[{}] {e}", e.contract().1));
                 self.dirty = true;
-                Ok(())
+                res
             }
             UnifiedOrchIntent::SendDsimControl(action_str) => {
                 if self.dsim.is_none() {
@@ -3779,11 +3825,13 @@ fn run_worker(
     orbit_notified: Arc<AtomicBool>,
     #[cfg(test)] pico4_test_cert_dir: Option<PathBuf>,
     #[cfg(test)] robot_state_rx_count: Arc<AtomicU64>,
+    #[cfg(test)] noop_external_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 ) {
     let mut state = WorkerState::new(cmd_tx, shared_snap, Arc::clone(&estop_pending));
     #[cfg(test)]
     {
         state.robot_state_rx_count = robot_state_rx_count;
+        state.noop_external_hook = noop_external_hook;
     }
     #[cfg(test)]
     if let Some(dir) = pico4_test_cert_dir {
@@ -3889,10 +3937,20 @@ fn run_worker(
                     | UnifiedOrchIntent::ConnectExternal { .. }
                     | UnifiedOrchIntent::StartSimLoopback { .. }
             );
+            let is_rearm = matches!(
+                intent,
+                UnifiedOrchIntent::RearmAndReset | UnifiedOrchIntent::RearmWithHostEpoch { .. }
+            );
             let res = if blocked_by_estop
                 && (estop_ran_this_batch || estop_pending.load(Ordering::SeqCst))
             {
-                Err(state.set_error(UnifiedOrchError::EstopLatched))
+                let err = state.set_error(UnifiedOrchError::EstopLatched);
+                if is_rearm {
+                    state.snap.rearm_seq = state.snap.rearm_seq.wrapping_add(1);
+                    state.snap.last_rearm_error =
+                        Some(format!("[{}] {err}", err.contract().1));
+                }
+                Err(err)
             } else {
                 state.handle_intent(intent)
             };

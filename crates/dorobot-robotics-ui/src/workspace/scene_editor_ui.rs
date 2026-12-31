@@ -48,7 +48,7 @@ pub(super) struct SceneEditorUi {
     last_scene_insp_sig: String,
     show_archived_scenes: bool,
     rename_target_scene: Option<ResourceRef>,
-    thumb_cache: BTreeMap<String, std::sync::Arc<Vec<u8>>>,
+    pub(super) thumb_cache: BTreeMap<String, (std::sync::Arc<Vec<u8>>, bool)>,
     custom_meshes: BTreeMap<String, (u64, NormalizedPropMesh, bool)>,
     next_custom_mesh_key: u64,
     // Widgets
@@ -394,6 +394,8 @@ fn se_soft_danger_btn(cx: &mut Cx, text: &str) -> WidgetRef {
     b
 }
 
+pub(crate) const MAX_SCENE_THUMBNAIL_BYTES: usize = 4 * 1024 * 1024;
+
 pub(crate) fn resolve_safe_scene_thumbnail_path(data_root: &Path, rel: &str) -> Option<PathBuf> {
     use std::path::Component;
     let trimmed = rel.trim();
@@ -418,6 +420,26 @@ pub(crate) fn resolve_safe_scene_thumbnail_path(data_root: &Path, rel: &str) -> 
     } else {
         None
     }
+}
+
+/// Safely read a scene thumbnail relative to `data_root` with canonical path confinement
+/// and a strict byte limit on the opened file handle so malicious/oversized metadata
+/// cannot hang the UI thread or exhaust memory.
+pub(crate) fn read_safe_scene_thumbnail(data_root: &Path, rel: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let path = resolve_safe_scene_thumbnail_path(data_root, rel)?;
+    let file = std::fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_SCENE_THUMBNAIL_BYTES as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let limit = (MAX_SCENE_THUMBNAIL_BYTES as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || buf.len() > MAX_SCENE_THUMBNAIL_BYTES {
+        return None;
+    }
+    Some(buf)
 }
 
 fn build_cloned_scene_with_id_gen<F: FnMut() -> String>(
@@ -1940,28 +1962,32 @@ impl RoboticsPanel {
                 WidgetRef::script_from_value(vm, v)
             });
             let cache_key = format!("se-thumb-{}-{}", sc.meta.reference.key(), sc.simulator.label());
-            let safe_thumb_path = sc
-                .layout
-                .get("thumbnail_rel_path")
-                .and_then(Value::as_str)
-                .and_then(|rel| resolve_safe_scene_thumbnail_path(&s.data_root, rel));
-            let has_disk_thumb = safe_thumb_path.is_some();
-            let thumb_bytes = if let Some(cached) = self.scene_editor_ui.thumb_cache.get(&cache_key) {
-                Some(cached.clone())
-            } else {
-                let dev = s.resources.devices.get(&sc.principal_device.key());
-                let disk = safe_thumb_path.and_then(|p| std::fs::read(p).ok());
-                let rendered = disk.or_else(|| {
-                    crate::scene_thumbnail::render_scene_thumbnail_jpeg(sc, dev).ok()
-                });
-                rendered.map(|bytes| {
-                    let arc = std::sync::Arc::new(bytes);
-                    self.scene_editor_ui
-                        .thumb_cache
-                        .insert(cache_key.clone(), arc.clone());
-                    arc
-                })
-            };
+            let (thumb_bytes, has_disk_thumb) =
+                if let Some((cached, from_disk)) = self.scene_editor_ui.thumb_cache.get(&cache_key)
+                {
+                    (Some(cached.clone()), *from_disk)
+                } else {
+                    let dev = s.resources.devices.get(&sc.principal_device.key());
+                    let disk = sc
+                        .layout
+                        .get("thumbnail_rel_path")
+                        .and_then(Value::as_str)
+                        .and_then(|rel| read_safe_scene_thumbnail(&s.data_root, rel));
+                    let from_disk = disk.is_some();
+                    let rendered = disk.or_else(|| {
+                        crate::scene_thumbnail::render_scene_thumbnail_jpeg(sc, dev).ok()
+                    });
+                    match rendered {
+                        Some(bytes) => {
+                            let arc = std::sync::Arc::new(bytes);
+                            self.scene_editor_ui
+                                .thumb_cache
+                                .insert(cache_key.clone(), (arc.clone(), from_disk));
+                            (Some(arc), from_disk)
+                        }
+                        None => (None, false),
+                    }
+                };
             let thumb = if has_disk_thumb {
                 self.tr("已缓存", "Cached")
             } else if thumb_bytes.is_some() {
@@ -2225,7 +2251,7 @@ impl RoboticsPanel {
             WidgetRef::script_from_value(vm, v)
         });
         let cache_key = format!("se-thumb-{}-{}", sc.meta.reference.key(), sc.simulator.label());
-        if let Some(bytes) = self.scene_editor_ui.thumb_cache.get(&cache_key).cloned() {
+        if let Some((bytes, _)) = self.scene_editor_ui.thumb_cache.get(&cache_key).cloned() {
             let _ = thumb_img.as_image().load_image_from_data_async(
                 cx,
                 std::path::Path::new(&format!("{cache_key}.jpg")),
@@ -2466,9 +2492,9 @@ impl RoboticsPanel {
             if let Some(sc_ref) = self.scene_editor_ui.inspected_scene.clone() {
                 let key = sc_ref.key();
                 let msg = if self.en {
-                    format!("Delete scene {key}? References from tasks or active jobs will automatically block deletion.")
+                    format!("Delete scene {key}? References from tasks, assembly projects, or active jobs will automatically block deletion.")
                 } else {
-                    format!("确定要删除场景 {key} 吗？若仍被任务或活动作业引用，后台将自动阻断。")
+                    format!("确定要删除场景 {key} 吗？若仍被任务、编排项目或活动作业引用，后台将自动阻断。")
                 };
                 self.open_resource_delete_confirm(
                     cx,
@@ -2812,9 +2838,9 @@ impl RoboticsPanel {
         {
             let key = sc_ref.key();
             let msg = if self.en {
-                format!("Delete scene {key}? References from tasks or active jobs will automatically block deletion.")
+                format!("Delete scene {key}? References from tasks, assembly projects, or active jobs will automatically block deletion.")
             } else {
-                format!("确定要删除场景 {key} 吗？若仍被任务或活动作业引用，后台将自动阻断。")
+                format!("确定要删除场景 {key} 吗？若仍被任务、编排项目或活动作业引用，后台将自动阻断。")
             };
             self.open_resource_delete_confirm(
                 cx,

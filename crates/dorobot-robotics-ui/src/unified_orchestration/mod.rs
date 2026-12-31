@@ -1182,6 +1182,8 @@ pub struct UnifiedOrchSnapshot {
     pub last_error_code: Option<String>,
     pub last_error_status: Option<u16>,
     pub last_error_recoverable: Option<bool>,
+    pub rearm_seq: u64,
+    pub last_rearm_error: Option<String>,
     pub step_trace: Vec<String>,
 }
 
@@ -1253,6 +1255,8 @@ impl Default for UnifiedOrchSnapshot {
             last_error_code: None,
             last_error_status: None,
             last_error_recoverable: None,
+            rearm_seq: 0,
+            last_rearm_error: None,
             step_trace: Vec::new(),
         }
     }
