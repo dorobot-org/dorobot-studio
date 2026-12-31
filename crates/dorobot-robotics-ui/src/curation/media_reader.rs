@@ -11,8 +11,12 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -51,6 +55,26 @@ pub struct EpisodeMedia {
 }
 
 impl EpisodeMedia {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        episode_index: u64,
+        profile_id: String,
+        fps: f64,
+        joint_names: Vec<String>,
+        frames: Vec<EpisodeFrame>,
+        camera_sources: BTreeMap<String, CameraMediaSource>,
+    ) -> Self {
+        Self {
+            episode_index,
+            profile_id,
+            fps,
+            joint_names,
+            frames,
+            camera_sources,
+            embedded_pngs: BTreeMap::new(),
+        }
+    }
+
     pub fn has_valid_frame_png(&self, cam_key: &str, local_frame: usize) -> bool {
         match self.camera_sources.get(cam_key) {
             Some(CameraMediaSource::EmbeddedParquetPng { .. }) => self
@@ -73,7 +97,23 @@ impl EpisodeMedia {
         }
     }
 
-    pub fn frame_png_bytes(&self, cam_key: &str, local_frame: usize) -> Option<Vec<u8>> {
+    pub fn video_seek_spec(&self, cam_key: &str, local_frame: usize) -> Option<(PathBuf, f64)> {
+        let CameraMediaSource::VideoFile {
+            path,
+            from_timestamp_s,
+            to_timestamp_s,
+        } = self.camera_sources.get(cam_key)?
+        else {
+            return None;
+        };
+        let f = self.frames.get(local_frame)?;
+        let t0 = self.frames.first().map(|fr| fr.timestamp).unwrap_or(0.0);
+        let rel_s = (f.timestamp - t0).max(0.0);
+        let seek_s = (from_timestamp_s + rel_s).min(*to_timestamp_s);
+        Some((path.clone(), seek_s))
+    }
+
+    pub fn non_video_frame_png_bytes(&self, cam_key: &str, local_frame: usize) -> Option<Vec<u8>> {
         match self.camera_sources.get(cam_key)? {
             CameraMediaSource::EmbeddedParquetPng { .. } => self
                 .embedded_pngs
@@ -88,42 +128,90 @@ impl EpisodeMedia {
                 let bytes = fs::read(path).ok()?;
                 bytes.starts_with(PNG_MAGIC).then_some(bytes)
             }
-            CameraMediaSource::VideoFile {
-                path,
-                from_timestamp_s,
-                to_timestamp_s,
-            } => {
-                let f = self.frames.get(local_frame)?;
-                let t0 = self.frames.first().map(|fr| fr.timestamp).unwrap_or(0.0);
-                let rel_s = (f.timestamp - t0).max(0.0);
-                let seek_s = (from_timestamp_s + rel_s).min(*to_timestamp_s);
-                extract_mp4_frame_png(path, seek_s)
-            }
+            CameraMediaSource::VideoFile { .. } => None,
         }
+    }
+
+    pub fn frame_png_bytes(&self, cam_key: &str, local_frame: usize) -> Option<Vec<u8>> {
+        if let Some((path, seek_s)) = self.video_seek_spec(cam_key, local_frame) {
+            return extract_mp4_frame_png(&path, seek_s);
+        }
+        self.non_video_frame_png_bytes(cam_key, local_frame)
     }
 }
 
-fn extract_mp4_frame_png(path: &Path, seek_s: f64) -> Option<Vec<u8>> {
-    if !path.is_file() || !seek_s.is_finite() {
+fn build_ffmpeg_extract_args(path: &Path, seek_s: f64) -> Vec<std::ffi::OsString> {
+    vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-ss".into(),
+        format!("{seek_s:.4}").into(),
+        "-i".into(),
+        path.as_os_str().to_os_string(),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "png".into(),
+        "-".into(),
+    ]
+}
+
+pub fn extract_mp4_frame_png_cancellable(
+    path: &Path,
+    seek_s: f64,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
+    if !path.is_file() || !seek_s.is_finite() || cancel.load(Ordering::Acquire) {
         return None;
     }
-    let output = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            &format!("{seek_s:.4}"),
-            "-i",
-        ])
-        .arg(path)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
-        .output()
+    let mut child = Command::new("ffmpeg")
+        .args(build_ffmpeg_extract_args(path, seek_s))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() || !output.stdout.starts_with(PNG_MAGIC) {
+    let stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut out = stdout;
+        let _ = out.read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if cancel.load(Ordering::Acquire) || start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    let status = status?;
+    if !status.success() || !bytes.starts_with(PNG_MAGIC) {
         return None;
     }
-    Some(output.stdout)
+    Some(bytes)
+}
+
+pub fn extract_mp4_frame_png(path: &Path, seek_s: f64) -> Option<Vec<u8>> {
+    extract_mp4_frame_png_cancellable(path, seek_s, Duration::from_secs(4), &AtomicBool::new(false))
 }
 
 pub struct UnifiedEpisodeMediaReader {
@@ -848,5 +936,35 @@ pub fn render_curation_joint_curves_rgb8(
         width: W as u16,
         height: H as u16,
         rgb,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn ffmpeg_extract_args_include_nostdin_and_cancel_returns_none() {
+        let p = Path::new("sample.mp4");
+        let args = build_ffmpeg_extract_args(p, 1.25);
+        assert!(args.iter().any(|a| a == OsStr::new("-nostdin")));
+        assert!(args.iter().any(|a| a == p.as_os_str()));
+        assert_eq!(args.last().map(|a| a.as_os_str()), Some(OsStr::new("-")));
+
+        // Pre-cancelled call must exit immediately without spawning ffmpeg.
+        let tmp = std::env::temp_dir().join(format!(
+            "dorobot_ffmpeg_cancel_test_{}.mp4",
+            std::process::id()
+        ));
+        let _ = fs::write(&tmp, b"not-a-real-mp4");
+        let res = extract_mp4_frame_png_cancellable(
+            &tmp,
+            0.0,
+            Duration::from_secs(2),
+            &AtomicBool::new(true),
+        );
+        let _ = fs::remove_file(&tmp);
+        assert!(res.is_none());
     }
 }

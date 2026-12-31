@@ -20,10 +20,181 @@ use dorobot_studio_core::collection_task_client::{
     CloudEpisodeMeta, CloudTaskError, CommitEditsRequest, CommitEditsResponse,
     DatasetLeaseInfo, EpisodeEditPatch, UploadEpisodeReceipt,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+
+const CAM_FRAME_CACHE_CAP: usize = 96;
+const VIDEO_DECODE_TIMEOUT: Duration = Duration::from_secs(4);
+const VIDEO_DECODE_RETRY_MAX: u8 = 3;
+const VIDEO_DECODE_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+const VIDEO_DECODE_DROP_WAIT: Duration = Duration::from_millis(200);
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+struct VideoDecodeReq {
+    gen: u64,
+    slot_idx: usize,
+    cache_key: String,
+    path: PathBuf,
+    seek_s: f64,
+}
+
+struct VideoDecodeResp {
+    gen: u64,
+    slot_idx: usize,
+    cache_key: String,
+    png: Option<Vec<u8>>,
+}
+
+struct VideoDecodeQueue {
+    pending_by_slot: [Option<VideoDecodeReq>; 3],
+    next_slot: usize,
+    shutdown: bool,
+    exited: bool,
+}
+
+struct VideoDecodeWorker {
+    shared: Arc<(Mutex<VideoDecodeQueue>, Condvar)>,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<VideoDecodeResp>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl VideoDecodeWorker {
+    fn spawn() -> Self {
+        Self::spawn_with_decoder(Arc::new(|path: &Path, seek_s: f64, cancel: &AtomicBool| {
+            crate::curation::media_reader::extract_mp4_frame_png_cancellable(
+                path,
+                seek_s,
+                VIDEO_DECODE_TIMEOUT,
+                cancel,
+            )
+        }))
+    }
+
+    fn spawn_with_decoder(
+        decoder: Arc<dyn Fn(&Path, f64, &AtomicBool) -> Option<Vec<u8>> + Send + Sync + 'static>,
+    ) -> Self {
+        let shared = Arc::new((
+            Mutex::new(VideoDecodeQueue {
+                pending_by_slot: [None, None, None],
+                next_slot: 0,
+                shutdown: false,
+                exited: false,
+            }),
+            Condvar::new(),
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let shared_bg = Arc::clone(&shared);
+        let cancel_bg = Arc::clone(&cancel);
+        let thread = thread::Builder::new()
+            .name("curation-video-decode".into())
+            .spawn(move || {
+                loop {
+                    let req = {
+                        let (lock, cv) = &*shared_bg;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let start = q.next_slot % 3;
+                            if let Some(chosen) = (0..3)
+                                .map(|offset| (start + offset) % 3)
+                                .find(|&idx| q.pending_by_slot[idx].is_some())
+                            {
+                                q.next_slot = (chosen + 1) % 3;
+                                break q.pending_by_slot[chosen].take();
+                            }
+                            if q.shutdown {
+                                q.exited = true;
+                                cv.notify_all();
+                                return;
+                            }
+                            q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(req) = req else {
+                        continue;
+                    };
+                    let png = decoder(&req.path, req.seek_s, &cancel_bg);
+                    let _ = tx.send(VideoDecodeResp {
+                        gen: req.gen,
+                        slot_idx: req.slot_idx,
+                        cache_key: req.cache_key,
+                        png,
+                    });
+                    SignalToUI::set_ui_signal();
+                }
+            })
+            .ok();
+        if thread.is_none() {
+            let (lock, _) = &*shared;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.exited = true;
+        }
+        Self {
+            shared,
+            cancel,
+            rx,
+            thread,
+        }
+    }
+
+    fn submit(&self, req: VideoDecodeReq) {
+        if self.thread.is_none() {
+            return;
+        }
+        let (lock, cv) = &*self.shared;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.shutdown {
+            return;
+        }
+        let slot = req.slot_idx.min(2);
+        q.pending_by_slot[slot] = Some(req);
+        cv.notify_one();
+    }
+
+    fn clear_pending(&self) {
+        let (lock, _) = &*self.shared;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending_by_slot = [None, None, None];
+    }
+}
+
+impl Drop for VideoDecodeWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let (lock, cv) = &*self.shared;
+        let exited = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.shutdown = true;
+            q.pending_by_slot = [None, None, None];
+            cv.notify_all();
+            let (q, _) = cv
+                .wait_timeout_while(q, VIDEO_DECODE_DROP_WAIT, |q| !q.exited)
+                .unwrap_or_else(|e| e.into_inner());
+            q.exited
+        };
+        if exited {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        } else {
+            // Detach handle so UI thread never blocks indefinitely on a hung decoder.
+            drop(self.thread.take());
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CurationSourceTab {
@@ -62,7 +233,7 @@ pub(super) struct CurationUi {
     search_query: String,
     overlay: Option<CurationOverlay>,
     reader_root: Option<PathBuf>,
-    loaded_ep_media: Option<EpisodeMedia>,
+    loaded_ep_media: Option<Arc<EpisodeMedia>>,
     selected_ep_idx: Option<u64>,
     current_frame: usize,
     playing: bool,
@@ -73,12 +244,22 @@ pub(super) struct CurationUi {
     qa_report: Option<PreTrainQaReport>,
     last_materialized_dir: Option<PathBuf>,
     last_cam_cache_keys: [String; 3],
+    cam_frame_cache: BTreeMap<String, Arc<Vec<u8>>>,
+    cam_frame_cache_order: VecDeque<String>,
+    video_decode_gen: u64,
+    video_decode_requested: [Option<String>; 3],
+    video_decode_failures: BTreeMap<String, (u8, Instant)>,
+    video_decode_worker: Option<VideoDecodeWorker>,
     // G38 3D URDF curation replay
     loaded_robot_profile: Option<String>,
     robot_preview_rx: Option<Receiver<(String, Result<Robot, String>)>>,
     robot_foot_offset_z: f32,
     last_curves_sig: String,
     // Track C cloud sync / upload queue / lease / conflict state
+    cloud_gen: u64,
+    last_cloud_session_key: Option<(Option<String>, Option<String>)>,
+    last_task_cloud_session_gen: u64,
+    last_bridge_auth_epoch: u64,
     upload_queue: UploadQueueState,
     last_enqueued_sim_ep: Option<(PathBuf, u64)>,
     cloud_dataset_id: String,
@@ -90,7 +271,7 @@ pub(super) struct CurationUi {
     active_lease: Option<ActiveLeaseHandle>,
     lease_locked_holder: Option<String>,
     pending_conflict: Option<PendingEditConflict>,
-    cloud_in_flight: Option<Receiver<CurationCloudResult>>,
+    cloud_in_flight: Option<(u64, Receiver<CurationCloudResult>)>,
     // Mounted widgets
     btn_source_local: Option<WidgetRef>,
     btn_source_cloud: Option<WidgetRef>,
@@ -139,6 +320,69 @@ pub(super) struct CurationUi {
 }
 
 impl CurationUi {
+    fn reset_video_decode_state(&mut self) {
+        self.video_decode_gen = self.video_decode_gen.wrapping_add(1);
+        self.last_cam_cache_keys = [String::new(), String::new(), String::new()];
+        self.cam_frame_cache.clear();
+        self.cam_frame_cache_order.clear();
+        self.video_decode_requested = [None, None, None];
+        self.video_decode_failures.clear();
+        if let Some(w) = &self.video_decode_worker {
+            w.clear_pending();
+        }
+    }
+
+    fn can_request_video_decode(&self, cache_key: &str, now: Instant) -> bool {
+        match self.video_decode_failures.get(cache_key) {
+            None => true,
+            Some((count, last_at)) => {
+                *count < VIDEO_DECODE_RETRY_MAX
+                    && now.saturating_duration_since(*last_at) >= VIDEO_DECODE_RETRY_BACKOFF
+            }
+        }
+    }
+
+    fn cache_cam_frame(&mut self, key: String, bytes: Arc<Vec<u8>>) {
+        if !self.cam_frame_cache.contains_key(&key) {
+            self.cam_frame_cache_order.push_back(key.clone());
+        }
+        self.cam_frame_cache.insert(key, bytes);
+        while self.cam_frame_cache_order.len() > CAM_FRAME_CACHE_CAP {
+            if let Some(oldest) = self.cam_frame_cache_order.pop_front() {
+                self.cam_frame_cache.remove(&oldest);
+            }
+        }
+    }
+
+    fn invalidate_cloud_state(&mut self, cx: &mut Cx, preserve_local_pending_uploads: bool) {
+        self.cloud_gen = self.cloud_gen.wrapping_add(1);
+        self.cloud_in_flight = None;
+        self.active_lease = None;
+        self.lease_locked_holder = None;
+        self.cloud_dataset_id.clear();
+        self.cloud_base_rev = 0;
+        self.cloud_remote_rev = 0;
+        self.cloud_episodes.clear();
+        self.dirty_episode_indices.clear();
+        self.server_bumped_episodes.clear();
+        self.pending_conflict = None;
+        if let Some(inp) = &self.cloud_ds_input {
+            inp.set_text(cx, "");
+        }
+        if let Some(cm) = &self.conflict_modal {
+            cm.set_visible(cx, false);
+        }
+        // Keep `last_enqueued_sim_ep` strictly as a monotonic consumed-event watermark
+        // so switching accounts or logging out/in never re-enqueues an old account's episode.
+        if preserve_local_pending_uploads {
+            self.upload_queue
+                .items
+                .retain(|item| matches!(item.status, UploadItemStatus::PendingManualUpload));
+        } else {
+            self.upload_queue.items.clear();
+        }
+    }
+
     fn clear_widgets(&mut self) {
         self.btn_source_local = None;
         self.btn_source_cloud = None;
@@ -730,6 +974,7 @@ impl RoboticsPanel {
             self.curation_ui.overlay = None;
             self.curation_ui.loaded_ep_media = None;
             self.curation_ui.selected_ep_idx = None;
+            self.curation_ui.reset_video_decode_state();
         }
     }
 
@@ -755,6 +1000,7 @@ impl RoboticsPanel {
                         } else {
                             self.curation_ui.loaded_ep_media = None;
                             self.curation_ui.selected_ep_idx = None;
+                            self.curation_ui.reset_video_decode_state();
                         }
                     }
                     Err(e) => {
@@ -784,10 +1030,10 @@ impl RoboticsPanel {
                 let init_f = start.min(ep.frames.len().saturating_sub(1));
                 self.curation_ui.current_frame = init_f;
                 self.curation_ui.playhead_frame_f64 = init_f as f64;
-                self.curation_ui.loaded_ep_media = Some(ep);
+                self.curation_ui.loaded_ep_media = Some(Arc::new(ep));
                 self.curation_ui.playing = false;
                 self.curation_ui.last_play_step = None;
-                self.curation_ui.last_cam_cache_keys = [String::new(), String::new(), String::new()];
+                self.curation_ui.reset_video_decode_state();
                 if let Some(inp) = &self.curation_ui.note_input {
                     let _ = inp;
                 }
@@ -799,10 +1045,134 @@ impl RoboticsPanel {
         }
     }
 
+    fn sync_curation_cloud_session_scope(&mut self, cx: &mut Cx) {
+        let cur_key = (
+            dorobot_studio_core::cloud_bridge::canonical_http_origin(
+                &self.cloud_session.active_cloud_url,
+            ),
+            self.cloud_session.current_subject().map(str::to_owned),
+        );
+        let cur_task_gen = self.task_ui.cloud_session_gen;
+        let cur_auth_epoch = self.task_ui.last_bridge_auth_epoch;
+        match self.curation_ui.last_cloud_session_key.as_ref() {
+            None => {
+                self.curation_ui.last_cloud_session_key = Some(cur_key);
+                self.curation_ui.last_task_cloud_session_gen = cur_task_gen;
+                self.curation_ui.last_bridge_auth_epoch = cur_auth_epoch;
+            }
+            Some(prev)
+                if prev != &cur_key
+                    || self.curation_ui.last_task_cloud_session_gen != cur_task_gen
+                    || self.curation_ui.last_bridge_auth_epoch != cur_auth_epoch =>
+            {
+                let preserve_local_pending = prev.1.is_none();
+                self.curation_ui.last_cloud_session_key = Some(cur_key);
+                self.curation_ui.last_task_cloud_session_gen = cur_task_gen;
+                self.curation_ui.last_bridge_auth_epoch = cur_auth_epoch;
+                self.curation_ui.invalidate_cloud_state(cx, preserve_local_pending);
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn resolve_curation_cloud_client_checked(
+        &mut self,
+        cx: &mut Cx,
+    ) -> Result<dorobot_studio_core::collection_task_client::CloudTaskClient, String> {
+        let gen_before = self.curation_ui.cloud_gen;
+        let client = self.resolve_active_cloud_client()?;
+        self.sync_curation_cloud_session_scope(cx);
+        if self.curation_ui.cloud_gen != gen_before {
+            let msg = self
+                .tr(
+                    "云端会话已切换，已取消本次旧会话请求。",
+                    "Cloud session changed; cancelled request from previous session.",
+                )
+                .to_string();
+            self.notice = msg.clone();
+            self.notice_error = true;
+            return Err(msg);
+        }
+        Ok(client)
+    }
+
+    fn apply_video_decode_resp(&mut self, cx: &mut Cx, resp: VideoDecodeResp) {
+        if resp.gen != self.curation_ui.video_decode_gen {
+            return;
+        }
+        let slot_idx = resp.slot_idx.min(2);
+        if self.curation_ui.video_decode_requested[slot_idx].as_deref()
+            == Some(resp.cache_key.as_str())
+        {
+            self.curation_ui.video_decode_requested[slot_idx] = None;
+        }
+        match resp.png {
+            Some(bytes) => {
+                let arc = Arc::new(bytes);
+                self.curation_ui
+                    .cache_cam_frame(resp.cache_key.clone(), arc.clone());
+                let slot_path = [
+                    ids!(robotics_head),
+                    ids!(robotics_left),
+                    ids!(robotics_right),
+                ][slot_idx];
+                if self.curation_ui.last_cam_cache_keys[slot_idx] != resp.cache_key {
+                    let wanted_now = self.curation_ui.loaded_ep_media.as_ref().and_then(|ep| {
+                        let ds = self.curation_ui.overlay.as_ref()?.dataset_id.as_str();
+                        let cam_keys = resolve_capture_slot_keys(&ep.camera_sources);
+                        let key = cam_keys[slot_idx].as_deref()?;
+                        let fidx = self
+                            .curation_ui
+                            .current_frame
+                            .min(ep.frames.len().saturating_sub(1));
+                        Some(format!("cur:{ds}:{}:{fidx}:{key}", ep.episode_index))
+                    });
+                    if wanted_now.as_deref() == Some(resp.cache_key.as_str())
+                        && self
+                            .root
+                            .image(cx, slot_path)
+                            .load_image_from_data_async(cx, Path::new(&resp.cache_key), arc)
+                            .is_ok()
+                    {
+                        self.curation_ui.last_cam_cache_keys[slot_idx] = resp.cache_key;
+                        self.root.redraw(cx);
+                    }
+                }
+            }
+            None => {
+                let entry = self
+                    .curation_ui
+                    .video_decode_failures
+                    .entry(resp.cache_key)
+                    .or_insert((0, Instant::now()));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = Instant::now();
+            }
+        }
+    }
+
+    fn poll_curation_video_frames(&mut self, cx: &mut Cx) {
+        let mut ready = Vec::new();
+        if let Some(worker) = &self.curation_ui.video_decode_worker {
+            while let Ok(resp) = worker.rx.try_recv() {
+                ready.push(resp);
+            }
+        }
+        for resp in ready {
+            self.apply_video_decode_resp(cx, resp);
+        }
+    }
+
     fn poll_curation_cloud(&mut self, cx: &mut Cx) {
-        let Some(rx) = self.curation_ui.cloud_in_flight.as_ref() else {
+        self.sync_curation_cloud_session_scope(cx);
+        let Some((req_gen, rx)) = self.curation_ui.cloud_in_flight.as_ref() else {
             return;
         };
+        let req_gen = *req_gen;
+        if req_gen != self.curation_ui.cloud_gen {
+            self.curation_ui.cloud_in_flight = None;
+            return;
+        }
         let msg = match rx.try_recv() {
             Ok(m) => {
                 self.curation_ui.cloud_in_flight = None;
@@ -824,12 +1194,20 @@ impl RoboticsPanel {
                         .get(idx)
                         .map(|i| i.episode_index);
                     self.curation_ui.upload_queue.mark_uploaded(idx, &receipt);
-                    if let Some(ep) = ep_idx {
-                        self.curation_ui.dirty_episode_indices.remove(&ep);
+                    if !self.curation_ui.cloud_dataset_id.is_empty()
+                        && receipt.dataset_id == self.curation_ui.cloud_dataset_id
+                    {
+                        if let Some(ep) = ep_idx {
+                            self.curation_ui.dirty_episode_indices.remove(&ep);
+                        }
+                        self.curation_ui.cloud_remote_rev = self
+                            .curation_ui
+                            .cloud_remote_rev
+                            .max(receipt.dataset_revision);
+                        if self.curation_ui.dirty_episode_indices.is_empty() {
+                            self.curation_ui.cloud_base_rev = self.curation_ui.cloud_remote_rev;
+                        }
                     }
-                    self.curation_ui.cloud_remote_rev =
-                        self.curation_ui.cloud_remote_rev.max(receipt.dataset_revision);
-                    self.curation_ui.cloud_base_rev = self.curation_ui.cloud_remote_rev;
                     self.notice = format!(
                         "{}: rev-{}",
                         self.tr("片段已上传", "Episode uploaded"),
@@ -849,6 +1227,16 @@ impl RoboticsPanel {
                 active_lease,
                 episodes,
             } => {
+                if !self.curation_ui.cloud_dataset_id.is_empty()
+                    && self.curation_ui.cloud_dataset_id != dataset_id
+                {
+                    self.curation_ui.active_lease = None;
+                    self.curation_ui.lease_locked_holder = None;
+                    self.curation_ui.dirty_episode_indices.clear();
+                    self.curation_ui.server_bumped_episodes.clear();
+                    self.curation_ui.pending_conflict = None;
+                    self.curation_ui.cloud_base_rev = revision;
+                }
                 self.curation_ui.cloud_dataset_id = dataset_id;
                 self.curation_ui.cloud_remote_rev = revision;
                 if self.curation_ui.dirty_episode_indices.is_empty() {
@@ -875,12 +1263,14 @@ impl RoboticsPanel {
                         .as_ref()
                         .is_none_or(|l| l.dataset_id != ds_for_lease);
                 if need_lease {
-                    if let Ok(client) = self.resolve_active_cloud_client() {
+                    if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
+                        let req_gen = self.curation_ui.cloud_gen;
                         let (tx, rx) = mpsc::channel();
-                        self.curation_ui.cloud_in_flight = Some(rx);
+                        self.curation_ui.cloud_in_flight = Some((req_gen, rx));
                         thread::spawn(move || {
                             let res = client.acquire_dataset_lease(&ds_for_lease, None, LEASE_TTL_MS);
                             let _ = tx.send(CurationCloudResult::LeaseAcquired(res));
+                            SignalToUI::set_ui_signal();
                         });
                     }
                 }
@@ -890,6 +1280,9 @@ impl RoboticsPanel {
                 self.notice_error = true;
             }
             CurationCloudResult::LeaseAcquired(Ok(lease)) => {
+                if lease.dataset_id != self.curation_ui.cloud_dataset_id {
+                    return;
+                }
                 self.curation_ui.lease_locked_holder = None;
                 self.curation_ui.cloud_remote_rev =
                     self.curation_ui.cloud_remote_rev.max(lease.dataset_revision);
@@ -917,7 +1310,11 @@ impl RoboticsPanel {
                 dataset_id,
                 sent_edits,
                 result,
-            } => match result {
+            } => {
+                if dataset_id != self.curation_ui.cloud_dataset_id {
+                    return;
+                }
+                match result {
                 Ok(resp) => {
                     self.curation_ui.cloud_base_rev = resp.revision;
                     self.curation_ui.cloud_remote_rev = resp.revision;
@@ -969,7 +1366,8 @@ impl RoboticsPanel {
                     self.notice = format!("[{}] {e}", e.contract().error_code);
                     self.notice_error = true;
                 }
-            },
+            }
+            }
         }
         self.root.redraw(cx);
     }
@@ -1074,6 +1472,8 @@ impl RoboticsPanel {
 
     pub(super) fn sync_curation_ui(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
         self.pull_cloud_bridge();
+        self.sync_curation_cloud_session_scope(cx);
+        self.poll_curation_video_frames(cx);
         let split_view = self.root.widget(cx, ids!(curation_split_view));
         if !split_view.is_empty() {
             split_view.set_visible(cx, self.section == Section::Data);
@@ -1084,14 +1484,14 @@ impl RoboticsPanel {
             let key = (root.clone(), ep_idx);
             if self.curation_ui.last_enqueued_sim_ep.as_ref() != Some(&key) {
                 self.curation_ui.last_enqueued_sim_ep = Some(key);
-                let ds_id = if !self.curation_ui.cloud_dataset_id.is_empty() {
-                    self.curation_ui.cloud_dataset_id.clone()
-                } else {
-                    root.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("dataset")
-                        .to_string()
-                };
+                // Always scope local sim episodes to their own local dataset folder name;
+                // never inherit an unrelated pulled `cloud_dataset_id`.
+                let ds_id = root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("dataset")
+                    .to_string();
                 self.curation_ui.upload_queue.enqueue(UploadQueueItem {
                     local_dataset_root: root,
                     dataset_id: ds_id,
@@ -1114,12 +1514,14 @@ impl RoboticsPanel {
                 .filter(|h| h.should_renew(Instant::now()))
                 .map(|h| (h.dataset_id.clone(), h.lease_id.clone()));
             if let Some((ds, lid)) = renew_target {
-                if let Ok(client) = self.resolve_active_cloud_client() {
+                if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
+                    let req_gen = self.curation_ui.cloud_gen;
                     let (tx, rx) = mpsc::channel();
-                    self.curation_ui.cloud_in_flight = Some(rx);
+                    self.curation_ui.cloud_in_flight = Some((req_gen, rx));
                     thread::spawn(move || {
                         let res = client.acquire_dataset_lease(&ds, Some(&lid), LEASE_TTL_MS);
                         let _ = tx.send(CurationCloudResult::LeaseAcquired(res));
+                        SignalToUI::set_ui_signal();
                     });
                 }
             }
@@ -1461,6 +1863,7 @@ impl RoboticsPanel {
         if self.section != Section::Data {
             return false;
         }
+        self.poll_curation_video_frames(cx);
         let Some(ep) = self.curation_ui.loaded_ep_media.clone() else {
             return false;
         };
@@ -1527,8 +1930,10 @@ impl RoboticsPanel {
             cam_keys[1].is_some(),
             cam_keys[2].is_some(),
         ];
-        self.sync_camera_presentation(cx, (u64::MAX - 2, ep.episode_index), channels);
+        let ds_hash = fnv1a_64(dataset_id.as_bytes()) | (1u64 << 63);
+        self.sync_camera_presentation(cx, (ds_hash, ep.episode_index), channels);
 
+        let now = Instant::now();
         for (i, path) in [
             ids!(robotics_head),
             ids!(robotics_left),
@@ -1542,11 +1947,41 @@ impl RoboticsPanel {
             };
             let cache_key = format!("cur:{dataset_id}:{}:{frame_idx}:{key}", ep.episode_index);
             if self.curation_ui.last_cam_cache_keys[i] != cache_key {
-                if let Some(png) = ep.frame_png_bytes(key, frame_idx) {
+                if let Some(cached) = self.curation_ui.cam_frame_cache.get(&cache_key).cloned() {
                     if self
                         .root
                         .image(cx, path)
-                        .load_image_from_data_async(cx, Path::new(&cache_key), std::sync::Arc::new(png))
+                        .load_image_from_data_async(cx, Path::new(&cache_key), cached)
+                        .is_ok()
+                    {
+                        self.curation_ui.last_cam_cache_keys[i] = cache_key;
+                    }
+                } else if let Some((video_path, seek_s)) = ep.video_seek_spec(key, frame_idx) {
+                    if self.curation_ui.can_request_video_decode(&cache_key, now)
+                        && self.curation_ui.video_decode_requested[i].as_deref()
+                            != Some(cache_key.as_str())
+                    {
+                        let worker = self
+                            .curation_ui
+                            .video_decode_worker
+                            .get_or_insert_with(VideoDecodeWorker::spawn);
+                        worker.submit(VideoDecodeReq {
+                            gen: self.curation_ui.video_decode_gen,
+                            slot_idx: i,
+                            cache_key: cache_key.clone(),
+                            path: video_path,
+                            seek_s,
+                        });
+                        self.curation_ui.video_decode_requested[i] = Some(cache_key);
+                    }
+                } else if let Some(png) = ep.non_video_frame_png_bytes(key, frame_idx) {
+                    let arc = Arc::new(png);
+                    self.curation_ui
+                        .cache_cam_frame(cache_key.clone(), arc.clone());
+                    if self
+                        .root
+                        .image(cx, path)
+                        .load_image_from_data_async(cx, Path::new(&cache_key), arc)
                         .is_ok()
                     {
                         self.curation_ui.last_cam_cache_keys[i] = cache_key;
@@ -1662,6 +2097,8 @@ impl RoboticsPanel {
         if self.section != Section::Data {
             return false;
         }
+        self.pull_cloud_bridge();
+        self.sync_curation_cloud_session_scope(cx);
         if c_clicked(&self.curation_ui.btn_back_to_task, actions) {
             if let Some(tref) = self.selected(Kind::Task) {
                 self.task_ui.hub_mode = super::task_ui::TaskHubMode::TaskWorkspace(tref);
@@ -1674,7 +2111,7 @@ impl RoboticsPanel {
         if c_clicked(&self.curation_ui.btn_source_local, actions) {
             self.curation_ui.source_tab = CurationSourceTab::Local;
             if let Some(lease) = self.curation_ui.active_lease.take() {
-                if let Ok(client) = self.resolve_active_cloud_client() {
+                if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
                     thread::spawn(move || {
                         let _ = client.release_dataset_lease(&lease.dataset_id, &lease.lease_id);
                     });
@@ -1696,9 +2133,10 @@ impl RoboticsPanel {
             if ds_id.is_empty() || self.curation_ui.cloud_in_flight.is_some() {
                 return true;
             }
-            if let Ok(client) = self.resolve_active_cloud_client() {
+            if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
+                let req_gen = self.curation_ui.cloud_gen;
                 let (tx, rx) = mpsc::channel();
-                self.curation_ui.cloud_in_flight = Some(rx);
+                self.curation_ui.cloud_in_flight = Some((req_gen, rx));
                 thread::spawn(move || {
                     let res = client.get_dataset_manifest(&ds_id).and_then(|m| {
                         let eps = client.list_dataset_episodes(&ds_id)?;
@@ -1717,6 +2155,7 @@ impl RoboticsPanel {
                             let _ = tx.send(CurationCloudResult::PullFailed(e));
                         }
                     }
+                    SignalToUI::set_ui_signal();
                 });
             }
             return true;
@@ -1725,24 +2164,33 @@ impl RoboticsPanel {
             if self.curation_ui.cloud_in_flight.is_some() {
                 return true;
             }
+            let client = match self.resolve_curation_cloud_client_checked(cx) {
+                Ok(c) => c,
+                Err(_) => return true,
+            };
             if let Some((idx, item)) = self
                 .curation_ui
                 .upload_queue
                 .items
                 .iter()
                 .enumerate()
-                .find(|(_, i)| matches!(i.status, UploadItemStatus::PendingManualUpload | UploadItemStatus::Failed(_)))
+                .find(|(_, i)| {
+                    matches!(
+                        i.status,
+                        UploadItemStatus::PendingManualUpload | UploadItemStatus::Failed(_)
+                    )
+                })
                 .map(|(idx, i)| (idx, i.clone()))
             {
-                if let Ok(client) = self.resolve_active_cloud_client() {
-                    self.curation_ui.upload_queue.mark_uploading(idx);
-                    let (tx, rx) = mpsc::channel();
-                    self.curation_ui.cloud_in_flight = Some(rx);
-                    thread::spawn(move || {
-                        let result = UploadQueueState::upload_one(&client, &item);
-                        let _ = tx.send(CurationCloudResult::Uploaded { idx, result });
-                    });
-                }
+                let req_gen = self.curation_ui.cloud_gen;
+                self.curation_ui.upload_queue.mark_uploading(idx);
+                let (tx, rx) = mpsc::channel();
+                self.curation_ui.cloud_in_flight = Some((req_gen, rx));
+                thread::spawn(move || {
+                    let result = UploadQueueState::upload_one(&client, &item);
+                    let _ = tx.send(CurationCloudResult::Uploaded { idx, result });
+                    SignalToUI::set_ui_signal();
+                });
             }
             return true;
         }
@@ -1750,6 +2198,10 @@ impl RoboticsPanel {
             if self.curation_ui.cloud_in_flight.is_some() {
                 return true;
             }
+            let client = match self.resolve_curation_cloud_client_checked(cx) {
+                Ok(c) => c,
+                Err(_) => return true,
+            };
             let ds_id = self.curation_ui.cloud_dataset_id.clone();
             if let (Some(ov), false) = (&self.curation_ui.overlay, ds_id.is_empty()) {
                 let edits: Vec<EpisodeEditPatch> = self
@@ -1769,27 +2221,28 @@ impl RoboticsPanel {
                     })
                     .collect();
                 if !edits.is_empty() {
-                    if let Ok(client) = self.resolve_active_cloud_client() {
-                        let req = CommitEditsRequest {
-                            base_revision: self.curation_ui.cloud_base_rev,
-                            lease_id: self
-                                .curation_ui
-                                .active_lease
-                                .as_ref()
-                                .map(|l| l.lease_id.clone()),
-                            episode_edits: edits.clone(),
-                        };
-                        let (tx, rx) = mpsc::channel();
-                        self.curation_ui.cloud_in_flight = Some(rx);
-                        thread::spawn(move || {
-                            let result = client.commit_dataset_edits(&ds_id, &req);
-                            let _ = tx.send(CurationCloudResult::Committed {
-                                dataset_id: ds_id,
-                                sent_edits: edits,
-                                result,
-                            });
+                    let req = CommitEditsRequest {
+                        base_revision: self.curation_ui.cloud_base_rev,
+                        lease_id: self
+                            .curation_ui
+                            .active_lease
+                            .as_ref()
+                            .filter(|l| l.dataset_id == ds_id)
+                            .map(|l| l.lease_id.clone()),
+                        episode_edits: edits.clone(),
+                    };
+                    let req_gen = self.curation_ui.cloud_gen;
+                    let (tx, rx) = mpsc::channel();
+                    self.curation_ui.cloud_in_flight = Some((req_gen, rx));
+                    thread::spawn(move || {
+                        let result = client.commit_dataset_edits(&ds_id, &req);
+                        let _ = tx.send(CurationCloudResult::Committed {
+                            dataset_id: ds_id,
+                            sent_edits: edits,
+                            result,
                         });
-                    }
+                        SignalToUI::set_ui_signal();
+                    });
                 }
             }
             return true;
@@ -1797,12 +2250,40 @@ impl RoboticsPanel {
         if c_clicked(&self.curation_ui.btn_conflict_keep_local, actions)
             || c_clicked(&self.curation_ui.btn_conflict_accept_cloud, actions)
         {
+            if self.curation_ui.cloud_in_flight.is_some() {
+                self.notice = self
+                    .tr(
+                        "云端操作正在进行中，请完成后再提交冲突处理。",
+                        "A cloud request is still in flight; wait before resolving conflict.",
+                    )
+                    .into();
+                self.notice_error = true;
+                return true;
+            }
+            let client = match self.resolve_curation_cloud_client_checked(cx) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.notice = err;
+                    self.notice_error = true;
+                    return true;
+                }
+            };
             let choice = if c_clicked(&self.curation_ui.btn_conflict_accept_cloud, actions) {
                 ConflictChoice::AcceptCloud
             } else {
                 ConflictChoice::KeepLocal
             };
             if let Some(mut conf) = self.curation_ui.pending_conflict.take() {
+                if conf.dataset_id != self.curation_ui.cloud_dataset_id {
+                    self.notice = self
+                        .tr(
+                            "冲突所属数据集与当前云端数据集不一致，已丢弃过期冲突。",
+                            "Conflict dataset does not match active cloud dataset; discarded stale conflict.",
+                        )
+                        .into();
+                    self.notice_error = true;
+                    return true;
+                }
                 for ep in conf.payload.conflicting_episodes.clone() {
                     conf.set_choice(ep.episode_index, choice);
                 }
@@ -1810,22 +2291,23 @@ impl RoboticsPanel {
                     .curation_ui
                     .active_lease
                     .as_ref()
+                    .filter(|l| l.dataset_id == conf.dataset_id)
                     .map(|l| l.lease_id.as_str());
                 let req = conf.build_resolved_commit_request(lease_id);
                 let ds_id = conf.dataset_id.clone();
                 let sent_edits = req.episode_edits.clone();
-                if let Ok(client) = self.resolve_active_cloud_client() {
-                    let (tx, rx) = mpsc::channel();
-                    self.curation_ui.cloud_in_flight = Some(rx);
-                    thread::spawn(move || {
-                        let result = client.commit_dataset_edits(&ds_id, &req);
-                        let _ = tx.send(CurationCloudResult::Committed {
-                            dataset_id: ds_id,
-                            sent_edits,
-                            result,
-                        });
+                let req_gen = self.curation_ui.cloud_gen;
+                let (tx, rx) = mpsc::channel();
+                self.curation_ui.cloud_in_flight = Some((req_gen, rx));
+                thread::spawn(move || {
+                    let result = client.commit_dataset_edits(&ds_id, &req);
+                    let _ = tx.send(CurationCloudResult::Committed {
+                        dataset_id: ds_id,
+                        sent_edits,
+                        result,
                     });
-                }
+                    SignalToUI::set_ui_signal();
+                });
             }
             return true;
         }
@@ -2321,5 +2803,693 @@ mod m1_curation_tests {
         assert!(short_label.ends_with("(2ep/158f) [ov]"), "{short_label}");
         assert!(short_label.chars().count() <= 36, "{short_label}");
         assert!(short_label.chars().count() < label.chars().count(), "{short_label} vs {label}");
+    }
+
+    fn setup_curation_panel() -> (Cx, RoboticsPanel) {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let panel = cx.with_vm(|vm| {
+            dorobot_studio_core::register_ui(vm);
+            crate::register(vm);
+            assert!(vm.take_errors().is_empty());
+            RoboticsPanel::create(vm, Lab::Training)
+        });
+        (cx, panel)
+    }
+
+    #[test]
+    fn red_green_pr142_fu_curation_cloud_session_switch_invalidates_state_and_drops_stale_gen() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        let snap = RoboticsSnapshot::default();
+
+        // (a) Signed-out -> initial sign-in (`alice`) preserves local PendingManualUpload items (G35).
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            String::new(),
+            None,
+            true,
+            true,
+            "logged out".into(),
+            0,
+        );
+        panel.sync_curation_ui(&mut cx, &snap);
+        panel.curation_ui.upload_queue.enqueue(UploadQueueItem {
+            local_dataset_root: PathBuf::from("/tmp/sim-local-g35"),
+            dataset_id: "sim-local-g35".into(),
+            episode_index: 0,
+            environment_mode: "sim".into(),
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            status: UploadItemStatus::PendingManualUpload,
+        });
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            "tok-a".into(),
+            Some("alice".into()),
+            true,
+            true,
+            "ok".into(),
+            1,
+        );
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(
+            panel.curation_ui.upload_queue.items.len(),
+            1,
+            "initial sign-in must preserve pending local episode recorded while logged out (G35)"
+        );
+        assert_eq!(
+            panel.curation_ui.upload_queue.items[0].dataset_id,
+            "sim-local-g35"
+        );
+
+        // (b) Account/server switch (`alice` -> `bob`) clears ALL cloud state & upload queue.
+        let old_gen = panel.curation_ui.cloud_gen;
+        panel.curation_ui.cloud_dataset_id = "ds-alice".into();
+        panel.curation_ui.cloud_base_rev = 3;
+        panel.curation_ui.cloud_remote_rev = 4;
+        panel.curation_ui.active_lease = Some(ActiveLeaseHandle {
+            dataset_id: "ds-alice".into(),
+            lease_id: "lease-1".into(),
+            holder_subject: "alice".into(),
+            expires_at_ms: 99_999.0,
+            last_heartbeat: Instant::now(),
+        });
+        panel.curation_ui.upload_queue.enqueue(UploadQueueItem {
+            local_dataset_root: PathBuf::from("/tmp/ds-a"),
+            dataset_id: "ds-alice".into(),
+            episode_index: 0,
+            environment_mode: "sim".into(),
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            status: UploadItemStatus::PendingManualUpload,
+        });
+        panel.curation_ui.pending_conflict = Some(PendingEditConflict::new(
+            "ds-alice".into(),
+            dorobot_studio_core::collection_task_client::EditConflictPayload {
+                server_revision: 5,
+                base_revision: 3,
+                conflicting_episodes: Vec::new(),
+                non_conflicting_episodes: Vec::new(),
+            },
+            Vec::new(),
+        ));
+        let (tx, rx) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((old_gen, rx));
+        tx.send(CurationCloudResult::Pulled {
+            dataset_id: "ds-alice".into(),
+            revision: 99,
+            active_lease: None,
+            episodes: Vec::new(),
+        })
+        .unwrap();
+
+        // Switch account/server via cloud_bridge.
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18081".into(),
+            "tok-b".into(),
+            Some("bob".into()),
+            true,
+            true,
+            "ok".into(),
+            1,
+        );
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert!(panel.curation_ui.cloud_gen > old_gen);
+        assert!(panel.curation_ui.cloud_dataset_id.is_empty());
+        assert_eq!(panel.curation_ui.cloud_remote_rev, 0);
+        assert!(panel.curation_ui.active_lease.is_none());
+        assert!(panel.curation_ui.upload_queue.items.is_empty());
+        assert!(panel.curation_ui.pending_conflict.is_none());
+        assert!(panel.curation_ui.cloud_in_flight.is_none());
+
+        // Even if a stale result is injected directly with old_gen, poll drops it silently.
+        let (stx, srx) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((old_gen, srx));
+        stx.send(CurationCloudResult::Pulled {
+            dataset_id: "stale-alice-ds".into(),
+            revision: 77,
+            active_lease: None,
+            episodes: Vec::new(),
+        })
+        .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert!(panel.curation_ui.cloud_dataset_id.is_empty());
+        assert_eq!(panel.curation_ui.cloud_remote_rev, 0);
+    }
+
+    #[test]
+    fn red_green_pr142_fu_curation_session_watermark_relogin_input_reset_and_dataset_isolation() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        let snap = RoboticsSnapshot::default();
+        let mock = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::plugin_runtime::MockPluginRuntime::default(),
+        ));
+        mock.lock().unwrap().unified.last_saved_local_episode = Some((
+            PathBuf::from("/tmp/sim-ep-a"),
+            0,
+            "unitree_g1_23dof_dex1".into(),
+        ));
+        panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock.clone()));
+
+        let ds_inp = cx.with_vm(|vm| {
+            let v = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                mod.widgets.robotics.Input{width:Fill height:26}
+            });
+            WidgetRef::script_from_value(vm, v)
+        });
+        panel.curation_ui.cloud_ds_input = Some(ds_inp.clone());
+
+        // Signed-out status update must NOT wipe pending local upload items.
+        // Use use_local_demo_server=false so an unrelated live local demo server from
+        // another test in the process does not rewrite http://127.0.0.1:18080.
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            String::new(),
+            None,
+            false,
+            false,
+            "signed out A".into(),
+            0,
+        );
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            String::new(),
+            None,
+            false,
+            false,
+            "signed out status changed".into(),
+            2,
+        );
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+
+        // Initial sign-in preserves Episode A; mount dataset input.
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            "tok-alice".into(),
+            Some("alice".into()),
+            false,
+            false,
+            "ok".into(),
+            1,
+        );
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+        ds_inp.set_text(&mut cx, "ds-alice");
+        panel.curation_ui.cloud_dataset_id = "ds-alice".into();
+        panel.curation_ui.cloud_base_rev = 3;
+        panel.curation_ui.cloud_remote_rev = 3;
+        panel.curation_ui.dirty_episode_indices.insert(0);
+
+        // Cross-dataset upload receipt (ds-other) must NOT clear ds-alice dirty or advance rev.
+        let (utx, urx) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, urx));
+        utx.send(CurationCloudResult::Uploaded {
+            idx: 0,
+            result: Ok(UploadEpisodeReceipt {
+                record_id: "rec-other".into(),
+                dataset_id: "ds-other".into(),
+                episode_index: 0,
+                dataset_revision: 99,
+                sha256: "0".repeat(64),
+            }),
+        })
+        .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert!(panel.curation_ui.dirty_episode_indices.contains(&0));
+        assert_eq!(panel.curation_ui.cloud_base_rev, 3);
+        assert_eq!(panel.curation_ui.cloud_remote_rev, 3);
+
+        // Pulling a different dataset clears old lease, conflict, and dirty set.
+        panel.curation_ui.active_lease = Some(ActiveLeaseHandle {
+            dataset_id: "ds-alice".into(),
+            lease_id: "lease-old".into(),
+            holder_subject: "alice".into(),
+            expires_at_ms: 99_999.0,
+            last_heartbeat: Instant::now(),
+        });
+        panel.curation_ui.pending_conflict = Some(PendingEditConflict::new(
+            "ds-alice".into(),
+            dorobot_studio_core::collection_task_client::EditConflictPayload {
+                server_revision: 4,
+                base_revision: 3,
+                conflicting_episodes: Vec::new(),
+                non_conflicting_episodes: Vec::new(),
+            },
+            Vec::new(),
+        ));
+        let (ptx, prx) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, prx));
+        ptx.send(CurationCloudResult::Pulled {
+            dataset_id: "ds-c".into(),
+            revision: 12,
+            active_lease: None,
+            episodes: Vec::new(),
+        })
+        .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert_eq!(panel.curation_ui.cloud_dataset_id, "ds-c");
+        assert_eq!(panel.curation_ui.cloud_base_rev, 12);
+        assert!(panel.curation_ui.active_lease.is_none());
+        assert!(panel.curation_ui.dirty_episode_indices.is_empty());
+        assert!(panel.curation_ui.pending_conflict.is_none());
+
+        // Same-user logout + relogin BETWEEN syncs must invalidate state, clear cloud_ds_input,
+        // and NEVER re-enqueue Alice's already-consumed episode A.
+        let gen_before_relogin = panel.curation_ui.cloud_gen;
+        dorobot_studio_core::cloud_bridge::reset_session("logout".into());
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            "tok-alice".into(),
+            Some("alice".into()),
+            false,
+            false,
+            "ok".into(),
+            1,
+        );
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert!(panel.curation_ui.cloud_gen > gen_before_relogin);
+        assert!(panel.curation_ui.cloud_dataset_id.is_empty());
+        assert_eq!(ds_inp.text(), "");
+        assert!(
+            panel.curation_ui.upload_queue.items.is_empty(),
+            "consumed episode A must never re-enqueue after logout/relogin"
+        );
+
+        // Recording a brand new Episode B DOES enqueue.
+        mock.lock().unwrap().unified.last_saved_local_episode = Some((
+            PathBuf::from("/tmp/sim-ep-b"),
+            1,
+            "unitree_g1_23dof_dex1".into(),
+        ));
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+        assert_eq!(panel.curation_ui.upload_queue.items[0].dataset_id, "sim-ep-b");
+
+        // Action entry aborts if bridge switched to Bob right before button click.
+        let up_btn = c_btn(&mut cx, "Upload", true);
+        panel.curation_ui.btn_upload_queue = Some(up_btn.clone());
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18081".into(),
+            "tok-bob".into(),
+            Some("bob".into()),
+            true,
+            true,
+            "ok".into(),
+            1,
+        );
+        let acts = cx.capture_actions(|cx| {
+            cx.widget_action(
+                up_btn.widget_uid(),
+                ButtonAction::Clicked(KeyModifiers::default()),
+            )
+        });
+        assert!(panel.handle_curation_actions(&mut cx, &acts, &snap));
+        assert!(panel.curation_ui.cloud_in_flight.is_none());
+        assert!(panel.curation_ui.upload_queue.items.is_empty());
+    }
+
+    #[test]
+    fn red_green_pr142_fu_video_worker_round_robin_drop_nonblocking_and_cache_eviction() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        // (a) 97-frame bounded FIFO cache evicts oldest key.
+        for i in 0..97usize {
+            panel
+                .curation_ui
+                .cache_cam_frame(format!("k-{i}"), Arc::new(vec![i as u8]));
+        }
+        assert_eq!(panel.curation_ui.cam_frame_cache.len(), CAM_FRAME_CACHE_CAP);
+        assert!(!panel.curation_ui.cam_frame_cache.contains_key("k-0"));
+        assert!(panel.curation_ui.cam_frame_cache.contains_key("k-96"));
+
+        // (b) Dataset identity hash differs across datasets sharing episode_index=0.
+        assert_ne!(
+            fnv1a_64(b"ds-a") | (1u64 << 63),
+            fnv1a_64(b"ds-b") | (1u64 << 63)
+        );
+
+        // (c) Bounded retry backoff.
+        let now = Instant::now();
+        panel
+            .curation_ui
+            .video_decode_failures
+            .insert("fail-k".into(), (1, now));
+        assert!(!panel.curation_ui.can_request_video_decode("fail-k", now));
+        assert!(panel
+            .curation_ui
+            .can_request_video_decode("fail-k", now + VIDEO_DECODE_RETRY_BACKOFF));
+        panel
+            .curation_ui
+            .video_decode_failures
+            .insert("fail-k".into(), (VIDEO_DECODE_RETRY_MAX, now));
+        assert!(!panel
+            .curation_ui
+            .can_request_video_decode("fail-k", now + Duration::from_secs(60)));
+
+        // (d) 3-slot round-robin fairness: keep slot 0 constantly re-queued so lowest-index-first
+        // would starve slots 1 and 2; round-robin must serve 0 -> 1 -> 2.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let worker_cell: Arc<Mutex<Option<VideoDecodeWorker>>> = Arc::new(Mutex::new(None));
+        let worker_ref = Arc::clone(&worker_cell);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let worker = VideoDecodeWorker::spawn_with_decoder(Arc::new(move |p, _, _| {
+            let slot = p.to_string_lossy().parse::<usize>().unwrap_or(99);
+            if slot == 0 {
+                let (lock, cv) = &*gate_bg;
+                let mut g = lock.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            let mut log = seen_bg.lock().unwrap();
+            if log.len() < 3 {
+                log.push(slot);
+            }
+            if slot == 0 && log.len() == 1 {
+                if let Some(w) = worker_ref.lock().unwrap().as_ref() {
+                    w.submit(VideoDecodeReq {
+                        gen: 1,
+                        slot_idx: 0,
+                        cache_key: "s-0-again".into(),
+                        path: PathBuf::from("0"),
+                        seek_s: 0.0,
+                    });
+                }
+            }
+            Some(b"\x89PNG\r\n\x1a\nok".to_vec())
+        }));
+        for s in 0..3usize {
+            worker.submit(VideoDecodeReq {
+                gen: 1,
+                slot_idx: s,
+                cache_key: format!("s-{s}"),
+                path: PathBuf::from(s.to_string()),
+                seek_s: 0.0,
+            });
+        }
+        *worker_cell.lock().unwrap() = Some(worker);
+        std::thread::sleep(Duration::from_millis(25));
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while seen.lock().unwrap().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2]);
+        // Break self-reference cycle before dropping.
+        drop(worker_cell.lock().unwrap().take());
+
+        // (e) Dropping a worker with a hung decoder returns promptly without blocking UI thread.
+        let hang_worker = VideoDecodeWorker::spawn_with_decoder(Arc::new(|_, _, _| {
+            std::thread::sleep(Duration::from_secs(2));
+            None
+        }));
+        hang_worker.submit(VideoDecodeReq {
+            gen: 1,
+            slot_idx: 0,
+            cache_key: "hang".into(),
+            path: PathBuf::from("0"),
+            seek_s: 0.0,
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let t0 = Instant::now();
+        drop(hang_worker);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "VideoDecodeWorker Drop must detach hung decoder instead of blocking UI, took {:?}",
+            t0.elapsed()
+        );
+        let _ = &mut cx;
+    }
+
+    #[test]
+    fn red_green_pr142_fu_curation_conflict_respects_cloud_in_flight_upload() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            "tok".into(),
+            Some("alice".into()),
+            false,
+            false,
+            "ok".into(),
+            1,
+        );
+        panel.pull_cloud_bridge();
+        let snap = RoboticsSnapshot::default();
+        panel.sync_curation_cloud_session_scope(&mut cx);
+
+        let btn = c_btn(&mut cx, "Keep Local", true);
+        panel.curation_ui.btn_conflict_keep_local = Some(btn.clone());
+        panel.curation_ui.upload_queue.enqueue(UploadQueueItem {
+            local_dataset_root: PathBuf::from("/tmp/ds-up"),
+            dataset_id: "ds-up".into(),
+            episode_index: 0,
+            environment_mode: "sim".into(),
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            status: UploadItemStatus::Uploading,
+        });
+        panel.curation_ui.pending_conflict = Some(PendingEditConflict::new(
+            "ds-up".into(),
+            dorobot_studio_core::collection_task_client::EditConflictPayload {
+                server_revision: 4,
+                base_revision: 3,
+                conflicting_episodes: Vec::new(),
+                non_conflicting_episodes: Vec::new(),
+            },
+            Vec::new(),
+        ));
+        let (tx, rx) = mpsc::channel();
+        panel
+            .curation_ui
+            .cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx));
+
+        let acts = cx.capture_actions(|cx| {
+            cx.widget_action(
+                btn.widget_uid(),
+                ButtonAction::Clicked(KeyModifiers::default()),
+            )
+        });
+        let handled = panel.handle_curation_actions(&mut cx, &acts, &snap);
+        assert!(handled);
+        assert!(panel.curation_ui.pending_conflict.is_some());
+        assert!(panel.notice_error);
+
+        // Original in-flight upload receiver is preserved and completes cleanly.
+        tx.send(CurationCloudResult::Uploaded {
+            idx: 0,
+            result: Ok(UploadEpisodeReceipt {
+                record_id: "rec-1".into(),
+                dataset_id: "ds-up".into(),
+                episode_index: 0,
+                dataset_revision: 5,
+                sha256: "0".repeat(64),
+            }),
+        })
+        .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert!(matches!(
+            panel.curation_ui.upload_queue.items[0].status,
+            UploadItemStatus::Uploaded { dataset_revision: 5, .. }
+        ));
+    }
+
+    #[test]
+    fn red_green_pr142_fu_curation_local_sim_episode_never_uses_pulled_cloud_dataset_id() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        let mock = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::plugin_runtime::MockPluginRuntime::default(),
+        ));
+        mock.lock().unwrap().unified.last_saved_local_episode = Some((
+            PathBuf::from("/tmp/sim-g1-local-ep"),
+            0,
+            "unitree_g1_23dof_dex1".into(),
+        ));
+        let shared = crate::plugin_runtime::PluginRuntimeHandle::mock(mock);
+        panel.set_runtime(shared);
+        panel.curation_ui.cloud_dataset_id = "other-robot-cloud-ds".into();
+        let snap = RoboticsSnapshot::default();
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+        assert_eq!(
+            panel.curation_ui.upload_queue.items[0].dataset_id,
+            "sim-g1-local-ep"
+        );
+    }
+
+    #[test]
+    fn red_green_pr142_fu_curation_episode_media_arc_and_nonblocking_video_decode() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        let mut cam_sources = BTreeMap::new();
+        cam_sources.insert(
+            "observation.images.head_rgb".to_string(),
+            crate::curation::media_reader::CameraMediaSource::VideoFile {
+                path: PathBuf::from("/nonexistent/test-video.mp4"),
+                from_timestamp_s: 0.0,
+                to_timestamp_s: 1.0,
+            },
+        );
+        let ep = EpisodeMedia::new_for_test(
+            0,
+            "unitree_g1_23dof_dex1".into(),
+            10.0,
+            vec!["j0".into()],
+            vec![dorobot_studio_core::data::EpisodeFrame {
+                frame_index: 0,
+                timestamp: 0.0,
+                state: vec![0.0],
+                action: vec![0.0],
+            }],
+            cam_sources,
+        );
+        let arc = Arc::new(ep);
+        assert_eq!(Arc::strong_count(&arc), 1);
+        panel.curation_ui.loaded_ep_media = Some(Arc::clone(&arc));
+        panel.curation_ui.overlay = Some(CurationOverlay {
+            schema_version: "1".into(),
+            dataset_id: "ds-video".into(),
+            raw_dataset_root: PathBuf::from("/tmp/ds-video"),
+            raw_fingerprint_sha256: "0".repeat(64),
+            updated_at_utc: "2026-12-30T00:00:00Z".into(),
+            episodes: BTreeMap::from([(
+                0,
+                crate::curation::overlay::EpisodeCuration {
+                    enabled: true,
+                    trim_start_frame: 0,
+                    trim_end_frame: 1,
+                    trim_start_s: 0.0,
+                    trim_end_s: 0.1,
+                    substep_markers: Vec::new(),
+                    quality_tags: Vec::new(),
+                    note: String::new(),
+                    auto_trimmed_idle: false,
+                },
+            )]),
+        });
+        let cur_gen = panel.curation_ui.video_decode_gen;
+        let t0 = Instant::now();
+        let _ = panel.sync_curation_frames(&mut cx);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "sync_curation_frames must return immediately without UI-thread ffmpeg, took {elapsed:?}"
+        );
+        assert_eq!(Arc::strong_count(&arc), 2);
+        assert!(panel.curation_ui.video_decode_requested[0].is_some());
+
+        // Stale video decode response must be ignored and never populate cache.
+        let stale_key = "cur:ds-video:0:0:observation.images.head_rgb".to_string();
+        panel.apply_video_decode_resp(
+            &mut cx,
+            VideoDecodeResp {
+                gen: cur_gen.wrapping_sub(1),
+                slot_idx: 0,
+                cache_key: stale_key.clone(),
+                png: Some(b"\x89PNG\r\n\x1a\nstale".to_vec()),
+            },
+        );
+        assert!(!panel.curation_ui.cam_frame_cache.contains_key(&stale_key));
+        // Drop worker cleanly.
+        panel.curation_ui.video_decode_worker = None;
+    }
+
+    #[test]
+    fn red_green_pr155_self_publish_syncs_auth_epoch_and_survives_other_panel_status_update() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        let snap = RoboticsSnapshot::default();
+
+        // 1. Start signed out with one local pending upload item.
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            String::new(),
+            None,
+            false,
+            false,
+            "signed out".into(),
+            0,
+        );
+        panel.curation_ui.upload_queue.enqueue(UploadQueueItem {
+            local_dataset_root: PathBuf::from("/tmp/sim-local-pr155"),
+            dataset_id: "sim-local-pr155".into(),
+            episode_index: 0,
+            environment_mode: "sim".into(),
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            status: UploadItemStatus::PendingManualUpload,
+        });
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+
+        // 2. Sign in on THIS panel and publish to cloud_bridge.
+        panel.cloud_session.active_cloud_url = "http://127.0.0.1:18080".into();
+        panel.cloud_session.active_token = "tok-alice".into();
+        panel.cloud_session.settings.use_local_demo_server = false;
+        panel.cloud_session.settings.saved_username = "alice".into();
+        panel.cloud_session.boot_phase = crate::cloud_settings::CloudBootPhase::Ready;
+        panel.cloud_session.principal = Some(
+            dorobot_studio_core::collection_task_client::AuthMeResponse {
+                subject: "alice".into(),
+                role: "member".into(),
+                projects: Vec::new(),
+                local_test_server: false,
+            },
+        );
+        panel.publish_cloud_bridge();
+
+        // 3. Initial signed-out -> signed-in sync preserves PendingManualUpload item.
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+
+        // 4. Populate active lease and in-flight jobs on both task_ui and curation_ui.
+        let old_task_gen = panel.task_ui.cloud_session_gen;
+        let old_cur_gen = panel.curation_ui.cloud_gen;
+        panel.curation_ui.active_lease = Some(ActiveLeaseHandle {
+            dataset_id: "ds-alice".into(),
+            lease_id: "lease-pr155".into(),
+            holder_subject: "alice".into(),
+            expires_at_ms: 99_999.0,
+            last_heartbeat: Instant::now(),
+        });
+        let (_ctx, crx) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((old_cur_gen, crx));
+        panel.seed_cloud_in_flight_for_test("list_tasks");
+
+        // 5. Benign status-text-only update from another publisher (same origin/user/token).
+        let is_local = panel
+            .runtime
+            .is_local_cloud_url(&panel.cloud_session.active_cloud_url);
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            "tok-alice".into(),
+            Some("alice".into()),
+            is_local,
+            false,
+            "benign status refresh".into(),
+            1,
+        );
+
+        // 6. Sync must NOT treat self-published auth_epoch as an auth change.
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.task_ui.cloud_session_gen, old_task_gen);
+        assert_eq!(panel.curation_ui.cloud_gen, old_cur_gen);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+        assert!(panel.curation_ui.active_lease.is_some());
+        assert!(panel.curation_ui.cloud_in_flight.is_some());
+        assert!(panel.has_cloud_in_flight_for_test());
     }
 }
