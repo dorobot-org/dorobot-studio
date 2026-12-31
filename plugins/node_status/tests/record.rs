@@ -642,3 +642,44 @@ fn ui_live_node_text_distinguishes_coordinator_running_stopped_and_stdin_log_onl
     assert!(zh_stdin.contains("仅日志"), "{zh_stdin}");
     assert!(en_stdin.contains("Log only"), "{en_stdin}");
 }
+
+#[test]
+fn ui_live_node_text_shows_rate_and_queue_backlog_honestly() {
+    use dorobot_studio_core::live_status::{parse_snapshot, LiveRun};
+    use std::time::Instant;
+
+    let now = Instant::now();
+    // Coordinator mode with real rate & pending_messages=4
+    let coord_snap = parse_snapshot(
+        r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{"dataflow_id":"flow-coord","events":20,"nodes":[{"node_id":"g1_status","events":20,"status":"Running","input_rate_hz":10.0,"pending_messages":4}]}]}"#,
+    )
+    .unwrap();
+    let mut coord_run = LiveRun::new();
+    coord_run.begin("robot-g1-01@192.168.1.100:7447", now);
+    coord_run.refresh_snapshot_run(&coord_snap.runs[0], now);
+
+    let rec_coord = record::from_live(&coord_run);
+    let zh_coord = report::node_text_for_ui(&rec_coord, true, true);
+    let en_coord = report::node_text_for_ui(&rec_coord, true, false);
+    assert!(zh_coord.contains("速率 10.0/s"), "{zh_coord}");
+    assert!(zh_coord.contains("积压 4"), "{zh_coord}");
+    assert!(en_coord.contains("rate 10.0/s"), "{en_coord}");
+    assert!(en_coord.contains("queue 4"), "{en_coord}");
+
+    // Stdin-only mode: rate present, pending_messages absent -> honestly renders 积压 — / queue —
+    let stdin_snap = parse_snapshot(
+        r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{"dataflow_id":"flow-stdin","events":20,"nodes":[{"node_id":"g1_status","events":20,"input_rate_hz":9.8}]}]}"#,
+    )
+    .unwrap();
+    let mut stdin_run = LiveRun::new();
+    stdin_run.begin("robot-g1-01@192.168.1.100:7447", now);
+    stdin_run.refresh_snapshot_run(&stdin_snap.runs[0], now);
+
+    let rec_stdin = record::from_live(&stdin_run);
+    let zh_stdin = report::node_text_for_ui(&rec_stdin, true, true);
+    let en_stdin = report::node_text_for_ui(&rec_stdin, true, false);
+    assert!(zh_stdin.contains("速率 9.8/s"), "{zh_stdin}");
+    assert!(zh_stdin.contains("积压 —"), "{zh_stdin}");
+    assert!(en_stdin.contains("rate 9.8/s"), "{en_stdin}");
+    assert!(en_stdin.contains("queue —"), "{en_stdin}");
+}

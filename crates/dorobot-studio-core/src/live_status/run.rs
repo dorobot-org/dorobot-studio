@@ -108,11 +108,20 @@ pub struct LiveNode {
     pub events: usize,
     /// 最近一条事件的时间（`HH:MM:SS`，板端时钟）。
     pub last_at: String,
+    /// 输入/事件速率（十分之一 Hz，例如 `100` 表示 `10.0/s`）；未观测时为 `None`。
+    pub input_rate_tenth_hz: Option<u32>,
+    /// coordinator 报告的真实待处理队列积压（`pending_messages`）；`dora run` 下为 `None`。
+    pub pending_messages: Option<u64>,
 }
 
 impl LiveNode {
     pub fn health(&self) -> LiveHealth {
         self.health
+    }
+
+    pub fn format_rate(&self) -> Option<String> {
+        self.input_rate_tenth_hz
+            .map(|tenth| format!("{}.{}", tenth / 10, tenth % 10))
     }
 }
 
@@ -778,6 +787,10 @@ impl LiveRun {
                 if let Some(at) = node.at.as_deref() {
                     row.last_at = at.to_string();
                 }
+                if node.input_rate_tenth_hz.is_some() {
+                    row.input_rate_tenth_hz = node.input_rate_tenth_hz;
+                }
+                row.pending_messages = node.pending_messages;
             } else {
                 self.nodes.push(LiveNode {
                     node: node.node_id.clone(),
@@ -785,6 +798,8 @@ impl LiveRun {
                     exit_code: node.exit_code,
                     events: node.events,
                     last_at: node.at.clone().unwrap_or_default(),
+                    input_rate_tenth_hz: node.input_rate_tenth_hz,
+                    pending_messages: node.pending_messages,
                 });
             }
             // 失败记录的原文在快照里，用实时链路同一条规则取 mismatch：只有在
@@ -877,6 +892,14 @@ impl LiveRun {
                         changed = true;
                     }
                 }
+                if row.input_rate_tenth_hz != node.input_rate_tenth_hz {
+                    row.input_rate_tenth_hz = node.input_rate_tenth_hz;
+                    changed = true;
+                }
+                if row.pending_messages != node.pending_messages {
+                    row.pending_messages = node.pending_messages;
+                    changed = true;
+                }
             } else {
                 self.nodes.push(LiveNode {
                     node: node.node_id.clone(),
@@ -884,6 +907,8 @@ impl LiveRun {
                     exit_code: node.exit_code,
                     events: node.events,
                     last_at: node.at.clone().unwrap_or_default(),
+                    input_rate_tenth_hz: node.input_rate_tenth_hz,
+                    pending_messages: node.pending_messages,
                 });
                 changed = true;
             }
@@ -1040,6 +1065,8 @@ impl LiveRun {
                     exit_code: None,
                     events: 0,
                     last_at: String::new(),
+                    input_rate_tenth_hz: None,
+                    pending_messages: None,
                 });
                 self.nodes.len() - 1
             }
@@ -1204,6 +1231,10 @@ pub struct SeedNode {
     pub at: Option<String>,
     /// 失败那条记录的正文（daemon 原文，含 `exited with code N`）。
     pub message: Option<String>,
+    /// 输入/事件速率（十分之一 Hz），对应快照里的 `input_rate_hz` / `event_rate_hz`。
+    pub input_rate_tenth_hz: Option<u32>,
+    /// coordinator 上报的队列积压（`pending_messages`）。
+    pub pending_messages: Option<u64>,
 }
 
 /// 一次 `dviz/<robot>/f072/snapshot` 查询解出来的东西。
@@ -1260,6 +1291,13 @@ pub fn parse_snapshot(raw: &str) -> Option<SnapshotSeed> {
             let Some(node_id) = string_field(node, "node_id") else {
                 continue;
             };
+            let input_rate_tenth_hz = node
+                .get("input_rate_hz")
+                .or_else(|| node.get("event_rate_hz"))
+                .and_then(Value::as_f64)
+                .filter(|rate| rate.is_finite() && *rate >= 0.0)
+                .map(|rate| (rate * 10.0).round().min(u32::MAX as f64) as u32);
+            let pending_messages = node.get("pending_messages").and_then(Value::as_u64);
             entry.nodes.push(SeedNode {
                 node_id,
                 events: node
@@ -1273,6 +1311,8 @@ pub fn parse_snapshot(raw: &str) -> Option<SnapshotSeed> {
                     .map(|code| code as i32),
                 at: string_field(node, "failed_at"),
                 message: node.get("message").and_then(Value::as_str).map(plain),
+                input_rate_tenth_hz,
+                pending_messages,
             });
         }
         seed.runs.push(entry);

@@ -613,6 +613,20 @@ pub fn node_text_for_ui(record: &ExportRecord, is_live: bool, zh: bool) -> Strin
                     metrics.push(format!("restarts {}", row.restarts.trim()));
                 }
             }
+            if is_live || row.input_rate_tenth_hz.is_some() || row.pending_messages.is_some() {
+                match (zh, row.format_rate()) {
+                    (true, Some(r)) => metrics.push(format!("速率 {r}/s")),
+                    (true, None) => metrics.push("速率 —".to_owned()),
+                    (false, Some(r)) => metrics.push(format!("rate {r}/s")),
+                    (false, None) => metrics.push("rate —".to_owned()),
+                }
+                match (zh, row.pending_messages) {
+                    (true, Some(q)) => metrics.push(format!("积压 {q}")),
+                    (true, None) => metrics.push("积压 —".to_owned()),
+                    (false, Some(q)) => metrics.push(format!("queue {q}")),
+                    (false, None) => metrics.push("queue —".to_owned()),
+                }
+            }
             let logs = counts.get(row.node.as_str()).copied().unwrap_or(0);
             if zh {
                 metrics.push(format!("{logs} 条日志"));
