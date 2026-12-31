@@ -21,6 +21,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WORKSPACE_REARM_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const WORKSPACE_REARM_WAIT_ZH: &str = "已向后端请求复位确认，等待确认后解除急停…";
+const WORKSPACE_REARM_WAIT_EN: &str = "Rearm requested; waiting for backend confirmation…";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lab {
     Training,
@@ -856,6 +860,7 @@ pub struct RoboticsPanel {
     pub(crate) assembly_enable_readonly_sensors: bool,
     pub(crate) last_host_estop_epoch: u64,
     pub(crate) last_host_estop_clear_epoch: u64,
+    pending_rearm_wait: Option<(u64, u64, std::time::Instant)>,
     pub(crate) runtime: crate::plugin_runtime::PluginRuntimeHandle,
     pub(crate) nexus_view: dorobot_studio_core::ui::nexus::NexusView,
     pub(crate) pending_nexus_intents: Vec<dorobot_studio_core::api::nexus::NexusIntent>,
@@ -1301,6 +1306,7 @@ impl RoboticsPanel {
             assembly_enable_readonly_sensors: true,
             last_host_estop_epoch: dorobot_studio_core::whole_body::host_estop_epoch(),
             last_host_estop_clear_epoch: dorobot_studio_core::whole_body::host_estop_clear_epoch(),
+            pending_rearm_wait: None,
             runtime: crate::plugin_runtime::PluginRuntimeHandle::shared_live(),
             nexus_view: dorobot_studio_core::ui::nexus::NexusView::default(),
             pending_nexus_intents: Vec::new(),
@@ -8290,13 +8296,11 @@ impl RoboticsPanel {
                 WidgetRef::script_from_value(vm, v)
             });
             let device = s.resources.devices.get(&scene.principal_device.key());
-            let rel_path = scene
+            let jpg = scene
                 .layout
                 .get("thumbnail_rel_path")
                 .and_then(Value::as_str)
-                .map(|rel| s.data_root.join(rel));
-            let jpg = rel_path
-                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|rel| scene_editor_ui::read_safe_scene_thumbnail(&s.data_root, rel))
                 .or_else(|| crate::scene_thumbnail::render_scene_thumbnail_jpeg(scene, device).ok());
             if let Some(bytes) = jpg {
                 let cache_name = format!("scene-thumb-{}.jpg", scene.meta.reference.key());
@@ -9168,6 +9172,7 @@ impl PluginPanel for RoboticsPanel {
         let host_estop_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
         if host_estop_epoch > self.last_host_estop_epoch {
             self.last_host_estop_epoch = host_estop_epoch;
+            self.pending_rearm_wait = None;
             if dorobot_studio_core::whole_body::is_host_estop_latched() {
                 self.runtime.with_real_capture(|rc| {
                     let now = Instant::now();
@@ -9583,6 +9588,7 @@ impl PluginPanel for RoboticsPanel {
         if self.prev_estopped && !estopped {
             self.clear_feedback(cx);
         }
+        self.poll_pending_rearm_wait(&orch_snap, estopped);
         if self.arp_rollout_supervisor.active {
             if let Err(reason) = self.arp_rollout_supervisor.check_tick(estopped, true, false) {
                 self.notice = reason;
@@ -11687,27 +11693,92 @@ impl RoboticsPanel {
         }
     }
 
+    fn poll_pending_rearm_wait(
+        &mut self,
+        orch_snap: &crate::unified_orchestration::UnifiedOrchSnapshot,
+        estopped: bool,
+    ) {
+        let Some((wait_epoch, seq_before, started_at)) = self.pending_rearm_wait else {
+            return;
+        };
+        let host_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
+        let host_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+        if host_epoch > wait_epoch {
+            self.pending_rearm_wait = None;
+            return;
+        }
+        if !host_latched && !estopped {
+            self.pending_rearm_wait = None;
+            if self.notice == WORKSPACE_REARM_WAIT_ZH || self.notice == WORKSPACE_REARM_WAIT_EN {
+                self.notice.clear();
+                self.notice_error = false;
+            }
+            return;
+        }
+        if orch_snap.rearm_seq != seq_before {
+            self.pending_rearm_wait = None;
+            if let Some(err) = orch_snap
+                .last_rearm_error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                self.notice = if self.en {
+                    format!("Backend rearm failed: {err}")
+                } else {
+                    format!("后端复位失败：{err}")
+                };
+                self.notice_error = true;
+            } else if host_latched || estopped {
+                self.notice = self
+                    .tr(
+                        "后端未能解除急停，请确认设备状态后重试。",
+                        "Backend did not clear E-STOP; verify robot state and retry.",
+                    )
+                    .into();
+                self.notice_error = true;
+            } else if self.notice == WORKSPACE_REARM_WAIT_ZH
+                || self.notice == WORKSPACE_REARM_WAIT_EN
+            {
+                self.notice.clear();
+                self.notice_error = false;
+            }
+            return;
+        }
+        if started_at.elapsed() >= WORKSPACE_REARM_WAIT_TIMEOUT {
+            self.pending_rearm_wait = None;
+            self.notice = self
+                .tr(
+                    "等待后端复位确认超时，请确认设备状态后重试。",
+                    "Timed out waiting for backend rearm confirmation; verify robot state and retry.",
+                )
+                .into();
+            self.notice_error = true;
+        }
+    }
+
     pub(super) fn request_host_rearm(&mut self, cx: &mut Cx) {
         self.clear_feedback(cx);
+        let seq_before = self.runtime.host_rearm_outcome().0;
         match self
             .runtime
             .request_authorized_host_rearm(self.last_host_estop_epoch)
         {
             Ok(true) => {
+                self.pending_rearm_wait = None;
                 self.last_host_estop_clear_epoch =
                     dorobot_studio_core::whole_body::host_estop_clear_epoch();
                 self.notice_error = false;
             }
             Ok(false) => {
+                self.pending_rearm_wait =
+                    Some((self.last_host_estop_epoch, seq_before, Instant::now()));
                 self.notice = self
-                    .tr(
-                        "已向后端请求复位确认，等待确认后解除急停…",
-                        "Rearm requested; waiting for backend confirmation…",
-                    )
+                    .tr(WORKSPACE_REARM_WAIT_ZH, WORKSPACE_REARM_WAIT_EN)
                     .into();
                 self.notice_error = false;
             }
             Err(err) => {
+                self.pending_rearm_wait = None;
                 self.notice = if err.contains("E_STOP_UNCONFIRMED") {
                     self.tr(
                         "急停尚未收到后端确认，禁止解除全局急停 (E_STOP_UNCONFIRMED)",

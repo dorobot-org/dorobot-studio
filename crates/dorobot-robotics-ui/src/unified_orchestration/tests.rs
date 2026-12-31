@@ -4244,6 +4244,8 @@ struct MockExternalArpHooks {
     publish_pre_idle_pre_estop_post_idle_on_rearm: Arc<AtomicBool>,
     publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm: Arc<AtomicBool>,
     publish_undated_estop_during_rearm: Arc<AtomicBool>,
+    rearm_entered_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    rearm_release_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     svc_rx_counter: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>>,
     mono_ns: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -4260,6 +4262,8 @@ impl Default for MockExternalArpHooks {
             publish_pre_idle_pre_estop_post_idle_on_rearm: Arc::new(AtomicBool::new(false)),
             publish_pre_idle_pre_estop_post_idle_post_estop_on_rearm: Arc::new(AtomicBool::new(false)),
             publish_undated_estop_during_rearm: Arc::new(AtomicBool::new(false)),
+            rearm_entered_tx: Arc::new(Mutex::new(None)),
+            rearm_release_rx: Arc::new(Mutex::new(None)),
             svc_rx_counter: Arc::new(Mutex::new(None)),
             mono_ns: Arc::new(std::sync::atomic::AtomicU64::new(1_000_000)),
         }
@@ -4554,6 +4558,12 @@ fn spawn_mock_external_arp_zenoh_with_hooks(
                             json!({"status":"ok","value":{"control_epoch":epoch_t.load(Ordering::SeqCst).to_string()}})
                         }
                         "rearm" => {
+                            if let Some(tx) = hooks_t.rearm_entered_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = hooks_t.rearm_release_rx.lock().unwrap().take() {
+                                let _ = rx.recv_timeout(Duration::from_secs(5));
+                            }
                             if hooks_t.fail_rearm_rpc.load(Ordering::Acquire) {
                                 json!({"status":"error","code":"REARM_REJECTED","message":"mock rearm failure"})
                             } else {
@@ -5829,14 +5839,164 @@ fn red_green_pr142_fu_external_arp_non_estopped_resets_calibration_and_blocks_ac
     assert!(!s2.vr_pose.calibrated);
     assert!(!s2.vr_pose.left_grip_held);
 
-    // Case 3: RearmAndReset (without host latch) detects a concurrent host E-STOP that tripped
-    // during/after the RPC check and fails closed with E_ESTOP_LATCHED + stop.
-    let (res, arp_after) = svc.test_rearm_without_epoch_with_estop_pending();
+    // Case 3: RearmAndReset (without host latch) detects a concurrent E-STOP dispatched
+    // WHILE a real WebSocket "rearm" RPC is in flight -> fails closed with E_ESTOP_LATCHED,
+    // updates rearm_seq/last_rearm_error, and sends follow-up stop RPC to the gateway.
+    dorobot_studio_core::whole_body::clear_host_estop();
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "ext estop before rpc rearm", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *hooks.rearm_entered_tx.lock().unwrap() = Some(entered_tx);
+    *hooks.rearm_release_rx.lock().unwrap() = Some(release_rx);
+    let seq_before = svc.state().rearm_seq;
+    let ops_before_rpc = ops.lock().unwrap().len();
+    let reply_rx = svc.dispatch_with_reply(UnifiedOrchIntent::RearmAndReset);
+    entered_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("rearm RPC must enter mock gateway");
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    let _ = release_tx.send(());
+    let rpc_res = reply_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("rearm reply must arrive");
     assert!(
-        matches!(res, Err(UnifiedOrchError::EstopLatched)),
-        "RearmAndReset must fail closed when estop_pending tripped concurrently, got: {res:?}"
+        matches!(rpc_res, Err(UnifiedOrchError::EstopLatched)),
+        "RearmAndReset must fail closed when TriggerEstop arrives during real rearm RPC, got: {rpc_res:?}"
     );
-    assert_eq!(arp_after, ArpState::Estopped);
+    let after_rpc = wait_for(&mut svc, Duration::from_secs(4), "post-rpc estop latched", |s| {
+        s.rearm_seq > seq_before && s.arp_state == ArpState::Estopped
+    });
+    assert!(
+        after_rpc
+            .last_rearm_error
+            .as_deref()
+            .is_some_and(|e| e.contains("E_ESTOP_LATCHED")),
+        "expected last_rearm_error to record E_ESTOP_LATCHED, got: {:?}",
+        after_rpc.last_rearm_error
+    );
+    assert!(
+        ops.lock().unwrap()[ops_before_rpc..]
+            .iter()
+            .any(|o| o.contains("stop")),
+        "expected follow-up stop RPC after in-flight rearm abort, ops={:?}",
+        &ops.lock().unwrap()[ops_before_rpc..]
+    );
+
+    dorobot_studio_core::whole_body::clear_host_estop();
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_pr156_external_arp_noop_abort_paths() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-156-noop-abort");
+    let mut svc = UnifiedOrchService::new();
+    hooks
+        .svc_rx_counter
+        .lock()
+        .unwrap()
+        .replace(svc.robot_state_rx_counter());
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-156-noop".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-156-noop-abort".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "noop connected", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+    // Move into disarmed Connected state so subsequent rearm enters `skipped_noop_external`.
+    let e0 = dorobot_studio_core::whole_body::trigger_host_estop("noop_init");
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "noop init estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e0 });
+    wait_for(&mut svc, Duration::from_secs(4), "noop disarmed", |s| {
+        s.arp_state == ArpState::Connected && !dorobot_studio_core::whole_body::is_host_estop_latched()
+    });
+
+    // (a) Concurrent estop_pending inside skipped_noop_external clears calibration/grip, stops,
+    // returns EstopLatched, and preserves the host latch.
+    svc.dispatch(UnifiedOrchIntent::SimVrTriggerGesture(SimVrGesture::CalibrateXr));
+    let mut pose = SimVrPose::default();
+    pose.tracking_state = TrackingState::Ok;
+    pose.calibrated = true;
+    pose.left_grip_held = true;
+    svc.dispatch(UnifiedOrchIntent::SimVrUpdatePose(pose));
+    wait_for(&mut svc, Duration::from_secs(2), "noop calibrated", |s| {
+        s.vr_pose.calibrated && s.vr_pose.left_grip_held
+    });
+    let estop_flag = svc.estop_pending_flag();
+    svc.set_noop_external_hook(Some(Arc::new(move || {
+        estop_flag.store(true, Ordering::SeqCst);
+    })));
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("noop_concurrent_pending");
+    let ops_before_a = ops.lock().unwrap().len();
+    let res_a = svc
+        .dispatch_with_reply(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 })
+        .recv_timeout(Duration::from_secs(4))
+        .expect("noop reply a");
+    svc.set_noop_external_hook(None);
+    assert!(matches!(res_a, Err(UnifiedOrchError::EstopLatched)), "got: {res_a:?}");
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+    let snap_a = wait_for(&mut svc, Duration::from_secs(4), "noop estop a", |s| {
+        s.arp_state == ArpState::Estopped
+    });
+    assert!(!snap_a.vr_pose.calibrated);
+    assert!(!snap_a.vr_pose.left_grip_held);
+    assert!(ops.lock().unwrap()[ops_before_a..].iter().any(|o| o.contains("stop")));
+
+    // Clear back into disarmed Connected for case (b).
+    svc.estop_pending_flag().store(false, Ordering::SeqCst);
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 });
+    wait_for(&mut svc, Duration::from_secs(4), "noop disarmed b", |s| {
+        s.arp_state == ArpState::Connected && !dorobot_studio_core::whole_body::is_host_estop_latched()
+    });
+
+    // (b) Queued remote ESTOPPED frame drained inside skipped_noop_external aborts with EstopLatched.
+    let z_pub = z_sess.clone();
+    let rx_cnt = hooks.svc_rx_counter.lock().unwrap().clone();
+    let mono = Arc::clone(&hooks.mono_ns);
+    svc.set_noop_external_hook(Some(Arc::new(move || {
+        let before = rx_cnt.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
+        let ns = mono.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
+        publish_robot_state_estop(&z_pub, "g1-156-noop-abort", "mock-ext-boot", ns, "noop-remote-estop", true);
+        wait_rx_counter(&rx_cnt, before + 1);
+    })));
+    let e2 = dorobot_studio_core::whole_body::trigger_host_estop("noop_remote_frame");
+    let res_b = svc
+        .dispatch_with_reply(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e2 })
+        .recv_timeout(Duration::from_secs(4))
+        .expect("noop reply b");
+    svc.set_noop_external_hook(None);
+    assert!(matches!(res_b, Err(UnifiedOrchError::EstopLatched)), "got: {res_b:?}");
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+
+    // (c) Concurrent host epoch bump inside skipped_noop_external refuses clearing newer latch.
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e2 });
+    wait_for(&mut svc, Duration::from_secs(4), "noop disarmed c", |s| {
+        s.arp_state == ArpState::Connected && !dorobot_studio_core::whole_body::is_host_estop_latched()
+    });
+    let e3 = dorobot_studio_core::whole_body::trigger_host_estop("noop_epoch_before");
+    svc.set_noop_external_hook(Some(Arc::new(|| {
+        let _ = dorobot_studio_core::whole_body::trigger_host_estop("noop_epoch_bumped");
+    })));
+    let res_c = svc
+        .dispatch_with_reply(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e3 })
+        .recv_timeout(Duration::from_secs(4))
+        .expect("noop reply c");
+    svc.set_noop_external_hook(None);
+    assert!(matches!(res_c, Err(UnifiedOrchError::EstopLatched)), "got: {res_c:?}");
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
 
     dorobot_studio_core::whole_body::clear_host_estop();
     svc.shutdown();

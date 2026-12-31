@@ -316,6 +316,11 @@ impl PluginRuntimeHandle {
         Ok(true)
     }
 
+    pub(crate) fn host_rearm_outcome(&self) -> (u64, Option<String>) {
+        let snap = self.orch_snapshot();
+        (snap.rearm_seq, snap.last_rearm_error)
+    }
+
     pub(crate) fn dispatch_orch(&self, intent: UnifiedOrchIntent) {
         match self {
             Self::Live(rt) => {

@@ -6867,6 +6867,110 @@ fn red_green_pr142_fu_thumbnail_rel_path_blocks_traversal_and_absolute_paths() {
 }
 
 #[test]
+fn red_green_pr156_scene_thumbnail_reader_and_picker_enforce_confinement_and_size_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("data_root");
+    let outside = dir.path().join("outside.jpg");
+    std::fs::create_dir_all(root.join("thumbs")).unwrap();
+    std::fs::write(&outside, b"outside-secret-bytes").unwrap();
+    std::fs::write(root.join("thumbs/ok.jpg"), b"ok-bytes").unwrap();
+    let oversized = vec![0x42u8; super::scene_editor_ui::MAX_SCENE_THUMBNAIL_BYTES + 1];
+    std::fs::write(root.join("thumbs/huge.jpg"), &oversized).unwrap();
+    std::fs::write(root.join("thumbs/empty.jpg"), b"").unwrap();
+
+    assert_eq!(
+        super::scene_editor_ui::read_safe_scene_thumbnail(&root, "thumbs/ok.jpg").as_deref(),
+        Some(&b"ok-bytes"[..])
+    );
+    assert!(super::scene_editor_ui::read_safe_scene_thumbnail(&root, &outside.to_string_lossy()).is_none());
+    assert!(super::scene_editor_ui::read_safe_scene_thumbnail(&root, "../outside.jpg").is_none());
+    assert!(super::scene_editor_ui::read_safe_scene_thumbnail(&root, "thumbs/huge.jpg").is_none());
+    assert!(super::scene_editor_ui::read_safe_scene_thumbnail(&root, "thumbs/empty.jpg").is_none());
+    assert!(super::scene_editor_ui::read_safe_scene_thumbnail(&root, "").is_none());
+
+    // Scene picker modal must safely ignore outside/oversized thumbnail_rel_path and fall back to rendered JPEG.
+    let (mut cx, mut panel) = setup();
+    let mut snap = RoboticsSnapshot::default();
+    snap.data_root = root.clone();
+    dorobot_studio_core::api::robotics::migrate_and_seed_v2(&mut snap.resources, &root);
+    let scene_mut = snap.resources.scenes.values_mut().next().unwrap();
+    let obj = scene_mut.layout.as_object_mut().unwrap();
+    obj.insert("thumbnail_rel_path".into(), serde_json::json!(outside.to_string_lossy()));
+    panel.scene_picker_open = true;
+    panel.sync_scene_picker_modal(&mut cx, &snap);
+    assert!(!panel.scene_picker_rows.is_empty());
+
+    // Scene editor card grid must NOT mark oversized thumbnail as Cached ("已缓存").
+    let scene_key = snap.resources.scenes.keys().next().unwrap().clone();
+    snap.resources
+        .scenes
+        .get_mut(&scene_key)
+        .unwrap()
+        .layout
+        .as_object_mut()
+        .unwrap()
+        .insert("thumbnail_rel_path".into(), serde_json::json!("thumbs/huge.jpg"));
+    panel.lab = Lab::Scene;
+    panel.section = Section::Scene;
+    panel.scene_editor_ui.list_mode = true;
+    panel.scene_editor_ui.last_scene_list_sig.clear();
+    panel.build_for_test(&mut cx, &snap);
+    panel.sync_scene_editor_ui(&mut cx, &snap);
+    let cache_key = {
+        let sc = &snap.resources.scenes[&scene_key];
+        format!("se-thumb-{}-{}", sc.meta.reference.key(), sc.simulator.label())
+    };
+    assert_eq!(
+        panel
+            .scene_editor_ui
+            .thumb_cache
+            .get(&cache_key)
+            .map(|(_, from_disk)| *from_disk),
+        Some(false),
+        "oversized disk thumbnail must fall back to built-in render and NOT be flagged from_disk=true"
+    );
+}
+
+#[test]
+fn pr156_idle_immediate_host_rearm_boundary() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let mock = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    let rt = crate::plugin_runtime::PluginRuntimeHandle::mock(mock.clone());
+    // Default mock snapshot is Disconnected, stop_confirmed=true -> matching epoch clears immediately.
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("idle_test_1");
+    assert_eq!(rt.request_authorized_host_rearm(e1), Ok(true));
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+
+    // Stale epoch fails closed even when idle.
+    let e2 = dorobot_studio_core::whole_body::trigger_host_estop("idle_test_2");
+    assert!(rt
+        .request_authorized_host_rearm(e1)
+        .unwrap_err()
+        .contains("E_ESTOP_LATCHED"));
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+
+    // Unconfirmed stop fails closed even when idle.
+    mock.lock().unwrap().unified.stop_confirmed = false;
+    assert!(rt
+        .request_authorized_host_rearm(e2)
+        .unwrap_err()
+        .contains("E_STOP_UNCONFIRMED"));
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+
+    // Active/Estopped ARP queues RearmWithHostEpoch and keeps host latch until backend ack.
+    mock.lock().unwrap().unified.stop_confirmed = true;
+    mock.lock().unwrap().unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Estopped;
+    assert_eq!(rt.request_authorized_host_rearm(e2), Ok(false));
+    assert!(dorobot_studio_core::whole_body::is_host_estop_latched());
+    assert!(matches!(
+        mock.lock().unwrap().orch_intents.last(),
+        Some(crate::unified_orchestration::UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch }) if *expected_epoch == e2
+    ));
+}
+
+#[test]
 fn red_green_pr142_fu_scene_and_assembly_delete_require_confirm_modal_and_on_disable_resets_purge() {
     let (mut cx, mut panel) = setup();
     let mut snap = RoboticsSnapshot::default();
@@ -7022,4 +7126,63 @@ fn red_green_pr142_fu_run_command_blocked_on_dsim_only_estop_and_flush_filters_m
         )),
         "DSIM-only E-STOP must strip queued TestAgent before flushing backend intents"
     );
+}
+
+#[test]
+fn red_green_pr156_workspace_rearm_wait_clears_on_backend_error_timeout_and_new_epoch() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (mut cx, mut panel) = setup();
+    let epoch = dorobot_studio_core::whole_body::trigger_host_estop("ws_rearm_wait_test");
+    panel.last_host_estop_epoch = epoch;
+
+    // 1. Backend rearm failure (rearm_seq advances with last_rearm_error) replaces waiting notice immediately.
+    panel.pending_rearm_wait = Some((epoch, 3, Instant::now()));
+    panel.notice = super::WORKSPACE_REARM_WAIT_ZH.into();
+    panel.notice_error = false;
+    let mut snap = crate::unified_orchestration::UnifiedOrchSnapshot::default();
+    snap.rearm_seq = 4;
+    snap.last_rearm_error = Some("E_ESTOP_LATCHED: stop unconfirmed".into());
+    panel.poll_pending_rearm_wait(&snap, true);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert!(panel.notice_error);
+    assert!(
+        panel.notice.contains("E_ESTOP_LATCHED"),
+        "expected backend error in notice, got: {}",
+        panel.notice
+    );
+
+    // 2. 10s wait timeout clears pending wait and reports timeout error.
+    panel.pending_rearm_wait = Some((epoch, 4, Instant::now() - Duration::from_secs(11)));
+    panel.notice = super::WORKSPACE_REARM_WAIT_ZH.into();
+    panel.notice_error = false;
+    panel.poll_pending_rearm_wait(&snap, true);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert!(panel.notice_error);
+    assert!(
+        panel.notice.contains("超时") || panel.notice.contains("Timed out"),
+        "expected timeout error in notice, got: {}",
+        panel.notice
+    );
+
+    // 3. New host E-STOP epoch clears pending_rearm_wait without clobbering the new E-STOP notice.
+    panel.pending_rearm_wait = Some((epoch, 4, Instant::now()));
+    panel.notice = "new E-STOP notice".into();
+    panel.notice_error = true;
+    let _newer_epoch = dorobot_studio_core::whole_body::trigger_host_estop("ws_rearm_wait_newer");
+    panel.poll_pending_rearm_wait(&snap, true);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert_eq!(panel.notice, "new E-STOP notice");
+    assert!(panel.notice_error);
+
+    // 4. Clearing both host latch and backend estopped clears the waiting notice and pending_rearm_wait.
+    let e_clear = dorobot_studio_core::whole_body::trigger_host_estop("ws_rearm_wait_clear");
+    assert!(dorobot_studio_core::whole_body::clear_host_estop_if_epoch(e_clear));
+    panel.pending_rearm_wait = Some((e_clear, 4, Instant::now()));
+    panel.notice = super::WORKSPACE_REARM_WAIT_ZH.into();
+    panel.notice_error = false;
+    panel.poll_pending_rearm_wait(&snap, false);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert!(panel.notice.is_empty());
+    assert!(!panel.notice_error);
+    let _ = &mut cx;
 }

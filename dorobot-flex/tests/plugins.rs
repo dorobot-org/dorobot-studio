@@ -2,6 +2,31 @@ use dorobot_flex::api::{mock::MockBackend, Backend, Intent};
 use dorobot_plugin_control::screen::HardwareScreenWidgetRefExt;
 use dorobot_studio_plugin::*;
 
+fn run_with_isolated_state_dir(test_name: &str, body: impl FnOnce()) {
+    const ENV_FLAG: &str = "DOROBOT_FLEX_PLUGIN_TEST_ISOLATED";
+    if let Some(marker) = std::env::var_os(ENV_FLAG) {
+        body();
+        std::fs::write(marker, b"ok").expect("write isolated test execution marker");
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("isolated DOROBOT_STUDIO_STATE_DIR tempdir");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).expect("create isolated state dir");
+    let marker = tmp.path().join("ran.marker");
+    let exe = std::env::current_exe().expect("current_exe");
+    let status = std::process::Command::new(exe)
+        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+        .env(ENV_FLAG, &marker)
+        .env("DOROBOT_STUDIO_STATE_DIR", &state_dir)
+        .status()
+        .expect("spawn isolated plugin test");
+    assert!(status.success(), "isolated test {test_name} failed: {status}");
+    assert!(
+        marker.is_file(),
+        "isolated test {test_name} matched 0 tests (check test name/module path)"
+    );
+}
+
 fn setup() -> (Cx, PluginRegistry) {
     let mut cx = Cx::new(Box::new(|_, _| {}));
     cx.init_cx_os();
@@ -138,6 +163,7 @@ impl PluginPanel for ExtraPanel {
 
 #[test]
 fn independent_panel_mounts_without_a_new_screen_variant_and_reuses_its_instance() {
+    run_with_isolated_state_dir("independent_panel_mounts_without_a_new_screen_variant_and_reuses_its_instance", || {
     let (mut cx, mut registry) = setup();
     registry.register(Box::new(ExtraPlugin)).unwrap();
     let container = cx.with_vm(|vm| {
@@ -182,10 +208,12 @@ fn independent_panel_mounts_without_a_new_screen_variant_and_reuses_its_instance
         },
     );
     assert!(!first.visible());
+    });
 }
 
 #[test]
 fn every_builtin_factory_and_toolbox_has_no_script_errors() {
+    run_with_isolated_state_dir("every_builtin_factory_and_toolbox_has_no_script_errors", || {
     let (mut cx, mut registry) = setup();
     for descriptor in registry.descriptors() {
         for panel in descriptor.panels {
@@ -210,6 +238,7 @@ fn every_builtin_factory_and_toolbox_has_no_script_errors() {
     cx.with_vm(|vm| {
         let errors = vm.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
+    });
     });
 }
 
@@ -774,6 +803,7 @@ fn dviz_panel_follows_theme_round_trip() {
 /// out of that in the new theme, the List / Graph buttons included.
 #[test]
 fn dviz_panel_keeps_its_theme_across_the_style_reload() {
+    run_with_isolated_state_dir("dviz_panel_keeps_its_theme_across_the_style_reload", || {
     let (mut cx, mut registry) = setup();
     let pages = cx.with_vm(|vm| {
         let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
@@ -808,6 +838,7 @@ fn dviz_panel_keeps_its_theme_across_the_style_reload() {
     cx.with_vm(|vm| {
         let errors = vm.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
+    });
     });
 }
 
@@ -875,6 +906,7 @@ fn nav_theme(cx: &mut Cx, root: &WidgetRef) -> Vec<(&'static str, f32)> {
 /// after the style reload that replays the panel's source.
 #[test]
 fn nav_panel_syncs_in_both_themes() {
+    run_with_isolated_state_dir("nav_panel_syncs_in_both_themes", || {
     let (mut cx, mut registry) = setup();
     let pages = cx.with_vm(|vm| {
         let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
@@ -923,10 +955,12 @@ fn nav_panel_syncs_in_both_themes() {
         let errors = vm.take_errors();
         assert!(errors.is_empty(), "{errors:?}");
     });
+    });
 }
 
 #[test]
 fn plugin_tabs_follow_navigation_and_group_entries_restore_the_last_tab() {
+    run_with_isolated_state_dir("plugin_tabs_follow_navigation_and_group_entries_restore_the_last_tab", || {
     use dorobot_flex::api::Screen;
     let (mut cx, mut registry) = setup();
     let root = cx.with_vm(|vm| {
@@ -995,6 +1029,7 @@ fn plugin_tabs_follow_navigation_and_group_entries_restore_the_last_tab() {
     registry.sync_navigation(&mut cx, Screen::Play);
     assert!(!setup.visible() && !operate.visible() && !record.visible());
     cx.with_vm(|vm| assert!(vm.take_errors().is_empty()));
+    });
 }
 
 #[test]
@@ -1091,6 +1126,7 @@ fn plugin_panel_named_play_cannot_shadow_the_hosts_replay_tab() {
 
 #[test]
 fn toolbox_controls_cannot_shadow_panel_paths() {
+    run_with_isolated_state_dir("toolbox_controls_cannot_shadow_panel_paths", || {
     let (mut cx, mut registry) = setup();
     let root = cx.with_vm(|vm| {
         let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{ toolbox := View{} pages := View{} } });
@@ -1108,10 +1144,12 @@ fn toolbox_controls_cannot_shadow_panel_paths() {
         .widget(&cx, ids!(page_record))
         .borrow::<dorobot_plugin_collection::screen::RecordScreen>()
         .is_some());
+    });
 }
 
 #[test]
 fn remount_after_container_reapply_restores_the_same_panel_instances() {
+    run_with_isolated_state_dir("remount_after_container_reapply_restores_the_same_panel_instances", || {
     let (mut cx, mut registry) = setup();
     let container = cx.with_vm(|vm| {
         let value = script_eval!(vm, { use mod.prelude.widgets.* use mod.widgets.* View{} });
@@ -1126,6 +1164,7 @@ fn remount_after_container_reapply_restores_the_same_panel_instances() {
         container.widget(&cx, ids!(page_record)).widget_uid(),
         original.widget_uid()
     );
+    });
 }
 
 #[test]
@@ -1519,6 +1558,7 @@ impl Drawn {
 /// themes, before and after a style reload.
 #[test]
 fn dviz_connection_fields_take_typed_text() {
+    run_with_isolated_state_dir("dviz_connection_fields_take_typed_text", || {
     for (light, reload) in [(0.0, false), (1.0, false), (1.0, true), (0.0, true)] {
         dorobot_flex::ui::frame::set_light_mode(light);
         let mut host = Drawn::new("dviz_view");
@@ -1544,6 +1584,7 @@ fn dviz_connection_fields_take_typed_text() {
             assert!(errors.is_empty(), "{errors:?}");
         });
     }
+    });
 }
 
 #[test]
@@ -2678,6 +2719,7 @@ fn node_status_panel_follows_a_live_board_and_shows_the_failed_node() {
 
 #[test]
 fn robot_manager_is_an_independent_sdk_page_with_its_own_preview_and_context() {
+    run_with_isolated_state_dir("robot_manager_is_an_independent_sdk_page_with_its_own_preview_and_context", || {
     let (mut cx,registry)=setup();
     assert_eq!(registry.panel_owner("robot_manager"),Some("dorobot.robot_manager"));
     let first=cx.with_vm(|vm|registry.create_instance("robot_manager",vm)).unwrap();
@@ -2687,15 +2729,18 @@ fn robot_manager_is_an_independent_sdk_page_with_its_own_preview_and_context() {
     assert!(!first.root().button(&mut cx,ids!(rm_new)).is_empty());
     assert!(first.root().text_input(&mut cx,ids!(robotics_json_editor)).is_empty());
     cx.with_vm(|vm|assert!(vm.take_errors().is_empty()));
+    });
 }
 #[test]
 fn builtin_periodic_sync_is_panel_capability_and_not_a_new_host_id_whitelist() {
+    run_with_isolated_state_dir("builtin_periodic_sync_is_panel_capability_and_not_a_new_host_id_whitelist", || {
     let (mut cx,registry)=setup();
     for name in ["robot_manager","robotics_training_lab","robotics_assembly_lab"] {
         let panel=cx.with_vm(|vm|registry.create_instance(name,vm)).unwrap();assert!(panel.wants_periodic_sync(),"{name}");
     }
     let original=cx.with_vm(|vm|registry.create_instance("page_hardware",vm)).unwrap();assert!(!original.wants_periodic_sync());
     assert!(!registry.wants_periodic_sync(),"Creating detached instances must not activate timer sync");
+    });
 }
 
 /// A local Nexus state lets the policy panels reach their charts and simulation
@@ -2813,6 +2858,7 @@ fn assert_policy_appearance(cx: &mut Cx, root: &WidgetRef, panel: &str, light: f
 
 #[test]
 fn policy_appearance_reload_restores_both_panel_themes() {
+    run_with_isolated_state_dir("policy_appearance_reload_restores_both_panel_themes", || {
     let (mut cx, mut registry) = setup();
     let pages = appearance_pages(&mut cx, &mut registry);
     let backend = AppearanceBackend::new();
@@ -2839,10 +2885,12 @@ fn policy_appearance_reload_restores_both_panel_themes() {
         }
     }
     dorobot_flex::ui::frame::set_light_mode(0.0);
+    });
 }
 
 #[test]
 fn policy_appearance_reload_restores_hidden_panels_at_same_light() {
+    run_with_isolated_state_dir("policy_appearance_reload_restores_hidden_panels_at_same_light", || {
     let (mut cx, mut registry) = setup();
     let pages = appearance_pages(&mut cx, &mut registry);
     let backend = AppearanceBackend::new();
@@ -2876,10 +2924,12 @@ fn policy_appearance_reload_restores_hidden_panels_at_same_light() {
         });
     }
     dorobot_flex::ui::frame::set_light_mode(0.0);
+    });
 }
 
 #[test]
 fn aisle_appearance_reload_themes_all_four_pages_without_local_backend() {
+    run_with_isolated_state_dir("aisle_appearance_reload_themes_all_four_pages_without_local_backend", || {
     let (mut cx, mut registry) = setup();
     let pages = appearance_pages(&mut cx, &mut registry);
     let backend = MockBackend::new();
@@ -2920,6 +2970,7 @@ fn aisle_appearance_reload_themes_all_four_pages_without_local_backend() {
         }
     }
     dorobot_flex::ui::frame::set_light_mode(0.0);
+    });
 }
 
 /// Keep the real factories and registry lifecycle while pinning their external
@@ -3142,6 +3193,7 @@ fn full_framework_luminance(color: [f32; 4]) -> f64 {
 
 #[test]
 fn aisle_full_framework_appearance_reload_rethemes_plain_controls_and_preserves_input() {
+    run_with_isolated_state_dir("aisle_full_framework_appearance_reload_rethemes_plain_controls_and_preserves_input", || {
     dorobot_flex::ui::frame::set_light_mode(1.0);
     let mut host = Drawn::new("aisle_task");
     // Make the starting framework appearance explicit before typing. Depending
@@ -3191,10 +3243,12 @@ fn aisle_full_framework_appearance_reload_rethemes_plain_controls_and_preserves_
         previous = colors;
     }
     dorobot_flex::ui::frame::set_light_mode(0.0);
+    });
 }
 
 #[test]
 fn policy_full_framework_appearance_reload_preserves_input_and_readable_text() {
+    run_with_isolated_state_dir("policy_full_framework_appearance_reload_preserves_input_and_readable_text", || {
     for (panel, input_path) in [
         ("nexus_train", ids!(dataset) as &[LiveId]),
         ("nexus_rollout", ids!(checkpoint)),
@@ -3230,6 +3284,7 @@ fn policy_full_framework_appearance_reload_preserves_input_and_readable_text() {
         }
     }
     dorobot_flex::ui::frame::set_light_mode(0.0);
+    });
 }
 
 // Template refresh must retain the Rust panel and dynamically mounted children.
@@ -3321,6 +3376,7 @@ fn lifecycle_label_color(cx: &Cx, root: &WidgetRef) -> [f32; 4] {
 
 #[test]
 fn pure_template_appearance_reload_preserves_panel_lifecycle_state_and_children() {
+    run_with_isolated_state_dir("pure_template_appearance_reload_preserves_panel_lifecycle_state_and_children", || {
     use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
     let creates = Arc::new(AtomicUsize::new(0));
     let slot: std::rc::Rc<std::cell::RefCell<Option<WidgetRef>>> = Default::default();
@@ -3399,6 +3455,7 @@ fn pure_template_appearance_reload_preserves_panel_lifecycle_state_and_children(
     }
     assert_eq!(creates.load(Ordering::Relaxed), 1);
     dorobot_flex::ui::frame::set_light_mode(0.0);
+    });
 }
 
 
@@ -3452,16 +3509,21 @@ fn claims_hidden_dviz_round_trip(panel: &str) {
 
 #[test]
 fn review_appearance_dviz_view_hidden_round_trip() {
-    claims_hidden_dviz_round_trip("dviz_view");
+    run_with_isolated_state_dir("review_appearance_dviz_view_hidden_round_trip", || {
+        claims_hidden_dviz_round_trip("dviz_view");
+    });
 }
 
 #[test]
 fn review_appearance_dviz_nav_hidden_round_trip() {
-    claims_hidden_dviz_round_trip("dviz_nav");
+    run_with_isolated_state_dir("review_appearance_dviz_nav_hidden_round_trip", || {
+        claims_hidden_dviz_round_trip("dviz_nav");
+    });
 }
 
 #[test]
 fn review_appearance_survey_controls_no_background() {
+    run_with_isolated_state_dir("review_appearance_survey_controls_no_background", || {
     let previous_light = dorobot_flex::ui::frame::light_mode();
     dorobot_flex::ui::frame::set_light_mode(1.0);
     let mut host = Drawn::new("aisle_scene");
@@ -3519,6 +3581,7 @@ fn review_appearance_survey_controls_no_background() {
         });
     }
     dorobot_flex::ui::frame::set_light_mode(previous_light);
+    });
 }
 
 #[test]
@@ -3618,6 +3681,7 @@ mod stateful_review_tests {
 
     #[test]
     fn review_appearance_native_robots_preserve_loaded_state() {
+        run_with_isolated_state_dir("stateful_review_tests::review_appearance_native_robots_preserve_loaded_state", || {
         let temp = tempfile::tempdir().unwrap();
         let cases: &[(&str, &[LiveId])] = &[
             ("hardware_live_mirror", ids!(viewer)),
@@ -3688,6 +3752,7 @@ mod stateful_review_tests {
             }
         }
         dorobot_flex::ui::frame::set_light_mode(0.0);
+        });
     }
 
     #[derive(Debug, PartialEq)]
@@ -3723,6 +3788,7 @@ mod stateful_review_tests {
 
     #[test]
     fn review_appearance_video_preserves_texture_pixels() {
+        run_with_isolated_state_dir("stateful_review_tests::review_appearance_video_preserves_texture_pixels", || {
         const PIXELS: [u32; 6] = [
             0xff112233, 0xff223344, 0xff334455,
             0xff445566, 0xff556677, 0xff667788,
@@ -3758,6 +3824,7 @@ mod stateful_review_tests {
             }
         }
         dorobot_flex::ui::frame::set_light_mode(0.0);
+        });
     }
     #[test]
     fn review_appearance_camera_defaults_and_explicit_reload_remain_effective() {
@@ -3789,6 +3856,7 @@ mod stateful_review_tests {
 
 #[test]
 fn review_appearance_navigation_keeps_sidebar_and_tab_templates() {
+    run_with_isolated_state_dir("review_appearance_navigation_keeps_sidebar_and_tab_templates", || {
     use dorobot_flex::api::Screen;
 
     dorobot_flex::ui::frame::set_light_mode(1.0);
@@ -3846,6 +3914,7 @@ fn review_appearance_navigation_keeps_sidebar_and_tab_templates() {
         });
     }
     dorobot_flex::ui::frame::set_light_mode(0.0);
+    });
 }
 
 mod capture_review_tests {
@@ -4068,6 +4137,7 @@ mod capture_review_tests {
 
     #[test]
     fn nexus_capture_appearance_reload_preserves_busy_record_review_and_stop_controls() {
+        run_with_isolated_state_dir("capture_review_tests::nexus_capture_appearance_reload_preserves_busy_record_review_and_stop_controls", || {
         let _light = RestoreLightMode(dorobot_flex::ui::frame::light_mode());
         let mut host = capture_host();
         let mut backend = CaptureSnapshotBackend::new();
@@ -4107,10 +4177,12 @@ mod capture_review_tests {
                 &format!("{phase}, pending={pending}"),
             );
         }
+        });
     }
 
     #[test]
     fn nexus_setup_appearance_reload_preserves_busy_start_and_stop_controls() {
+        run_with_isolated_state_dir("capture_review_tests::nexus_setup_appearance_reload_preserves_busy_start_and_stop_controls", || {
         let _light = RestoreLightMode(dorobot_flex::ui::frame::light_mode());
         let mut host = capture_host();
         let mut backend = CaptureSnapshotBackend::new();
@@ -4146,10 +4218,12 @@ mod capture_review_tests {
                 &format!("{kind:?}, busy={busy}, {phase}, pending={pending}"),
             );
         }
+        });
     }
 
     #[test]
     fn native_capture_appearance_reload_preserves_record_save_and_discard_guards() {
+        run_with_isolated_state_dir("capture_review_tests::native_capture_appearance_reload_preserves_record_save_and_discard_guards", || {
         use dorobot_flex::api::{TakeReview, TakeVerdict};
 
         let _light = RestoreLightMode(dorobot_flex::ui::frame::light_mode());
@@ -4258,11 +4332,13 @@ mod capture_review_tests {
                 case,
             );
         }
+        });
     }
 }
 
 #[test]
 fn robot_manager_cfg_section_stays_top_aligned_and_accepts_typed_text() {
+    run_with_isolated_state_dir("robot_manager_cfg_section_stays_top_aligned_and_accepts_typed_text", || {
     use dorobot_flex::api::robotics::*;
 
     struct RoboticsMock {
@@ -4491,5 +4567,6 @@ fn robot_manager_cfg_section_stays_top_aligned_and_accepts_typed_text() {
     cx.with_vm(|vm| {
         let errs = vm.take_errors();
         assert!(errs.is_empty(), "{errs:?}");
+    });
     });
 }

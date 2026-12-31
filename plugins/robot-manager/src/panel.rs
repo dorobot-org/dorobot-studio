@@ -17,6 +17,20 @@ use std::{
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+const REARM_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+enum RearmFeedback {
+    Waiting {
+        epoch: u64,
+        seq_at_request: u64,
+        since: Instant,
+    },
+    Message {
+        epoch: u64,
+        text: String,
+    },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Browse,
@@ -135,7 +149,9 @@ pub struct RobotManagerPanel {
     unified_teleop_btns: Vec<(WidgetRef, Option<String>)>,
     last_host_estop_epoch: u64,
     last_host_estop_clear_epoch: u64,
-    rearm_feedback: Option<String>,
+    rearm_feedback: Option<RearmFeedback>,
+    #[cfg(test)]
+    rearm_outcome_override: Option<(u64, Option<String>)>,
     hw_loader: dorobot_studio_core::data::robot_model::RobotModelLoader,
     hw_urdf_loaded: Option<(PathBuf, PathBuf)>,
     hw_urdf_ready: bool,
@@ -968,6 +984,8 @@ impl RobotManagerPanel {
             last_host_estop_epoch: dorobot_studio_core::whole_body::host_estop_epoch(),
             last_host_estop_clear_epoch: dorobot_studio_core::whole_body::host_estop_clear_epoch(),
             rearm_feedback: None,
+            #[cfg(test)]
+            rearm_outcome_override: None,
             hw_loader: dorobot_studio_core::data::robot_model::RobotModelLoader::default(),
             hw_urdf_loaded: None,
             hw_urdf_ready: false,
@@ -2069,6 +2087,95 @@ impl RobotManagerPanel {
         }
         self.sync_teleop_tab(cx);
         self.sync_header_estop(cx, backend);
+    }
+    fn query_host_rearm_outcome(&self) -> (u64, Option<String>) {
+        #[cfg(test)]
+        if let Some(over) = &self.rearm_outcome_override {
+            return over.clone();
+        }
+        dorobot_robotics_ui::host_rearm_outcome()
+    }
+    fn rearm_feedback_text(&self, zh: bool) -> Option<String> {
+        match self.rearm_feedback.as_ref()? {
+            RearmFeedback::Waiting { .. } => Some(
+                if zh {
+                    "已向后端请求复位确认，等待确认后解除全局急停…"
+                } else {
+                    "Rearm requested; waiting for backend confirmation before clearing host E-STOP…"
+                }
+                .to_string(),
+            ),
+            RearmFeedback::Message { text, .. } => Some(text.clone()),
+        }
+    }
+    fn poll_rearm_feedback(&mut self, cx: &mut Cx) {
+        let host_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+        let cur_epoch = self.last_host_estop_epoch;
+        let Some(state) = self.rearm_feedback.as_ref() else {
+            return;
+        };
+        if !host_latched {
+            self.rearm_feedback = None;
+            self.sync_teleop_tab(cx);
+            return;
+        }
+        let (epoch, seq_at_request, since) = match state {
+            RearmFeedback::Waiting {
+                epoch,
+                seq_at_request,
+                since,
+            } => (*epoch, *seq_at_request, *since),
+            RearmFeedback::Message { epoch, .. } => {
+                if *epoch != cur_epoch {
+                    self.rearm_feedback = None;
+                    self.sync_teleop_tab(cx);
+                }
+                return;
+            }
+        };
+        if epoch != cur_epoch {
+            self.rearm_feedback = None;
+            self.sync_teleop_tab(cx);
+            return;
+        }
+        let (seq, err) = self.query_host_rearm_outcome();
+        if seq != seq_at_request {
+            if let Some(err_msg) = err {
+                self.rearm_feedback = Some(RearmFeedback::Message {
+                    epoch,
+                    text: err_msg.clone(),
+                });
+                self.notice_error(cx, &err_msg);
+            } else if !dorobot_studio_core::whole_body::is_host_estop_latched() {
+                self.rearm_feedback = None;
+            } else {
+                let msg = self
+                    .tr(
+                        "后端已响应复位，但全局急停仍处于锁存状态，请重新检查并确认。",
+                        "Backend responded to rearm, but host E-STOP remains latched. Verify state and retry.",
+                    )
+                    .to_string();
+                self.rearm_feedback = Some(RearmFeedback::Message {
+                    epoch,
+                    text: msg.clone(),
+                });
+                self.notice_error(cx, &msg);
+            }
+            self.sync_teleop_tab(cx);
+        } else if since.elapsed() >= REARM_WAIT_TIMEOUT {
+            let msg = self
+                .tr(
+                    "尚未收到后端复位确认，急停仍锁存，请核查后端后重试。",
+                    "Backend rearm confirmation timed out; E-STOP remains latched. Check backend and retry.",
+                )
+                .to_string();
+            self.rearm_feedback = Some(RearmFeedback::Message {
+                epoch,
+                text: msg.clone(),
+            });
+            self.notice_error(cx, &msg);
+            self.sync_teleop_tab(cx);
+        }
     }
     fn sync_header_estop(&self, cx: &mut Cx, backend: &dyn Backend) {
         let active = self.active_control_reason(backend).is_some();
@@ -3835,8 +3942,8 @@ impl RobotManagerPanel {
         self.root
             .label(cx, ids!(rm_teleop_pose_card))
             .set_text(cx, &pose_text);
-        let status_txt = if let Some(fb) = &self.rearm_feedback {
-            fb.clone()
+        let status_txt = if let Some(fb) = self.rearm_feedback_text(zh) {
+            fb
         } else if zh {
             st.status.clone()
         } else {
@@ -5825,6 +5932,7 @@ impl PluginPanel for RobotManagerPanel {
         let he = dorobot_studio_core::whole_body::host_estop_epoch();
         if he > self.last_host_estop_epoch {
             self.last_host_estop_epoch = he;
+            self.rearm_feedback = None;
             if dorobot_studio_core::whole_body::is_host_estop_latched() {
                 self.teleop.trigger_estop();
                 self.teleop_sim_grip_held = false;
@@ -5841,6 +5949,7 @@ impl PluginPanel for RobotManagerPanel {
                 self.sync_teleop_tab(cx);
             }
         }
+        self.poll_rearm_feedback(cx);
         let Some(s) = context.backend.robotics() else {
             return;
         };
@@ -6334,6 +6443,7 @@ impl PluginPanel for RobotManagerPanel {
             || self.clicked(cx, ids!(rm_teleop_rearm_btn), a)
         {
             if dorobot_studio_core::whole_body::is_host_estop_latched() {
+                let seq_before = self.query_host_rearm_outcome().0;
                 match dorobot_robotics_ui::request_authorized_host_rearm(
                     self.last_host_estop_epoch,
                 ) {
@@ -6349,12 +6459,19 @@ impl PluginPanel for RobotManagerPanel {
                                 "Rearm requested; waiting for backend confirmation before clearing host E-STOP…",
                             )
                             .to_string();
-                        self.rearm_feedback = Some(msg.clone());
-                        self.physical.status_text = msg;
+                        self.rearm_feedback = Some(RearmFeedback::Waiting {
+                            epoch: self.last_host_estop_epoch,
+                            seq_at_request: seq_before,
+                            since: Instant::now(),
+                        });
+                        self.notice(cx, &msg);
                     }
                     Err(err) => {
-                        self.rearm_feedback = Some(err.clone());
-                        self.physical.status_text = err;
+                        self.rearm_feedback = Some(RearmFeedback::Message {
+                            epoch: self.last_host_estop_epoch,
+                            text: err.clone(),
+                        });
+                        self.notice_error(cx, &err);
                     }
                 }
             }
@@ -6430,6 +6547,22 @@ impl PluginPanel for RobotManagerPanel {
                     self.apply_pending_leave(cx, snap.as_ref(), target);
                     self.sync_header_estop(cx, backend);
                 } else if let Some(rid) = self.pending_physical_delete.take() {
+                    let Some(snap) = backend.robotics() else {
+                        let msg = self
+                            .tr(
+                                "无法获取最新引用快照，已取消删除以防误删。",
+                                "Cannot verify downstream references (robotics snapshot unavailable); deletion cancelled.",
+                            )
+                            .to_string();
+                        self.notice_error(cx, &msg);
+                        return true;
+                    };
+                    let zh = self.language == Language::Chinese;
+                    let blockers = collect_robot_downstream_refs(snap, None, Some(&rid), zh);
+                    if !blockers.is_empty() {
+                        self.open_ref_blocked_modal(cx, &rid, blockers);
+                        return true;
+                    }
                     let was_editing =
                         self.physical.editing_robot_id.as_deref() == Some(rid.as_str());
                     if let Err(err) = self.physical.delete_robot(&rid) {
@@ -9839,6 +9972,8 @@ mod tests {
 
         // Reason "workspace_estop" (not robot_manager_teleop/host_hotkey_estop) still displays
         // Resume and routes through request_authorized_host_rearm using panel's observed epoch.
+        let prev_phys_status = "physical_robots.json 读取失败，已锁定写入以保护原文件".to_string();
+        panel.physical.status_text = prev_phys_status.clone();
         let e1 = whole_body::trigger_host_estop("workspace_estop");
         panel.last_host_estop_epoch = e1;
         panel.sync_header_estop(&mut cx, &backend);
@@ -9863,7 +9998,8 @@ mod tests {
                 .contains("E_ESTOP_LATCHED"),
             "rm_teleop_status_card must retain E_ESTOP_LATCHED after sync_teleop_tab"
         );
-        assert!(panel.physical.status_text.contains("E_ESTOP_LATCHED"));
+        // Rearm rejection must NOT overwrite physical.status_text (e.g., corrupt fleet warning).
+        assert_eq!(panel.physical.status_text, prev_phys_status);
 
         // Once panel observes e2, rearm succeeds cleanly.
         panel.last_host_estop_epoch = e2;
@@ -9926,5 +10062,172 @@ mod tests {
         click(&mut cx, &mut panel, &mut backend, ids!(rm_accept));
         assert!(panel.pending_physical_delete.is_none());
         assert!(panel.physical.registry.robots.is_empty());
+    }
+
+    #[test]
+    fn red_green_pr156_rearm_feedback_clears_on_backend_error_timeout_and_new_epoch() {
+        use dorobot_studio_core::whole_body;
+        let _estop_guard = RmEstopTestGuard::acquire();
+        let (mut cx, mut panel, backend) = setup();
+        panel.language = Language::Chinese;
+        panel.physical.tab = crate::physical_tab::RobotManagerTab::TeleopTest;
+        let corrupt_msg = "physical_robots.json 读取失败，已锁定写入以保护原文件".to_string();
+        panel.physical.status_text = corrupt_msg.clone();
+
+        let e1 = whole_body::trigger_host_estop("test_rearm_fb");
+        panel.last_host_estop_epoch = e1;
+
+        // 1. Backend rearm failure increments rearm_seq -> Waiting clears immediately and shows real error.
+        panel.rearm_outcome_override = Some((4, Some("[E_STOP_UNCONFIRMED] mock fail".into())));
+        panel.rearm_feedback = Some(RearmFeedback::Waiting {
+            epoch: e1,
+            seq_at_request: 3,
+            since: Instant::now(),
+        });
+        let ctx = PanelContext {
+            language: Language::Chinese,
+            backend: &backend,
+            rig_editing: false,
+            show_help: false,
+            show_details: false,
+            live_controls: false,
+        };
+        panel.sync(&mut cx, &ctx);
+        assert_eq!(panel.physical.status_text, corrupt_msg);
+        let card = panel.root.label(&cx, ids!(rm_teleop_status_card)).text();
+        assert!(card.contains("E_STOP_UNCONFIRMED"), "got: {card}");
+        assert!(matches!(panel.rearm_feedback, Some(RearmFeedback::Message { .. })));
+
+        // 2. Waiting timeout clears pending waiting text without overwriting physical.status_text.
+        panel.rearm_outcome_override = Some((4, None));
+        panel.rearm_feedback = Some(RearmFeedback::Waiting {
+            epoch: e1,
+            seq_at_request: 4,
+            since: Instant::now() - REARM_WAIT_TIMEOUT - Duration::from_secs(1),
+        });
+        panel.sync(&mut cx, &ctx);
+        assert_eq!(panel.physical.status_text, corrupt_msg);
+        let timed_out = panel.root.label(&cx, ids!(rm_teleop_status_card)).text();
+        assert!(timed_out.contains("尚未收到后端复位确认"), "got: {timed_out}");
+
+        // 3. Newer host E-STOP epoch clears stale rearm_feedback completely.
+        let e2 = whole_body::trigger_host_estop("test_rearm_fb_new");
+        assert!(e2 > e1);
+        panel.sync(&mut cx, &ctx);
+        assert!(panel.rearm_feedback.is_none());
+        assert_eq!(panel.physical.status_text, corrupt_msg);
+    }
+
+    #[test]
+    fn red_green_pr156_physical_delete_confirm_rechecks_refs_and_fails_closed_without_snapshot() {
+        let (mut cx, mut panel, mut backend) = setup();
+        panel.language = Language::Chinese;
+        panel.physical.persist_enabled = false;
+        panel
+            .physical
+            .registry
+            .upsert(dorobot_studio_core::fleet_registry::PhysicalRobotRecord {
+                robot_id: "race-del-01".into(),
+                display_name: "Race Robot".into(),
+                profile_id: "unitree_g1_23dof_dex1".into(),
+                transport: dorobot_studio_core::fleet_registry::PhysicalRobotTransport::DirectEthernet {
+                    interface_name: "eth0".into(),
+                    robot_ip: "192.0.2.89".into(),
+                    arp_port: 8090,
+                    zenoh_port: 7447,
+                },
+                confirmed_mac: None,
+                device_binding_sha256: None,
+                last_seen_utc: None,
+                builtin_sample: false,
+            })
+            .unwrap();
+        panel.physical.tab = crate::physical_tab::RobotManagerTab::Physical;
+        panel.sync_physical_tab(&mut cx);
+        let del_btn = panel
+            .fleet_delete_btns
+            .iter()
+            .find(|(_, id)| id == "race-del-01")
+            .unwrap()
+            .0
+            .clone();
+        // Initial click succeeds because no refs exist yet.
+        let del_acts = cx.capture_actions(|cx| {
+            cx.widget_action(del_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_actions(&mut cx, &del_acts, &mut backend));
+        assert!(panel.root.modal(&cx, ids!(rm_confirm)).is_open());
+
+        // Inject a referencing AssemblyProject BEFORE user clicks Confirm Delete.
+        let pref = ResourceRef {
+            id: "asm-race-ref".into(),
+            version: 1,
+        };
+        backend.state.resources.assembly_projects.insert(
+            pref.key(),
+            AssemblyProject {
+                meta: ResourceMeta {
+                    reference: pref,
+                    name: "Race Assembly".into(),
+                    description: String::new(),
+                },
+                scene: ResourceRef {
+                    id: "scene-1".into(),
+                    version: 1,
+                },
+                robot: AssemblyRobotBinding::PhysicalFleet {
+                    robot_id: "race-del-01".into(),
+                    fallback_device: ResourceRef {
+                        id: "dev-1".into(),
+                        version: 1,
+                    },
+                },
+                skill_slots: vec![],
+                extra_skills: vec![],
+                llm: AssemblyLlmConfig {
+                    provider: "local".into(),
+                    base_url: "http://127.0.0.1:11434/v1".into(),
+                    model: "qwen2.5:3b-instruct".into(),
+                    api_key_env: None,
+                    maximum_tool_rounds: 4,
+                    timeout_seconds: 30,
+                    allowed_safety_tier: "tier0".into(),
+                    system_prompt: String::new(),
+                },
+                sensor_bus: AssemblySensorBusConfig::default(),
+                backing_agent: None,
+                default_prompt: String::new(),
+                builtin_sample: false,
+            },
+        );
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_accept));
+        assert_eq!(panel.physical.registry.robots.len(), 1, "must NOT delete newly referenced robot");
+        assert!(panel.root.modal(&cx, ids!(rm_confirm)).is_open());
+        assert!(panel.root.widget(&cx, ids!(rm_ref_blocked_list)).visible());
+        assert!(!panel.rm_ref_blocked_btns.is_empty());
+
+        // Also test snapshot unavailable on confirm fails closed.
+        panel.reset_confirm_modal(&mut cx);
+        panel.root.modal(&mut cx, ids!(rm_confirm)).close(&mut cx);
+        panel.open_physical_delete_confirm(&mut cx, "race-del-01".into());
+        struct NoSnapBackend(MockBackend);
+        impl Backend for NoSnapBackend {
+            fn robotics(&self) -> Option<&RoboticsSnapshot> { None }
+            fn screen(&self) -> Screen { self.0.screen() }
+            fn library(&self) -> &LibraryState { self.0.library() }
+            fn hardware(&self) -> &HardwareState { self.0.hardware() }
+            fn record(&self) -> &RecordState { self.0.record() }
+            fn playback(&self) -> &PlaybackState { self.0.playback() }
+            fn eval(&self) -> &EvalState { self.0.eval() }
+            fn dispatch(&mut self, intent: Intent) { self.0.dispatch(intent); }
+        }
+        let mut no_snap = NoSnapBackend(MockBackend::new());
+        let accept_uid = panel.root.button(&mut cx, ids!(rm_accept)).widget_uid();
+        let acc_acts = cx.capture_actions(|cx| {
+            cx.widget_action(accept_uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_actions(&mut cx, &acc_acts, &mut no_snap));
+        assert_eq!(panel.physical.registry.robots.len(), 1, "must fail closed when robotics snapshot is None");
+        assert!(panel.toast_is_error);
     }
 }

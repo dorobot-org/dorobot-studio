@@ -645,6 +645,14 @@ fn delete_scene(state: &mut RoboticsSnapshot, scene: &ResourceRef) -> Result<(),
             blockers.push(format!("active job {}", job.id));
         }
     }
+    for project in state
+        .resources
+        .assembly_projects
+        .values()
+        .filter(|p| p.scene == *scene)
+    {
+        blockers.push(format!("assembly project {}", project.meta.reference.key()));
+    }
     if !blockers.is_empty() {
         return Err(format!(
             "Cannot delete scene {key} (referenced by: {}). Archive it instead / 场景已被引用（{}），请改用归档",
@@ -5516,8 +5524,44 @@ mod tests {
         // Scene referenced by task -> blocked
         let err = delete_scene(&mut state, &scene_ref).unwrap_err();
         assert!(err.contains("task pick@1"), "got: {err}");
-        // Removing task allows scene delete
+        // Removing task allows scene delete unless an assembly project still references it
         delete_task(&mut state, &meta("pick").reference).unwrap();
+        let proj_ref = ResourceRef {
+            id: "asm-blocks-scene".into(),
+            version: 1,
+        };
+        let dev_ref = state.resources.devices.values().next().unwrap().meta.reference.clone();
+        state.resources.assembly_projects.insert(
+            proj_ref.key(),
+            AssemblyProject {
+                meta: ResourceMeta {
+                    reference: proj_ref.clone(),
+                    name: "Asm Blocker".into(),
+                    description: String::new(),
+                },
+                scene: scene_ref.clone(),
+                robot: AssemblyRobotBinding::SimDevice { device: dev_ref },
+                skill_slots: vec![],
+                extra_skills: vec![],
+                llm: AssemblyLlmConfig {
+                    provider: "local".into(),
+                    base_url: "http://127.0.0.1:11434/v1".into(),
+                    model: "qwen2.5:3b-instruct".into(),
+                    api_key_env: None,
+                    maximum_tool_rounds: 4,
+                    timeout_seconds: 30,
+                    allowed_safety_tier: "tier0".into(),
+                    system_prompt: String::new(),
+                },
+                sensor_bus: AssemblySensorBusConfig::default(),
+                backing_agent: None,
+                default_prompt: String::new(),
+                builtin_sample: false,
+            },
+        );
+        let err = delete_scene(&mut state, &scene_ref).unwrap_err();
+        assert!(err.contains("assembly project asm-blocks-scene@1"), "got: {err}");
+        state.resources.assembly_projects.remove(&proj_ref.key());
         delete_scene(&mut state, &scene_ref).unwrap();
         assert!(!state.resources.scenes.contains_key(&scene_ref.key()));
 
