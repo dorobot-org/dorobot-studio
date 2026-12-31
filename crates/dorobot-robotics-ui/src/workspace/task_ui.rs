@@ -966,6 +966,18 @@ impl RoboticsPanel {
             self.cloud_session.status_tone,
         );
         self.task_ui.last_bridge_revision = snap.revision;
+        self.task_ui.last_bridge_auth_epoch = snap.auth_epoch;
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_cloud_in_flight_for_test(&mut self, op: &str) {
+        let (_tx, rx) = mpsc::channel();
+        self.start_cloud_job(op, rx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cloud_in_flight_for_test(&self) -> bool {
+        self.task_ui.cloud_in_flight.is_some()
     }
 
     fn start_cloud_job(&mut self, op: &str, rx: Receiver<CloudJobResult>) {

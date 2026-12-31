@@ -3406,4 +3406,90 @@ mod m1_curation_tests {
         // Drop worker cleanly.
         panel.curation_ui.video_decode_worker = None;
     }
+
+    #[test]
+    fn red_green_pr155_self_publish_syncs_auth_epoch_and_survives_other_panel_status_update() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        let snap = RoboticsSnapshot::default();
+
+        // 1. Start signed out with one local pending upload item.
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            String::new(),
+            None,
+            false,
+            false,
+            "signed out".into(),
+            0,
+        );
+        panel.curation_ui.upload_queue.enqueue(UploadQueueItem {
+            local_dataset_root: PathBuf::from("/tmp/sim-local-pr155"),
+            dataset_id: "sim-local-pr155".into(),
+            episode_index: 0,
+            environment_mode: "sim".into(),
+            robot_profile: "unitree_g1_23dof_dex1".into(),
+            status: UploadItemStatus::PendingManualUpload,
+        });
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+
+        // 2. Sign in on THIS panel and publish to cloud_bridge.
+        panel.cloud_session.active_cloud_url = "http://127.0.0.1:18080".into();
+        panel.cloud_session.active_token = "tok-alice".into();
+        panel.cloud_session.settings.use_local_demo_server = false;
+        panel.cloud_session.settings.saved_username = "alice".into();
+        panel.cloud_session.boot_phase = crate::cloud_settings::CloudBootPhase::Ready;
+        panel.cloud_session.principal = Some(
+            dorobot_studio_core::collection_task_client::AuthMeResponse {
+                subject: "alice".into(),
+                role: "member".into(),
+                projects: Vec::new(),
+                local_test_server: false,
+            },
+        );
+        panel.publish_cloud_bridge();
+
+        // 3. Initial signed-out -> signed-in sync preserves PendingManualUpload item.
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+
+        // 4. Populate active lease and in-flight jobs on both task_ui and curation_ui.
+        let old_task_gen = panel.task_ui.cloud_session_gen;
+        let old_cur_gen = panel.curation_ui.cloud_gen;
+        panel.curation_ui.active_lease = Some(ActiveLeaseHandle {
+            dataset_id: "ds-alice".into(),
+            lease_id: "lease-pr155".into(),
+            holder_subject: "alice".into(),
+            expires_at_ms: 99_999.0,
+            last_heartbeat: Instant::now(),
+        });
+        let (_ctx, crx) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((old_cur_gen, crx));
+        panel.seed_cloud_in_flight_for_test("list_tasks");
+
+        // 5. Benign status-text-only update from another publisher (same origin/user/token).
+        let is_local = panel
+            .runtime
+            .is_local_cloud_url(&panel.cloud_session.active_cloud_url);
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:18080".into(),
+            "tok-alice".into(),
+            Some("alice".into()),
+            is_local,
+            false,
+            "benign status refresh".into(),
+            1,
+        );
+
+        // 6. Sync must NOT treat self-published auth_epoch as an auth change.
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert_eq!(panel.task_ui.cloud_session_gen, old_task_gen);
+        assert_eq!(panel.curation_ui.cloud_gen, old_cur_gen);
+        assert_eq!(panel.curation_ui.upload_queue.items.len(), 1);
+        assert!(panel.curation_ui.active_lease.is_some());
+        assert!(panel.curation_ui.cloud_in_flight.is_some());
+        assert!(panel.has_cloud_in_flight_for_test());
+    }
 }

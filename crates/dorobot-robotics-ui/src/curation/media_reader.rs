@@ -140,6 +140,26 @@ impl EpisodeMedia {
     }
 }
 
+fn build_ffmpeg_extract_args(path: &Path, seek_s: f64) -> Vec<std::ffi::OsString> {
+    vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-ss".into(),
+        format!("{seek_s:.4}").into(),
+        "-i".into(),
+        path.as_os_str().to_os_string(),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "png".into(),
+        "-".into(),
+    ]
+}
+
 pub fn extract_mp4_frame_png_cancellable(
     path: &Path,
     seek_s: f64,
@@ -150,16 +170,8 @@ pub fn extract_mp4_frame_png_cancellable(
         return None;
     }
     let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            &format!("{seek_s:.4}"),
-            "-i",
-        ])
-        .arg(path)
-        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
+        .args(build_ffmpeg_extract_args(path, seek_s))
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -924,5 +936,35 @@ pub fn render_curation_joint_curves_rgb8(
         width: W as u16,
         height: H as u16,
         rgb,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn ffmpeg_extract_args_include_nostdin_and_cancel_returns_none() {
+        let p = Path::new("sample.mp4");
+        let args = build_ffmpeg_extract_args(p, 1.25);
+        assert!(args.iter().any(|a| a == OsStr::new("-nostdin")));
+        assert!(args.iter().any(|a| a == p.as_os_str()));
+        assert_eq!(args.last().map(|a| a.as_os_str()), Some(OsStr::new("-")));
+
+        // Pre-cancelled call must exit immediately without spawning ffmpeg.
+        let tmp = std::env::temp_dir().join(format!(
+            "dorobot_ffmpeg_cancel_test_{}.mp4",
+            std::process::id()
+        ));
+        let _ = fs::write(&tmp, b"not-a-real-mp4");
+        let res = extract_mp4_frame_png_cancellable(
+            &tmp,
+            0.0,
+            Duration::from_secs(2),
+            &AtomicBool::new(true),
+        );
+        let _ = fs::remove_file(&tmp);
+        assert!(res.is_none());
     }
 }
