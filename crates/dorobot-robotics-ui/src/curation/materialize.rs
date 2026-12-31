@@ -21,7 +21,64 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+pub(crate) const MATERIALIZE_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+static NEXT_STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StagingDirGuard(Option<PathBuf>);
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("staging dir active")
+    }
+
+    fn rebind(&mut self, new_path: PathBuf) {
+        self.0 = Some(new_path);
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+fn publish_staged_release_with<F>(
+    mut staging_guard: StagingDirGuard,
+    release_dir: &Path,
+    build_manifest: F,
+) -> Result<ReleaseManifest, String>
+where
+    F: FnOnce(&Path) -> Result<ReleaseManifest, String>,
+{
+    if release_dir.exists() {
+        fs::remove_dir(release_dir).map_err(|_| {
+            format!(
+                "Refusing to overwrite non-empty release directory: {}",
+                release_dir.display()
+            )
+        })?;
+    }
+    fs::rename(staging_guard.path(), release_dir)
+        .map_err(|e| format!("publish staged release directory: {e}"))?;
+    staging_guard.rebind(release_dir.to_path_buf());
+    let manifest = build_manifest(release_dir)?;
+    staging_guard.disarm();
+    Ok(manifest)
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct MaterializedReleaseResult {
@@ -41,6 +98,26 @@ impl MaterializedReleaseBuilder {
         profile_id: &str,
         provenance: EnvironmentMode,
         overlay: &CurationOverlay,
+    ) -> Result<MaterializedReleaseResult, String> {
+        Self::build_with_video_timeout(
+            raw_root,
+            releases_root,
+            release_id,
+            profile_id,
+            provenance,
+            overlay,
+            MATERIALIZE_VIDEO_FRAME_TIMEOUT,
+        )
+    }
+
+    pub(crate) fn build_with_video_timeout(
+        raw_root: &Path,
+        releases_root: &Path,
+        release_id: &str,
+        profile_id: &str,
+        provenance: EnvironmentMode,
+        overlay: &CurationOverlay,
+        video_timeout: Duration,
     ) -> Result<MaterializedReleaseResult, String> {
         let clean_release_id = sanitize_dataset_slug(release_id);
         let release_dir = releases_root.join(&clean_release_id);
@@ -87,8 +164,20 @@ impl MaterializedReleaseBuilder {
             ));
         }
 
+        fs::create_dir_all(releases_root).map_err(|e| format!("create releases root: {e}"))?;
+        let staging_seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging_path = releases_root.join(format!(
+            ".{clean_release_id}.staging-{}-{staging_seq}",
+            std::process::id()
+        ));
+        if staging_path.exists() {
+            let _ = fs::remove_dir_all(&staging_path);
+        }
+        let staging_guard = StagingDirGuard::new(staging_path);
+        let staging_dir = staging_guard.path().to_path_buf();
+
         let reader = UnifiedEpisodeMediaReader::open(raw_root)?;
-        let meta_dir = release_dir.join("meta");
+        let meta_dir = staging_dir.join("meta");
         fs::create_dir_all(&meta_dir).map_err(|e| format!("create meta dir: {e}"))?;
 
         let raw_task_label = ds
@@ -130,7 +219,7 @@ impl MaterializedReleaseBuilder {
             let kept = &ep_media.frames[start..end];
             let chunk_idx = new_ep_index / 1000;
             let file_idx = new_ep_index % 1000;
-            let data_dir = release_dir.join(format!("data/chunk-{chunk_idx:03}"));
+            let data_dir = staging_dir.join(format!("data/chunk-{chunk_idx:03}"));
             fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
 
             let (task_index, tt) = upsert_v3_tasks_parquet(&meta_dir, &raw_task_label)?;
@@ -212,7 +301,9 @@ impl MaterializedReleaseBuilder {
                 );
                 for local_i in 0..n {
                     let raw_local_idx = start + local_i;
-                    if let Some(png) = ep_media.frame_png_bytes(cam_key, raw_local_idx) {
+                    if let Some(png) =
+                        ep_media.frame_png_bytes_for_materialize(cam_key, raw_local_idx, video_timeout)?
+                    {
                         let rel_path = format!(
                             "images/{cam_key}/episode-{new_ep_index:06}/frame-{local_i:06}.png"
                         );
@@ -280,7 +371,7 @@ impl MaterializedReleaseBuilder {
             return Err("Materialized release has zero kept episodes/frames".into());
         }
 
-        let stats_json = compute_cumulative_v3_stats(&release_dir)?;
+        let stats_json = compute_cumulative_v3_stats(&staging_dir)?;
         write_bytes_atomic(
             &meta_dir.join("stats.json"),
             &serde_json::to_vec_pretty(&stats_json).map_err(|e| e.to_string())?,
@@ -350,17 +441,21 @@ impl MaterializedReleaseBuilder {
             &serde_json::to_vec_pretty(&curation_prov).map_err(|e| e.to_string())?,
         )?;
 
-        let qa = RecordingReleaseAdapter::compute_dataset_qa(&release_dir, profile_id)
+        let qa = RecordingReleaseAdapter::compute_dataset_qa(&staging_dir, profile_id)
             .map_err(|e| format!("Post-materialize QA failed: {e}"))?;
-        let manifest = RecordingReleaseAdapter::build_release_for_profile(
-            &release_dir,
-            &clean_release_id,
-            robot,
-            profile_id,
-            provenance,
-            qa,
-        )
-        .map_err(|e| format!("Release manifest build failed: {e}"))?;
+        qa.validate(RecordingReleaseAdapter::DEFAULT_MAX_DROP_PCT)
+            .map_err(|errs| format!("Post-materialize QA failed: {}", errs.join("; ")))?;
+        let manifest = publish_staged_release_with(staging_guard, &release_dir, |dir| {
+            RecordingReleaseAdapter::build_release_for_profile(
+                dir,
+                &clean_release_id,
+                robot,
+                profile_id,
+                provenance,
+                qa,
+            )
+            .map_err(|e| format!("Release manifest build failed: {e}"))
+        })?;
 
         Ok(MaterializedReleaseResult {
             release_dir,
@@ -368,5 +463,64 @@ impl MaterializedReleaseBuilder {
             overlay_sha256,
             qa_report,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn red_green_pr155_publish_cleans_release_dir_when_manifest_build_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let release_dir = tmp.path().join("rel-atomic");
+        let staging_1 = tmp.path().join(".staging-1");
+        fs::create_dir_all(staging_1.join("meta")).unwrap();
+        fs::write(staging_1.join("meta/info.json"), b"{}").unwrap();
+
+        let err = publish_staged_release_with(
+            StagingDirGuard::new(staging_1),
+            &release_dir,
+            |_| Err("simulated manifest build failure".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated manifest build failure"));
+        assert!(
+            !release_dir.exists(),
+            "release_dir must be cleaned up when manifest build fails"
+        );
+
+        // Retry with the same release_dir succeeds because no partial dir remained.
+        let staging_2 = tmp.path().join(".staging-2");
+        fs::create_dir_all(staging_2.join("meta")).unwrap();
+        fs::write(staging_2.join("meta/info.json"), b"{}").unwrap();
+        let fake_manifest = ReleaseManifest {
+            schema_version: "dorobot.closed_loop.release/v1".into(),
+            release_id: "rel-atomic".into(),
+            robot: RobotProfileId::UnitreeG1Dex1,
+            profile_id: "unitree_g1_23dof_dex1".into(),
+            provenance: EnvironmentMode::Sim,
+            format: crate::closed_loop::DatasetFormat::LeRobotV3,
+            cloud_records: vec![],
+            dataset_root: release_dir.clone(),
+            files: std::collections::BTreeMap::new(),
+            bundle_sha256: "0".repeat(64),
+            qa: crate::closed_loop::QaMetrics {
+                total_frames: 0,
+                dropped_frames: 0,
+                missing_camera_frames: 0,
+                actual_hz: 30.0,
+                target_hz: 30.0,
+            },
+            created_at_utc: "2026-01-01T00:00:00.000Z".into(),
+        };
+        let built = publish_staged_release_with(
+            StagingDirGuard::new(staging_2),
+            &release_dir,
+            |_| Ok(fake_manifest.clone()),
+        )
+        .expect("retry publish into same release_dir must succeed");
+        assert_eq!(built.release_id, "rel-atomic");
+        assert!(release_dir.join("meta/info.json").is_file());
     }
 }
