@@ -531,3 +531,64 @@ fn unreadable_record_folder_reports_permissions_not_a_missing_record() {
     assert!(!text.contains("No run record"), "{text}");
     assert!(!text.contains("Export folder not found"), "{text}");
 }
+
+#[test]
+fn ui_node_text_omits_unobserved_live_metrics_and_hides_stale_snapshot_notice() {
+    use dorobot_studio_core::live_status::{parse_snapshot, LiveEvent, LiveRun};
+    use std::time::Instant;
+
+    let fixture = Fixture::empty();
+    fixture
+        .write("nodes.txt", "{\"node\":\"g1_status\",\"status\":\"Unknown\"}\n")
+        .write("logs.txt", "03:38:17 stdout g1_status: seq=1\n");
+    let live_like = record::load(fixture.path()).unwrap();
+    let zh_live = report::node_text_for_ui(&live_like, true, true);
+    assert!(zh_live.contains("g1_status"), "{zh_live}");
+    assert!(zh_live.contains("状态未报"), "{zh_live}");
+    assert!(zh_live.contains("1 条日志"), "{zh_live}");
+    assert!(!zh_live.contains("unknown"), "{zh_live}");
+
+    let offline_fixture = Fixture::empty();
+    offline_fixture
+        .write(
+            "nodes.txt",
+            "{\"node\":\"g1_status\",\"status\":\"Running\",\"pid\":589530,\"cpu\":\"31.9%\",\"memory\":\"162 MB\",\"restarts\":0}\n",
+        )
+        .write("logs.txt", "03:38:17 stdout g1_status: seq=1\n");
+    let offline = record::load(offline_fixture.path()).unwrap();
+    let zh_off = report::node_text_for_ui(&offline, false, true);
+    assert!(zh_off.contains("运行中"), "{zh_off}");
+    assert!(zh_off.contains("PID 589530"), "{zh_off}");
+    assert!(zh_off.contains("CPU 31.9%"), "{zh_off}");
+    assert!(zh_off.contains("162 MB"), "{zh_off}");
+    assert!(zh_off.contains("重启 0 次"), "{zh_off}");
+
+    // 快照恢复提示：没有日志正文时保留；收到实时日志后自动过滤。
+    let snap = parse_snapshot(
+        r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{"dataflow_id":"flow-1","events":10,"nodes":[{"node_id":"g1_status","events":10}]}]}"#,
+    )
+    .unwrap();
+    let mut run = LiveRun::new();
+    let now = Instant::now();
+    run.begin("robot-g1-01@192.168.1.100:7447", now);
+    run.seed(&snap.runs[0], false, now);
+    assert!(
+        report::live_notice_text_for_ui(&run, true).contains("只有节点摘要，没有日志正文"),
+        "expected snapshot-only notice before logs arrive"
+    );
+    run.feed_event(
+        LiveEvent {
+            dataflow_id: Some("flow-1".into()),
+            node_id: Some("g1_status".into()),
+            level: "STDOUT".into(),
+            timestamp: Some("2026-12-31T03:38:17Z".into()),
+            target: None,
+            message: "seq=1".into(),
+        },
+        now,
+    );
+    assert!(
+        !report::live_notice_text_for_ui(&run, true).contains("只有节点摘要，没有日志正文"),
+        "stale snapshot notice must disappear once live logs arrive"
+    );
+}

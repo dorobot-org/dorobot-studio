@@ -1457,6 +1457,7 @@ script_mod! {
                                 strip_run := StripText{}
                                 strip_summary := StripText{}
                                 strip_toggle := mod.widgets.ux.ToolButton{height: 26 min_height: 26 text: "Expand"}
+                                strip_details := mod.widgets.ux.ToolButton{height: 26 min_height: 26 text: "Details"}
                             }
                             // 故障与链路说明各占一行：一个是「这次运行里出了什么」，
                             // 一个是「这条链路本身怎么了」。混成一句会让人以为是
@@ -1488,7 +1489,6 @@ script_mod! {
                                         empty_text: "Board address · host:port"}
                                     strip_connect := mod.widgets.ux.ToolButton{text: "Connect"}
                                     strip_stop := mod.widgets.ux.ToolButton{text: "Disconnect"}
-                                    strip_details := mod.widgets.ux.ToolButton{text: "Details"}
                                 }
                             }
                         }
@@ -1898,6 +1898,12 @@ pub struct App {
     /// 会停在旧语言上，直到下一次数据变化才跟上。
     #[rust]
     strip_lang: Option<Language>,
+    /// 从底部「详情」跳入 `node_status` 前所在的面板 ID；再点一次「退出详情」时返回此处。
+    #[rust]
+    strip_details_return_panel: Option<String>,
+    /// 上次同步「详情 / 退出详情」按钮时的激活状态。
+    #[rust]
+    strip_details_drawn_active: Option<bool>,
     #[rust]
     chrome_pill_sig: Option<(u64, bool, bool, Language)>,
     /// 当前激活的工作流轨道（仿真闭环 vs 实机 / 20T 端侧闭环）。
@@ -2730,17 +2736,7 @@ impl App {
             "sidebar_cloud_status",
             "host_global_settings_modal",
             "leave_guard_modal",
-            "pages.node_status.top.badge",
-            "pages.node_status.live_state",
-            "pages.node_status.source",
-            "pages.node_status.detail",
-            "pages.node_status.caption_state",
-            "pages.node_status.notice",
-            "pages.node_status.body.failure_card.failure",
-            "pages.node_status.body.nodes_card.nodes_title",
-            "pages.node_status.body.nodes_card.nodes",
-            "pages.node_status.body.logs_card.logs_head.logs_title",
-            "pages.node_status.body.logs_card.logs",
+            "pages.node_status",
         ] {
             protect(path);
         }
@@ -2753,6 +2749,7 @@ impl App {
             "node_strip.strip_head.strip_device",
             "node_strip.strip_head.strip_run",
             "node_strip.strip_head.strip_summary",
+            "node_strip.strip_head.strip_details",
             "node_strip.strip_failure",
             "node_strip.strip_note",
             "node_strip.strip_body.strip_nodes",
@@ -3121,9 +3118,9 @@ impl App {
                     (ids!(node_strip.strip_body.strip_nodes), frame::Themed::Text),
                     (ids!(node_strip.strip_body.strip_logs), frame::Themed::Text),
                     (ids!(node_strip.strip_head.strip_toggle), frame::Themed::Both),
+                    (ids!(node_strip.strip_head.strip_details), frame::Themed::Both),
                     (ids!(node_strip.strip_body.strip_actions.strip_connect), frame::Themed::Both),
                     (ids!(node_strip.strip_body.strip_actions.strip_stop), frame::Themed::Both),
-                    (ids!(node_strip.strip_body.strip_actions.strip_details), frame::Themed::Both),
                     // 地址框是项目的 `WorkflowInput`：它只声明了 `draw_bg.light`，
                     // 因此只推 Bg。少了这一条，亮色下就是这个面板唯一的深底黑字。
                     (ids!(node_strip.strip_body.strip_actions.strip_addr), frame::Themed::Bg),
@@ -3155,15 +3152,20 @@ impl App {
         }
 
         let model = self.strip.model_with(self.strip_view, self.strip.error());
-        // 模型没变、语言也没变，才跳过：`set_text` 会触发布局，每帧重写等于每帧
-        // 重排一次；但切语言时必须重写，否则这一条会停在旧语言上。
-        if self.strip_drawn.as_ref() == Some(&model) && self.strip_lang == Some(self.language) {
+        let details_active = self.plugins.selected() == Some("node_status");
+        // 模型没变、语言也没变、详情页激活态也没变，才跳过：`set_text` 会触发布局，
+        // 每帧重写等于每帧重排一次；但切语言或进出详情页时必须重写。
+        if self.strip_drawn.as_ref() == Some(&model)
+            && self.strip_lang == Some(self.language)
+            && self.strip_details_drawn_active == Some(details_active)
+        {
             // 文字没变也可能要重画：主题刚换过。此时一个 label 都不必重写，
             // 但必须请一次重绘，让新底色真的画出来。
             return theme_changed;
         }
         self.strip_drawn = Some(model.clone());
         self.strip_lang = Some(self.language);
+        self.strip_details_drawn_active = Some(details_active);
 
         // 观测数据（节点行、日志行、设备名、运行名、地址）一律原样写；只有界面
         // 措辞过词典。词典认不出的句子原样返回，所以这里给整段也行——代价只是
@@ -3188,6 +3190,14 @@ impl App {
         self.ui
             .button(cx, ids!(node_strip.strip_head.strip_toggle))
             .set_text(cx, &i18n::text(self.language, self.strip_view.toggle_label()));
+        let details_label = if details_active {
+            "Exit details"
+        } else {
+            "Details"
+        };
+        self.ui
+            .button(cx, ids!(node_strip.strip_head.strip_details))
+            .set_text(cx, &i18n::text(self.language, details_label));
 
         // 故障就地一行，不抢焦点、不遮挡主画面；链路自己的说明另起一行。
         let failure = self.ui.label(cx, ids!(node_strip.strip_failure));
@@ -3515,6 +3525,7 @@ mod navigation_tests {
             // 否则 `--tests` 构建缺字段，而 `--bin` 构建照样通过。
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
+            strip_details_return_panel: None, strip_details_drawn_active: None,
             chrome_pill_sig: None,
             flow_track: WorkflowTrack::Sim, flow_drawn: None, live_controls_drawn: None,
             wayland_ascii: WaylandAsciiFallback::default(),
@@ -3732,6 +3743,7 @@ mod navigation_tests {
             monitor_open: false, sidebar_width: 268.0, resizing_sidebar: false, sidebar_resize_hovered: false, data_screen: Screen::Library,
             strip: StripSession::new(), strip_view: StripView::Collapsed,
             strip_drawn: None, strip_theme: None, strip_addr_seeded: false, strip_lang: None,
+            strip_details_return_panel: None, strip_details_drawn_active: None,
             chrome_pill_sig: None,
             flow_track: WorkflowTrack::Sim, flow_drawn: None, live_controls_drawn: None,
             wayland_ascii: WaylandAsciiFallback::default(),
@@ -5450,19 +5462,47 @@ impl MatchEvent for App {
         }
         if self
             .ui
-            .button(cx, ids!(node_strip.strip_body.strip_actions.strip_details))
+            .button(cx, ids!(node_strip.strip_head.strip_details))
             .clicked(actions)
         {
-            // 把眼下这条**连同它此刻的事实**点过去：详情页认它，不认自己的
-            // 「第一条」；发布者已经退出时也照旧看得到那一屏，不必重新连接。
-            if let Some(request) = self.strip.details_request() {
-                live_status::request_details(request);
+            if self.plugins.selected() == Some("node_status") {
+                // 已在详情页时再次点击：退出详情，切回进入详情前的页面。
+                let target = self
+                    .strip_details_return_panel
+                    .take()
+                    .filter(|id| id != "node_status");
+                match target {
+                    Some(panel_id) => {
+                        if let Err(error) = self.plugins.select(&panel_id) {
+                            ::log::warn!("{error}");
+                            self.plugins.follow_navigation();
+                        }
+                    }
+                    None => {
+                        self.plugins.follow_navigation();
+                    }
+                }
+            } else {
+                // 记录来源页面，进入详情时自动收起底部状态条，避免遮挡节点与日志。
+                self.strip_details_return_panel = self
+                    .plugins
+                    .selected()
+                    .filter(|id| *id != "node_status")
+                    .map(str::to_string);
+                // 把眼下这条**连同它此刻的事实**点过去：详情页认它，不认自己的
+                // 「第一条」；发布者已经退出时也照旧看得到那一屏，不必重新连接。
+                if let Some(request) = self.strip.details_request() {
+                    live_status::request_details(request);
+                }
+                self.strip_view = StripView::Collapsed;
+                self.open_panel(PanelDescriptor {
+                    id: "node_status",
+                    title: "Node status & logs",
+                    legacy_screen: None,
+                });
             }
-            self.open_panel(PanelDescriptor {
-                id: "node_status",
-                title: "Node status & logs",
-                legacy_screen: None,
-            });
+            self.strip_drawn = None;
+            self.strip_details_drawn_active = None;
             dirty = true;
         }
         if self.ui.button(cx, ids!(help_toggle)).clicked(actions) { self.workflow_help = !self.workflow_help; dirty = true; }

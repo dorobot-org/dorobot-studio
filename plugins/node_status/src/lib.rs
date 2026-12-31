@@ -23,6 +23,7 @@ pub mod record;
 pub mod report;
 
 use dorobot_studio_core::api::Backend;
+use dorobot_studio_core::i18n::Language;
 use dorobot_studio_core::ui::frame::{self, apply_light, Themed};
 use dorobot_studio_plugin::*;
 use record::{ExportRecord, LoadError};
@@ -85,6 +86,9 @@ impl StudioPlugin for NodeStatusPlugin {
                     live_reported: String::new(),
                     live_flow: None,
                     live_failures: Vec::new(),
+                    pending_live_addr: None,
+                    language: Language::Chinese,
+                    lang_applied: None,
                 }))
             }
             _ => Err(format!("未知节点状态面板：{panel}")),
@@ -149,8 +153,8 @@ script_mod! {
                     text_style:mod.widgets.ux.TEXT_CHIP{}
                     get_color: fn(){ return mix(#xB0B0B8, #x5B5B63, self.light) }
                 }}
-            spacer_fill := View{width:Fill height:1.0}
-            path_input := TextInput{width:Fill height:32 empty_text:"Export folder (the one holding meta.json)"}
+            spacer_fill := View{width:16.0 height:1.0}
+            path_input := TextInput{width:Fill height:32 empty_text:"Export folder (meta.json)"}
             load_path := mod.widgets.ux.ToolButton{text:"Load folder"}
             browse := mod.widgets.ux.ToolButton{text:"Choose folder…"}
             reload := mod.widgets.ux.ToolButton{text:"Reload"}
@@ -232,6 +236,12 @@ struct NodeStatusPanel {
     live_flow: Option<String>,
     /// 已经记录过失败的节点，避免每帧重复写日志。
     live_failures: Vec<String>,
+    /// 从底部状态条跳入详情页时待回填到 `live_addr` 输入框的地址（只填一次）。
+    pending_live_addr: Option<String>,
+    /// 宿主当前语言，由 `sync` 注入。
+    language: Language,
+    /// 上次同步静态按钮/占位符文案时的语言，避免每帧重复改写。
+    lang_applied: Option<Language>,
 }
 
 impl NodeStatusPanel {
@@ -324,6 +334,59 @@ impl NodeStatusPanel {
             (ids!(live_stop), Themed::Both),
         ];
         apply_light(cx, &self.root, items, light);
+    }
+
+    fn sync_language(&mut self, cx: &mut Cx) {
+        if self.lang_applied == Some(self.language) {
+            return;
+        }
+        self.lang_applied = Some(self.language);
+        let zh = self.language == Language::Chinese;
+        self.root
+            .label(cx, ids!(page_title))
+            .set_text(cx, if zh { "节点状态与日志" } else { "Node status & logs" });
+        self.root.text_input(cx, ids!(path_input)).set_empty_text(
+            cx,
+            if zh {
+                "导出目录（含 meta.json）"
+            } else {
+                "Export folder (meta.json)"
+            }
+            .to_string(),
+        );
+        self.root
+            .button(cx, ids!(load_path))
+            .set_text(cx, if zh { "加载目录" } else { "Load folder" });
+        self.root
+            .button(cx, ids!(browse))
+            .set_text(cx, if zh { "选择目录…" } else { "Choose folder…" });
+        self.root
+            .button(cx, ids!(reload))
+            .set_text(cx, if zh { "刷新" } else { "Reload" });
+        self.root.text_input(cx, ids!(live_addr)).set_empty_text(
+            cx,
+            if zh {
+                "板卡地址 · [robot@]host[:port]（例如 tdpi@192.168.1.100）"
+            } else {
+                "Board address · [robot@]host[:port] (e.g. tdpi@192.168.1.100)"
+            }
+            .to_string(),
+        );
+        self.root
+            .button(cx, ids!(live_connect))
+            .set_text(cx, if zh { "连接" } else { "Connect" });
+        self.root
+            .button(cx, ids!(live_stop))
+            .set_text(cx, if zh { "断开连接" } else { "Disconnect" });
+        self.root
+            .label(cx, ids!(failure_title))
+            .set_text(cx, if zh { "故障节点" } else { "Failed nodes" });
+        self.root
+            .button(cx, ids!(next_node))
+            .set_text(cx, if zh { "切换节点" } else { "Next node" });
+        self.root
+            .button(cx, ids!(all_nodes))
+            .set_text(cx, if zh { "全部节点" } else { "All nodes" });
     }
 
     fn cycle_filter(&mut self) {
@@ -471,6 +534,9 @@ impl NodeStatusPanel {
         // 从这一刻起这条选择是点名的：即使链路上还没出现它，也不能退回第一条。
         self.live_pinned = true;
         self.live_flow = Some(request.flow.clone());
+        if !request.address.trim().is_empty() {
+            self.pending_live_addr = Some(request.address.clone());
+        }
 
         if self.link_is_open(&request.address) {
             let same_link = self
@@ -592,23 +658,29 @@ impl NodeStatusPanel {
     /// 画实时视图。与离线导入共用 [`render_record`]，所以同一份数据在两处读起来
     /// 完全一致；区别只在徽标、来源行与状态行。
     fn render_live(&mut self, cx: &mut Cx) {
+        let zh = self.language == Language::Chinese;
         self.live_drawn = self.live_run.generation();
         self.root
-        .label(cx, ids!(badge))
-        .set_text(cx, report::live_badge(&self.live_run));
+            .label(cx, ids!(badge))
+            .set_text(cx, report::live_badge_l10n(&self.live_run, zh));
+        let state_text = report::live_state_line_l10n(&self.live_run, zh);
         self.root
-        .label(cx, ids!(live_state))
-        .set_text(cx, &report::live_state_line(&self.live_run));
+            .widget(cx, ids!(live_state))
+            .set_visible(cx, !state_text.is_empty());
         self.root
-        .label(cx, ids!(source))
-        .set_text(cx, &report::live_source_line(&self.live_run));
+            .label(cx, ids!(live_state))
+            .set_text(cx, &state_text);
         self.root
-        .label(cx, ids!(detail))
-        .set_text(cx, &report::live_detail_line(&self.live_run));
-        // 实时流没有采集记录，「采集状态」这一行留空而不是编一个出来。
+            .label(cx, ids!(source))
+            .set_text(cx, &report::live_source_line_l10n(&self.live_run, zh));
+        self.root
+            .label(cx, ids!(detail))
+            .set_text(cx, &report::live_detail_line_l10n(&self.live_run, zh));
+        // 实时流没有采集记录，隐藏「采集状态」行避免撑出多余空白。
         self.root.label(cx, ids!(caption_state)).set_text(cx, "");
+        self.root.widget(cx, ids!(caption_state)).set_visible(cx, false);
 
-        let mut notice = report::live_notice_text(&self.live_run);
+        let mut notice = report::live_notice_text_for_ui(&self.live_run, zh);
         if let Some(error) = self.live_error.as_deref() {
             if !notice.is_empty() {
                 notice.push('\n');
@@ -634,29 +706,41 @@ impl NodeStatusPanel {
                 .map(|row| row.node.clone())
                 .or_else(|| record.nodes.first().map(|row| row.node.clone()));
         }
-        render_record(cx, &self.root, &record, self.live_filter.as_deref());
+        render_record_l10n(cx, &self.root, &record, self.live_filter.as_deref(), true, zh);
     }
 
     fn render(&mut self, cx: &mut Cx) {
-        // 配色先同步：即使实时视图接管，`live_state` 等标签也要有正确的前景色。
+        // 配色与语言先同步：即使实时视图接管，标题、按钮与状态行也要一致。
         self.sync_theme(cx);
+        self.sync_language(cx);
+        if let Some(addr) = self.pending_live_addr.take() {
+            self.root.text_input(cx, ids!(live_addr)).set_text(cx, &addr);
+        }
         // 实时视图与离线导入走同一条根标签路径，只是数据来源不同。
         if self.live_owns_view() {
             self.render_live(cx);
             return;
         }
-        // 交还离线视图时清掉实时专用行，避免残留上一屏的状态文字。
+        let zh = self.language == Language::Chinese;
+        // 交还离线视图时隐藏实时专用行，避免残留上一屏的状态文字或多余空行。
         self.root.label(cx, ids!(live_state)).set_text(cx, "");
+        self.root.widget(cx, ids!(live_state)).set_visible(cx, false);
         self.root
             .label(cx, ids!(badge))
-            .set_text(cx, report::offline_badge());
+            .set_text(cx, report::offline_badge_l10n(zh));
         match (&self.record, &self.error) {
             (_, Some(error)) => {
                 self.root.label(cx, ids!(source)).set_text(cx, error);
-                self.root
-                    .label(cx, ids!(detail))
-                    .set_text(cx, "Choose the folder an export wrote (meta.json, nodes.txt, logs.txt).");
+                self.root.label(cx, ids!(detail)).set_text(
+                    cx,
+                    if zh {
+                        "请选择导出目录（内含 meta.json、nodes.txt、logs.txt）。"
+                    } else {
+                        "Choose the folder an export wrote (meta.json, nodes.txt, logs.txt)."
+                    },
+                );
                 self.root.label(cx, ids!(caption_state)).set_text(cx, "");
+                self.root.widget(cx, ids!(caption_state)).set_visible(cx, false);
                 self.root.label(cx, ids!(notice)).set_text(cx, "");
                 self.root.widget(cx, ids!(notice)).set_visible(cx, false);
                 clear_body(cx, &self.root);
@@ -664,29 +748,40 @@ impl NodeStatusPanel {
             (Some(record), None) => {
                 self.root
                     .label(cx, ids!(source))
-                    .set_text(cx, &report::source_line(record));
+                    .set_text(cx, &report::source_line_l10n(record, zh));
                 self.root
                     .label(cx, ids!(detail))
-                    .set_text(cx, &report::detail_line(record));
+                    .set_text(cx, &report::detail_line_l10n(record, zh));
+                let cap = report::capture_line_l10n(record, zh);
+                self.root.label(cx, ids!(caption_state)).set_text(cx, &cap);
                 self.root
-                    .label(cx, ids!(caption_state))
-                    .set_text(cx, &report::capture_line(record));
+                    .widget(cx, ids!(caption_state))
+                    .set_visible(cx, !cap.is_empty());
                 let notice = report::notice_text(record);
                 let has_notice = !notice.is_empty();
                 self.root.label(cx, ids!(notice)).set_text(cx, &notice);
                 self.root.widget(cx, ids!(notice)).set_visible(cx, has_notice);
-                render_record(cx, &self.root, record, self.filter.as_deref());
+                render_record_l10n(cx, &self.root, record, self.filter.as_deref(), false, zh);
             }
             (None, None) => {
                 self.root.label(cx, ids!(source)).set_text(
                     cx,
-                    "Offline export · no folder imported yet. Nothing here is live.",
+                    if zh {
+                        "离线导入 · 尚未选择导出目录，当前无实时数据。"
+                    } else {
+                        "Offline export · no folder imported yet. Nothing here is live."
+                    },
                 );
                 self.root.label(cx, ids!(detail)).set_text(
                     cx,
-                    "Import a dorobot status --export folder to read that run's node states and logs.",
+                    if zh {
+                        "导入 `dorobot status --export` 生成的目录即可离线查看节点状态与日志。"
+                    } else {
+                        "Import a dorobot status --export folder to read that run's node states and logs."
+                    },
                 );
                 self.root.label(cx, ids!(caption_state)).set_text(cx, "");
+                self.root.widget(cx, ids!(caption_state)).set_visible(cx, false);
                 self.root.label(cx, ids!(notice)).set_text(cx, "");
                 self.root.widget(cx, ids!(notice)).set_visible(cx, false);
                 clear_body(cx, &self.root);
@@ -720,34 +815,49 @@ pub(crate) fn clear_body(cx: &mut Cx, page: &WidgetRef) {
 
 /// 把一个记录画进结果区。离线导入与实时订阅共用，保证同一份数据在两处
 /// 读起来完全一致（同样的失败卡片、节点表、日志筛选规则）。
-pub(crate) fn render_record(
+pub(crate) fn render_record_l10n(
     cx: &mut Cx,
     page: &WidgetRef,
     record: &ExportRecord,
     filter: Option<&str>,
+    is_live: bool,
+    zh: bool,
 ) {
     let failed = record.failed_nodes().count();
     page.widget(cx, ids!(failure_card))
-    .set_visible(cx, failed > 0);
+        .set_visible(cx, failed > 0);
     page.label(cx, ids!(failure))
-    .set_text(cx, &report::failure_text(record));
+        .set_text(cx, &report::failure_text_l10n(record, zh));
 
     page.widget(cx, ids!(nodes_card)).set_visible(cx, true);
-    page.label(cx, ids!(nodes_title))
-    .set_text(cx, &format!("Nodes · {}", record.nodes.len()));
-    page.label(cx, ids!(nodes)).set_text(cx, &report::node_text(record));
+    page.label(cx, ids!(nodes_title)).set_text(
+        cx,
+        &if zh {
+            format!("节点 · {}", record.nodes.len())
+        } else {
+            format!("Nodes · {}", record.nodes.len())
+        },
+    );
+    page.label(cx, ids!(nodes))
+        .set_text(cx, &report::node_text_for_ui(record, is_live, zh));
 
     page.widget(cx, ids!(logs_card)).set_visible(cx, true);
-    page.label(cx, ids!(logs_title))
-    .set_text(cx, &format!("Logs · {}", record.logs.len()));
+    page.label(cx, ids!(logs_title)).set_text(
+        cx,
+        &if zh {
+            format!("日志 · {}", record.logs.len())
+        } else {
+            format!("Logs · {}", record.logs.len())
+        },
+    );
     page.label(cx, ids!(logs))
-    .set_text(cx, &report::log_text(record, filter));
+        .set_text(cx, &report::log_text_l10n(record, filter, zh));
     // 只要记录里有节点就显示 Next node：单节点时点过 All nodes 之后，
     // 用户还得能回到那个节点的日志视图。
     page.widget(cx, ids!(next_node))
-    .set_visible(cx, !record.nodes.is_empty());
+        .set_visible(cx, !record.nodes.is_empty());
     page.widget(cx, ids!(all_nodes))
-    .set_visible(cx, filter.is_some());
+        .set_visible(cx, filter.is_some());
 }
 
 /// 只凭内存里的快照摆出这一屏：**不订阅、不探测、不重连**。
@@ -835,10 +945,11 @@ impl PluginPanel for NodeStatusPanel {
         Some(Self::template(vm))
     }
 
-    fn sync(&mut self, cx: &mut Cx, _context: &PanelContext<'_>) {
+    fn sync(&mut self, cx: &mut Cx, context: &PanelContext<'_>) {
         // 读 socket 就放在这里：`sync` 由宿主既有的播放定时器驱动，不在任何
         // 控件的事件遍历中间，随后 `render` 走的是与离线导入相同的那条根标签
         // 路径。没有额外的子 widget，也没有第二个绘制入口。
+        self.language = context.language;
         self.drive_live();
         self.render(cx);
     }
