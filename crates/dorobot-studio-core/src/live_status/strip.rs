@@ -201,13 +201,21 @@ impl StripModel {
                     .filter(|node| node.health() == LiveHealth::Failed)
                     .count();
                 let total = run.nodes().len();
-                let summary = match (total, failed) {
+                let total_pending: u64 = run
+                    .nodes()
+                    .iter()
+                    .filter_map(|node| node.pending_messages)
+                    .sum();
+                let mut summary = match (total, failed) {
                     (0, _) => "No nodes yet".to_string(),
                     (1, 0) => "1 node · no failures".to_string(),
                     (1, _) => format!("1 node · {failed} failed"),
                     (_, 0) => format!("{total} nodes · no failures"),
                     (_, failed) => format!("{total} nodes · {failed} failed"),
                 };
+                if total_pending > 0 {
+                    summary.push_str(&format!(" · backlog {total_pending}"));
+                }
                 (format!("Run {}", short(id)), summary, failure_line(run))
             }
         };
@@ -329,14 +337,32 @@ fn failure_line(run: &LiveRun) -> Option<String> {
 /// 只有 coordinator 的权威状态能写 `Running`/`Stopped`，daemon 的退出记录写 `Failed`；
 /// 仅收到日志行且没有权威状态的节点写 `unknown`——绝不编造 `Running`。
 fn node_line(node: &super::run::LiveNode) -> String {
+    let rate = node.format_rate();
+    let pending = node.pending_messages;
     match node.health() {
-        LiveHealth::Running => format!("● {} · Running · {} events", node.node, node.events),
-        LiveHealth::Stopped => format!("○ {} · Stopped · {} events", node.node, node.events),
+        LiveHealth::Running => match (rate, pending) {
+            (Some(r), Some(q)) => format!(
+                "● {} · Running · {r}/s · queue {q} · {} events",
+                node.node, node.events
+            ),
+            (Some(r), None) => format!("● {} · Running · {r}/s · {} events", node.node, node.events),
+            (None, Some(q)) => {
+                format!("● {} · Running · queue {q} · {} events", node.node, node.events)
+            }
+            (None, None) => format!("● {} · Running · {} events", node.node, node.events),
+        },
+        LiveHealth::Stopped => match rate {
+            Some(r) => format!("○ {} · Stopped · {r}/s · {} events", node.node, node.events),
+            None => format!("○ {} · Stopped · {} events", node.node, node.events),
+        },
         LiveHealth::Failed => match node.exit_code {
             Some(code) => format!("● {} · Failed · exit {code}", node.node),
             None => format!("● {} · Failed", node.node),
         },
-        LiveHealth::Unknown => format!("· {} · unknown · {} events", node.node, node.events),
+        LiveHealth::Unknown => match rate {
+            Some(r) => format!("· {} · unknown · {r}/s · {} events", node.node, node.events),
+            None => format!("· {} · unknown · {} events", node.node, node.events),
+        },
     }
 }
 
@@ -764,6 +790,39 @@ mod tests {
                 "● g1_status · Running · 4 events",
                 "○ old_node · Stopped · 1 events",
             ]
+        );
+    }
+
+    #[test]
+    fn strip_renders_rate_and_queue_backlog_in_summary_and_nodes() {
+        let now = Instant::now();
+        let seed = crate::live_status::parse_snapshot(
+            r#"{"schema":"dorobot-live-status/2","host":"tdpi","state":"streaming","runs":[{
+                "dataflow_id":"flow-q-1","events":20,
+                "nodes":[
+                    {"node_id":"g1_status","events":20,"status":"Running","input_rate_hz":10.0,"pending_messages":5}
+                ]
+            }]}"#,
+        )
+        .expect("seed");
+        let mut run = LiveRun::new();
+        run.begin("tdpi:7447", now);
+        run.set_hostname("tdpi");
+        run.refresh_snapshot_run(&seed.runs[0], now);
+
+        let flows = [flow("flow-q-1", 1, 0)];
+        let model = StripModel::build(StripInputs {
+            address: Some("tdpi:7447"),
+            view: StripView::Expanded,
+            selection: Some("flow-q-1"),
+            flows: &flows,
+            run: Some(&run),
+            state: LiveState::Streaming,
+        });
+        assert_eq!(model.summary, "1 node · no failures · backlog 5");
+        assert_eq!(
+            model.nodes,
+            vec!["● g1_status · Running · 10.0/s · queue 5 · 20 events"]
         );
     }
 }

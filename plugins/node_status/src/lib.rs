@@ -1121,6 +1121,8 @@ mod tests {
             cpu: "0.0%".into(),
             memory: "1 MB".into(),
             restarts: "0".into(),
+            input_rate_tenth_hz: None,
+            pending_messages: None,
         }
     }
 

@@ -84,11 +84,20 @@ pub struct NodeRow {
     pub cpu: String,
     pub memory: String,
     pub restarts: String,
+    /// 实时输入/事件速率（十分之一 Hz，例如 `100` 表示 `10.0/s`）。
+    pub input_rate_tenth_hz: Option<u32>,
+    /// coordinator 上报的队列积压（`pending_messages`）。
+    pub pending_messages: Option<u64>,
 }
 
 impl NodeRow {
     pub fn health(&self) -> NodeHealth {
         NodeHealth::parse(&self.status)
+    }
+
+    pub fn format_rate(&self) -> Option<String> {
+        self.input_rate_tenth_hz
+            .map(|tenth| format!("{}.{}", tenth / 10, tenth % 10))
     }
 }
 
@@ -168,6 +177,8 @@ pub fn from_live(run: &LiveRun) -> ExportRecord {
             cpu: String::new(),
             memory: String::new(),
             restarts: String::new(),
+            input_rate_tenth_hz: node.input_rate_tenth_hz,
+            pending_messages: node.pending_messages,
         })
         .collect();
     ExportRecord {
@@ -585,6 +596,12 @@ fn parse_nodes(text: &str, warnings: &mut Vec<String>) -> Vec<NodeRow> {
             cpu: as_text(&value["cpu"]),
             memory: as_text(&value["memory"]),
             restarts: as_text(&value["restarts"]),
+            input_rate_tenth_hz: value
+                .get("input_rate_hz")
+                .and_then(Value::as_f64)
+                .filter(|r| r.is_finite() && *r >= 0.0)
+                .map(|r| (r * 10.0).round().min(u32::MAX as f64) as u32),
+            pending_messages: value.get("pending_messages").and_then(Value::as_u64),
         });
     }
     if skipped > 0 {
