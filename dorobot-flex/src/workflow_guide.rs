@@ -200,6 +200,10 @@ pub fn resolve_with_real_capture(
             "aisle_run" => (WorkflowTrack::Sim, Some(2)),
             "dviz_view" | "dviz_nav" | "aisle_evidence" => (WorkflowTrack::Sim, Some(3)),
             "node_status" | "hardware_live_mirror" => (WorkflowTrack::Real, Some(3)),
+            "slam_nav_console" => match preferred {
+                WorkflowTrack::Real => (WorkflowTrack::Real, Some(3)),
+                WorkflowTrack::Sim => (WorkflowTrack::Sim, None),
+            },
             "nexus_train" | "nexus_rollout" => (preferred, Some(2)),
             "page_diagnostics" => (preferred, Some(3)),
             _ => (preferred, None),
@@ -421,7 +425,7 @@ mod tests {
                 Screen::Library,
                 false
             ),
-            (WorkflowTrack::Real, None)
+            (WorkflowTrack::Real, Some(3))
         );
     }
 

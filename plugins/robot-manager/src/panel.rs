@@ -135,6 +135,7 @@ pub struct RobotManagerPanel {
     unified_teleop_btns: Vec<(WidgetRef, Option<String>)>,
     last_host_estop_epoch: u64,
     last_host_estop_clear_epoch: u64,
+    rearm_feedback: Option<String>,
     hw_loader: dorobot_studio_core::data::robot_model::RobotModelLoader,
     hw_urdf_loaded: Option<(PathBuf, PathBuf)>,
     hw_urdf_ready: bool,
@@ -147,6 +148,7 @@ pub struct RobotManagerPanel {
     mirror_model_error: Option<String>,
     operate_localizer: dorobot_studio_core::i18n::Localizer,
     pending_leave: Option<RmPendingLeave>,
+    pending_physical_delete: Option<String>,
     selected_list_item: Option<RmSelectedListItem>,
     unified_inspect_btns: Vec<(WidgetRef, RmSelectedListItem)>,
     list_insp_close_btn: Option<WidgetRef>,
@@ -890,6 +892,12 @@ impl RobotManagerPanel {
         })
     }
     pub fn create(vm: &mut ScriptVm) -> Self {
+        Self::create_with_physical(vm, crate::physical_tab::PhysicalTabState::load_default())
+    }
+    pub(crate) fn create_with_physical(
+        vm: &mut ScriptVm,
+        physical: crate::physical_tab::PhysicalTabState,
+    ) -> Self {
         let value = Self::template(vm);
         Self {
             root: WidgetRef::script_from_value(vm, value),
@@ -938,7 +946,7 @@ impl RobotManagerPanel {
             sim_play_started: None,
             sim_frame_idx: 0,
             refresh_spin_started: None,
-            physical: crate::physical_tab::PhysicalTabState::load_default(),
+            physical,
             fleet_cards_sig: String::new(),
             fleet_edit_btns: Vec::new(),
             fleet_probe_btns: Vec::new(),
@@ -959,6 +967,7 @@ impl RobotManagerPanel {
             unified_teleop_btns: Vec::new(),
             last_host_estop_epoch: dorobot_studio_core::whole_body::host_estop_epoch(),
             last_host_estop_clear_epoch: dorobot_studio_core::whole_body::host_estop_clear_epoch(),
+            rearm_feedback: None,
             hw_loader: dorobot_studio_core::data::robot_model::RobotModelLoader::default(),
             hw_urdf_loaded: None,
             hw_urdf_ready: false,
@@ -971,6 +980,7 @@ impl RobotManagerPanel {
             mirror_model_error: None,
             operate_localizer: dorobot_studio_core::i18n::Localizer::default(),
             pending_leave: None,
+            pending_physical_delete: None,
             selected_list_item: None,
             unified_inspect_btns: Vec::new(),
             list_insp_close_btn: None,
@@ -2043,6 +2053,7 @@ impl RobotManagerPanel {
             || backend.playback().live.is_some();
         self.teleop.trigger_estop();
         self.teleop_sim_grip_held = false;
+        self.rearm_feedback = None;
         if phys_active {
             self.last_host_estop_epoch =
                 dorobot_studio_core::whole_body::trigger_host_estop("robot_manager_teleop");
@@ -2065,12 +2076,7 @@ impl RobotManagerPanel {
         estop_btn.set_visible(cx, active);
         estop_btn.set_text(cx, self.tr("■ 急停", "■ E-STOP"));
         let host_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
-        let host_reason = dorobot_studio_core::whole_body::host_estop_reason();
-        let can_clear_host = matches!(
-            host_reason.as_str(),
-            "robot_manager_teleop" | "host_hotkey_estop"
-        );
-        let show_halted = self.teleop.state().estop_latched || (host_latched && can_clear_host);
+        let show_halted = self.teleop.state().estop_latched || host_latched;
         let light = dorobot_studio_core::ui::frame::light_mode() > 0.5;
         let badge = self.root.widget(cx, ids!(rm_header_estop_badge));
         if !badge.is_empty() {
@@ -2091,6 +2097,25 @@ impl RobotManagerPanel {
         self.root
             .widget(cx, ids!(rm_header_estop_divider))
             .set_visible(cx, active || show_halted);
+    }
+    fn open_physical_delete_confirm(&mut self, cx: &mut Cx, robot_id: String) {
+        self.pending = None;
+        self.pending_leave = None;
+        self.pending_physical_delete = Some(robot_id.clone());
+        self.reset_confirm_modal(cx);
+        self.root
+            .label(cx, ids!(rm_confirm_title))
+            .set_text(cx, self.tr("确认删除实机记录", "Confirm Delete Physical Robot"));
+        let msg = if self.language == Language::Chinese {
+            format!("确定要删除实体机器人记录 {robot_id} 吗？")
+        } else {
+            format!("Delete physical robot record {robot_id}?")
+        };
+        self.root.label(cx, ids!(rm_confirmation)).set_text(cx, &msg);
+        self.root
+            .button(cx, ids!(rm_accept))
+            .set_text(cx, self.tr("确认删除", "Delete"));
+        self.root.modal(cx, ids!(rm_confirm)).open(cx);
     }
     fn reset_confirm_modal(&mut self, cx: &mut Cx) {
         self.rm_ref_blocked_btns.clear();
@@ -3810,7 +3835,9 @@ impl RobotManagerPanel {
         self.root
             .label(cx, ids!(rm_teleop_pose_card))
             .set_text(cx, &pose_text);
-        let status_txt = if zh {
+        let status_txt = if let Some(fb) = &self.rearm_feedback {
+            fb.clone()
+        } else if zh {
             st.status.clone()
         } else {
             localize_teleop_status_en(&st.status)
@@ -3828,11 +3855,6 @@ impl RobotManagerPanel {
         self.root
             .button(cx, ids!(rm_teleop_rotate_pin_btn))
             .set_enabled(cx, st.running && st.pairing_pin.is_some());
-        let host_reason = dorobot_studio_core::whole_body::host_estop_reason();
-        let can_clear_host = matches!(
-            host_reason.as_str(),
-            "robot_manager_teleop" | "host_hotkey_estop"
-        );
         let teleop_rearm = self.root.button(cx, ids!(rm_teleop_rearm_btn));
         teleop_rearm.set_visible(cx, false);
         self.root
@@ -5813,6 +5835,7 @@ impl PluginPanel for RobotManagerPanel {
         if hc > self.last_host_estop_clear_epoch {
             self.last_host_estop_clear_epoch = hc;
             if !dorobot_studio_core::whole_body::is_host_estop_latched() {
+                self.rearm_feedback = None;
                 self.teleop.clear_estop();
                 self.teleop_sim_grip_held = false;
                 self.sync_teleop_tab(cx);
@@ -6310,34 +6333,33 @@ impl PluginPanel for RobotManagerPanel {
         if self.clicked(cx, ids!(rm_header_rearm_btn), a)
             || self.clicked(cx, ids!(rm_teleop_rearm_btn), a)
         {
-            if dorobot_studio_core::whole_body::is_host_estop_latched()
-                && matches!(
-                    dorobot_studio_core::whole_body::host_estop_reason().as_str(),
-                    "robot_manager_teleop" | "host_hotkey_estop"
-                )
-            {
-                match dorobot_robotics_ui::request_authorized_host_rearm() {
+            if dorobot_studio_core::whole_body::is_host_estop_latched() {
+                match dorobot_robotics_ui::request_authorized_host_rearm(
+                    self.last_host_estop_epoch,
+                ) {
                     Ok(true) => {
+                        self.rearm_feedback = None;
                         self.last_host_estop_clear_epoch =
                             dorobot_studio_core::whole_body::host_estop_clear_epoch();
                     }
                     Ok(false) => {
-                        let msg = self.tr(
-                            "已向后端请求复位确认，等待确认后解除全局急停…",
-                            "Rearm requested; waiting for backend confirmation before clearing host E-STOP…",
-                        );
-                        self.root
-                            .label(cx, ids!(rm_teleop_status_card))
-                            .set_text(cx, msg);
+                        let msg = self
+                            .tr(
+                                "已向后端请求复位确认，等待确认后解除全局急停…",
+                                "Rearm requested; waiting for backend confirmation before clearing host E-STOP…",
+                            )
+                            .to_string();
+                        self.rearm_feedback = Some(msg.clone());
+                        self.physical.status_text = msg;
                     }
                     Err(err) => {
-                        self.root
-                            .label(cx, ids!(rm_teleop_status_card))
-                            .set_text(cx, &err);
+                        self.rearm_feedback = Some(err.clone());
+                        self.physical.status_text = err;
                     }
                 }
             }
             if !dorobot_studio_core::whole_body::is_host_estop_latched() {
+                self.rearm_feedback = None;
                 self.teleop.clear_estop();
                 self.teleop_sim_grip_held = false;
             }
@@ -6348,6 +6370,7 @@ impl PluginPanel for RobotManagerPanel {
         if self.root.modal(cx, ids!(rm_confirm)).dismissed(a) {
             self.pending = None;
             self.pending_leave = None;
+            self.pending_physical_delete = None;
             self.reset_confirm_modal(cx);
         }
         if self.root.modal(cx, ids!(rm_confirm)).is_open() {
@@ -6394,6 +6417,7 @@ impl PluginPanel for RobotManagerPanel {
             if self.clicked(cx, ids!(rm_cancel), a) {
                 self.pending = None;
                 self.pending_leave = None;
+                self.pending_physical_delete = None;
                 self.reset_confirm_modal(cx);
                 self.root.modal(cx, ids!(rm_confirm)).close(cx);
             }
@@ -6405,6 +6429,32 @@ impl PluginPanel for RobotManagerPanel {
                     let snap = backend.robotics().cloned();
                     self.apply_pending_leave(cx, snap.as_ref(), target);
                     self.sync_header_estop(cx, backend);
+                } else if let Some(rid) = self.pending_physical_delete.take() {
+                    let was_editing =
+                        self.physical.editing_robot_id.as_deref() == Some(rid.as_str());
+                    if let Err(err) = self.physical.delete_robot(&rid) {
+                        self.physical.status_text = err;
+                    } else {
+                        if was_editing {
+                            self.clear_onboarding_form(cx);
+                        }
+                        if matches!(
+                            &self.selected_list_item,
+                            Some(RmSelectedListItem::Physical(id)) if id == &rid
+                        ) {
+                            self.selected_list_item = None;
+                        }
+                    }
+                    self.unified_list_sig.clear();
+                    self.list_insp_sig.clear();
+                    self.fleet_cards_sig.clear();
+                    if self.physical.tab == crate::physical_tab::RobotManagerTab::UnifiedList {
+                        if let Some(snap) = backend.robotics() {
+                            self.rebuild_unified_robot_cards(cx, snap);
+                        }
+                    } else {
+                        self.sync_physical_tab(cx);
+                    }
                 } else if let Some(intent) = self.pending.take() {
                     if let RoboticsIntent::ConfigureRobot(r) = &intent {
                         self.pending_configuration = Some(r.meta.reference.clone());
@@ -6589,14 +6639,7 @@ impl PluginPanel for RobotManagerPanel {
                 self.open_ref_blocked_modal(cx, &rid, blockers);
                 return true;
             }
-            if let Err(err) = self.physical.delete_robot(&rid) {
-                self.physical.status_text = err;
-            } else {
-                self.selected_list_item = None;
-            }
-            self.unified_list_sig.clear();
-            self.list_insp_sig.clear();
-            self.rebuild_unified_robot_cards(cx, &s);
+            self.open_physical_delete_confirm(cx, rid);
             return true;
         }
         if let Some(copy_val) = self
@@ -7122,11 +7165,13 @@ impl PluginPanel for RobotManagerPanel {
                 self.sync_header_estop(cx, backend);
                 return true;
             }
+            self.rearm_feedback = None;
             self.start_teleop_test(cx, true, 0);
             self.sync_header_estop(cx, backend);
             return true;
         }
         if self.clicked(cx, ids!(rm_teleop_stop_btn), a) {
+            self.rearm_feedback = None;
             self.teleop.stop();
             self.teleop_sim_grip_held = false;
             self.teleop_sim_gripper_closed = false;
@@ -7356,13 +7401,7 @@ impl PluginPanel for RobotManagerPanel {
                 self.open_ref_blocked_modal(cx, &robot_id, blockers);
                 return true;
             }
-            let was_editing = self.physical.editing_robot_id.as_deref() == Some(robot_id.as_str());
-            if let Err(err) = self.physical.delete_robot(&robot_id) {
-                self.physical.status_text = err;
-            } else if was_editing {
-                self.clear_onboarding_form(cx);
-            }
-            self.sync_physical_tab(cx);
+            self.open_physical_delete_confirm(cx, robot_id);
             return true;
         }
         if self.clicked(cx, ids!(rm_btn_telemetry_toggle), a) {
@@ -7839,6 +7878,7 @@ impl PluginPanel for RobotManagerPanel {
     fn on_disable(&mut self, cx: &mut Cx) {
         self.pending = None;
         self.pending_leave = None;
+        self.pending_physical_delete = None;
         self.root.modal(cx, ids!(rm_confirm)).close(cx);
         self.root.tooltip(cx, ids!(rm_toast)).hide(cx);
     }
@@ -7857,6 +7897,7 @@ impl PluginPanel for RobotManagerPanel {
     ) {
         self.teleop.trigger_estop();
         self.teleop_sim_grip_held = false;
+        self.rearm_feedback = None;
         self.last_host_estop_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
         if backend.hardware().nano.as_ref().is_some_and(|n| n.active) {
             backend.dispatch(Intent::DisconnectNanoBase);
@@ -8433,9 +8474,15 @@ mod tests {
         click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
         assert!(!panel.teleop.state().estop_latched);
 
-        // Direction B: Host E-STOP latches teleop, and local rearm must NOT bypass host latch.
+        // Direction B: Host E-STOP latches teleop; stale epoch must NOT clear host latch,
+        // and once panel observes the new epoch rearm clears cleanly.
         panel.teleop_sim_grip_held = true;
-        whole_body::trigger_host_estop("host_toolbar_test");
+        let e1 = whole_body::trigger_host_estop("host_toolbar_test");
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
+        assert!(
+            whole_body::is_host_estop_latched(),
+            "RobotManager must not clear a host E-STOP whose epoch it has not observed"
+        );
         {
             let ctx = PanelContext {
                 backend: &backend,
@@ -8449,13 +8496,12 @@ mod tests {
         }
         assert!(panel.teleop.state().estop_latched);
         assert!(!panel.teleop_sim_grip_held);
+        assert_eq!(panel.last_host_estop_epoch, e1);
         click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
         assert!(
-            whole_body::is_host_estop_latched(),
-            "RobotManager must not clear an external host E-STOP latch"
+            !whole_body::is_host_estop_latched(),
+            "RobotManager observing the current epoch with confirmed stop should clear host latch"
         );
-        assert!(panel.teleop.state().estop_latched);
-        whole_body::clear_host_estop();
         {
             let ctx = PanelContext {
                 backend: &backend,
@@ -9759,7 +9805,8 @@ mod tests {
 
         // 2. Host hotkey E-STOP while workspace real_capture stop is pending/unconfirmed:
         //    clicking rm_header_rearm_btn MUST keep host E-STOP latched!
-        let _ = whole_body::trigger_host_estop("host_hotkey_estop");
+        let e_unconf = whole_body::trigger_host_estop("host_hotkey_estop");
+        panel.last_host_estop_epoch = e_unconf;
         {
             let shared = dorobot_robotics_ui::plugin_runtime::shared();
             let mut rt = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -9771,5 +9818,113 @@ mod tests {
             whole_body::is_host_estop_latched(),
             "robot-manager rearm must not bypass unconfirmed real-capture stop"
         );
+        assert!(
+            panel
+                .root
+                .label(&cx, ids!(rm_teleop_status_card))
+                .text()
+                .contains("E_STOP_UNCONFIRMED"),
+            "sync_teleop_tab must preserve rearm rejection feedback, got: {}",
+            panel.root.label(&cx, ids!(rm_teleop_status_card)).text()
+        );
+    }
+
+    #[test]
+    fn red_green_pr142_fu_panel_rearm_uses_observed_epoch_and_no_reason_bypass() {
+        use dorobot_studio_core::whole_body;
+        let _estop_guard = RmEstopTestGuard::acquire();
+        let (mut cx, mut panel, mut backend) = setup();
+        panel.language = Language::Chinese;
+        panel.physical.tab = crate::physical_tab::RobotManagerTab::TeleopTest;
+
+        // Reason "workspace_estop" (not robot_manager_teleop/host_hotkey_estop) still displays
+        // Resume and routes through request_authorized_host_rearm using panel's observed epoch.
+        let e1 = whole_body::trigger_host_estop("workspace_estop");
+        panel.last_host_estop_epoch = e1;
+        panel.sync_header_estop(&mut cx, &backend);
+        assert!(
+            panel.root.button(&cx, ids!(rm_header_rearm_btn)).visible(),
+            "rm_header_rearm_btn must be visible regardless of host E-STOP reason string"
+        );
+
+        // Concurrent newer E-STOP arrives without panel observing it -> stale epoch rejected.
+        let e2 = whole_body::trigger_host_estop("workspace_estop_newer");
+        assert!(e2 > e1);
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
+        assert!(
+            whole_body::is_host_estop_latched(),
+            "stale observed epoch must fail closed and keep host latch"
+        );
+        assert!(
+            panel
+                .root
+                .label(&cx, ids!(rm_teleop_status_card))
+                .text()
+                .contains("E_ESTOP_LATCHED"),
+            "rm_teleop_status_card must retain E_ESTOP_LATCHED after sync_teleop_tab"
+        );
+        assert!(panel.physical.status_text.contains("E_ESTOP_LATCHED"));
+
+        // Once panel observes e2, rearm succeeds cleanly.
+        panel.last_host_estop_epoch = e2;
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_header_rearm_btn));
+        assert!(!whole_body::is_host_estop_latched());
+    }
+
+    #[test]
+    fn red_green_pr142_fu_physical_robot_delete_requires_rm_confirm_modal() {
+        let (mut cx, mut panel, mut backend) = setup();
+        panel.physical.persist_enabled = false;
+        panel
+            .physical
+            .registry
+            .upsert(dorobot_studio_core::fleet_registry::PhysicalRobotRecord {
+                robot_id: "del-test-01".into(),
+                display_name: "Delete Test".into(),
+                profile_id: "unitree_g1_23dof_dex1".into(),
+                transport: dorobot_studio_core::fleet_registry::PhysicalRobotTransport::DirectEthernet {
+                    interface_name: "eth0".into(),
+                    robot_ip: "192.0.2.88".into(),
+                    arp_port: 8090,
+                    zenoh_port: 7447,
+                },
+                confirmed_mac: None,
+                device_binding_sha256: None,
+                last_seen_utc: None,
+                builtin_sample: false,
+            })
+            .unwrap();
+        panel.physical.tab = crate::physical_tab::RobotManagerTab::Physical;
+        panel.sync_physical_tab(&mut cx);
+        let del_btn = panel
+            .fleet_delete_btns
+            .iter()
+            .find(|(_, id)| id == "del-test-01")
+            .unwrap()
+            .0
+            .clone();
+        let del_acts = cx.capture_actions(|cx| {
+            cx.widget_action(del_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_actions(&mut cx, &del_acts, &mut backend));
+        assert!(panel.root.modal(&cx, ids!(rm_confirm)).is_open());
+        assert_eq!(panel.pending_physical_delete.as_deref(), Some("del-test-01"));
+        assert_eq!(panel.physical.registry.robots.len(), 1);
+
+        // Cancel preserves the robot record.
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_cancel));
+        assert!(!panel.root.modal(&cx, ids!(rm_confirm)).is_open());
+        assert!(panel.pending_physical_delete.is_none());
+        assert_eq!(panel.physical.registry.robots.len(), 1);
+
+        // Trigger again and Accept deletes the record.
+        let del_acts2 = cx.capture_actions(|cx| {
+            cx.widget_action(del_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_actions(&mut cx, &del_acts2, &mut backend));
+        assert!(panel.root.modal(&cx, ids!(rm_confirm)).is_open());
+        click(&mut cx, &mut panel, &mut backend, ids!(rm_accept));
+        assert!(panel.pending_physical_delete.is_none());
+        assert!(panel.physical.registry.robots.is_empty());
     }
 }

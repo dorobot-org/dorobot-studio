@@ -5751,3 +5751,96 @@ fn red_green_pr142_rearm_abort_on_in_flight_estop_and_backend_rearm_failure() {
     let _ = ws_thread.join();
     drop(z_sess);
 }
+
+#[test]
+fn red_green_pr142_fu_external_arp_non_estopped_resets_calibration_and_blocks_active_teleop() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ws_url, zenoh_ep, ops, _vv, stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("g1-142-noop");
+    let mut svc = UnifiedOrchService::new();
+    hooks
+        .svc_rx_counter
+        .lock()
+        .unwrap()
+        .replace(svc.robot_state_rx_counter());
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: None,
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-142-noop".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "g1-142-noop".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "ext teleop enabled", |s| {
+        s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // Case 1: External ARP is actively TeleopEnabled while host latch is active ->
+    // RearmWithHostEpoch MUST refuse clearing host latch and MUST trigger backend stop!
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("ext_active_teleop_latch");
+    let ops_before = ops.lock().unwrap().len();
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 });
+    wait_for(
+        &mut svc,
+        Duration::from_secs(4),
+        "ext active teleop refused",
+        |s| {
+            s.last_error_code.as_deref() == Some("E_ESTOP_LATCHED")
+                || s.arp_state == ArpState::Estopped
+        },
+    );
+    assert!(
+        dorobot_studio_core::whole_body::is_host_estop_latched(),
+        "must not clear host latch while external ARP is actively TeleopEnabled"
+    );
+    assert!(
+        ops.lock().unwrap()[ops_before..]
+            .iter()
+            .any(|o| o.contains("stop")),
+        "expected backend emergency stop when refusing non-estopped active teleop rearm, ops={:?}",
+        &ops.lock().unwrap()[ops_before..]
+    );
+
+    // Case 2: Rearm into disarmed Connected, then trigger host latch e2 and call RearmWithHostEpoch
+    // (hits skipped_noop_external branch) -> resets XR calibration/grip and clears e2 atomically.
+    wait_for(&mut svc, Duration::from_secs(4), "ext stop confirmed", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed
+    });
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 });
+    wait_for(&mut svc, Duration::from_secs(4), "ext connected disarmed", |s| {
+        s.arp_state == ArpState::Connected && !dorobot_studio_core::whole_body::is_host_estop_latched()
+    });
+    // Re-calibrate and hold grip BEFORE triggering e2 so we genuinely prove skipped_noop_external resets them.
+    svc.dispatch(UnifiedOrchIntent::SimVrTriggerGesture(SimVrGesture::CalibrateXr));
+    let mut held_pose = SimVrPose::default();
+    held_pose.tracking_state = TrackingState::Ok;
+    held_pose.calibrated = true;
+    held_pose.left_grip_held = true;
+    svc.dispatch(UnifiedOrchIntent::SimVrUpdatePose(held_pose));
+    let pre_e2 = wait_for(&mut svc, Duration::from_secs(2), "pre-e2 calibrated", |s| {
+        s.vr_pose.calibrated && s.vr_pose.left_grip_held
+    });
+    assert!(pre_e2.vr_pose.calibrated);
+    assert!(pre_e2.vr_pose.left_grip_held);
+    let e2 = dorobot_studio_core::whole_body::trigger_host_estop("ext_connected_latch");
+    svc.dispatch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e2 });
+    let s2 = wait_for(&mut svc, Duration::from_secs(4), "ext connected rearm", |s| {
+        !dorobot_studio_core::whole_body::is_host_estop_latched() && !s.vr_pose.calibrated
+    });
+    assert!(!s2.vr_pose.calibrated);
+    assert!(!s2.vr_pose.left_grip_held);
+
+    // Case 3: RearmAndReset (without host latch) detects a concurrent host E-STOP that tripped
+    // during/after the RPC check and fails closed with E_ESTOP_LATCHED + stop.
+    let (res, arp_after) = svc.test_rearm_without_epoch_with_estop_pending();
+    assert!(
+        matches!(res, Err(UnifiedOrchError::EstopLatched)),
+        "RearmAndReset must fail closed when estop_pending tripped concurrently, got: {res:?}"
+    );
+    assert_eq!(arp_after, ArpState::Estopped);
+
+    dorobot_studio_core::whole_body::clear_host_estop();
+    svc.shutdown();
+    stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}

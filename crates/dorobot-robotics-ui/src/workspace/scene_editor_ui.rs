@@ -16,7 +16,7 @@ use crate::scene_editor::{
 use std::collections::BTreeMap;
 use dorobot_studio_core::api::robotics::robot_assets::{self, robot::Robot};
 use dorobot_studio_core::api::robotics::robot_assets::robot_view::{ExternalItem, RobotView};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -44,7 +44,7 @@ pub(super) struct SceneEditorUi {
     pub(super) robot_foot_offset_z: f32,
     last_inspector_sig: String,
     last_outliner_sig: String,
-    last_scene_list_sig: String,
+    pub(super) last_scene_list_sig: String,
     last_scene_insp_sig: String,
     show_archived_scenes: bool,
     rename_target_scene: Option<ResourceRef>,
@@ -69,7 +69,7 @@ pub(super) struct SceneEditorUi {
     scene_insp_clone_btn: Option<WidgetRef>,
     scene_insp_rename_btn: Option<WidgetRef>,
     scene_insp_arch_btn: Option<WidgetRef>,
-    scene_insp_del_btn: Option<WidgetRef>,
+    pub(super) scene_insp_del_btn: Option<WidgetRef>,
     scene_rename_row: Option<WidgetRef>,
     scene_rename_input: Option<WidgetRef>,
     btn_scene_rename_save: Option<WidgetRef>,
@@ -392,6 +392,100 @@ fn se_soft_danger_btn(cx: &mut Cx, text: &str) -> WidgetRef {
     });
     b.set_text(cx, text);
     b
+}
+
+pub(crate) fn resolve_safe_scene_thumbnail_path(data_root: &Path, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(data_root).ok()?;
+    let canon_path = std::fs::canonicalize(data_root.join(rel_path)).ok()?;
+    if canon_path.starts_with(&canon_root) && canon_path.is_file() {
+        Some(canon_path)
+    } else {
+        None
+    }
+}
+
+fn build_cloned_scene_with_id_gen<F: FnMut() -> String>(
+    orig: &SceneDefinition,
+    existing: &BTreeMap<String, SceneDefinition>,
+    en: bool,
+    mut gen_id: F,
+) -> SceneDefinition {
+    let mut cloned = orig.clone();
+    let id_taken = |candidate: &str| {
+        existing
+            .values()
+            .any(|s| s.meta.reference.id == candidate)
+    };
+    let mut new_id = gen_id();
+    let mut attempts = 0usize;
+    while id_taken(&new_id) && attempts < 32 {
+        new_id = gen_id();
+        attempts += 1;
+    }
+    if id_taken(&new_id) {
+        let stem = new_id
+            .rsplit_once('-')
+            .map(|(prefix, _)| prefix.to_string())
+            .unwrap_or_else(|| "scene-copy".to_string());
+        for seq in 0u16..=u16::MAX {
+            let candidate = format!("{stem}-{seq:04x}");
+            if !id_taken(&candidate) {
+                new_id = candidate;
+                break;
+            }
+        }
+    }
+    cloned.meta.reference = ResourceRef {
+        id: new_id,
+        version: 1,
+    };
+    cloned.meta.name = if en {
+        format!("{} (Copy)", orig.meta.name)
+    } else {
+        format!("{} (副本)", orig.meta.name)
+    };
+    cloned.builtin_sample = false;
+    for prefix in ["[内置示例] ", "[Sample] "] {
+        if let Some(stripped) = cloned.meta.description.strip_prefix(prefix) {
+            cloned.meta.description = stripped.to_string();
+        }
+    }
+    if let Some(obj) = cloned.layout.as_object_mut() {
+        if obj.get("source").and_then(Value::as_str) == Some("builtin_sample") {
+            obj.remove("source");
+        }
+        obj.remove("thumbnail_rel_path");
+    }
+    cloned
+}
+
+fn build_cloned_scene(
+    orig: &SceneDefinition,
+    existing: &BTreeMap<String, SceneDefinition>,
+    en: bool,
+) -> SceneDefinition {
+    build_cloned_scene_with_id_gen(orig, existing, en, || {
+        crate::stable_id::generate_stable_id(
+            crate::stable_id::ResourceIdPrefix::Scene,
+            &format!("{}-copy", orig.meta.name),
+        )
+    })
 }
 
 impl RoboticsPanel {
@@ -1846,21 +1940,17 @@ impl RoboticsPanel {
                 WidgetRef::script_from_value(vm, v)
             });
             let cache_key = format!("se-thumb-{}-{}", sc.meta.reference.key(), sc.simulator.label());
-            let has_disk_thumb = sc
+            let safe_thumb_path = sc
                 .layout
                 .get("thumbnail_rel_path")
                 .and_then(Value::as_str)
-                .is_some_and(|rel| s.data_root.join(rel).is_file());
+                .and_then(|rel| resolve_safe_scene_thumbnail_path(&s.data_root, rel));
+            let has_disk_thumb = safe_thumb_path.is_some();
             let thumb_bytes = if let Some(cached) = self.scene_editor_ui.thumb_cache.get(&cache_key) {
                 Some(cached.clone())
             } else {
                 let dev = s.resources.devices.get(&sc.principal_device.key());
-                let disk = sc
-                    .layout
-                    .get("thumbnail_rel_path")
-                    .and_then(Value::as_str)
-                    .map(|rel| s.data_root.join(rel))
-                    .and_then(|p| std::fs::read(p).ok());
+                let disk = safe_thumb_path.and_then(|p| std::fs::read(p).ok());
                 let rendered = disk.or_else(|| {
                     crate::scene_thumbnail::render_scene_thumbnail_jpeg(sc, dev).ok()
                 });
@@ -2320,15 +2410,11 @@ impl RoboticsPanel {
         {
             if let Some(sc_ref) = self.scene_editor_ui.inspected_scene.clone() {
                 if let Some(orig) = s.resources.scenes.get(&sc_ref.key()) {
-                    let mut cloned = orig.clone();
-                    cloned.meta.reference = ResourceRef {
-                        id: format!("{}-copy", orig.meta.reference.id),
-                        version: 1,
-                    };
-                    cloned.meta.name = format!("{} ({})", orig.meta.name, self.tr("副本", "Copy"));
-                    cloned.builtin_sample = false;
+                    let cloned = build_cloned_scene(orig, &s.resources.scenes, self.en);
                     backend.dispatch(Intent::Robotics(RoboticsIntent::SaveScene(cloned)));
                     self.scene_editor_ui.last_scene_list_sig.clear();
+                    self.notice = self.tr("已克隆场景为新草稿。", "Scene cloned.").into();
+                    self.notice_error = false;
                     return true;
                 }
             }
@@ -2378,9 +2464,18 @@ impl RoboticsPanel {
             .is_some_and(|b| b.as_button().clicked(actions))
         {
             if let Some(sc_ref) = self.scene_editor_ui.inspected_scene.clone() {
-                backend.dispatch(Intent::Robotics(RoboticsIntent::DeleteScene { scene: sc_ref }));
-                self.scene_editor_ui.inspected_scene = None;
-                self.scene_editor_ui.last_scene_list_sig.clear();
+                let key = sc_ref.key();
+                let msg = if self.en {
+                    format!("Delete scene {key}? References from tasks or active jobs will automatically block deletion.")
+                } else {
+                    format!("确定要删除场景 {key} 吗？若仍被任务或活动作业引用，后台将自动阻断。")
+                };
+                self.open_resource_delete_confirm(
+                    cx,
+                    super::PendingResourceDelete::Scene(sc_ref),
+                    self.tr("确认删除场景", "Confirm Delete Scene"),
+                    &msg,
+                );
                 return true;
             }
         }
@@ -2618,28 +2713,8 @@ impl RoboticsPanel {
             .find(|(b, _)| b.as_button().clicked(actions))
             .cloned()
         {
-            if let Some(mut cloned) = s.resources.scenes.get(&sc_ref.key()).cloned() {
-                let new_id = crate::stable_id::generate_stable_id(
-                    crate::stable_id::ResourceIdPrefix::Scene,
-                    &format!("{}-copy", cloned.meta.name),
-                );
-                cloned.meta.reference = ResourceRef {
-                    id: new_id,
-                    version: 1,
-                };
-                cloned.meta.name = format!("{} (Copy)", cloned.meta.name);
-                cloned.builtin_sample = false;
-                for prefix in ["[内置示例] ", "[Sample] "] {
-                    if let Some(stripped) = cloned.meta.description.strip_prefix(prefix) {
-                        cloned.meta.description = stripped.to_string();
-                    }
-                }
-                if let Some(obj) = cloned.layout.as_object_mut() {
-                    if obj.get("source").and_then(Value::as_str) == Some("builtin_sample") {
-                        obj.remove("source");
-                    }
-                    obj.remove("thumbnail_rel_path");
-                }
+            if let Some(orig) = s.resources.scenes.get(&sc_ref.key()) {
+                let cloned = build_cloned_scene(orig, &s.resources.scenes, self.en);
                 backend.dispatch(Intent::Robotics(RoboticsIntent::SaveScene(cloned)));
                 self.scene_editor_ui.last_scene_list_sig.clear();
                 self.notice = self.tr("已克隆场景为新草稿。", "Scene cloned.").into();
@@ -2695,12 +2770,19 @@ impl RoboticsPanel {
                 if new_name.is_empty() {
                     self.notice = self.tr("场景名称不能为空。", "Scene name cannot be empty.").into();
                     self.notice_error = true;
-                } else if let Some(mut sc) = s.resources.scenes.get(&sc_ref.key()).cloned() {
-                    sc.meta.name = new_name;
-                    backend.dispatch(Intent::Robotics(RoboticsIntent::SaveScene(sc)));
+                } else {
+                    backend.dispatch(Intent::Robotics(RoboticsIntent::RenameScene {
+                        scene: sc_ref,
+                        name: new_name,
+                    }));
                     self.scene_editor_ui.rename_target_scene = None;
+                    if let Some(rr) = &self.scene_editor_ui.scene_rename_row {
+                        rr.set_visible(cx, false);
+                    }
                     self.scene_editor_ui.last_scene_list_sig.clear();
-                    self.notice = self.tr("已保存场景新名称。", "Scene renamed.").into();
+                    self.notice = self
+                        .tr("已提交场景改名请求。", "Scene rename submitted.")
+                        .into();
                     self.notice_error = false;
                 }
             }
@@ -2728,16 +2810,18 @@ impl RoboticsPanel {
             .find(|(b, _)| b.as_button().clicked(actions))
             .cloned()
         {
-            backend.dispatch(Intent::Robotics(RoboticsIntent::DeleteScene {
-                scene: sc_ref.clone(),
-            }));
-            self.scene_editor_ui.last_scene_list_sig.clear();
-            self.notice = if self.en {
-                format!("Requested safe delete for scene {}", sc_ref.key())
+            let key = sc_ref.key();
+            let msg = if self.en {
+                format!("Delete scene {key}? References from tasks or active jobs will automatically block deletion.")
             } else {
-                format!("已请求安全删除场景 {}（若被任务引用将自动阻断）", sc_ref.key())
+                format!("确定要删除场景 {key} 吗？若仍被任务或活动作业引用，后台将自动阻断。")
             };
-            self.notice_error = false;
+            self.open_resource_delete_confirm(
+                cx,
+                super::PendingResourceDelete::Scene(sc_ref),
+                self.tr("确认删除场景", "Confirm Delete Scene"),
+                &msg,
+            );
             return true;
         }
         if self
@@ -3460,5 +3544,103 @@ mod tests {
             other => panic!("D10: expected Ok(SaveScene(_)) after New Scene, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn red_green_pr142_fu_scene_rename_dispatches_rename_intent_and_inspector_clone_generates_unique_ids() {
+        let (mut cx, mut panel) = super::super::tests::setup();
+        let mut snap = RoboticsSnapshot::default();
+        dorobot_studio_core::api::robotics::migrate_and_seed_v2(
+            &mut snap.resources,
+            std::path::Path::new("relative-no-fs"),
+        );
+        let sc_ref = snap.resources.scenes.values().next().unwrap().meta.reference.clone();
+        if let Some(sc) = snap.resources.scenes.get_mut(&sc_ref.key()) {
+            if let Some(obj) = sc.layout.as_object_mut() {
+                obj.insert("thumbnail_rel_path".into(), serde_json::json!("thumbs/old.jpg"));
+            }
+        }
+        panel.lab = Lab::Scene;
+        panel.set_section_for_test(Section::Scene);
+        panel.scene_editor_ui.list_mode = true;
+        panel.scene_editor_ui.inspected_scene = Some(sc_ref.clone());
+        panel.build_for_test(&mut cx, &snap);
+        panel.sync_scene_editor_ui(&mut cx, &snap);
+
+        let mut backend = super::super::tests::UiRecorder {
+            inner: dorobot_studio_core::api::mock::MockBackend::new(),
+            intents: vec![],
+            snapshot: Some(snap.clone()),
+        };
+
+        // 1. Rename dispatches RenameScene (not SaveScene) and hides rename row.
+        panel.scene_editor_ui.rename_target_scene = Some(sc_ref.clone());
+        if let Some(inp) = &panel.scene_editor_ui.scene_rename_input {
+            inp.set_text(&mut cx, "Renamed Scene");
+        }
+        let ren_btn = panel.scene_editor_ui.btn_scene_rename_save.as_ref().unwrap().clone();
+        let ren_act = cx.capture_actions(|cx| {
+            cx.widget_action(ren_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_scene_editor_actions(&mut cx, &ren_act, &mut backend, &snap));
+        assert!(
+            backend.intents.iter().any(|i| matches!(
+                i,
+                Intent::Robotics(RoboticsIntent::RenameScene { scene, name })
+                    if *scene == sc_ref && name == "Renamed Scene"
+            )),
+            "expected RenameScene intent, got: {:?}",
+            backend.intents
+        );
+        assert!(
+            !backend.intents.iter().any(|i| matches!(i, Intent::Robotics(RoboticsIntent::SaveScene(_)))),
+            "rename must not dispatch immutable SaveScene"
+        );
+        assert!(panel.scene_editor_ui.rename_target_scene.is_none());
+
+        // 2. Inspector clone twice yields two distinct scene IDs with builtin_sample=false and no thumbnail_rel_path.
+        backend.intents.clear();
+        let mut cloned_ids = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            let clone_btn = panel
+                .scene_editor_ui
+                .scene_insp_clone_btn
+                .as_ref()
+                .unwrap()
+                .clone();
+            let clone_act = cx.capture_actions(|cx| {
+                cx.widget_action(clone_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+            });
+            assert!(panel.handle_scene_editor_actions(&mut cx, &clone_act, &mut backend, &snap));
+            if let Some(Intent::Robotics(RoboticsIntent::SaveScene(c))) = backend.intents.pop() {
+                assert!(!c.builtin_sample);
+                assert!(c.layout.get("thumbnail_rel_path").is_none());
+                cloned_ids.insert(c.meta.reference.id.clone());
+                snap.resources.scenes.insert(c.meta.reference.key(), c);
+            } else {
+                panic!("expected SaveScene for inspector clone");
+            }
+        }
+        assert_eq!(cloned_ids.len(), 2, "inspector clones must produce unique IDs");
+
+        // 3. Collision against an existing @2 version re-mints a valid stable ID (<prefix>-<slug>-<4hex>).
+        let mut collided = snap.resources.scenes.values().next().unwrap().clone();
+        collided.meta.reference = ResourceRef {
+            id: "scene-dup-copy-aaaa".into(),
+            version: 2,
+        };
+        let mut map = BTreeMap::new();
+        map.insert(collided.meta.reference.key(), collided.clone());
+        let mut seq = 0usize;
+        let cloned_valid = build_cloned_scene_with_id_gen(&collided, &map, true, || {
+            seq += 1;
+            if seq == 1 {
+                "scene-dup-copy-aaaa".into()
+            } else {
+                "scene-dup-copy-bbbb".into()
+            }
+        });
+        assert_eq!(cloned_valid.meta.reference.id, "scene-dup-copy-bbbb");
+        assert!(crate::stable_id::is_valid_stable_id(&cloned_valid.meta.reference.id));
     }
 }

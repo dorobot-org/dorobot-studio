@@ -854,6 +854,7 @@ pub enum RoboticsIntent {
     UpdateRobotAssetMeta { asset: ResourceRef, name: String, profile_id: Option<String> },
     SaveDevice(DeviceDefinition),
     SaveScene(SceneDefinition),
+    RenameScene { scene: ResourceRef, name: String },
     SetSceneArchived { scene: ResourceRef, archived: bool },
     DeleteScene { scene: ResourceRef },
     SaveTask(TaskDefinition),

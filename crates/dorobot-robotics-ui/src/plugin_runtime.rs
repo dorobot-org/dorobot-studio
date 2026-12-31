@@ -271,13 +271,19 @@ impl PluginRuntimeHandle {
         }
     }
 
-    /// Unified host E-STOP rearm gate: never clears the global host latch while real-capture
-    /// has a pending/unconfirmed stop or backend `stop_confirmed` is false. When orchestration
-    /// has an active session, holds the host latch until `RearmWithHostEpoch` succeeds.
+    /// Unified host E-STOP rearm gate: requires the UI-observed `expected_epoch` so a concurrent
+    /// E-STOP between UI render and click fails closed (ABA-safe). Never clears the global host
+    /// latch while real-capture has a pending/unconfirmed stop or backend `stop_confirmed` is
+    /// false. When orchestration has an active session, holds the host latch until
+    /// `RearmWithHostEpoch` succeeds. When no orchestration backend is attached, verifies
+    /// real-capture confirmation and clears the host latch via CAS on `expected_epoch`.
     /// Returns `Ok(true)` if cleared immediately (no active orch session), `Ok(false)` if
     /// queued for backend acknowledgment.
-    pub(crate) fn request_authorized_host_rearm(&self) -> Result<bool, String> {
-        let expected_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
+    pub(crate) fn request_authorized_host_rearm(&self, expected_epoch: u64) -> Result<bool, String> {
+        let host_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+        if host_latched && dorobot_studio_core::whole_body::host_estop_epoch() != expected_epoch {
+            return Err("Host E-STOP epoch changed concurrently (E_ESTOP_LATCHED)".into());
+        }
         if self.with_real_capture(|rc| rc.has_pending_or_unconfirmed_stop()) {
             return Err(
                 "Cannot clear host E-STOP before stop is confirmed (E_STOP_UNCONFIRMED)".into(),
@@ -293,7 +299,6 @@ impl PluginRuntimeHandle {
         let orch_active = orch.sim_loopback_active
             || orch.dsim_connected
             || orch.arp_state != dorobot_studio_core::arp_backend::ArpState::Disconnected;
-        let host_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
         if orch_active {
             if host_latched {
                 self.dispatch_orch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch });

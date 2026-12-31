@@ -651,15 +651,15 @@ pub(super) struct AssemblyVisualState {
     proj_insp_close_btn: Option<WidgetRef>,
     proj_insp_open_btn: Option<WidgetRef>,
     proj_insp_clone_btn: Option<WidgetRef>,
-    proj_insp_del_btn: Option<WidgetRef>,
+    pub(super) proj_insp_del_btn: Option<WidgetRef>,
     proj_insp_sig: String,
     proj_inspect_btns: Vec<(WidgetRef, ResourceRef)>,
     proj_open_btns: Vec<(WidgetRef, ResourceRef)>,
     proj_clone_btns: Vec<(WidgetRef, ResourceRef)>,
     proj_arch_btns: Vec<(WidgetRef, ResourceRef)>,
     proj_del_btns: Vec<(WidgetRef, ResourceRef)>,
-    editing_project: Option<AssemblyProject>,
-    editing_project_key: Option<String>,
+    pub(super) editing_project: Option<AssemblyProject>,
+    pub(super) editing_project_key: Option<String>,
     ws_opts_sig: String,
     ws_slots_sig: String,
     ws_title_lbl: Option<WidgetRef>,
@@ -698,8 +698,8 @@ pub(super) struct AssemblyVisualState {
     llm_probe_status: String,
     llm_probe_error: bool,
     ws_active_job_id: Option<String>,
-    ws_banner_msg: String,
-    ws_banner_error: bool,
+    pub(super) ws_banner_msg: String,
+    pub(super) ws_banner_error: bool,
     // G59: Sequential activation queue (LoadScene -> LoadSkill* -> ValidateAgent -> optional TestAgent)
     ws_activation_queue: std::collections::VecDeque<JobRequest>,
     ws_activation_in_flight_op: Option<JobOperation>,
@@ -2031,6 +2031,80 @@ mod tests {
             "slot badge refresh must not clobber unsaved prompt input"
         );
     }
+
+    #[test]
+    fn red_green_pr142_fu_assembly_nl_blocked_when_arp_estopped_even_without_host_latch() {
+        let _estop_guard = crate::HostEstopTestGuard::acquire();
+        let mut s = RoboticsSnapshot::default();
+        s.worker_available = true;
+        dorobot_studio_core::api::robotics::migrate_and_seed_v2(
+            &mut s.resources,
+            std::path::Path::new("relative-no-fs"),
+        );
+        let mock_rt = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::plugin_runtime::MockPluginRuntime::default(),
+        ));
+        mock_rt.lock().unwrap().unified.arp_state =
+            dorobot_studio_core::arp_backend::ArpState::Estopped;
+        let shared = crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt);
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut panel = cx.with_vm(|vm| {
+            vm.capture_errors();
+            dorobot_studio_core::register_ui(vm);
+            crate::register(vm);
+            RoboticsPanel::create(vm, Lab::Assembly)
+        });
+        panel.set_runtime(shared);
+        panel.section = Section::Device;
+        panel.build(&mut cx, &s);
+        panel.assembly_sync(&mut cx, &s);
+        let open_btn = panel
+            .assembly_visual
+            .proj_open_btns
+            .iter()
+            .find(|(_, r)| r.id == "g1-wholebody-warehouse-octos")
+            .unwrap()
+            .0
+            .clone();
+        let mut backend = dorobot_studio_core::api::mock::MockBackend::new();
+        let open_acts = cx.capture_actions(|cx| {
+            cx.widget_action(open_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_assembly_project_actions(&mut cx, &open_acts, &mut backend, &s));
+        panel.assembly_sync(&mut cx, &s);
+
+        assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+        let run_btn = panel.assembly_visual.ws_btn_run_nl.as_ref().unwrap().clone();
+        let run_acts = cx.capture_actions(|cx| {
+            cx.widget_action(run_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_assembly_project_actions(&mut cx, &run_acts, &mut backend, &s));
+        assert!(panel.assembly_visual.ws_banner_error);
+        assert!(
+            panel.assembly_visual.ws_banner_msg.contains("E_ESTOP_LATCHED"),
+            "expected E_ESTOP_LATCHED banner, got: {}",
+            panel.assembly_visual.ws_banner_msg
+        );
+
+        // Also verify mid-activation DSIM-only E-STOP aborts auto-run TestAgent without host latch.
+        let mock_rt2 = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::plugin_runtime::MockPluginRuntime::default(),
+        ));
+        panel.set_runtime(crate::plugin_runtime::PluginRuntimeHandle::mock(mock_rt2.clone()));
+        panel.assembly_visual.ws_activation_in_flight_op = Some(JobOperation::ValidateAgent);
+        panel.assembly_visual.ws_auto_run_nl_after_activation = true;
+        panel.assembly_visual.ws_activation_project_key =
+            panel.assembly_visual.editing_project_key.clone();
+        panel.task_ui.pending_backend_intents.clear();
+        mock_rt2.lock().unwrap().unified.dsim_phase = "estopped".into();
+        panel.pump_assembly_activation_queue(&mut cx, &s);
+        assert!(panel.assembly_visual.ws_activation_in_flight_op.is_none());
+        assert!(!panel.assembly_visual.ws_auto_run_nl_after_activation);
+        assert!(panel.task_ui.pending_backend_intents.is_empty());
+        assert!(panel.assembly_visual.ws_banner_error);
+        assert!(panel.assembly_visual.ws_banner_msg.contains("E_ESTOP_LATCHED"));
+    }
 }
 
 fn measured_rules() -> Value {
@@ -3073,7 +3147,7 @@ impl RoboticsPanel {
             validate_agent_gate_c(&self.input("endpoint"), &self.input("credential_env"))?;
         }
         if self.assembly_env_mode == crate::closed_loop::EnvironmentMode::Real {
-            let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default();
+            let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached();
             if !fleet.robots.iter().any(|r| r.confirmed_mac.is_some()) {
                 return Err(self
                     .tr(
@@ -3391,7 +3465,7 @@ impl RoboticsPanel {
             .as_ref()
             .and_then(|r| s.resources.scenes.get(&r.key()));
         let fleet = if self.assembly_env_mode == crate::closed_loop::EnvironmentMode::Real {
-            dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default()
+            dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached()
         } else {
             dorobot_studio_core::fleet_registry::RobotFleetRegistry::default()
         };
@@ -4728,7 +4802,7 @@ impl RoboticsPanel {
                     .iter()
                     .any(|p| matches!(p.robot, AssemblyRobotBinding::PhysicalFleet { .. }));
                 let fleet = if needs_fleet {
-                    dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default()
+                    dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached()
                 } else {
                     dorobot_studio_core::fleet_registry::RobotFleetRegistry::default()
                 };
@@ -4941,7 +5015,7 @@ impl RoboticsPanel {
             estop_btn.set_visible(cx, false);
         }
 
-        let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default();
+        let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default_cached();
         let opts_sig = format!(
             "{}|{}|{:?}|{:?}|{:?}|{:?}",
             proj_key,
@@ -5417,7 +5491,7 @@ impl RoboticsPanel {
             rl.set_text(cx, &txt);
         }
         if let Some(bl) = &self.assembly_visual.ws_control_bus_lbl {
-            let latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+            let latched = self.is_any_estop_latched();
             let env_mode = if matches!(proj.robot, AssemblyRobotBinding::PhysicalFleet { .. }) {
                 self.tr("实机 (ARP+Zenoh · WAIT_DEVICE)", "Real (ARP+Zenoh · WAIT_DEVICE)")
             } else {
@@ -5468,6 +5542,16 @@ impl RoboticsPanel {
         proj: &AssemblyProject,
         auto_run_nl: bool,
     ) {
+        if auto_run_nl && self.is_any_estop_latched() {
+            self.assembly_visual.ws_banner_msg = self
+                .tr(
+                    "急停已锁存 (E_ESTOP_LATCHED)：请先完成复位确认再下发自然语言指令。",
+                    "E-STOP is latched (E_ESTOP_LATCHED): confirm rearm before dispatching instructions.",
+                )
+                .into();
+            self.assembly_visual.ws_banner_error = true;
+            return;
+        }
         let dev_id = match &proj.robot {
             AssemblyRobotBinding::SimDevice { device } => device.id.clone(),
             AssemblyRobotBinding::PhysicalFleet {
@@ -5589,10 +5673,23 @@ impl RoboticsPanel {
         let Some(op) = self.assembly_visual.ws_activation_in_flight_op else {
             return;
         };
-        // Astra P1-01: abort queued activation if user switched projects or triggered E-STOP.
-        if dorobot_studio_core::whole_body::is_host_estop_latched()
-            || self.assembly_visual.ws_activation_project_key.as_deref()
-                != self.assembly_visual.editing_project_key.as_deref()
+        // Abort queued activation if user switched projects or any E-STOP (host/ARP/DSIM) latched.
+        if self.is_any_estop_latched() {
+            self.assembly_visual.invalidate_activation();
+            let msg: String = self
+                .tr(
+                    "急停已锁存 (E_ESTOP_LATCHED)：已中止待执行的装配下发，请先完成复位确认。",
+                    "E-STOP latched (E_ESTOP_LATCHED): aborted queued assembly dispatch; confirm rearm first.",
+                )
+                .into();
+            self.assembly_visual.ws_banner_msg = msg.clone();
+            self.assembly_visual.ws_banner_error = true;
+            self.notice = msg;
+            self.notice_error = true;
+            return;
+        }
+        if self.assembly_visual.ws_activation_project_key.as_deref()
+            != self.assembly_visual.editing_project_key.as_deref()
         {
             self.assembly_visual.invalidate_activation();
             return;
@@ -5716,7 +5813,7 @@ impl RoboticsPanel {
         let bound_key = self.assembly_visual.ws_activation_project_key.take();
         let auto_run = std::mem::take(&mut self.assembly_visual.ws_auto_run_nl_after_activation);
         if auto_run
-            && !dorobot_studio_core::whole_body::is_host_estop_latched()
+            && !self.is_any_estop_latched()
             && bound_key.as_deref() == self.assembly_visual.editing_project_key.as_deref()
         {
             if let Some(proj) = self.assembly_visual.editing_project.clone() {
@@ -5952,11 +6049,18 @@ impl RoboticsPanel {
             .is_some_and(|b| b.as_button().clicked(actions))
         {
             if let Some(pref) = self.assembly_visual.inspected_project.clone() {
-                backend.dispatch(Intent::Robotics(RoboticsIntent::DeleteAssemblyProject {
-                    project: pref,
-                }));
-                self.assembly_visual.inspected_project = None;
-                self.assembly_visual.proj_list_sig.clear();
+                let key = pref.key();
+                let msg = if self.en {
+                    format!("Delete assembly project {key}?")
+                } else {
+                    format!("确定要删除装配项目 {key} 吗？")
+                };
+                self.open_resource_delete_confirm(
+                    cx,
+                    super::PendingResourceDelete::AssemblyProject(pref),
+                    self.tr("确认删除装配项目", "Confirm Delete Project"),
+                    &msg,
+                );
                 return true;
             }
         }
@@ -6013,19 +6117,18 @@ impl RoboticsPanel {
         let del_btns = self.assembly_visual.proj_del_btns.clone();
         for (btn, pref) in del_btns {
             if btn.as_button().clicked(actions) {
-                backend.dispatch(Intent::Robotics(RoboticsIntent::DeleteAssemblyProject {
-                    project: pref.clone(),
-                }));
-                if matches!(
-                    &self.assembly_visual.project_view_mode,
-                    AssemblyViewMode::ProjectWorkspace { project } if project == &pref
-                ) {
-                    self.assembly_visual.project_view_mode = AssemblyViewMode::ProjectList;
-                    self.assembly_visual.editing_project = None;
-                    self.assembly_visual.editing_project_key = None;
-                    self.restore_control_selection(cx);
-                }
-                self.assembly_visual.proj_list_sig.clear();
+                let key = pref.key();
+                let msg = if self.en {
+                    format!("Delete assembly project {key}?")
+                } else {
+                    format!("确定要删除装配项目 {key} 吗？")
+                };
+                self.open_resource_delete_confirm(
+                    cx,
+                    super::PendingResourceDelete::AssemblyProject(pref),
+                    self.tr("确认删除装配项目", "Confirm Delete Project"),
+                    &msg,
+                );
                 return true;
             }
         }
@@ -6154,6 +6257,7 @@ impl RoboticsPanel {
                 return true;
             }
             if let AssemblyRobotBinding::PhysicalFleet { robot_id, .. } = &proj.robot {
+                // Authoritative disk read for R1 safety gate (display paths use cached reads).
                 let fleet = dorobot_studio_core::fleet_registry::RobotFleetRegistry::load_default();
                 let r1_ok = fleet
                     .robots
@@ -6177,6 +6281,19 @@ impl RoboticsPanel {
                     .tr(
                         "急停已锁存 (RUN_LATCHED)：请先解除急停再下发自然语言指令。",
                         "E-STOP latched (RUN_LATCHED): clear E-STOP before dispatching instructions.",
+                    )
+                    .into();
+                self.assembly_visual.ws_banner_error = true;
+                return true;
+            }
+            let orch_snap = self.runtime.orch_snapshot();
+            if orch_snap.arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+                || orch_snap.dsim_phase == "estopped"
+            {
+                self.assembly_visual.ws_banner_msg = self
+                    .tr(
+                        "后端处于急停锁存态 (E_ESTOP_LATCHED)：请先完成复位确认再下发自然语言指令。",
+                        "Backend E-STOP is latched (E_ESTOP_LATCHED): confirm rearm before dispatching instructions.",
                     )
                     .into();
                 self.assembly_visual.ws_banner_error = true;

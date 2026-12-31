@@ -39,8 +39,10 @@ pub use web_kit::{
 pub use workspace::{open_training_capture, select_robot_scene, Lab, RoboticsPanel};
 
 /// Unified operator-authorized host E-STOP rearm gate shared across workspaces and plugins.
-pub fn request_authorized_host_rearm() -> Result<bool, String> {
-    plugin_runtime::PluginRuntimeHandle::shared_live().request_authorized_host_rearm()
+/// Caller passes the `host_estop_epoch()` observed by the UI to preserve ABA safety through
+/// backend confirmation.
+pub fn request_authorized_host_rearm(expected_epoch: u64) -> Result<bool, String> {
+    plugin_runtime::PluginRuntimeHandle::shared_live().request_authorized_host_rearm(expected_epoch)
 }
 
 pub fn register(vm: &mut ScriptVm) {
