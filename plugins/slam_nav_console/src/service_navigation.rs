@@ -1,4 +1,5 @@
 pub(crate) mod assets;
+mod max_nav;
 mod service;
 mod waypoints;
 
@@ -8,12 +9,13 @@ use std::time::{Duration, Instant};
 use dorobot_plugin_dviz::{
     DvizMap2DWidgetRefExt, GridLayer, NavCommand, NavScene, Pose2D, ToolKind,
 };
+use dorobot_studio_core::i18n::Language;
 use dorobot_studio_core::ui::frame::{self, Themed};
 use dorobot_studio_plugin::*;
 
-use crate::nav_service::{segment, Api, Task};
 use crate::cloud_panel::CloudPanel;
 use crate::mapping_panel::update_label;
+use crate::nav_service::{segment, Api, Task};
 use crate::viewport::CloudScene;
 
 use assets::{load_cloud_at, load_costmap, load_grid_at};
@@ -40,7 +42,11 @@ script_mod! {
     let Dot = mod.widgets.SolidView{width: 7.0 height: 4.0}
 
     mod.widgets.SlamNavNavigationPage = View{width: Fill height: Fill flow: Down spacing: 9.0
-        navigation_title := mod.widgets.DvizLabel{text: "Navigation" draw_text +: {text_style: mod.widgets.ux.TEXT_TITLE{}}}
+        Row{
+            navigation_title := mod.widgets.DvizLabel{text: "Navigation" draw_text +: {text_style: mod.widgets.ux.TEXT_TITLE{}}}
+            Space{}
+            max_stop := Tool{text: "Stop task" visible: false}
+        }
         View{width: Fill height: Fill flow: Right spacing: 9.0
             grid_card := Card{width: Fill height: Fill flow: Down spacing: 5.0 padding: 8.0
                 Row{
@@ -48,7 +54,7 @@ script_mod! {
                     Space{}
                     grid_fit := Tool{text: "Fit"}
                 }
-                Row{
+                costmap_fields := Row{
                     costmap_label := Body{text: "Costmap"}
                     costmap_choice := Selector{labels: ["Off", "Global", "Local"] selected_item: 2}
                 }
@@ -72,6 +78,27 @@ script_mod! {
                         map_details := Note{text: "" visible: false}
                         asset_status := Note{text: "" visible: false}
                     }
+                    max_panel := Step{visible: false
+                        Rule{}
+                        max_heading := Title{text: "Max navigation"}
+                        max_info := Note{text: ""}
+                        max_hint := Note{text: ""}
+                        max_preview := Primary{text: "Preview plan" visible: false enabled: false}
+                        max_live := TextInput{width: Fill height: 30.0 empty_text: "LIVE…" visible: false}
+                        max_prepare := Primary{text: "Prepare Max" visible: false enabled: false}
+                        max_drive := TextInput{width: Fill height: 30.0 empty_text: "DRIVE…" visible: false}
+                        max_execute := Primary{text: "Confirm route" visible: false enabled: false}
+                    }
+                    localization := Step{visible: false
+                        Rule{}
+                        loc_heading := Title{text: "Read-only localization"}
+                        loc_hint := Note{text: ""}
+                        loc_confirm := TextInput{width: Fill height: 30.0 empty_text: "LIVE…" visible: false}
+                        loc_start := Primary{text: "Start read-only localization" enabled: false visible: false}
+                        loc_replay := Primary{text: "Replay localization" enabled: false visible: false}
+                        loc_stop := Tool{width: Fill text: "Stop localization" enabled: false visible: false}
+                    }
+                    ordinary_steps := Step{spacing: 12.0
                     Rule{}
                     Step{
                         Row{sim_heading := Title{text: "Simulation"} Space{} sim_state := Body{text: "—"}}
@@ -82,11 +109,11 @@ script_mod! {
                     Rule{}
                     Step{
                         Row{nav_heading := Title{text: "Start navigation"} Space{} nav_state := Body{text: "—"}}
-                        Field{
+                        variant_fields := Field{
                             variant_label := Body{text: "Parameter variant"}
                             variant_choice := Selector{labels: ["Service default"]}
                         }
-                        Field{
+                        localizer_fields := Field{
                             localizer_label := Body{text: "Localizer"}
                             localizer_choice := Selector{labels: ["AMCL", "Ground truth"]}
                         }
@@ -102,7 +129,7 @@ script_mod! {
                         }
                         cancel_goal := Tool{width: Fill text: "Cancel goal" enabled: false}
                         goal_details := Note{text: "" visible: false}
-                        Field{
+                        speed_fields := Field{
                             speed_label := Body{text: "Speed multiplier"}
                             Row{
                                 speed_slider := Slider{width: Fill height: 32.0 min: 0.5 max: 4.0 default: 1.0 step: 0.25 text: ""}
@@ -129,6 +156,7 @@ script_mod! {
                         waypoint_status := Note{text: "No saved waypoints loaded"}
                         waypoint_run := Primary{text: "Run waypoints" enabled: false}
                         mission_status := Note{text: "" visible: false}
+                    }
                     }
                 }
             }
@@ -157,6 +185,18 @@ const THEMED: &[(&[LiveId], Themed)] = &[
     (ids!(nav_map_choice), Themed::Both),
     (ids!(map_details), Themed::Text),
     (ids!(asset_status), Themed::Text),
+    (ids!(max_stop), Themed::Both),
+    (ids!(max_heading), Themed::Text),
+    (ids!(max_info), Themed::Text),
+    (ids!(max_hint), Themed::Text),
+    (ids!(max_preview), Themed::Both),
+    (ids!(max_prepare), Themed::Both),
+    (ids!(max_execute), Themed::Both),
+    (ids!(loc_heading), Themed::Text),
+    (ids!(loc_hint), Themed::Text),
+    (ids!(loc_start), Themed::Both),
+    (ids!(loc_replay), Themed::Both),
+    (ids!(loc_stop), Themed::Both),
     (ids!(sim_heading), Themed::Text),
     (ids!(sim_state), Themed::Text),
     (ids!(sim_details), Themed::Text),
@@ -197,6 +237,41 @@ const STATUS_INTERVAL: Duration = Duration::from_millis(300);
 const STATUS_MAX_AGE: Duration = Duration::from_secs(2);
 const CATALOG_INTERVAL: Duration = Duration::from_secs(8);
 const ASSET_RETRY: Duration = Duration::from_secs(4);
+
+pub(crate) fn localizable(source: Option<&str>, algorithm: Option<&str>) -> bool {
+    matches!(source, Some("live" | "replay")) && algorithm == Some("FAST-LIO")
+}
+
+// Display the source and time first in narrow menus. Selection and all API
+// calls still use the original catalog key (tag_algorithm_MMDD_HHMMSS_uid).
+pub(crate) fn local_map_label(name: &str, source: Option<&str>, zh: bool) -> String {
+    let prefix = match (source, zh) {
+        (Some("live"), true) => "实",
+        (Some("live"), false) => "Live",
+        (Some("replay"), true) => "录",
+        (Some("replay"), false) => "Rec",
+        _ => return name.into(),
+    };
+    let mut parts = name.rsplitn(5, '_');
+    let (Some(_), Some(clock), Some(day), Some(algo), Some(tag)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return name.into();
+    };
+    if clock.len() != 6 || !clock.bytes().all(|b| b.is_ascii_digit()) {
+        return name.into();
+    }
+    format!(
+        "{prefix} {}:{}:{} · {tag} · {algo} {day}",
+        &clock[..2],
+        &clock[2..4],
+        &clock[4..]
+    )
+}
 
 type CloudPoints = Arc<[[f32; 3]]>;
 
@@ -365,6 +440,34 @@ struct ServiceState {
 }
 
 impl ServiceState {
+    fn locating(&self) -> bool {
+        self.status.as_ref().is_some_and(Status::locating)
+    }
+
+    // Apply the same validity gate to the 2D pose, 3D scan, trail and footer.
+    // Charge the HTTP round trip against the age of a live observation.
+    fn scene(&self, now: Instant, map: &str) -> Option<&Status> {
+        let status = self.fresh(now)?;
+        if !status.running() || status.map.as_deref() != Some(map) {
+            return None;
+        }
+        if status.locating() {
+            let loc = status.localization.as_ref()?;
+            let age = loc.age?;
+            let elapsed = now.duration_since(self.status_received?).as_secs_f64();
+            if loc.state != "tracking"
+                || !loc.trusted
+                || !status.tf_ok
+                || status.pose.is_none()
+                || age < 0.0
+                || age + elapsed > 1.0
+            {
+                return None;
+            }
+        }
+        Some(status)
+    }
+
     fn fresh(&self, now: Instant) -> Option<&Status> {
         self.status.as_ref().filter(|_| {
             self.status_received
@@ -372,7 +475,7 @@ impl ServiceState {
         })
     }
 
-    fn poll(&mut self, api: &Api, now: Instant) -> bool {
+    fn poll(&mut self, api: &Api, now: Instant, watch_session: Option<&str>) -> bool {
         if let Some(result) = self.command.poll() {
             self.command_message = match result {
                 Ok(()) => "Request accepted".to_owned(),
@@ -385,8 +488,12 @@ impl ServiceState {
             changed = true;
             match result {
                 Ok(status) => {
+                    self.status_received = if status.locating() {
+                        self.status_poll
+                    } else {
+                        Some(now)
+                    };
                     self.status = Some(status);
-                    self.status_received = Some(now);
                     self.status_error = None;
                 }
                 Err(error) => {
@@ -395,12 +502,29 @@ impl ServiceState {
                 }
             }
         }
-        if !self.command.busy() && due(self.status_poll, now, STATUS_INTERVAL) {
-            let api = api.clone();
-            if self
-                .status_task
-                .spawn(move || api.get("/api/navigation/status"))
-            {
+        let watch = watch_session.filter(|_| {
+            self.status
+                .as_ref()
+                .and_then(|s| s.max_nav.as_ref())
+                .is_some_and(|m| m.active && m.mode == "field")
+        });
+        let interval = if watch.is_some() {
+            Duration::from_millis(150)
+        } else {
+            STATUS_INTERVAL
+        };
+        if (!self.command.busy() || watch.is_some()) && due(self.status_poll, now, interval) {
+            let api = api.for_actions();
+            let session = watch.map(str::to_owned);
+            if self.status_task.spawn(move || match session {
+                // This heartbeat is paced by the visible panel, never a detached timer.
+                Some(session) => api.post(
+                    "/api/navigation/max/watch",
+                    &[],
+                    Some(&serde_json::json!({"session":session})),
+                ),
+                None => api.get("/api/navigation/status"),
+            }) {
                 self.status_poll = Some(now);
             }
         }
@@ -465,6 +589,9 @@ const PICK_BUTTONS: &[(&[LiveId], PickMode)] = &[
 ];
 
 pub(crate) struct ServiceNavigation {
+    pub(crate) offline_language: Option<Language>,
+    pub(crate) local_session: Option<String>,
+    pub(crate) max_ui: max_nav::MaxUi,
     root: WidgetRef,
     cloud: CloudPanel,
     service: ServiceState,
@@ -490,6 +617,9 @@ impl ServiceNavigation {
     pub(crate) fn new(cx: &Cx, root: WidgetRef) -> Self {
         let cloud = CloudPanel::new(root.widget(cx, ids!(cloud_panel)));
         Self {
+            offline_language: None,
+            local_session: None,
+            max_ui: max_nav::MaxUi::default(),
             root,
             cloud,
             service: ServiceState::default(),
@@ -515,10 +645,13 @@ impl ServiceNavigation {
     pub(crate) fn select_map(&mut self, map: &str) {
         self.selected = map.to_owned();
         self.service.catalog_poll = None;
+        self.service.catalog_task = Task::default();
         self.service.asset = MapAssets::default();
     }
 
     pub(crate) fn suspend(&mut self, cx: &mut Cx) {
+        self.max_ui.stop_on_leave();
+        self.clear_confirmation(cx);
         self.cloud.suspend(cx);
         self.set_tool(cx, None);
         self.service.active = false;
@@ -537,6 +670,11 @@ impl ServiceNavigation {
             .filter(|status| status.active())
         {
             return status.map.as_deref().unwrap_or_default();
+        }
+        // Maps may have just saved a new run. Do not quietly substitute the
+        // first catalog entry while waiting for the refreshed catalog.
+        if self.local_session.is_some() && !self.selected.is_empty() {
+            return &self.selected;
         }
         self.service
             .maps
@@ -562,6 +700,10 @@ impl ServiceNavigation {
                 .set_visible(cx, false);
             self.themed = Some(theme);
         }
+        if self.offline_language.is_some() {
+            self.localizer = Localizer::GroundTruth;
+            self.cost_layer = CostLayer::Off;
+        }
         self.cloud.theme(cx, light);
         let origin_changed = self.service.attachment != api.id();
         if origin_changed {
@@ -577,7 +719,16 @@ impl ServiceNavigation {
         let resumed = !self.service.active;
         self.service.active = true;
         let now = Instant::now();
-        let status_changed = self.service.poll(api, now);
+        let was_locating = self.service.locating();
+        let watch = self
+            .local_session
+            .as_deref()
+            .filter(|_| self.max_ui.watching());
+        let status_changed = self.service.poll(api, now, watch);
+        self.update_max_session(now, status_changed);
+        if let Some(language) = self.offline_language {
+            self.offline_labels(cx, language == Language::Chinese);
+        }
         if !self.service.variants.variants.contains(&self.variant) {
             self.variant.clone_from(&self.service.variants.default);
         }
@@ -588,18 +739,17 @@ impl ServiceNavigation {
         }
         let map_changed = self.rendered_map != map_name;
         if map_changed {
+            self.clear_confirmation(cx);
             self.set_tool(cx, None);
         }
         let map = self.effective_map().cloned();
         let assets_changed = self.service.asset.sync(api, map, now);
-        let status_for_map = self
-            .service
-            .fresh(now)
-            .filter(|status| status.running() && status.map.as_deref() == Some(&map_name));
+        let status_for_map = self.service.scene(now, &map_name);
         let selected_cost = status_for_map.and_then(|status| self.cost_layer.selection(status));
         let visible_telemetry = status_for_map.is_some();
         let cost_changed = self.service.cost.sync(api, &map_name, selected_cost, now);
         if status_changed && (visible_telemetry || self.visible_telemetry)
+            || was_locating != self.service.locating()
             || assets_changed
             || cost_changed
             || map_changed
@@ -617,16 +767,14 @@ impl ServiceNavigation {
     }
 
     fn render_scene(&mut self, cx: &mut Cx, now: Instant, fit: bool) {
-        let status = self
-            .service
-            .fresh(now)
-            .filter(|status| status.running() && status.map.as_deref() == Some(&self.rendered_map));
+        let status = self.service.scene(now, &self.rendered_map);
         let pose = status.and_then(|status| status.pose.as_ref());
         let goal = status
             .and_then(|status| status.goal.as_ref())
             .filter(|goal| matches!(goal.state.as_str(), "pending" | "active" | "canceling"));
         let draft = self.waypoints.goals();
         let preview = !draft.is_empty()
+            && !self.service.locating()
             && !status.is_some_and(Status::mission_running)
             && (goal.is_none() || self.tool == Some(PickMode::Waypoint));
         let draft_path: Vec<_> = preview
@@ -663,16 +811,22 @@ impl ServiceNavigation {
             cx,
             &self.root,
             ids!(legend_goal),
-            if preview { "Waypoint" } else { "Goal" },
+            match (self.offline_language == Some(Language::Chinese), preview) {
+                (true, true) => "航点",
+                (true, false) => "目标",
+                (false, true) => "Waypoint",
+                (false, false) => "Goal",
+            },
         );
         update_label(
             cx,
             &self.root,
             ids!(legend_global),
-            if preview {
-                "Waypoint order"
-            } else {
-                "Global path"
+            match (self.offline_language == Some(Language::Chinese), preview) {
+                (true, true) => "航点顺序",
+                (true, false) => "全局路径",
+                (false, true) => "Waypoint order",
+                (false, false) => "Global path",
             },
         );
         map.set_scene(
@@ -715,16 +869,291 @@ impl ServiceNavigation {
         );
     }
 
+    fn offline_labels(&self, cx: &mut Cx, zh: bool) {
+        let locating = self.service.locating();
+        let replay = self
+            .service
+            .status
+            .as_ref()
+            .and_then(|s| s.localization.as_ref())
+            .is_some_and(|loc| loc.source == "replay");
+        let (title, title_zh) = if self.local_session.is_none() {
+            (
+                "Offline navigation · simulated pose only",
+                "离线导航 · 仅显示仿真真值，不连接实车",
+            )
+        } else if self.max_active() {
+            if self.max_field_active() {
+                (
+                    "Max field navigation · Leaving stops the task",
+                    "Max 实车导航 · 离开导航页将停止任务",
+                )
+            } else {
+                (
+                    "Plan preview · Recorded data only",
+                    "规划预演 · 录制定位，不控制底盘",
+                )
+            }
+        } else if locating && replay {
+            (
+                "Recorded localization · no robot connection",
+                "回放定位 · 仅使用录制数据",
+            )
+        } else if locating {
+            (
+                "Live localization · read only",
+                "实车定位 · 只读，不控制底盘",
+            )
+        } else if self.max_ui.field {
+            (
+                "Field mode · Review each route before starting",
+                "实车模式 · 启动前请核对现场和路线",
+            )
+        } else {
+            (
+                "Read-only localization & simulated navigation",
+                "只读定位与仿真导航 · 航点仅用于仿真",
+            )
+        };
+        self.root
+            .widget(cx, ids!(localization))
+            .set_visible(cx, self.local_session.is_some());
+        for id in [
+            ids!(costmap_fields),
+            ids!(localizer_fields),
+            ids!(variant_fields),
+            ids!(speed_fields),
+        ] {
+            self.root.widget(cx, id).set_visible(cx, false);
+        }
+        for (id, en, cn) in [
+            (ids!(navigation_title) as &[LiveId], title, title_zh),
+            (ids!(loc_heading), "Read-only localization", "只读定位"),
+            (ids!(grid_title), "2D occupancy grid", "二维占据栅格"),
+            (ids!(cloud_panel.title), "3D point cloud model", "三维点云"),
+            (ids!(legend_robot), "Robot", "机器人"),
+            (ids!(legend_scan), "Laser", "雷达"),
+            if locating {
+                (ids!(legend_local), "Pose history", "定位轨迹")
+            } else {
+                (ids!(legend_local), "Simulated track", "仿真轨迹")
+            },
+            (ids!(map_heading), "Choose a map", "选择地图"),
+            (ids!(sim_heading), "Simulation", "离线仿真"),
+            (ids!(nav_heading), "Navigation", "仿真导航"),
+            (
+                ids!(goal_heading),
+                "Simulated pose & goal",
+                "仿真位姿与目标点",
+            ),
+            (ids!(waypoints_heading), "Waypoints", "多航点任务"),
+        ] {
+            update_label(cx, &self.root, id, if zh { cn } else { en });
+        }
+        for (id, en, cn) in [
+            (ids!(loc_replay), "Replay localization", "回放定位"),
+            (ids!(loc_stop), "Stop localization", "停止定位"),
+            (ids!(pose_tool), "Set sim pose", "初始位姿"),
+            (ids!(goal_tool), "Pick goal", "选择目标点"),
+            (ids!(waypoint_save), "Save", "保存路线"),
+            (ids!(waypoint_reload), "Load / sample", "载入路线"),
+            (ids!(waypoint_clear), "Clear", "清空"),
+            (ids!(waypoint_remove), "Remove", "移除"),
+            (ids!(grid_fit), "Fit", "适应视图"),
+        ] {
+            set_text(&self.root, cx, id, if zh { cn } else { en });
+        }
+    }
+
+    fn clear_confirmation(&self, cx: &mut Cx) {
+        if self.local_session.is_some() {
+            for id in [ids!(loc_confirm), ids!(max_live), ids!(max_drive)] {
+                let confirm = self.root.text_input(cx, id);
+                if !confirm.text().is_empty() {
+                    confirm.set_text(cx, "");
+                }
+            }
+        }
+    }
+
+    fn can_start_localization(&self, now: Instant, source: &str) -> bool {
+        let Some(status) = self.service.fresh(now) else {
+            return false;
+        };
+        let Some(map) = self.effective_map() else {
+            return false;
+        };
+        self.local_session.is_some()
+            && status.localization.is_some()
+            && !self.busy()
+            && !status.active()
+            && !status.sim_running
+            && !status.sim.switching()
+            && matches!(status.state.as_str(), "idle" | "exited")
+            && localizable(map.source.as_deref(), map.algorithm.as_deref())
+            && map.source.as_deref() == Some(source)
+            && self.rendered_map == map.name
+            && self.service.asset.map.as_ref() == Some(map)
+            && map.grid.is_some()
+            && self.service.asset.grid.is_some()
+    }
+
+    fn refresh_localization(&self, cx: &mut Cx, now: Instant, zh: bool) {
+        let tr = |en, cn| if zh { cn } else { en };
+        let locating = self.service.locating();
+        let status = self.service.fresh(now);
+        let loc = status.and_then(|s| s.localization.as_ref());
+        let map = self.effective_map();
+        let source = map
+            .filter(|m| localizable(m.source.as_deref(), m.algorithm.as_deref()))
+            .and_then(|m| m.source.as_deref());
+        let sim = status.is_some_and(|s| s.sim_running);
+        let live = !locating && !sim && source == Some("live");
+        let replay = !locating && !sim && source == Some("replay");
+        let hint: &str = if locating {
+            match loc {
+                Some(loc) if !loc.message.is_empty() => &loc.message,
+                Some(_) => tr("No drive commands", "仅显示定位，不发送控制指令。"),
+                None => tr("Waiting for fresh status", "定位状态已过期，等待更新。"),
+            }
+        } else if sim {
+            tr(
+                "Stop simulation before localizing.",
+                "请先停止仿真，再启动定位。",
+            )
+        } else if live {
+            tr(
+                "At the robot, confirm it is stationary and LiDAR is exclusive. Type LIVE.",
+                "请在车旁确认车辆停稳、雷达由本机独占，再输入 LIVE。",
+            )
+        } else if replay {
+            tr("Recorded LiDAR and IMU only", "使用录制的雷达和 IMU 数据。")
+        } else {
+            tr(
+                "Choose a FAST-LIO map.",
+                "请选择实采或回放的 FAST-LIO 地图。",
+            )
+        };
+        update_label(cx, &self.root, ids!(loc_hint), hint);
+        if !live || status.is_none() {
+            let input = self.root.text_input(cx, ids!(loc_confirm));
+            if !input.text().is_empty() {
+                input.set_text(cx, "");
+            }
+        }
+        self.root
+            .widget(cx, ids!(loc_confirm))
+            .set_visible(cx, live);
+        let confirmed = self.root.text_input(cx, ids!(loc_confirm)).text().trim() == "LIVE";
+        for id in [ids!(sim_toggle), ids!(nav_toggle), ids!(waypoint_run)] {
+            self.root.widget(cx, id).set_visible(cx, !locating);
+        }
+        set_text(
+            &self.root,
+            cx,
+            ids!(loc_start),
+            if confirmed {
+                tr("Start live localization", "启动实车只读定位")
+            } else {
+                tr("Type LIVE to enable", "输入 LIVE 后启用")
+            },
+        );
+        for (path, visible, enabled) in [
+            (
+                ids!(loc_start),
+                live,
+                confirmed && self.can_start_localization(now, "live"),
+            ),
+            (
+                ids!(loc_replay),
+                replay,
+                self.can_start_localization(now, "replay"),
+            ),
+            (
+                ids!(loc_stop),
+                locating,
+                !self.busy() && !loc.is_some_and(|l| l.state == "stopping"),
+            ),
+        ] {
+            self.root.widget(cx, path).set_visible(cx, visible);
+            self.root
+                .button(cx, path)
+                .set_enabled(cx, visible && enabled);
+        }
+    }
+
+    fn localization_line(&self, now: Instant, zh: bool) -> String {
+        let Some(loc) = self
+            .service
+            .fresh(now)
+            .and_then(|s| s.localization.as_ref())
+        else {
+            return if zh {
+                "定位状态已过期"
+            } else {
+                "Localization status expired"
+            }
+            .into();
+        };
+        let label = match (zh, loc.source.as_str()) {
+            (true, "live") if self.max_active() => "实车导航",
+            (false, "live") if self.max_active() => "Max field",
+            (true, "replay") => "回放定位",
+            (false, "replay") => "Recorded localization",
+            (true, _) => "实车只读定位",
+            (false, _) => "Live localization",
+        };
+        if let Some(pose) = self
+            .service
+            .scene(now, &self.rendered_map)
+            .and_then(|s| s.pose.as_ref())
+        {
+            let unit = if zh { "点" } else { "points" };
+            return format!(
+                "{label} · X {:.2} m · Y {:.2} m · θ {:.1}° · {} {unit}",
+                pose.x,
+                pose.y,
+                pose.yaw.to_degrees(),
+                loc.points
+            );
+        }
+        let state = match (zh, loc.state.as_str()) {
+            (true, "starting") => "启动中",
+            (true, "stopping") => "停止中",
+            (true, "stale") => "数据过期",
+            (true, "lost") => "定位丢失",
+            (true, _) => "等待可信位姿",
+            (false, "tracking") => "Waiting for a trusted pose",
+            (false, state) => state,
+        };
+        format!("{label} · {state}")
+    }
+
     fn refresh_controls(&mut self, cx: &mut Cx, now: Instant) {
+        let offline = self.offline_language.is_some();
+        let zh = self.offline_language == Some(Language::Chinese);
+        let tr = |en, cn| if zh { cn } else { en };
+        if self.local_session.is_some() {
+            self.refresh_localization(cx, now, zh);
+            self.refresh_max(cx, now, zh);
+        }
         let status = self.service.fresh(now);
         let active = self.service.status.as_ref().is_some_and(Status::active);
+        let locating = self.service.locating();
         let map = self.effective_map();
         let map_name = self.effective_map_name();
-        let mut controls =
-            Controls::new(status, map, self.service.asset.grid.is_some(), self.busy());
+        let mut controls = Controls::new(
+            status,
+            map,
+            self.service.asset.grid.is_some(),
+            self.busy(),
+            offline,
+        );
         controls.cancel = !self.service.command.busy() && status.is_some_and(can_cancel);
         let waypoint_controls = WaypointControls::new(&controls, map, &self.waypoints);
+        // The offline footer already shows progress. Keep the controls in place.
         let mission_status = status
+            .filter(|_| !offline)
             .and_then(|status| status.mission.as_ref())
             .map(|mission| {
                 if mission.running() {
@@ -770,11 +1199,22 @@ impl ServiceNavigation {
             .iter()
             .position(|name| name == map_name)
             .unwrap_or(0);
+        if self.local_session.is_some() {
+            for (label, entry) in map_labels.iter_mut().zip(&self.service.maps) {
+                *label = local_map_label(&entry.name, entry.source.as_deref(), zh);
+            }
+        }
         let map_detail = map
             .and_then(|map| map.grid.as_ref().map(|grid| (map, grid)))
             .map(|(map, grid)| {
                 let width = grid.width as f32 * grid.resolution;
                 let height = grid.height as f32 * grid.resolution;
+                if offline {
+                    return format!(
+                        "{width:.1} × {height:.1} m · {:.0} cm",
+                        grid.resolution * 100.0
+                    );
+                }
                 let cloud = match &self.service.asset.cloud {
                     Some(points) => format!("{} points", points.len()),
                     None if map.has_cloud => "3D point cloud".to_owned(),
@@ -830,7 +1270,8 @@ impl ServiceNavigation {
         let sim_running = status.is_some_and(|status| status.sim_running);
         let sim_state = status
             .map_or("—", |status| {
-                display_state(
+                state_label(
+                    zh,
                     if matches!(status.sim.job.as_str(), "restarting" | "stopping") {
                         &status.sim.job
                     } else {
@@ -839,14 +1280,34 @@ impl ServiceNavigation {
                 )
             })
             .to_owned();
-        let sim_details = simulation_detail(status, map);
+        let sim_details = if offline {
+            String::new()
+        } else {
+            simulation_detail(status, map)
+        };
         let nav_state = status
-            .map_or("—", |status| display_state(&status.state))
+            .filter(|_| !locating)
+            .map_or("—", |status| state_label(zh, &status.state))
             .to_owned();
-        let nav_details = navigation_detail(status, map);
-        let speed = status.and_then(|status| status.speed.clone());
+        let nav_details = if offline {
+            match status {
+                _ if locating => tr("Stop localization to simulate.", "停止定位后可启动仿真。"),
+                Some(s) if !s.sim_running => tr("Start simulation first", "请先启动仿真"),
+                Some(s) if map.is_some_and(|map| s.scene_mismatch(map)) => {
+                    tr("Stop simulation to change maps", "请先停止仿真，再切换地图")
+                }
+                _ => "A* · Pure Pursuit",
+            }
+            .to_owned()
+        } else {
+            navigation_detail(status, map)
+        };
+        let speed = status
+            .filter(|_| !offline)
+            .and_then(|status| status.speed.clone());
         let nav_running = status.is_some_and(Status::running);
         let goal_state = status
+            .filter(|_| !offline)
             .and_then(|status| status.goal.as_ref())
             .map(|goal| {
                 format!(
@@ -858,13 +1319,58 @@ impl ServiceNavigation {
                 )
             })
             .unwrap_or_default();
-        let service_status = match (&self.service.status_error, status) {
+        let last_localization = status
+            .filter(|s| !s.sim_running)
+            .and_then(|s| s.localization.as_ref())
+            .filter(|loc| {
+                matches!(loc.state.as_str(), "failed" | "ended") && !loc.message.is_empty()
+            });
+        let mut service_status = match (&self.service.status_error, status) {
             (Some(error), _) => format!("Nav · {error}"),
+            _ if self.max_active() && !locating => {
+                tr("Waiting for Max status…", "正在等待 Max 任务状态…").into()
+            }
+            _ if locating => self.localization_line(now, zh),
+            (_, Some(s)) if self.local_session.is_some() && !s.sim_running => {
+                let mut preview = tr(
+                    "Map preview only · No drive commands",
+                    "仅预览地图 · 不控制底盘",
+                )
+                .to_owned();
+                if let Some(loc) = last_localization {
+                    preview.push_str(" · ");
+                    preview.push_str(&loc.message);
+                }
+                preview
+            }
+            (_, Some(status)) if offline => offline_telemetry(status, zh),
             (_, Some(status)) => telemetry_line(status),
-            _ if self.service.command.busy() => "Nav · Sending request…".to_owned(),
-            _ => "Connecting to the Nav service…".to_owned(),
+            _ if self.local_session.is_some() => {
+                tr("Waiting for local service…", "正在等待本机服务…").to_owned()
+            }
+            _ if self.service.command.busy() => {
+                tr("Nav · Sending request…", "仿真指令发送中…").to_owned()
+            }
+            _ => tr("Connecting to the Nav service…", "正在连接离线仿真…").to_owned(),
         };
-        let action_status = self.service.command_message.clone();
+        let mut action_status = self.service.command_message.clone();
+        if offline {
+            let notice = match action_status.as_str() {
+                "Loading saved waypoints…" => tr("Loading route…", "正在载入路线…"),
+                "Saving waypoints…" => tr("Saving route…", "正在保存路线…"),
+                _ => "",
+            };
+            if !notice.is_empty() {
+                service_status.push_str(" · ");
+                service_status.push_str(notice);
+                action_status.clear();
+            } else if matches!(
+                action_status.as_str(),
+                "Sending request…" | "Request accepted"
+            ) {
+                action_status.clear();
+            }
+        }
 
         self.sync_selectors(
             cx,
@@ -896,9 +1402,9 @@ impl ServiceNavigation {
             cx,
             ids!(sim_toggle),
             if sim_running {
-                "Stop simulation"
+                tr("Stop simulation", "停止仿真")
             } else {
-                "Start simulation"
+                tr("Start simulation", "启动仿真")
             },
         );
         set_text(
@@ -906,19 +1412,19 @@ impl ServiceNavigation {
             cx,
             ids!(cancel_goal),
             if waypoint_mission {
-                "Cancel mission"
+                tr("Cancel mission", "取消任务")
             } else {
-                "Cancel goal"
+                tr("Cancel goal", "取消目标")
             },
         );
         set_text(
             &self.root,
             cx,
             ids!(nav_toggle),
-            if active {
-                "Stop navigation"
+            if active && !locating {
+                tr("Stop navigation", "停止导航")
             } else {
-                "Start navigation"
+                tr("Start navigation", "启动导航")
             },
         );
         self.root
@@ -945,8 +1451,14 @@ impl ServiceNavigation {
         });
         self.set_tool(cx, wanted);
         let goal_details = match wanted {
-            Some(PickMode::InitialPose) => "Drag on the map to set the initial pose and heading.",
-            Some(PickMode::Goal) => "Click to place a goal or drag to choose its heading.",
+            Some(PickMode::InitialPose) => tr(
+                "Drag on the map to set the initial pose and heading.",
+                "拖动地图设置起点和朝向。",
+            ),
+            Some(PickMode::Goal) => tr(
+                "Click to place a goal or drag to choose its heading.",
+                "点击选点，拖动指定朝向。",
+            ),
             _ => &goal_state,
         };
         self.refresh_waypoints(cx, waypoint_controls, &mission_status);
@@ -1040,6 +1552,8 @@ impl ServiceNavigation {
     }
 
     fn refresh_waypoints(&mut self, cx: &mut Cx, controls: WaypointControls, mission_status: &str) {
+        let zh = self.offline_language == Some(Language::Chinese);
+        let tr = |en, cn| if zh { cn } else { en };
         let goals = self.waypoints.goals();
         let mut labels: Vec<_> = goals
             .iter()
@@ -1055,7 +1569,7 @@ impl ServiceNavigation {
             })
             .collect();
         if labels.is_empty() {
-            labels.push("No waypoints".to_owned());
+            labels.push(tr("No waypoints", "尚无航点").to_owned());
         }
         let choice = self.root.drop_down(cx, ids!(waypoint_choice));
         if self.waypoint_labels != labels {
@@ -1064,8 +1578,9 @@ impl ServiceNavigation {
         }
         choice.set_selected_item(cx, self.waypoints.selected());
         let list = self.root.widget(cx, ids!(waypoint_choice));
-        if list.disabled(cx) != goals.is_empty() {
-            list.set_disabled(cx, goals.is_empty());
+        let disabled = goals.is_empty() || self.service.locating();
+        if list.disabled(cx) != disabled {
+            list.set_disabled(cx, disabled);
         }
         for (path, enabled) in [
             (ids!(waypoint_pick) as &[LiveId], controls.pick),
@@ -1083,13 +1598,15 @@ impl ServiceNavigation {
             cx,
             ids!(waypoint_pick),
             if picking {
-                "Finish picking"
+                tr("Finish picking", "结束选点")
             } else {
-                "Add waypoint"
+                tr("Add waypoint", "添加航点")
             },
         );
         let run_button = if goals.is_empty() {
-            "Run waypoints".to_owned()
+            tr("Run waypoints", "执行多航点任务").to_owned()
+        } else if zh {
+            format!("执行 {} 个航点", goals.len())
         } else {
             format!(
                 "Run {} waypoint{}",
@@ -1099,7 +1616,13 @@ impl ServiceNavigation {
         };
         set_text(&self.root, cx, ids!(waypoint_run), &run_button);
         let status = if picking {
-            "Click to add waypoints or drag to choose their heading.".to_owned()
+            tr(
+                "Click to add waypoints or drag to choose their heading.",
+                "依次点击选点，拖动指定朝向。",
+            )
+            .to_owned()
+        } else if self.offline_language.is_some() {
+            self.waypoints.offline_summary(zh)
         } else {
             self.waypoints.summary()
         };
@@ -1111,7 +1634,7 @@ impl ServiceNavigation {
     }
 
     fn busy(&self) -> bool {
-        self.service.command.busy() || self.waypoints.busy()
+        self.service.command.busy() || self.waypoints.busy() || self.max_ui.stopping()
     }
 
     fn set_tool(&mut self, cx: &mut Cx, tool: Option<PickMode>) {
@@ -1140,10 +1663,17 @@ impl ServiceNavigation {
             grid.fit(cx);
             changed = true;
         }
+        // During a Max task only viewport controls and the Max buttons are available.
+        if self.local_session.is_some() {
+            if let Some(handled) = self.max_actions(cx, actions, api, Instant::now()) {
+                return changed || handled;
+            }
+        }
         if let Some(index) = self
             .root
             .drop_down(cx, ids!(costmap_choice))
             .changed(actions)
+            .filter(|_| self.offline_language.is_none())
         {
             self.cost_layer = match index {
                 1 => CostLayer::Global,
@@ -1168,6 +1698,7 @@ impl ServiceNavigation {
                 .root
                 .drop_down(cx, ids!(variant_choice))
                 .changed(actions)
+                .filter(|_| self.offline_language.is_none())
             {
                 if let Some(variant) = self.service.variants.variants.get(index) {
                     self.variant.clone_from(variant);
@@ -1178,6 +1709,7 @@ impl ServiceNavigation {
                 .root
                 .drop_down(cx, ids!(localizer_choice))
                 .changed(actions)
+                .filter(|_| self.offline_language.is_none())
             {
                 self.localizer = if index == 1 {
                     Localizer::GroundTruth
@@ -1188,6 +1720,30 @@ impl ServiceNavigation {
             }
         }
         let now = Instant::now();
+        if let Some(session) = &self.local_session {
+            let clicked = |path: &[LiveId]| self.root.button(cx, path).clicked(actions);
+            if self.service.locating() {
+                // A stop must remain reachable even if the last pose has expired.
+                if clicked(ids!(loc_stop)) && !self.busy() {
+                    return self.send_command(cx, api, Command::StopLocalization);
+                }
+                return changed;
+            }
+            if clicked(ids!(loc_start))
+                && self.can_start_localization(now, "live")
+                && self.root.text_input(cx, ids!(loc_confirm)).text().trim() == "LIVE"
+            {
+                let command = Command::StartLocalization {
+                    map: self.rendered_map.clone(),
+                    session: session.clone(),
+                };
+                return self.send_command(cx, api, command);
+            }
+            if clicked(ids!(loc_replay)) && self.can_start_localization(now, "replay") {
+                let command = Command::ReplayLocalization(self.rendered_map.clone());
+                return self.send_command(cx, api, command);
+            }
+        }
         let Some(status) = self.service.fresh(now) else {
             return changed;
         };
@@ -1198,6 +1754,7 @@ impl ServiceNavigation {
             map,
             self.service.asset.grid.is_some(),
             self.busy(),
+            self.offline_language.is_some(),
         );
         controls.cancel = !self.service.command.busy() && can_cancel(status);
         let waypoints = WaypointControls::new(&controls, map, &self.waypoints);
@@ -1333,19 +1890,25 @@ impl ServiceNavigation {
             None
         };
         if let Some(command) = command {
-            if matches!(command, Command::Speed(_)) {
-                self.speed_draft = None;
-            }
-            let api = api.clone();
-            if self.service.command.spawn(move || command.send(&api)) {
-                self.service.status_received = None;
-                self.service.status_task = Task::default();
-                self.service.command_message = "Sending request…".to_owned();
-                self.set_tool(cx, None);
-                return true;
-            }
+            changed |= self.send_command(cx, api, command);
         }
         changed
+    }
+
+    fn send_command(&mut self, cx: &mut Cx, api: &Api, command: Command) -> bool {
+        if matches!(command, Command::Speed(_)) {
+            self.speed_draft = None;
+        }
+        let api = api.clone();
+        if !self.service.command.spawn(move || command.send(&api)) {
+            return false;
+        }
+        self.clear_confirmation(cx);
+        self.service.status_received = None;
+        self.service.status_task = Task::default();
+        self.service.command_message = "Sending request…".to_owned();
+        self.set_tool(cx, None);
+        true
     }
 }
 
@@ -1363,14 +1926,28 @@ struct Controls {
 }
 
 impl Controls {
-    fn new(status: Option<&Status>, map: Option<&SavedMap>, loaded_grid: bool, busy: bool) -> Self {
-        let Some(status) = status.filter(|_| !busy) else {
+    fn new(
+        status: Option<&Status>,
+        map: Option<&SavedMap>,
+        loaded_grid: bool,
+        busy: bool,
+        offline: bool,
+    ) -> Self {
+        let Some(status) = status.filter(|s| !busy && !s.locating()) else {
             return Self::default();
         };
         let can_switch_sim = !status.active() && !status.sim.switching();
         let has_scene = map.is_some_and(|map| map.preset.is_some());
         let startable = matches!(status.state.as_str(), "idle" | "exited");
         let map_matches = map.is_some_and(|map| status.map.as_deref() == Some(map.name.as_str()));
+        let sim_ready = status.sim_running
+            && map.is_some_and(|map| !status.scene_mismatch(map))
+            && !can_cancel(status);
+        let goal = loaded_grid
+            && map_matches
+            && status.can_goal()
+            && !status.mission_running()
+            && (!offline || sim_ready);
         Self {
             toggle_sim: can_switch_sim && (status.sim_running || has_scene),
             restart_sim: can_switch_sim
@@ -1383,10 +1960,14 @@ impl Controls {
                     && status.sim_running
                     && !status.sim.switching()
                     && map.is_some_and(|map| map.grid.is_some() && !status.scene_mismatch(map))),
-            pose: loaded_grid && map_matches && status.can_pose(),
-            goal: loaded_grid && map_matches && status.can_goal() && !status.mission_running(),
+            pose: if offline {
+                goal
+            } else {
+                loaded_grid && map_matches && status.can_pose()
+            },
+            goal,
             cancel: can_cancel(status),
-            speed: status.speed.as_ref().is_some_and(|speed| speed.available()),
+            speed: !offline && status.speed.as_ref().is_some_and(|speed| speed.available()),
             edit_waypoints: map.is_some() && !status.mission_running(),
             pick_waypoints: loaded_grid && map.is_some() && !status.mission_running(),
         }
@@ -1394,7 +1975,8 @@ impl Controls {
 }
 
 fn can_cancel(status: &Status) -> bool {
-    status.running()
+    !status.locating()
+        && status.running()
         && (status.mission_running() || status.goal.as_ref().is_some_and(|goal| goal.cancelable()))
 }
 
@@ -1496,6 +2078,50 @@ fn navigation_detail(status: Option<&Status>, map: Option<&SavedMap>) -> String 
     String::new()
 }
 
+fn offline_telemetry(status: &Status, zh: bool) -> String {
+    let mut line = if zh {
+        "离线仿真"
+    } else {
+        "Offline simulation"
+    }
+    .to_owned();
+    if let Some(pose) = status
+        .pose
+        .as_ref()
+        .filter(|_| status.running() && status.tf_ok)
+    {
+        line.push_str(&format!(
+            " · X {:.2} m · Y {:.2} m · θ {:.1}°",
+            pose.x,
+            pose.y,
+            pose.yaw.to_degrees()
+        ));
+    }
+    if let Some(mission) = &status.mission {
+        let state = match (zh, mission.state.as_str()) {
+            (true, "running") => "正在前往航点",
+            (true, "succeeded") => "航点已完成",
+            (true, "canceled") => "任务已取消",
+            (true, "aborted") => "任务已中止",
+            _ => display_state(&mission.state),
+        };
+        let index = mission.index.saturating_add(1).min(mission.total);
+        line.push_str(&format!(" · {state} {index}/{}", mission.total));
+    } else if let Some(goal) = &status.goal {
+        line.push_str(&format!(
+            " · {} {} ({:.2}, {:.2})",
+            if zh { "目标" } else { "Goal" },
+            state_label(zh, &goal.state),
+            goal.x,
+            goal.y
+        ));
+    }
+    if let Some(error) = status.error.as_ref().or(status.sim.error.as_ref()) {
+        line.push_str(&format!(" · {error}"));
+    }
+    line
+}
+
 fn telemetry_line(status: &Status) -> String {
     let mut summary = format!(
         "Nav connected · Nav2 {}",
@@ -1526,6 +2152,28 @@ fn telemetry_line(status: &Status) -> String {
         ));
     }
     summary
+}
+
+fn state_label(zh: bool, state: &str) -> &str {
+    if !zh {
+        return display_state(state);
+    }
+    match state {
+        "idle" => "待机",
+        "starting" => "启动中",
+        "running" => "运行中",
+        "stopping" => "停止中",
+        "restarting" => "重启中",
+        "exited" => "已停止",
+        "pending" => "等待中",
+        "active" => "执行中",
+        "canceling" => "取消中",
+        "canceled" => "已取消",
+        "succeeded" => "已到达",
+        "aborted" => "已中止",
+        "rejected" => "已拒绝",
+        _ => display_state(state),
+    }
 }
 
 fn display_state(state: &str) -> &str {
@@ -1564,13 +2212,47 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn native_simulation_click_posts_only_to_the_active_service() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let api = Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let other = Api::new("http://127.0.0.1:1").unwrap();
-        let mut cx = Cx::new(Box::new(|_, _| {}));
-        cx.init_cx_os();
+    fn offline_pose_and_route_require_the_active_simulation_and_matching_grid() {
+        let mut status: Status = serde_json::from_value(serde_json::json!({
+            "state": "running", "map": "office", "tf_ok": true, "ready": true,
+            "sim_running": true, "sim_preset": "office", "localizer": "gt",
+            "pose": {"x": 1.25, "y": -0.5, "z": 0.0, "yaw": 0.0}
+        }))
+        .unwrap();
+        let map = SavedMap {
+            name: "office".into(),
+            preset: Some("office".into()),
+            source: None,
+            algorithm: None,
+            has_cloud: false,
+            grid: None,
+        };
+        let controls =
+            |s: &Status, offline| Controls::new(Some(s), Some(&map), true, false, offline);
+        assert!(!controls(&status, false).pose);
+        assert!(controls(&status, true).pose);
+        assert!(controls(&status, true).goal);
+        status.mission = Some(
+            serde_json::from_value(serde_json::json!({
+                "state": "running", "index": 1, "total": 3
+            }))
+            .unwrap(),
+        );
+        let running = controls(&status, true);
+        assert!(running.cancel);
+        assert!(!running.pose && !running.goal && !running.edit_waypoints);
+        let line = offline_telemetry(&status, true);
+        assert!(line.contains("1.25") && line.contains("-0.50") && line.contains("2/3"));
+        status.mission = None;
+        status.sim_running = false;
+        assert!(!controls(&status, true).pose);
+        status.sim_running = true;
+        status.map = Some("other".into());
+        assert!(!controls(&status, true).pose);
+        assert!(!Controls::new(None, Some(&map), true, false, true).pose);
+    }
+
+    fn test_page(cx: &mut Cx, api: &Api) -> ServiceNavigation {
         let root = cx.with_vm(|vm| {
             dorobot_studio_core::register_ui(vm);
             dorobot_plugin_dviz::DvizPlugin.register(vm);
@@ -1584,7 +2266,7 @@ mod tests {
             assert!(errors.is_empty(), "{errors:?}");
             root
         });
-        let mut page = ServiceNavigation::new(&cx, root.clone());
+        let mut page = ServiceNavigation::new(cx, root);
         page.service.attachment = api.id();
         page.service.active = true;
         page.service.status = Some(
@@ -1596,6 +2278,8 @@ mod tests {
         page.service.maps = vec![SavedMap {
             name: "office".to_owned(),
             preset: Some("office".to_owned()),
+            source: None,
+            algorithm: None,
             has_cloud: false,
             grid: Some(assets::SavedGrid {
                 width: 2,
@@ -1617,6 +2301,494 @@ mod tests {
         });
         page.rendered_map = "office".to_owned();
         page.waypoints.set_map("office");
+        page
+    }
+
+    #[test]
+    fn offline_panel_preserves_three_waypoints_and_shows_simulated_pose_and_cancel() {
+        let api = Api::new("http://127.0.0.1:1").unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = test_page(&mut cx, &api);
+        let root = page.root.clone();
+        page.offline_language = Some(Language::Chinese);
+        page.service.status = Some(
+            serde_json::from_value(serde_json::json!({
+                "state": "running", "map": "office", "tf_ok": true, "ready": true,
+                "sim_running": true, "sim_preset": "office", "localizer": "gt",
+                "pose": {"x": 0.75, "y": 1.0, "z": 0.0, "yaw": 0.0},
+                "mission": {"state": "running", "index": 0, "total": 3}
+            }))
+            .unwrap(),
+        );
+        for x in [0.5, 1.0, 1.5] {
+            page.waypoints.add(Waypoint {
+                x,
+                y: 1.0,
+                yaw: 0.0,
+            });
+        }
+        page.service.status_received = Some(Instant::now());
+        page.service.command_message = "Request accepted".to_owned();
+        page.offline_labels(&mut cx, true);
+        page.refresh_controls(&mut cx, Instant::now());
+        for id in [
+            ids!(localizer_fields),
+            ids!(speed_fields),
+            ids!(costmap_fields),
+        ] {
+            let section = root.widget(&cx, id);
+            assert!(!section.is_empty() && !section.visible());
+        }
+        assert_eq!(root.button(&cx, ids!(pose_tool)).text(), "初始位姿");
+        assert_eq!(root.button(&cx, ids!(waypoint_reload)).text(), "载入路线");
+        assert_eq!(root.label(&cx, ids!(legend_local)).text(), "仿真轨迹");
+        assert!(!root
+            .label(&cx, ids!(service_status))
+            .text()
+            .contains("已受理"));
+        assert_eq!(root.label(&cx, ids!(nav_state)).text(), "运行中");
+        assert!(!root.widget(&cx, ids!(sim_details)).visible());
+        assert_eq!(root.button(&cx, ids!(cancel_goal)).text(), "取消任务");
+        assert!(root.label(&cx, ids!(service_status)).text().contains("1/3"));
+        let pose = click_button(&mut cx, &root, ids!(pose_tool));
+        assert!(!page.handle_actions(&mut cx, &pose, &api));
+        page.service.status.as_mut().unwrap().mission = None;
+        page.refresh_controls(&mut cx, Instant::now());
+        assert!(page.handle_actions(&mut cx, &pose, &api));
+        page.suspend(&mut cx);
+        assert_eq!(page.waypoints.goals().len(), 3);
+    }
+
+    #[test]
+    fn local_picker_labels_keep_the_time_and_source_visible_in_the_narrow_menu() {
+        let id = "mapping_1_fast_1224_183911_d255e811";
+        assert!(local_map_label(id, Some("live"), true).starts_with("实 18:39:11 · mapping_1"));
+        assert!(local_map_label(id, Some("replay"), true).starts_with("录 18:39:11 · mapping_1"));
+        assert_eq!(local_map_label(id, Some("archive"), true), id);
+        assert_eq!(
+            local_map_label("custom_live", Some("live"), false),
+            "custom_live"
+        );
+    }
+
+    #[test]
+    fn local_session_only_starts_on_explicit_confirmation_and_loaded_live_fast_lio_map() {
+        let api = Api::new("http://127.0.0.1:1").unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = test_page(&mut cx, &api);
+        let root = page.root.clone();
+        page.offline_language = Some(Language::Chinese);
+        let now = Instant::now();
+        page.service.status_received = Some(now);
+        page.service.status = Some(
+            serde_json::from_value(serde_json::json!({
+                "state": "idle", "localization": {"state":"idle", "active":false}
+            }))
+            .unwrap(),
+        );
+        page.service.maps[0].source = Some("live".into());
+        page.service.maps[0].algorithm = Some("FAST-LIO".into());
+        page.service.asset.map = Some(page.service.maps[0].clone());
+        page.offline_labels(&mut cx, true);
+        page.refresh_controls(&mut cx, now);
+        assert!(!root.widget(&cx, ids!(localization)).visible());
+        page.local_session = Some("test".into());
+        page.offline_labels(&mut cx, true);
+        page.refresh_controls(&mut cx, now);
+        assert!(root.widget(&cx, ids!(localization)).visible());
+        assert!(root
+            .label(&cx, ids!(service_status))
+            .text()
+            .contains("仅预览"));
+        let confirm = root.text_input(&cx, ids!(loc_confirm));
+        let click = click_button(&mut cx, &root, ids!(loc_start));
+        assert!(!page.handle_actions(&mut cx, &click, &api));
+        confirm.set_text(&mut cx, "LIVE");
+        assert!(page.can_start_localization(now, "live"));
+        page.service.status.as_mut().unwrap().sim_running = true;
+        assert!(!page.can_start_localization(now, "live"));
+        page.service.status.as_mut().unwrap().sim_running = false;
+        for (source, algo) in [("replay", "FAST-LIO"), ("live", "Super-LIO")] {
+            page.service.maps[0].source = Some(source.into());
+            page.service.maps[0].algorithm = Some(algo.into());
+            page.service.asset.map = Some(page.service.maps[0].clone());
+            assert!(!page.can_start_localization(now, "live"));
+            assert_eq!(
+                page.can_start_localization(now, "replay"),
+                source == "replay"
+            );
+            assert!(!page.handle_actions(&mut cx, &click, &api));
+        }
+        page.service.maps[0].algorithm = Some("FAST-LIO".into());
+        assert!(
+            !page.can_start_localization(now, "live"),
+            "still showing another map"
+        );
+        page.service.asset.map = Some(page.service.maps[0].clone());
+        assert!(page.can_start_localization(now, "live"));
+        page.select_map("just_saved");
+        assert_eq!(page.effective_map_name(), "just_saved");
+        assert!(!page.can_start_localization(now, "live"));
+        page.suspend(&mut cx);
+        assert!(confirm.text().is_empty());
+    }
+
+    #[test]
+    fn read_only_localization_hides_untrusted_and_expired_data_and_blocks_simulation() {
+        let api = Api::new("http://127.0.0.1:1").unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = test_page(&mut cx, &api);
+        page.local_session = Some("test".into());
+        page.offline_language = Some(Language::Chinese);
+        page.service.status = Some(
+            serde_json::from_value(serde_json::json!({
+                "state": "running", "map": "office", "tf_ok": true, "ready": false,
+                "pose": {"x":0.25, "y":1., "z":0., "yaw":0.},
+                "scan": [[0.1,0.2,0.]], "local_path": [[0.25,1.,0.]],
+                "localization": {"state":"tracking", "trusted":true, "active":true,
+                                 "source":"live", "age":0.04, "points":1}
+            }))
+            .unwrap(),
+        );
+        let now = Instant::now();
+        page.service.status_received = Some(now);
+        assert!(page.service.scene(now, "office").is_some());
+        assert!(page.service.scene(now, "other").is_none());
+        assert!(page
+            .service
+            .scene(now + Duration::from_secs(1), "office")
+            .is_none());
+        page.offline_labels(&mut cx, true);
+        page.refresh_controls(&mut cx, now);
+        let root = page.root.clone();
+        let footer = root.label(&cx, ids!(service_status)).text();
+        assert!(
+            footer.contains("实车") && footer.contains("0.25"),
+            "{footer}"
+        );
+        assert_eq!(root.label(&cx, ids!(legend_local)).text(), "定位轨迹");
+        assert!(root.widget(&cx, ids!(nav_map_choice)).disabled(&cx));
+        for id in [ids!(sim_toggle), ids!(nav_toggle), ids!(waypoint_run)] {
+            assert!(!root.widget(&cx, id).visible());
+        }
+        for id in [
+            ids!(sim_toggle),
+            ids!(nav_toggle),
+            ids!(waypoint_pick),
+            ids!(waypoint_reload),
+            ids!(goal_tool),
+            ids!(pose_tool),
+        ] {
+            let click = click_button(&mut cx, &root, id);
+            assert!(!page.handle_actions(&mut cx, &click, &api));
+        }
+        page.service
+            .status
+            .as_mut()
+            .unwrap()
+            .localization
+            .as_mut()
+            .unwrap()
+            .trusted = false;
+        assert!(page.service.scene(now, "office").is_none());
+        page.refresh_controls(&mut cx, now);
+        assert!(!root
+            .label(&cx, ids!(service_status))
+            .text()
+            .contains("0.25"));
+        page.service.status_received = None;
+        page.refresh_controls(&mut cx, now);
+        assert!(root.widget(&cx, ids!(loc_stop)).visible());
+        assert!(page.service.scene(now, "office").is_none());
+    }
+
+    fn max_page(cx: &mut Cx, api: &Api, source: &str) -> ServiceNavigation {
+        let mut page = test_page(cx, api);
+        page.local_session = Some("session".into());
+        page.offline_language = Some(Language::Chinese);
+        page.service.status_received = Some(Instant::now());
+        page.service.status = Some(
+            serde_json::from_value(serde_json::json!({
+                "state":"idle", "localization":{"active":false},
+                "max_nav":{"active":false, "available":true,"can_prepare":true}
+            }))
+            .unwrap(),
+        );
+        page.service.maps[0].source = Some(source.into());
+        page.service.maps[0].algorithm = Some("FAST-LIO".into());
+        page.service.asset.map = Some(page.service.maps[0].clone());
+        page.waypoints.add(Waypoint {
+            x: 1.,
+            y: 1.,
+            yaw: 0.,
+        });
+        page
+    }
+
+    #[test]
+    fn max_preview_and_prepare_use_separate_sources_and_distinct_confirmations() {
+        let api = Api::new("http://127.0.0.1:1").unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = max_page(&mut cx, &api, "replay");
+        let now = Instant::now();
+        page.offline_labels(&mut cx, true);
+        page.refresh_controls(&mut cx, now);
+        assert!(page.root.widget(&cx, ids!(max_preview)).visible());
+        assert!(!page.root.widget(&cx, ids!(max_prepare)).visible());
+        assert!(page.max_route_ready(now, "replay"));
+        page.waypoints.clear();
+        assert!(!page.max_route_ready(now, "replay"));
+
+        let mut page = max_page(&mut cx, &api, "live");
+        let root = page.root.clone();
+        page.max_ui.field = false;
+        page.refresh_controls(&mut cx, Instant::now());
+        assert!(!root.widget(&cx, ids!(max_prepare)).visible());
+        assert!(!page.max_route_ready(Instant::now(), "live"));
+        page.max_ui.field = true;
+        page.refresh_controls(&mut cx, Instant::now());
+        assert!(root.widget(&cx, ids!(max_prepare)).visible());
+        root.text_input(&cx, ids!(loc_confirm))
+            .set_text(&mut cx, "LIVE");
+        let click = click_button(&mut cx, &root, ids!(max_prepare));
+        assert!(!page.handle_actions(&mut cx, &click, &api));
+        assert!(page.max_route_ready(Instant::now(), "live"));
+        page.service
+            .status
+            .as_mut()
+            .unwrap()
+            .max_nav
+            .as_mut()
+            .unwrap()
+            .can_prepare = false;
+        assert!(!page.max_route_ready(Instant::now(), "live"));
+        assert!(!page.max_route_ready(Instant::now(), "replay"));
+    }
+
+    #[test]
+    fn max_prepare_is_disabled_while_local_mapping_is_active() {
+        let api = Api::new("http://127.0.0.1:1").unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = max_page(&mut cx, &api, "live");
+        let root = page.root.clone();
+        page.max_ui.field = true;
+        page.max_ui.mapping_active = false;
+        page.refresh_controls(&mut cx, Instant::now());
+        assert!(page.max_route_ready(Instant::now(), "live"));
+
+        page.max_ui.mapping_active = true;
+        page.refresh_controls(&mut cx, Instant::now());
+        assert!(!page.max_route_ready(Instant::now(), "live"));
+        assert!(!root.widget(&cx, ids!(max_live)).visible());
+
+        let mut replay_page = max_page(&mut cx, &api, "replay");
+        replay_page.max_ui.mapping_active = true;
+        assert!(replay_page.max_route_ready(Instant::now(), "replay"));
+    }
+
+    #[test]
+    fn max_drive_needs_current_owned_ticket_and_stop_survives_loss_of_status() {
+        let api = Api::new("http://127.0.0.1:1").unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = max_page(&mut cx, &api, "live");
+        let root = page.root.clone();
+        let now = Instant::now();
+        page.max_ui.field = true;
+        page.service.status = Some(serde_json::from_value(serde_json::json!({
+            "state":"running", "map":"office","tf_ok":true, "pose":{"x":1.,"y":1.,"yaw":0.,"z":0.},
+            "localization":{"source":"live","trusted":true,"state":"tracking","active":true,"age":0.1},
+            "max_nav":{"active":true,"mode":"field","available":true,"can_start":true,"ticket":"one"}
+        })).unwrap());
+        assert!(page.max_ticket(now).is_none());
+        page.max_ui.begin(&api, true);
+        page.offline_labels(&mut cx, true);
+        page.refresh_controls(&mut cx, now);
+        assert_eq!(page.max_ticket(now), Some("one"));
+        assert!(root.widget(&cx, ids!(max_stop)).visible());
+        assert!(!root.widget(&cx, ids!(localization)).visible());
+        let drive = root.text_input(&cx, ids!(max_drive));
+        drive.set_text(&mut cx, "DRIVE");
+        page.service
+            .status
+            .as_mut()
+            .unwrap()
+            .max_nav
+            .as_mut()
+            .unwrap()
+            .ticket = Some("two".into());
+        page.refresh_controls(&mut cx, now);
+        assert!(drive.text().is_empty());
+        assert!(page.max_ticket(now + Duration::from_millis(750)).is_none());
+        page.service
+            .status
+            .as_mut()
+            .unwrap()
+            .localization
+            .as_mut()
+            .unwrap()
+            .trusted = false;
+        assert!(page.max_ticket(now).is_none());
+        page.service.status_received = None;
+        page.refresh_controls(&mut cx, now);
+        assert!(root.widget(&cx, ids!(max_stop)).visible());
+        assert!(!root.widget(&cx, ids!(max_execute)).visible());
+        let fit = click_button(&mut cx, &root, ids!(grid_fit));
+        assert!(page.handle_actions(&mut cx, &fit, &api));
+        for id in [
+            ids!(max_execute),
+            ids!(loc_start),
+            ids!(waypoint_run),
+            ids!(sim_toggle),
+        ] {
+            let click = click_button(&mut cx, &root, id);
+            assert!(!page.handle_actions(&mut cx, &click, &api));
+        }
+    }
+
+    fn max_request(listener: &TcpListener, path: &str) -> (std::net::TcpStream, serde_json::Value) {
+        use std::io::Read;
+        listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => panic!("Expected {path}: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            line.trim(),
+            format!("POST /api/navigation/max/{path} HTTP/1.1")
+        );
+        let mut len = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                len = size.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; len];
+        reader.read_exact(&mut bytes).unwrap();
+        (
+            stream,
+            if bytes.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            },
+        )
+    }
+
+    fn acknowledge(mut stream: std::net::TcpStream) {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+    }
+
+    #[test]
+    fn field_watch_is_paced_by_visible_ui_and_suspension_stops_an_active_route() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let api = Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = max_page(&mut cx, &api, "live");
+        page.max_ui.field = true;
+        page.max_ui.begin(&api, true);
+        page.service.status = Some(serde_json::from_value(serde_json::json!({
+            "state":"running","map":"office","tf_ok":true,"pose":{"x":1.,"y":1.,"yaw":0.,"z":0.},
+            "localization":{"active":true,"trusted":true,"state":"tracking","source":"live","age":0.1},
+            "max_nav":{"active":true,"mode":"field","available":true,"can_start":true,"ticket":"run-1"}
+        })).unwrap());
+        let now = Instant::now();
+        page.service.status_received = Some(now);
+        page.service.catalog_poll = Some(now);
+        page.service.variant_poll = Some(now);
+        page.service.status_poll = Some(now - Duration::from_millis(180));
+        page.sync(&mut cx, &api);
+        let (watch, body) = max_request(&listener, "watch");
+        assert_eq!(body, serde_json::json!({"session":"session"}));
+        let root = page.root.clone();
+        let execute = click_button(&mut cx, &root, ids!(max_execute));
+        assert!(!page.handle_actions(&mut cx, &execute, &api));
+        let input = root.text_input(&cx, ids!(max_drive));
+        input.set_text(&mut cx, "DRIVE");
+        page.service.status_received = Some(Instant::now());
+        assert!(page.handle_actions(&mut cx, &execute, &api));
+        let (pending, body) = max_request(&listener, "execute");
+        assert_eq!(
+            body,
+            serde_json::json!({"session":"session","confirm":"DRIVE","ticket":"run-1"})
+        );
+        assert!(input.text().is_empty());
+        assert!(!page.handle_actions(&mut cx, &execute, &api));
+        // Neither a stalled execute nor a stalled heartbeat can hide stop.
+        page.suspend(&mut cx);
+        assert!(!page.max_ui.watching());
+        let (stop, body) = max_request(&listener, "stop");
+        assert!(body.is_null());
+        acknowledge(stop);
+        acknowledge(watch);
+        acknowledge(pending);
+        // Execution may have raced stop, so stop again after the late response.
+        let (final_stop, body) = max_request(&listener, "stop");
+        assert!(body.is_null());
+        acknowledge(final_stop);
+    }
+
+    #[test]
+    fn max_prepare_submission_locks_route_and_remains_cancelable_before_first_poll() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let api = Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = max_page(&mut cx, &api, "live");
+        page.max_ui.field = true;
+        page.refresh_controls(&mut cx, Instant::now());
+        let root = page.root.clone();
+        let input = root.text_input(&cx, ids!(max_live));
+        input.set_text(&mut cx, "LIVE");
+        let prepare = click_button(&mut cx, &root, ids!(max_prepare));
+        assert!(page.handle_actions(&mut cx, &prepare, &api));
+        let (request, body) = max_request(&listener, "prepare?name=office");
+        assert_eq!(
+            body,
+            serde_json::json!({"session":"session","confirm":"LIVE","goals":page.waypoints.goals()})
+        );
+        assert!(input.text().is_empty());
+        assert!(root.widget(&cx, ids!(max_stop)).visible());
+        let cancel = click_button(&mut cx, &root, ids!(max_stop));
+        assert!(page.handle_actions(&mut cx, &cancel, &api));
+        acknowledge(max_request(&listener, "stop").0);
+        acknowledge(request);
+        acknowledge(max_request(&listener, "stop").0);
+    }
+
+    #[test]
+    fn native_simulation_click_posts_only_to_the_active_service() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let api = Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let other = Api::new("http://127.0.0.1:1").unwrap();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        let mut page = test_page(&mut cx, &api);
+        let root = page.root.clone();
         page.refresh_controls(&mut cx, Instant::now());
         assert_eq!(
             root.drop_down(&cx, ids!(nav_map_choice)).selected_label(),

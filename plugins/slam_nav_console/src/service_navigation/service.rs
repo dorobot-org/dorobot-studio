@@ -23,6 +23,87 @@ mod tests {
     }
 
     #[test]
+    fn localization_routes_carry_no_session_in_the_url() {
+        assert_eq!(
+            Command::StartLocalization {
+                map: "office".into(),
+                session: "secret".into()
+            }
+            .request(),
+            (
+                "/api/navigation/localization/start",
+                vec![("name", "office".into())]
+            )
+        );
+        assert_eq!(
+            Command::StopLocalization.request(),
+            ("/api/navigation/localization/stop", vec![])
+        );
+        assert_eq!(
+            Command::ReplayLocalization("office".into()).request(),
+            (
+                "/api/navigation/localization/replay",
+                vec![("name", "office".into())]
+            )
+        );
+    }
+
+    #[test]
+    fn max_commands_keep_live_authorization_out_of_replay_and_urls() {
+        let goals = vec![Waypoint {
+            x: 0.,
+            y: 1.,
+            yaw: 0.,
+        }];
+        let preview = Command::MaxPreview {
+            map: "office".into(),
+            session: "private".into(),
+            goals: goals.clone(),
+        };
+        assert_eq!(
+            preview.body(),
+            Some(serde_json::json!({"goals":goals,"session":"private"}))
+        );
+        assert_eq!(
+            preview.request(),
+            (
+                "/api/navigation/max/preview",
+                vec![("name", "office".into())]
+            )
+        );
+        let prepare = Command::MaxPrepare {
+            map: "office".into(),
+            session: "private".into(),
+            goals: goals.clone(),
+        };
+        assert_eq!(
+            prepare.body(),
+            Some(serde_json::json!({"goals":goals,"session":"private","confirm":"LIVE"}))
+        );
+        assert_eq!(
+            prepare.request(),
+            (
+                "/api/navigation/max/prepare",
+                vec![("name", "office".into())]
+            )
+        );
+        let execute = Command::MaxExecute {
+            session: "private".into(),
+            ticket: "this-route".into(),
+        };
+        assert_eq!(
+            execute.body(),
+            Some(serde_json::json!({"session":"private","ticket":"this-route","confirm":"DRIVE"}))
+        );
+        assert_eq!(execute.request(), ("/api/navigation/max/execute", vec![]));
+        assert!(Command::MaxStop.body().is_none());
+        assert_eq!(
+            Command::MaxStop.request(),
+            ("/api/navigation/max/stop", vec![])
+        );
+    }
+
+    #[test]
     fn commands_use_navigation_routes_and_goal_always_supplies_heading() {
         assert_eq!(
             Command::StopSimulation.request(),
@@ -127,6 +208,8 @@ use super::waypoints::{self, Mission, Waypoint};
 pub(super) struct SavedMap {
     pub name: String,
     pub preset: Option<String>,
+    pub source: Option<String>,
+    pub algorithm: Option<String>,
     #[serde(default)]
     pub has_cloud: bool,
     pub grid: Option<SavedGrid>,
@@ -161,23 +244,55 @@ pub(super) struct Status {
     pub costmaps: Costmaps,
     pub variant: Option<String>,
     pub localizer: Option<String>,
+    pub localization: Option<Localization>,
+    pub max_nav: Option<MaxNav>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct MaxNav {
+    pub active: bool,
+    pub available: bool,
+    pub can_prepare: bool,
+    pub can_start: bool,
+    pub mode: String,
+    pub state: String,
+    pub message: String,
+    pub ticket: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct Localization {
+    pub state: String,
+    pub active: bool,
+    pub trusted: bool,
+    pub source: String,
+    pub message: String,
+    pub age: Option<f64>,
+    pub points: usize,
 }
 
 impl Status {
+    pub fn locating(&self) -> bool {
+        self.max_nav.as_ref().is_some_and(|nav| nav.active)
+            || self.localization.as_ref().is_some_and(|loc| loc.active)
+    }
+
     pub fn running(&self) -> bool {
         self.state == "running"
     }
 
     pub fn active(&self) -> bool {
-        matches!(self.state.as_str(), "starting" | "running" | "stopping")
+        self.locating() || matches!(self.state.as_str(), "starting" | "running" | "stopping")
     }
 
     pub fn can_pose(&self) -> bool {
-        self.running() && self.tf_ok && self.localizer.as_deref() != Some("gt")
+        !self.locating() && self.running() && self.tf_ok && self.localizer.as_deref() != Some("gt")
     }
 
     pub fn can_goal(&self) -> bool {
-        self.running() && self.tf_ok && self.ready
+        !self.locating() && self.running() && self.tf_ok && self.ready
     }
 
     pub fn mission_running(&self) -> bool {
@@ -267,6 +382,27 @@ impl Localizer {
 }
 
 pub(super) enum Command {
+    MaxPreview {
+        map: String,
+        goals: Vec<Waypoint>,
+        session: String,
+    },
+    MaxPrepare {
+        map: String,
+        goals: Vec<Waypoint>,
+        session: String,
+    },
+    MaxExecute {
+        session: String,
+        ticket: String,
+    },
+    MaxStop,
+    StartLocalization {
+        map: String,
+        session: String,
+    },
+    ReplayLocalization(String),
+    StopLocalization,
     StartSimulation(String),
     StopSimulation,
     RestartSimulation(String),
@@ -301,6 +437,17 @@ impl Command {
             ]
         };
         match self {
+            Self::MaxPreview { map, .. } => ("/api/navigation/max/preview", vec![("name", map)]),
+            Self::MaxPrepare { map, .. } => ("/api/navigation/max/prepare", vec![("name", map)]),
+            Self::MaxExecute { .. } => ("/api/navigation/max/execute", vec![]),
+            Self::MaxStop => ("/api/navigation/max/stop", vec![]),
+            Self::StartLocalization { map, .. } => {
+                ("/api/navigation/localization/start", vec![("name", map)])
+            }
+            Self::ReplayLocalization(map) => {
+                ("/api/navigation/localization/replay", vec![("name", map)])
+            }
+            Self::StopLocalization => ("/api/navigation/localization/stop", vec![]),
             Self::StartSimulation(map) | Self::RestartSimulation(map) => {
                 ("/api/navigation/sim/start", vec![("name", map)])
             }
@@ -325,6 +472,25 @@ impl Command {
             Self::Mission(_) => ("/api/navigation/mission", vec![]),
             Self::Cancel => ("/api/navigation/cancel", vec![]),
             Self::Speed(scale) => ("/api/navigation/speed", vec![("scale", scale.to_string())]),
+        }
+    }
+
+    fn body(&self) -> Option<Value> {
+        use serde_json::json;
+        match self {
+            Self::MaxPreview { goals, session, .. } => {
+                Some(json!({"goals": goals, "session": session}))
+            }
+            Self::MaxPrepare { goals, session, .. } => {
+                Some(json!({"goals": goals, "session": session, "confirm":"LIVE"}))
+            }
+            Self::MaxExecute { session, ticket } => {
+                Some(json!({"ticket":ticket, "session":session, "confirm":"DRIVE"}))
+            }
+            Self::StartLocalization { session, .. } => {
+                Some(json!({"session":session, "confirm":"LIVE"}))
+            }
+            _ => None,
         }
     }
 
@@ -354,12 +520,13 @@ impl Command {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
+        let body = self.body();
         let (path, values) = self.request();
         let query: Vec<_> = values
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
             .collect();
-        let _: Value = api.post(path, &query, None)?;
+        let _: Value = api.post(path, &query, body.as_ref())?;
         Ok(())
     }
 }

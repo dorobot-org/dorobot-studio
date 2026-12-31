@@ -117,6 +117,25 @@ impl Editor {
         }
     }
 
+    pub fn offline_summary(&self, zh: bool) -> String {
+        let tr = |en, cn| if zh { cn } else { en };
+        match self.drafts.get(&self.map) {
+            Some(draft) if draft.dirty && !draft.goals.is_empty() => tr(
+                "Unsaved changes · loading replaces this draft",
+                "未保存，载入将替换选点。",
+            ),
+            Some(draft) if draft.saved.is_some() && !draft.dirty => tr("Saved route", "已保存路线"),
+            Some(draft) if !draft.goals.is_empty() => {
+                tr("Suggested route · editable", "仿真示例路线，可编辑后保存。")
+            }
+            _ => tr(
+                "Load a saved route or try a suggested route if available.",
+                "无已存路线时尝试三点示例。",
+            ),
+        }
+        .to_owned()
+    }
+
     pub fn summary(&self) -> String {
         let draft = self.drafts.get(&self.map);
         if let Some(draft) = draft {

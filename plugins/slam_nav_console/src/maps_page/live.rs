@@ -13,7 +13,93 @@ const BRUSHES: [(&[LiveId], Option<Brush>); 4] = [
     (ids!(paint_unknown), Some(Brush::Unknown)),
 ];
 
+const WRITE_ACTIONS: &[&[LiveId]] = &[
+    ids!(import_map),
+    ids!(map_trash),
+    ids!(delete_map),
+    ids!(edit_grid),
+    ids!(regenerate_grid),
+];
+
 impl MapsPage {
+    pub(crate) fn set_local_language(&mut self, cx: &mut Cx, language: Language) {
+        if self.local_language != Some(language) {
+            self.local_language = Some(language);
+            if !self.service.maps.is_empty() {
+                let picker = self.root.drop_down(cx, ids!(catalog_picker));
+                let index = picker.selected_item();
+                picker.set_labels(cx, self.catalog_labels());
+                picker.set_selected_item(cx, index);
+            }
+        }
+    }
+
+    fn catalog_labels(&self) -> Vec<String> {
+        self.service
+            .maps
+            .iter()
+            .map(|map| match self.local_language {
+                Some(language) => crate::service_navigation::local_map_label(
+                    &map.name,
+                    map.source.as_deref(),
+                    language == Language::Chinese,
+                ),
+                None => map.name.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn show_offline(&self, cx: &mut Cx, zh: bool) {
+        for path in WRITE_ACTIONS {
+            self.root.widget(cx, path).set_visible(cx, false);
+        }
+        update_label(
+            cx,
+            &self.root,
+            ids!(saved_maps_title),
+            match (self.local_language.is_some(), zh) {
+                (true, true) => "本机地图 · 只读预览",
+                (true, false) => "Local maps · read only",
+                (false, true) => "离线地图 · 只读预览",
+                (false, false) => "Offline maps · read only",
+            },
+        );
+        for (id, en, cn) in [
+            (
+                ids!(grid_title) as &[LiveId],
+                "2D occupancy grid",
+                "二维占据栅格",
+            ),
+            (ids!(cloud_preview.title), "3D point cloud", "三维点云"),
+            (ids!(current_map_title), "Selected map", "当前地图"),
+            (ids!(details_title), "Map details", "地图详情"),
+        ] {
+            update_label(cx, &self.root, id, if zh { cn } else { en });
+        }
+        for (id, en, cn) in [
+            (ids!(grid_fit), "Fit", "适应视图"),
+            (ids!(camera_orbit), "Orbit", "环绕"),
+            (ids!(camera_top), "Top", "俯视"),
+            (ids!(camera_fit), "Fit", "适应视图"),
+            (ids!(refresh_maps), "Refresh", "刷新"),
+            if self.local_language.is_some() {
+                (
+                    ids!(open_navigation),
+                    "Localization & sim",
+                    "打开定位与仿真",
+                )
+            } else {
+                (ids!(open_navigation), "Open simulation", "打开仿真导航")
+            },
+        ] {
+            let button = self.root.button(cx, id);
+            let text = if zh { cn } else { en };
+            if button.text() != text {
+                button.set_text(cx, text);
+            }
+        }
+    }
+
     pub(crate) fn selected_saved_map(&self, api: &Api) -> Option<&str> {
         if self.service.attachment_id != Some(api.id()) {
             return None;
@@ -25,7 +111,14 @@ impl MapsPage {
         let live = &self.service;
         live.preview.as_ref().and_then(|preview| {
             let entry = &preview.detail.entry;
-            (entry.navigable
+            // A grid can be localizable without enough room for a sim start.
+            let localizable = self.local_language.is_some()
+                && crate::service_navigation::localizable(
+                    entry.source.as_deref(),
+                    entry.algorithm.as_deref(),
+                );
+            ((entry.navigable || localizable)
+                && (!self.read_only || preview.grid.is_some())
                 && !live.task.busy()
                 && !live.show_import
                 && !live.show_trash
@@ -116,6 +209,13 @@ impl MapsPage {
             return false;
         };
         if self.service.attachment_id != Some(api.id()) {
+            return false;
+        }
+        if self.read_only
+            && WRITE_ACTIONS
+                .iter()
+                .any(|path| self.root.button(cx, path).clicked(actions))
+        {
             return false;
         }
         if self.service.editor.is_some() {
@@ -297,14 +397,7 @@ impl MapsPage {
                     .position(|map| Some(map.name.as_str()) == self.service.selected.as_deref())
                     .unwrap_or(0);
                 let picker = self.root.drop_down(cx, ids!(catalog_picker));
-                picker.set_labels(
-                    cx,
-                    self.service
-                        .maps
-                        .iter()
-                        .map(|map| map.name.clone())
-                        .collect(),
-                );
+                picker.set_labels(cx, self.catalog_labels());
                 picker.set_selected_item(cx, index);
                 self.service.selected = self.service.maps.get(index).map(|map| map.name.clone());
                 self.load_saved_preview(cx, api);

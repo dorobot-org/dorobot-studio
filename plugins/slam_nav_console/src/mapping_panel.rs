@@ -4,10 +4,15 @@ use std::time::Instant;
 use std::{path::Path, sync::Arc};
 
 use crate::nav_service::{Api, Task};
+use dorobot_studio_core::i18n::Language;
+
+#[path = "mapping_runtime.rs"]
+mod runtime;
 use crate::cloud_panel::CloudPanel;
 use crate::mapping_client::{MappingClient, MappingSnapshot, MappingStatus};
 use crate::replay::Replay;
 use crate::viewport::CloudScene;
+use runtime::{Event as RunEvent, MappingRuntime};
 
 #[path = "service_mapping.rs"]
 pub(crate) mod backend;
@@ -39,6 +44,29 @@ script_mod! {
                 width: 276.0 height: Fill flow: Down padding: Inset{left: 14.0 right: 6.0 top: 14.0 bottom: 14.0}
                 draw_bg +: {border_radius: 13.0}
                 native_mapping := ScrollYView{width: Fill height: Fill flow: Down spacing: 8.0 padding: Inset{right: 8.0}
+                    local_mapping := View{visible: false width: Fill height: Fit flow: Down spacing: 8.0
+                        local_title := Heading{text: "Local mapping"}
+                        local_algorithm_label := mod.widgets.DvizLabel{text: "SLAM algorithm"}
+                        local_algorithm := mod.widgets.SlamInspectorSelect{labels: ["FAST-LIO", "Super-LIO"]}
+                        local_source_label := mod.widgets.DvizLabel{text: "Data source"}
+                        local_source := mod.widgets.SlamInspectorSelect{labels: ["Recording", "Live sensors"]}
+                        local_name_row := View{width: Fill height: Fit flow: Down spacing: 4.0
+                            local_name_label := mod.widgets.DvizLabel{text: "Map name (optional)"}
+                            local_name := TextInput{width: Fill height: 30.0 empty_text: "Auto"}
+                        }
+                        local_confirm_row := View{width: Fill height: Fit flow: Down spacing: 4.0 visible: false
+                            local_notice := mod.widgets.DvizLabel{width: Fill max_lines: 5 text: ""
+                                draw_text +: {wrap: Words}}
+                            local_confirm := TextInput{width: Fill height: 30.0 empty_text: "LIVE…"}
+                        }
+                        View{width: Fill height: Fit flow: Right spacing: 6.0
+                            local_start := mod.widgets.ux.PrimaryButton{width: Fill text: "Start SLAM" enabled: false}
+                            local_stop := mod.widgets.ux.ToolButton{width: Fill text: "Stop & save" enabled: false}
+                        }
+                        local_status := mod.widgets.DvizLabel{width: Fill max_lines: 7 text: ""
+                            draw_text +: {wrap: Words text_style: mod.widgets.ux.TEXT_BODY{font_size: 10.0}}}
+                        Rule{}
+                    }
                     source_title := Heading{text: "Mapping source"}
                     endpoint_label := mod.widgets.DvizLabel{text: "Publisher endpoint"}
                     mapping_endpoint := TextInput{width: Fill height: 32.0 empty_text: "tcp/<robot>:7461"}
@@ -100,12 +128,24 @@ script_mod! {
 }
 
 pub(crate) struct MappingPanel {
+    pub(crate) offline: bool,
     root: WidgetRef,
     cloud: CloudPanel,
     source: Source,
     displayed: Option<Arc<MappingSnapshot>>,
     themed: Option<(f64, u64)>,
     online: Option<OnlineMapping>,
+    local: LocalMapping,
+}
+
+#[derive(Default)]
+struct LocalMapping {
+    runtime: MappingRuntime,
+    expected_run: Option<String>,
+    message: String,
+    labels: Option<(Language, u64)>,
+    live: bool,
+    odom: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -134,16 +174,28 @@ impl MappingPanel {
     pub(crate) fn new(cx: &Cx, root: WidgetRef) -> Self {
         let cloud = CloudPanel::new(root.widget(cx, ids!(mapping_viewport)));
         Self {
+            offline: false,
             root,
             cloud,
             source: Source::Idle,
             displayed: None,
             themed: None,
             online: None,
+            local: LocalMapping::default(),
         }
     }
 
+    pub(crate) fn local_active(&self) -> bool {
+        self.local.runtime.active()
+    }
+
     pub(crate) fn suspend(&mut self, cx: &mut Cx) {
+        // A confirmation is valid only while this panel remains in view.
+        if self.local.runtime.configured() {
+            self.root
+                .text_input(cx, ids!(local_confirm))
+                .set_text(cx, "");
+        }
         self.set_drive_source(cx, None);
         if let Some(online) = &mut self.online {
             online.stream = None;
@@ -173,6 +225,16 @@ impl MappingPanel {
                 &[
                     (ids!(mapping_title), Themed::Text),
                     (ids!(mapping_summary), Themed::Text),
+                    (ids!(local_title), Themed::Text),
+                    (ids!(local_algorithm_label), Themed::Text),
+                    (ids!(local_source_label), Themed::Text),
+                    (ids!(local_name_label), Themed::Text),
+                    (ids!(local_notice), Themed::Text),
+                    (ids!(local_status), Themed::Text),
+                    (ids!(local_source), Themed::Both),
+                    (ids!(local_algorithm), Themed::Both),
+                    (ids!(local_start), Themed::Both),
+                    (ids!(local_stop), Themed::Both),
                     (ids!(source_title), Themed::Text),
                     (ids!(endpoint_label), Themed::Text),
                     (ids!(robot_label), Themed::Text),
@@ -246,7 +308,21 @@ impl MappingPanel {
             }
             Source::Live(client) => {
                 let status = client.status();
+                let local = self.local.expected_run.is_some();
+                let zh = local && matches!(self.local.labels, Some((Language::Chinese, _)));
                 let status_text = match status {
+                    MappingStatus::Live if local && !self.local.live => {
+                        if zh {
+                            "录制回放"
+                        } else {
+                            "Recorded mapping"
+                        }
+                    }
+                    MappingStatus::Live if zh => "实车点云预览",
+                    MappingStatus::Connecting | MappingStatus::Waiting if zh => "等待本次点云",
+                    MappingStatus::Recovering if zh => "正在恢复预览",
+                    MappingStatus::Stale if zh => "预览数据已中断",
+                    MappingStatus::Error if zh => "预览连接失败",
                     MappingStatus::Connecting => "Connecting to the mapping publisher",
                     MappingStatus::Waiting => "Waiting for a mapping run",
                     MappingStatus::Live => "Mapping live",
@@ -255,16 +331,34 @@ impl MappingPanel {
                     MappingStatus::Error => "Mapping connection failed",
                 };
                 if let Some(snapshot) = client.snapshot() {
+                    if self
+                        .local
+                        .expected_run
+                        .as_ref()
+                        .is_some_and(|id| id != &snapshot.identity.run_id)
+                    {
+                        if self.displayed.take().is_some() {
+                            self.cloud.show(cx, CloudScene::default());
+                        }
+                        update_label(
+                            cx,
+                            &self.root,
+                            ids!(mapping_summary),
+                            "Waiting for this mapping run",
+                        );
+                        return;
+                    }
                     let run: String = snapshot.identity.run_id.chars().take(12).collect();
                     update_label(
                         cx,
                         &self.root,
                         ids!(mapping_summary),
                         &format!(
-                            "{status_text} · {} · {} / {} map points",
+                            "{status_text} · {} · {} / {} {}",
                             snapshot.identity.robot_id,
                             snapshot.map.len(),
                             snapshot.metadata.point_budget,
+                            if zh { "个预览点" } else { "map points" },
                         ),
                     );
                     update_label(
@@ -315,7 +409,9 @@ impl MappingPanel {
         }
     }
 
-    pub(crate) fn sync_nav(&mut self, cx: &mut Cx, api: Option<&Api>) {
+    pub(crate) fn sync_nav(&mut self, cx: &mut Cx, api: Option<&Api>, language: Language) {
+        // A new Nav connection must never hide the stop button of an owned run.
+        let api = api.filter(|_| !self.local.runtime.active());
         let Some(api) = api else {
             if self.online.take().is_some() {
                 self.set_drive_source(cx, None);
@@ -332,6 +428,21 @@ impl MappingPanel {
                     &self.root,
                     ids!(mapping_summary),
                     "Waiting for mapping data",
+                );
+            }
+            if self.local.runtime.configured() {
+                self.sync_local(cx, language);
+            } else if self.offline {
+                self.show_preview_inputs(cx, false);
+                update_label(
+                    cx,
+                    &self.root,
+                    ids!(source_details),
+                    if language == Language::Chinese {
+                        "未配置离线建图启动器"
+                    } else {
+                        "Offline mapping launcher unavailable"
+                    },
                 );
             }
             self.sync(cx);
@@ -434,6 +545,9 @@ impl MappingPanel {
         actions: &Actions,
         api: Option<&Api>,
     ) -> bool {
+        if self.local.runtime.active() {
+            return self.handle_actions(cx, actions);
+        }
         let Some(api) = api else {
             return if self.online.is_none() {
                 self.handle_actions(cx, actions)
@@ -540,8 +654,244 @@ impl MappingPanel {
                 .is_some()
     }
 
+    fn start_local(&mut self, cx: &mut Cx) {
+        let algorithm = match self
+            .root
+            .drop_down(cx, ids!(local_algorithm))
+            .selected_item()
+        {
+            0 => "fast_lio",
+            1 => "super_lio",
+            _ => return,
+        };
+        let confirm = self.root.text_input(cx, ids!(local_confirm));
+        let source = match self.root.drop_down(cx, ids!(local_source)).selected_item() {
+            0 => "replay",
+            1 if !self.offline && !self.local.runtime.demo() && confirm.text().trim() == "LIVE" => {
+                "live"
+            }
+            _ => return,
+        };
+        confirm.set_text(cx, "");
+        let name = self.root.text_input(cx, ids!(local_name)).text();
+        if let Err(error) = self.local.runtime.start(algorithm, source, name.trim()) {
+            self.local.message = error;
+            return;
+        }
+        self.local.expected_run = None;
+        self.local.live = source == "live";
+        self.local.odom = None;
+        self.select(cx, Source::Idle);
+        self.local.message = if source == "live" {
+            "Starting sensor capture…"
+        } else {
+            "Opening recording…"
+        }
+        .into();
+    }
+
+    fn show_preview_inputs(&self, cx: &mut Cx, visible: bool) {
+        for id in [
+            ids!(source_title),
+            ids!(endpoint_label),
+            ids!(mapping_endpoint),
+            ids!(robot_label),
+            ids!(mapping_robot),
+            ids!(live_connect),
+            ids!(mapping_disconnect),
+        ] {
+            self.root.widget(cx, id).set_visible(cx, visible);
+        }
+    }
+
+    fn sync_local(&mut self, cx: &mut Cx, language: Language) {
+        let zh = language == Language::Chinese;
+        let tr = |en, cn| if zh { cn } else { en };
+        self.root
+            .widget(cx, ids!(local_mapping))
+            .set_visible(cx, true);
+        let key = (language, cx.reload_generation);
+        if self.local.labels != Some(key) {
+            self.local.labels = Some(key);
+            for (id, text) in [
+                (ids!(local_title), tr("Local mapping", "本机建图")),
+                (ids!(source_title), tr("External preview", "外部建图预览")),
+                (ids!(endpoint_label), tr("Publisher endpoint", "发布端地址")),
+                (ids!(robot_label), tr("Robot ID", "机器人 ID")),
+                (ids!(local_algorithm_label), tr("SLAM algorithm", "建图算法")),
+                (ids!(local_source_label), tr("Data source", "数据来源")),
+                (ids!(local_name_label), tr("Map name (optional)", "地图名称（可选）")),
+                (ids!(local_notice), tr("At the robot, confirm it is stationary and the LiDAR is exclusively available. Type LIVE.", "请在车旁确认车辆已停稳、雷达由本机独占，再输入 LIVE。")),
+            ] {
+                update_label(cx, &self.root, id, text);
+            }
+            let source = self.root.drop_down(cx, ids!(local_source));
+            let selected = source.selected_item();
+            source.set_labels(
+                cx,
+                vec![
+                    tr("Recording", "录制数据").into(),
+                    tr("Live sensors", "实车雷达与 IMU").into(),
+                ],
+            );
+            source.set_selected_item(cx, selected);
+        }
+        while let Some(event) = self.local.runtime.poll() {
+            self.local.message = match event {
+                RunEvent::Ready {
+                    endpoint,
+                    robot,
+                    run_id,
+                } => {
+                    self.local.expected_run = Some(run_id);
+                    match MappingClient::connect(&endpoint, &robot) {
+                        Ok(client) => {
+                            self.select(cx, Source::Live(client));
+                            String::new()
+                        }
+                        Err(error) => {
+                            self.local.runtime.stop();
+                            error
+                        }
+                    }
+                }
+                RunEvent::Status(message) if message == "odom_ok" || message == "odom_waiting" => {
+                    self.local.odom = (message == "odom_ok").then(Instant::now);
+                    String::new()
+                }
+                RunEvent::Status(message) => message,
+                RunEvent::Saved(path) => {
+                    self.source = Source::Idle;
+                    self.local.expected_run = None;
+                    let count = self.displayed.as_ref().map_or(0, |s| s.map.len());
+                    let text = if count == 0 {
+                        tr("Map saved without preview", "地图已保存，未收到点云预览").to_owned()
+                    } else if zh {
+                        format!("建图完成 · 预览点数 {count}")
+                    } else {
+                        format!("Mapping complete · {count} preview points")
+                    };
+                    update_label(cx, &self.root, ids!(mapping_summary), &text);
+                    update_label(cx, &self.root, ids!(source_details), "");
+                    format!("{}\n{path}", tr("Saved", "已保存"))
+                }
+                RunEvent::Failed(error) => {
+                    self.source = Source::Idle;
+                    self.local.expected_run = None;
+                    update_label(
+                        cx,
+                        &self.root,
+                        ids!(mapping_summary),
+                        tr("Map not confirmed", "未确认地图保存成功"),
+                    );
+                    format!("{} · {error}", tr("Failed", "失败"))
+                }
+            };
+        }
+        let busy = self.local.runtime.active();
+        let stopping = self.local.runtime.stopping();
+        let live = self.root.drop_down(cx, ids!(local_source)).selected_item() == 1;
+        let demo = self.offline || self.local.runtime.demo();
+        let confirmed = !live
+            || (!demo && self.root.text_input(cx, ids!(local_confirm)).text().trim() == "LIVE");
+        self.root
+            .drop_down(cx, ids!(local_algorithm))
+            .set_disabled_items(cx, vec![busy; 2]);
+        self.root
+            .drop_down(cx, ids!(local_source))
+            .set_disabled_items(cx, vec![busy, busy || demo]);
+        self.root
+            .widget(cx, ids!(local_confirm_row))
+            .set_visible(cx, live && !busy && !demo);
+        self.root
+            .widget(cx, ids!(local_name_row))
+            .set_visible(cx, !busy);
+        set_button(
+            cx,
+            &self.root,
+            ids!(local_start),
+            if busy {
+                tr("Mapping…", "建图中…")
+            } else {
+                tr("Start SLAM", "开始建图")
+            },
+            !busy && confirmed,
+        );
+        set_button(
+            cx,
+            &self.root,
+            ids!(local_stop),
+            tr("Stop & save", "停止并保存"),
+            busy && !stopping,
+        );
+        self.show_preview_inputs(cx, !busy && !self.offline);
+        self.root
+            .widget(cx, ids!(start_replay))
+            .set_visible(cx, !busy);
+        for (id, text) in [
+            (ids!(live_connect), tr("Connect live", "连接预览")),
+            (ids!(mapping_disconnect), tr("Disconnect", "断开连接")),
+            (ids!(start_replay), tr("Play demo replay", "播放演示数据")),
+        ] {
+            set_button(cx, &self.root, id, text, !busy);
+        }
+        let message = if stopping {
+            tr("Finishing map…", "正在停止并核实地图…")
+        } else if self.local.expected_run.is_some() {
+            let current = matches!(&self.source, Source::Live(client)
+                if client.status() == MappingStatus::Live && client.snapshot().is_some_and(|snapshot|
+                    Some(&snapshot.identity.run_id) == self.local.expected_run.as_ref() && !snapshot.map.is_empty()));
+            if !current {
+                tr(
+                    "Waiting for current point cloud…",
+                    "等待本次建图的点云更新…",
+                )
+            } else if !self.local.live {
+                tr("Recording · no hardware", "录制回放 · 未连接实车")
+            } else if self
+                .local
+                .odom
+                .is_some_and(|t| t.elapsed().as_secs_f32() < 1.5)
+            {
+                tr(
+                    "Odometry updating · 5 min limit",
+                    "里程计持续更新 · 最长 5 分钟",
+                )
+            } else {
+                tr("Odometry not ready", "里程计未就绪或已中断")
+            }
+        } else {
+            &self.local.message
+        };
+        update_label(cx, &self.root, ids!(local_status), message);
+    }
+
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
-        if self.root.button(cx, ids!(live_connect)).clicked(actions) {
+        if self.local.runtime.configured() {
+            if self.local.runtime.active() {
+                if self.root.button(cx, ids!(local_stop)).clicked(actions) {
+                    self.local.runtime.stop();
+                    return true;
+                }
+                return self.cloud.handle_actions(cx, actions);
+            }
+            if self
+                .root
+                .drop_down(cx, ids!(local_source))
+                .changed(actions)
+                .is_some()
+            {
+                self.root
+                    .text_input(cx, ids!(local_confirm))
+                    .set_text(cx, "");
+                return true;
+            }
+            if self.root.button(cx, ids!(local_start)).clicked(actions) {
+                self.start_local(cx);
+                return true;
+            }
+        }
+        if !self.offline && self.root.button(cx, ids!(live_connect)).clicked(actions) {
             let endpoint = self.root.text_input(cx, ids!(mapping_endpoint)).text();
             let robot = self.root.text_input(cx, ids!(mapping_robot)).text();
             match MappingClient::connect(&endpoint, &robot) {
@@ -575,6 +925,7 @@ impl MappingPanel {
     }
 
     fn select(&mut self, cx: &mut Cx, source: Source) {
+        self.local.message.clear();
         self.source = source;
         self.displayed = None;
         self.cloud.show(cx, CloudScene::default());
@@ -679,7 +1030,8 @@ impl OnlineMapping {
             })
             .unwrap_or_default();
         update_label(cx, root, ids!(route_status), &route_progress);
-        root.widget(cx, ids!(route_status)).set_visible(cx, !route_progress.is_empty());
+        root.widget(cx, ids!(route_status))
+            .set_visible(cx, !route_progress.is_empty());
 
         let save = mapping.save.message();
         let note = self
@@ -700,7 +1052,8 @@ impl OnlineMapping {
                 }
             });
         update_label(cx, root, ids!(nav_note), note);
-        root.widget(cx, ids!(nav_note)).set_visible(cx, !note.is_empty());
+        root.widget(cx, ids!(nav_note))
+            .set_visible(cx, !note.is_empty());
     }
 
     fn can_import(&self) -> bool {

@@ -5,6 +5,7 @@ mod service;
 use std::sync::Arc;
 
 use dorobot_plugin_dviz::{DvizMap2DWidgetRefExt, GridLayer, NavScene, SessionSnapshot};
+use dorobot_studio_core::i18n::Language;
 use dorobot_studio_core::ui::frame::{self, Themed};
 use dorobot_studio_plugin::*;
 
@@ -174,6 +175,8 @@ struct MapPreview {
 }
 
 pub(crate) struct MapsPage {
+    pub(crate) read_only: bool,
+    local_language: Option<Language>,
     root: WidgetRef,
     cloud: CloudPanel,
     preview: Option<MapPreview>,
@@ -186,6 +189,8 @@ impl MapsPage {
     pub(crate) fn new(cx: &Cx, root: WidgetRef) -> Self {
         let cloud = CloudPanel::new(root.widget(cx, ids!(cloud_preview)));
         Self {
+            read_only: false,
+            local_language: None,
             root,
             cloud,
             preview: None,

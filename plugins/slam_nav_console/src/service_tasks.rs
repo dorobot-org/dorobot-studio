@@ -36,6 +36,7 @@ script_mod! {
 
 pub(crate) struct ServiceTasks {
     root: WidgetRef,
+    pub(crate) show_tasks_button: bool,
     open: bool,
     job: Task<Value>,
     estop: Task<Value>,
@@ -50,6 +51,7 @@ impl ServiceTasks {
     pub fn new(root: WidgetRef) -> Self {
         Self {
             root,
+            show_tasks_button: true,
             open: false,
             job: Task::default(),
             estop: Task::default(),
@@ -62,7 +64,9 @@ impl ServiceTasks {
     }
 
     pub fn reset(&mut self, cx: &mut Cx) {
+        let show_tasks_button = self.show_tasks_button;
         *self = Self::new(self.root.clone());
+        self.show_tasks_button = show_tasks_button;
         self.root
             .widget(cx, ids!(task_drawer))
             .set_visible(cx, false);
@@ -103,6 +107,15 @@ impl ServiceTasks {
             self.stop_acknowledged = result.is_ok();
             self.stop_status =
                 Some(result.map_or_else(|error| error, |_| "Emergency stop accepted".into()));
+        }
+        self.root
+            .widget(cx, ids!(toggle_tasks))
+            .set_visible(cx, self.show_tasks_button);
+        if !self.show_tasks_button && self.open {
+            self.open = false;
+            self.root
+                .widget(cx, ids!(task_drawer))
+                .set_visible(cx, false);
         }
         let enable = self.root.widget(cx, ids!(enable_service_controls));
         enable.set_visible(cx, api.stopped() && self.stop_acknowledged);
@@ -240,7 +253,7 @@ impl ServiceTasks {
             self.stop_acknowledged = false;
             return true;
         }
-        if root.button(cx, ids!(toggle_tasks)).clicked(actions) {
+        if self.show_tasks_button && root.button(cx, ids!(toggle_tasks)).clicked(actions) {
             self.open = !self.open;
             root.widget(cx, ids!(task_drawer))
                 .set_visible(cx, self.open);
