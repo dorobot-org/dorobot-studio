@@ -469,3 +469,141 @@ fn red_green_g38_joint_mapping_handles_real_g1_dex1_names_and_synthetic_fallback
     }
     assert!(syn_mapped.iter().any(|&v| v.abs() > 0.01));
 }
+
+#[test]
+fn red_green_pr155_materialize_video_failure_fails_fast_and_cleans_staging_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_root = tmp.path().join("data");
+    let raw_root = data_root.join("raw-bad-video");
+    let releases_root = data_root.join("releases");
+    write_synthetic_v3_dataset(
+        &raw_root,
+        "unitree_g1_23dof_dex1",
+        1,
+        6,
+        &["head_rgb", "left_wrist_rgb", "right_wrist_rgb"],
+        false,
+    );
+    // Replace embedded parquet image layout with a VideoFile reference pointing to a corrupt MP4
+    // so QA passes pre-check (file exists) while materialize frame extraction fails.
+    let info_path = raw_root.join("meta/info.json");
+    let mut info: Value = serde_json::from_slice(&fs::read(&info_path).unwrap()).unwrap();
+    info["video_path"] =
+        json!("videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4");
+    for cam in [
+        "observation.images.head_rgb",
+        "observation.images.left_wrist_rgb",
+        "observation.images.right_wrist_rgb",
+    ] {
+        info["features"][cam]["dtype"] = json!("video");
+        let vdir = raw_root.join(format!("videos/{cam}/chunk-000"));
+        fs::create_dir_all(&vdir).unwrap();
+        fs::write(vdir.join("file-000.mp4"), b"not-a-valid-mp4-video").unwrap();
+    }
+    fs::write(&info_path, serde_json::to_vec_pretty(&info).unwrap()).unwrap();
+    // Rewrite data parquet without embedded image structs so video source is chosen.
+    let pq_path = raw_root.join("data/chunk-000/file-000.parquet");
+    let file = fs::File::open(&pq_path).unwrap();
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let batches: Vec<_> = reader.collect::<Result<_, _>>().unwrap();
+    let old_schema = batches[0].schema();
+    let keep_idx: Vec<usize> = old_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.name().starts_with("observation.images."))
+        .map(|(i, _)| i)
+        .collect();
+    let new_schema = Arc::new(old_schema.project(&keep_idx).unwrap());
+    let new_batch = batches[0].project(&keep_idx).unwrap();
+    crate::unified_orchestration::sim_loopback::write_parquet_atomic(
+        &pq_path,
+        new_schema,
+        &new_batch,
+    )
+    .unwrap();
+
+    // Populate meta/episodes parquet video columns so UnifiedEpisodeMediaReader selects VideoFile.
+    let ep_pq_path = raw_root.join("meta/episodes/chunk-000/file-000.parquet");
+    let ep_file = fs::File::open(&ep_pq_path).unwrap();
+    let ep_reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(ep_file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let ep_batches: Vec<_> = ep_reader.collect::<Result<_, _>>().unwrap();
+    let ep_old_schema = ep_batches[0].schema();
+    let ep_rows = ep_batches[0].num_rows();
+    let mut ep_fields: Vec<arrow_schema::Field> =
+        ep_old_schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let mut ep_cols: Vec<Arc<dyn arrow_array::Array>> = ep_batches[0].columns().to_vec();
+    for cam in [
+        "observation.images.head_rgb",
+        "observation.images.left_wrist_rgb",
+        "observation.images.right_wrist_rgb",
+    ] {
+        ep_fields.push(arrow_schema::Field::new(
+            format!("videos/{cam}/chunk_index"),
+            arrow_schema::DataType::Int64,
+            false,
+        ));
+        ep_cols.push(Arc::new(arrow_array::Int64Array::from(vec![0i64; ep_rows])));
+        ep_fields.push(arrow_schema::Field::new(
+            format!("videos/{cam}/file_index"),
+            arrow_schema::DataType::Int64,
+            false,
+        ));
+        ep_cols.push(Arc::new(arrow_array::Int64Array::from(vec![0i64; ep_rows])));
+        ep_fields.push(arrow_schema::Field::new(
+            format!("videos/{cam}/from_timestamp"),
+            arrow_schema::DataType::Float64,
+            false,
+        ));
+        ep_cols.push(Arc::new(arrow_array::Float64Array::from(vec![0.0f64; ep_rows])));
+        ep_fields.push(arrow_schema::Field::new(
+            format!("videos/{cam}/to_timestamp"),
+            arrow_schema::DataType::Float64,
+            false,
+        ));
+        ep_cols.push(Arc::new(arrow_array::Float64Array::from(vec![1.0f64; ep_rows])));
+    }
+    let ep_new_schema = Arc::new(arrow_schema::Schema::new(ep_fields));
+    let ep_new_batch =
+        arrow_array::RecordBatch::try_new(ep_new_schema.clone(), ep_cols).unwrap();
+    crate::unified_orchestration::sim_loopback::write_parquet_atomic(
+        &ep_pq_path,
+        ep_new_schema,
+        &ep_new_batch,
+    )
+    .unwrap();
+
+    let ds = LeRobotDataset::open(&raw_root).unwrap();
+    let ov = CurationOverlay::default_for_dataset("raw-bad-video", &raw_root, &ds).unwrap();
+    let err = MaterializedReleaseBuilder::build_with_video_timeout(
+        &raw_root,
+        &releases_root,
+        "rel-bad-vid",
+        "unitree_g1_23dof_dex1",
+        EnvironmentMode::Sim,
+        &ov,
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("Video frame extraction failed (episode=0, camera="),
+        "expected explicit fail-fast video extraction error, got: {err}"
+    );
+    assert!(
+        !releases_root.join("rel-bad-vid").exists(),
+        "failed materialize must NOT leave partial release dir"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&releases_root)
+        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "failed materialize must clean staging dir, leftovers={leftovers:?}"
+    );
+}

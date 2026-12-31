@@ -11,13 +11,14 @@ use crate::curation::{
     batch_auto_trim_idle, batch_disable_failed_tags, discover_local_datasets,
     load_or_init_overlay, map_observation_state_to_movable_joints,
     render_curation_joint_curves_rgb8, save_overlay_sidecar, CurationOverlay, DiscoveredDataset,
-    EpisodeMedia, MaterializedReleaseBuilder, PreTrainQaInspector, PreTrainQaReport, QaSeverity,
-    SubstepMarker, SubstepStatus, UnifiedEpisodeMediaReader, STANDARD_QUALITY_TAGS,
+    EpisodeMedia, MaterializedReleaseBuilder, MaterializedReleaseResult, PreTrainQaInspector,
+    PreTrainQaReport, QaSeverity, SubstepMarker, SubstepStatus, UnifiedEpisodeMediaReader,
+    STANDARD_QUALITY_TAGS,
 };
 use dorobot_studio_core::api::robotics::robot_assets::{self, robot::Robot, robot_view::RobotView};
 use crate::help_cards::HelpTopic;
 use dorobot_studio_core::collection_task_client::{
-    CloudEpisodeMeta, CloudTaskError, CommitEditsRequest, CommitEditsResponse,
+    CloudEpisodeMeta, CloudTaskClient, CloudTaskError, CommitEditsRequest, CommitEditsResponse,
     DatasetLeaseInfo, EpisodeEditPatch, UploadEpisodeReceipt,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -28,6 +29,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 const CAM_FRAME_CACHE_CAP: usize = 96;
+const CAM_FRAME_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const VIDEO_DECODE_FAILURE_CAP: usize = 256;
 const VIDEO_DECODE_TIMEOUT: Duration = Duration::from_secs(4);
 const VIDEO_DECODE_RETRY_MAX: u8 = 3;
 const VIDEO_DECODE_RETRY_BACKOFF: Duration = Duration::from_millis(500);
@@ -42,12 +45,16 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+enum FrameDecodeSource {
+    Video { path: PathBuf, seek_s: f64 },
+    ExternalPng { primary: PathBuf, fallback: PathBuf },
+}
+
 struct VideoDecodeReq {
     gen: u64,
     slot_idx: usize,
     cache_key: String,
-    path: PathBuf,
-    seek_s: f64,
+    source: FrameDecodeSource,
 }
 
 struct VideoDecodeResp {
@@ -60,50 +67,68 @@ struct VideoDecodeResp {
 struct VideoDecodeQueue {
     pending_by_slot: [Option<VideoDecodeReq>; 3],
     next_slot: usize,
+    min_valid_gen: u64,
+    active_cancel: Option<Arc<AtomicBool>>,
     shutdown: bool,
     exited: bool,
 }
 
+/// Single panel-lifetime background worker handling both MP4 frame extraction and external
+/// PNG disk reads across all 3 camera slots (round-robin, latest-request-wins per slot).
+///
+/// Invariant: keep at most ONE worker per `CurationUi` panel lifetime. Do NOT recreate it per
+/// episode because `Drop` may wait up to `VIDEO_DECODE_DROP_WAIT` (200 ms) on panel teardown.
 struct VideoDecodeWorker {
     shared: Arc<(Mutex<VideoDecodeQueue>, Condvar)>,
-    cancel: Arc<AtomicBool>,
     rx: Receiver<VideoDecodeResp>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl VideoDecodeWorker {
     fn spawn() -> Self {
-        Self::spawn_with_decoder(Arc::new(|path: &Path, seek_s: f64, cancel: &AtomicBool| {
-            crate::curation::media_reader::extract_mp4_frame_png_cancellable(
-                path,
-                seek_s,
-                VIDEO_DECODE_TIMEOUT,
-                cancel,
-            )
+        Self::spawn_with_decoder(Arc::new(|source: &FrameDecodeSource, cancel: &AtomicBool| {
+            match source {
+                FrameDecodeSource::Video { path, seek_s } => {
+                    crate::curation::media_reader::extract_mp4_frame_png_cancellable(
+                        path,
+                        *seek_s,
+                        VIDEO_DECODE_TIMEOUT,
+                        cancel,
+                    )
+                }
+                FrameDecodeSource::ExternalPng { primary, fallback } => {
+                    crate::curation::media_reader::read_external_png_bounded(
+                        primary,
+                        fallback,
+                        crate::curation::media_reader::MAX_PREVIEW_FRAME_PNG_BYTES,
+                        cancel,
+                    )
+                }
+            }
         }))
     }
 
     fn spawn_with_decoder(
-        decoder: Arc<dyn Fn(&Path, f64, &AtomicBool) -> Option<Vec<u8>> + Send + Sync + 'static>,
+        decoder: Arc<dyn Fn(&FrameDecodeSource, &AtomicBool) -> Option<Vec<u8>> + Send + Sync + 'static>,
     ) -> Self {
         let shared = Arc::new((
             Mutex::new(VideoDecodeQueue {
                 pending_by_slot: [None, None, None],
                 next_slot: 0,
+                min_valid_gen: 0,
+                active_cancel: None,
                 shutdown: false,
                 exited: false,
             }),
             Condvar::new(),
         ));
-        let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let shared_bg = Arc::clone(&shared);
-        let cancel_bg = Arc::clone(&cancel);
         let thread = thread::Builder::new()
             .name("curation-video-decode".into())
             .spawn(move || {
                 loop {
-                    let req = {
+                    let (req, job_cancel) = {
                         let (lock, cv) = &*shared_bg;
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
@@ -113,7 +138,16 @@ impl VideoDecodeWorker {
                                 .find(|&idx| q.pending_by_slot[idx].is_some())
                             {
                                 q.next_slot = (chosen + 1) % 3;
-                                break q.pending_by_slot[chosen].take();
+                                let req = q.pending_by_slot[chosen].take();
+                                if let Some(r) = req {
+                                    if r.gen < q.min_valid_gen {
+                                        continue;
+                                    }
+                                    let job_cancel = Arc::new(AtomicBool::new(false));
+                                    q.active_cancel = Some(Arc::clone(&job_cancel));
+                                    break (r, job_cancel);
+                                }
+                                continue;
                             }
                             if q.shutdown {
                                 q.exited = true;
@@ -123,10 +157,21 @@ impl VideoDecodeWorker {
                             q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let Some(req) = req else {
-                        continue;
+                    let png = decoder(&req.source, &job_cancel);
+                    let (cancelled, is_shutdown) = {
+                        let (lock, _) = &*shared_bg;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.active_cancel
+                            .as_ref()
+                            .is_some_and(|c| Arc::ptr_eq(c, &job_cancel))
+                        {
+                            q.active_cancel = None;
+                        }
+                        (job_cancel.load(Ordering::Acquire), q.shutdown)
                     };
-                    let png = decoder(&req.path, req.seek_s, &cancel_bg);
+                    if cancelled || is_shutdown {
+                        continue;
+                    }
                     let _ = tx.send(VideoDecodeResp {
                         gen: req.gen,
                         slot_idx: req.slot_idx,
@@ -144,41 +189,47 @@ impl VideoDecodeWorker {
         }
         Self {
             shared,
-            cancel,
             rx,
             thread,
         }
     }
 
-    fn submit(&self, req: VideoDecodeReq) {
+    fn submit(&self, req: VideoDecodeReq) -> bool {
         if self.thread.is_none() {
-            return;
+            return false;
         }
         let (lock, cv) = &*self.shared;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if q.shutdown {
-            return;
+        if q.shutdown || req.gen < q.min_valid_gen {
+            return false;
         }
         let slot = req.slot_idx.min(2);
         q.pending_by_slot[slot] = Some(req);
         cv.notify_one();
+        true
     }
 
-    fn clear_pending(&self) {
+    fn clear_pending(&self, min_valid_gen: u64) {
         let (lock, _) = &*self.shared;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.min_valid_gen = q.min_valid_gen.max(min_valid_gen);
         q.pending_by_slot = [None, None, None];
+        if let Some(cancel) = &q.active_cancel {
+            cancel.store(true, Ordering::Release);
+        }
     }
 }
 
 impl Drop for VideoDecodeWorker {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
         let (lock, cv) = &*self.shared;
         let exited = {
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             q.shutdown = true;
             q.pending_by_slot = [None, None, None];
+            if let Some(cancel) = &q.active_cancel {
+                cancel.store(true, Ordering::Release);
+            }
             cv.notify_all();
             let (q, _) = cv
                 .wait_timeout_while(q, VIDEO_DECODE_DROP_WAIT, |q| !q.exited)
@@ -192,6 +243,46 @@ impl Drop for VideoDecodeWorker {
         } else {
             // Detach handle so UI thread never blocks indefinitely on a hung decoder.
             drop(self.thread.take());
+        }
+    }
+}
+
+struct LeaseOpState {
+    released: bool,
+}
+
+struct LeaseOwnership {
+    dataset_id: String,
+    lease_id: String,
+    client: Arc<CloudTaskClient>,
+    op_lock: Arc<Mutex<LeaseOpState>>,
+}
+
+fn spawn_release_lease_best_effort(
+    dataset_id: String,
+    lease_id: String,
+    client: Arc<CloudTaskClient>,
+    op_lock: Arc<Mutex<LeaseOpState>>,
+) {
+    thread::spawn(move || {
+        let mut st = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.released {
+            return;
+        }
+        st.released = true;
+        let _ = client.release_dataset_lease(&dataset_id, &lease_id);
+    });
+}
+
+fn drain_and_release_stale_cloud_rx(rx: Receiver<CurationCloudResult>) {
+    while let Ok(msg) = rx.try_recv() {
+        if let CurationCloudResult::LeaseAcquired {
+            result: Ok(lease),
+            client,
+            op_lock,
+        } = msg
+        {
+            spawn_release_lease_best_effort(lease.dataset_id, lease.lease_id, client, op_lock);
         }
     }
 }
@@ -214,7 +305,11 @@ enum CurationCloudResult {
         active_lease: Option<DatasetLeaseInfo>,
         episodes: Vec<CloudEpisodeMeta>,
     },
-    LeaseAcquired(Result<DatasetLeaseInfo, CloudTaskError>),
+    LeaseAcquired {
+        result: Result<DatasetLeaseInfo, CloudTaskError>,
+        client: Arc<CloudTaskClient>,
+        op_lock: Arc<Mutex<LeaseOpState>>,
+    },
     Committed {
         dataset_id: String,
         sent_edits: Vec<EpisodeEditPatch>,
@@ -246,10 +341,14 @@ pub(super) struct CurationUi {
     last_cam_cache_keys: [String; 3],
     cam_frame_cache: BTreeMap<String, Arc<Vec<u8>>>,
     cam_frame_cache_order: VecDeque<String>,
+    cam_frame_cache_bytes: usize,
     video_decode_gen: u64,
     video_decode_requested: [Option<String>; 3],
     video_decode_failures: BTreeMap<String, (u8, Instant)>,
+    video_decode_failure_order: VecDeque<String>,
+    /// Single panel-lifetime decode worker (never recreated per episode).
     video_decode_worker: Option<VideoDecodeWorker>,
+    materialize_in_flight: Option<(PathBuf, Receiver<Result<MaterializedReleaseResult, String>>)>,
     // G38 3D URDF curation replay
     loaded_robot_profile: Option<String>,
     robot_preview_rx: Option<Receiver<(String, Result<Robot, String>)>>,
@@ -269,6 +368,7 @@ pub(super) struct CurationUi {
     dirty_episode_indices: BTreeSet<u64>,
     server_bumped_episodes: BTreeSet<u64>,
     active_lease: Option<ActiveLeaseHandle>,
+    active_lease_owner: Option<LeaseOwnership>,
     lease_locked_holder: Option<String>,
     pending_conflict: Option<PendingEditConflict>,
     cloud_in_flight: Option<(u64, Receiver<CurationCloudResult>)>,
@@ -319,16 +419,60 @@ pub(super) struct CurationUi {
     btn_go_train: Option<WidgetRef>,
 }
 
+impl Drop for CurationUi {
+    fn drop(&mut self) {
+        if let Some((_, rx)) = self.cloud_in_flight.take() {
+            drain_and_release_stale_cloud_rx(rx);
+        }
+        self.release_active_lease_best_effort();
+    }
+}
+
 impl CurationUi {
+    fn release_active_lease_best_effort(&mut self) {
+        let _active = self.active_lease.take();
+        if let Some(owner) = self.active_lease_owner.take() {
+            spawn_release_lease_best_effort(
+                owner.dataset_id,
+                owner.lease_id,
+                owner.client,
+                owner.op_lock,
+            );
+        }
+    }
+
     fn reset_video_decode_state(&mut self) {
         self.video_decode_gen = self.video_decode_gen.wrapping_add(1);
         self.last_cam_cache_keys = [String::new(), String::new(), String::new()];
         self.cam_frame_cache.clear();
         self.cam_frame_cache_order.clear();
+        self.cam_frame_cache_bytes = 0;
         self.video_decode_requested = [None, None, None];
         self.video_decode_failures.clear();
+        self.video_decode_failure_order.clear();
         if let Some(w) = &self.video_decode_worker {
-            w.clear_pending();
+            w.clear_pending(self.video_decode_gen);
+        }
+    }
+
+    fn record_video_decode_failure(&mut self, cache_key: String, now: Instant) {
+        if let Some(entry) = self.video_decode_failures.get_mut(&cache_key) {
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now;
+            return;
+        }
+        self.video_decode_failure_order.push_back(cache_key.clone());
+        self.video_decode_failures.insert(cache_key, (1, now));
+        while self.video_decode_failure_order.len() > VIDEO_DECODE_FAILURE_CAP {
+            if let Some(oldest) = self.video_decode_failure_order.pop_front() {
+                self.video_decode_failures.remove(&oldest);
+            }
+        }
+    }
+
+    fn clear_video_decode_failure(&mut self, cache_key: &str) {
+        if self.video_decode_failures.remove(cache_key).is_some() {
+            self.video_decode_failure_order.retain(|k| k != cache_key);
         }
     }
 
@@ -343,21 +487,36 @@ impl CurationUi {
     }
 
     fn cache_cam_frame(&mut self, key: String, bytes: Arc<Vec<u8>>) {
-        if !self.cam_frame_cache.contains_key(&key) {
-            self.cam_frame_cache_order.push_back(key.clone());
+        let new_len = bytes.len();
+        if new_len > CAM_FRAME_CACHE_MAX_BYTES {
+            // Display oversized single frame directly without wiping the existing cache.
+            return;
         }
-        self.cam_frame_cache.insert(key, bytes);
-        while self.cam_frame_cache_order.len() > CAM_FRAME_CACHE_CAP {
-            if let Some(oldest) = self.cam_frame_cache_order.pop_front() {
-                self.cam_frame_cache.remove(&oldest);
+        if let Some(prev) = self.cam_frame_cache.insert(key.clone(), bytes) {
+            self.cam_frame_cache_bytes = self.cam_frame_cache_bytes.saturating_sub(prev.len());
+        } else {
+            self.cam_frame_cache_order.push_back(key);
+        }
+        self.cam_frame_cache_bytes = self.cam_frame_cache_bytes.saturating_add(new_len);
+        while self.cam_frame_cache_order.len() > CAM_FRAME_CACHE_CAP
+            || self.cam_frame_cache_bytes > CAM_FRAME_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self.cam_frame_cache_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.cam_frame_cache.remove(&oldest) {
+                self.cam_frame_cache_bytes =
+                    self.cam_frame_cache_bytes.saturating_sub(removed.len());
             }
         }
     }
 
     fn invalidate_cloud_state(&mut self, cx: &mut Cx, preserve_local_pending_uploads: bool) {
         self.cloud_gen = self.cloud_gen.wrapping_add(1);
-        self.cloud_in_flight = None;
-        self.active_lease = None;
+        if let Some((_, rx)) = self.cloud_in_flight.take() {
+            drain_and_release_stale_cloud_rx(rx);
+        }
+        self.release_active_lease_best_effort();
         self.lease_locked_holder = None;
         self.cloud_dataset_id.clear();
         self.cloud_base_rev = 0;
@@ -475,6 +634,9 @@ pub(crate) fn localize_materialize_error(err: &str, en: bool) -> String {
     }
     if let Some(rest) = trimmed.strip_prefix("Post-materialize QA failed: ") {
         return format!("锁定发布版生成后复检未通过：{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("Video frame extraction failed ") {
+        return format!("视频抽帧失败（已中止导出并清理暂存目录）：{rest}");
     }
     trimmed.to_string()
 }
@@ -974,6 +1136,7 @@ impl RoboticsPanel {
             self.curation_ui.overlay = None;
             self.curation_ui.loaded_ep_media = None;
             self.curation_ui.selected_ep_idx = None;
+            self.curation_ui.last_materialized_dir = None;
             self.curation_ui.reset_video_decode_state();
         }
     }
@@ -991,8 +1154,13 @@ impl RoboticsPanel {
                 match load_or_init_overlay(data_root, &ds_info.dataset_id, &ds_info.root, reader.dataset()) {
                     Ok(ov) => {
                         let first_ep = ov.episodes.keys().next().copied();
+                        let root_changed = self.curation_ui.reader_root.as_deref()
+                            != Some(ds_info.root.as_path());
                         self.curation_ui.overlay = Some(ov);
                         self.curation_ui.reader_root = Some(ds_info.root.clone());
+                        if root_changed {
+                            self.curation_ui.last_materialized_dir = None;
+                        }
                         self.curation_ui.qa_report = None;
                         self.curation_ui.ep_row_sig.clear();
                         if let Some(ep) = first_ep {
@@ -1108,6 +1276,7 @@ impl RoboticsPanel {
         }
         match resp.png {
             Some(bytes) => {
+                self.curation_ui.clear_video_decode_failure(&resp.cache_key);
                 let arc = Arc::new(bytes);
                 self.curation_ui
                     .cache_cam_frame(resp.cache_key.clone(), arc.clone());
@@ -1140,13 +1309,8 @@ impl RoboticsPanel {
                 }
             }
             None => {
-                let entry = self
-                    .curation_ui
-                    .video_decode_failures
-                    .entry(resp.cache_key)
-                    .or_insert((0, Instant::now()));
-                entry.0 = entry.0.saturating_add(1);
-                entry.1 = Instant::now();
+                self.curation_ui
+                    .record_video_decode_failure(resp.cache_key, Instant::now());
             }
         }
     }
@@ -1170,7 +1334,9 @@ impl RoboticsPanel {
         };
         let req_gen = *req_gen;
         if req_gen != self.curation_ui.cloud_gen {
-            self.curation_ui.cloud_in_flight = None;
+            if let Some((_, stale_rx)) = self.curation_ui.cloud_in_flight.take() {
+                drain_and_release_stale_cloud_rx(stale_rx);
+            }
             return;
         }
         let msg = match rx.try_recv() {
@@ -1230,7 +1396,7 @@ impl RoboticsPanel {
                 if !self.curation_ui.cloud_dataset_id.is_empty()
                     && self.curation_ui.cloud_dataset_id != dataset_id
                 {
-                    self.curation_ui.active_lease = None;
+                    self.curation_ui.release_active_lease_best_effort();
                     self.curation_ui.lease_locked_holder = None;
                     self.curation_ui.dirty_episode_indices.clear();
                     self.curation_ui.server_bumped_episodes.clear();
@@ -1255,7 +1421,8 @@ impl RoboticsPanel {
                     .map(|l| l.holder_subject.clone());
                 self.notice_error = false;
                 let ds_for_lease = self.curation_ui.cloud_dataset_id.clone();
-                let need_lease = self.curation_ui.lease_locked_holder.is_none()
+                let need_lease = self.curation_ui.source_tab == CurationSourceTab::Cloud
+                    && self.curation_ui.lease_locked_holder.is_none()
                     && !ds_for_lease.is_empty()
                     && self
                         .curation_ui
@@ -1264,12 +1431,27 @@ impl RoboticsPanel {
                         .is_none_or(|l| l.dataset_id != ds_for_lease);
                 if need_lease {
                     if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
+                        let client = Arc::new(client);
+                        let op_lock = Arc::new(Mutex::new(LeaseOpState { released: false }));
                         let req_gen = self.curation_ui.cloud_gen;
                         let (tx, rx) = mpsc::channel();
                         self.curation_ui.cloud_in_flight = Some((req_gen, rx));
                         thread::spawn(move || {
                             let res = client.acquire_dataset_lease(&ds_for_lease, None, LEASE_TTL_MS);
-                            let _ = tx.send(CurationCloudResult::LeaseAcquired(res));
+                            let fallback_release = res
+                                .as_ref()
+                                .ok()
+                                .map(|l| (l.dataset_id.clone(), l.lease_id.clone()));
+                            let send_res = tx.send(CurationCloudResult::LeaseAcquired {
+                                result: res,
+                                client: Arc::clone(&client),
+                                op_lock: Arc::clone(&op_lock),
+                            });
+                            if send_res.is_err() {
+                                if let Some((did, lid)) = fallback_release {
+                                    spawn_release_lease_best_effort(did, lid, client, op_lock);
+                                }
+                            }
                             SignalToUI::set_ui_signal();
                         });
                     }
@@ -1279,13 +1461,43 @@ impl RoboticsPanel {
                 self.notice = format!("[{}] {e}", e.contract().error_code);
                 self.notice_error = true;
             }
-            CurationCloudResult::LeaseAcquired(Ok(lease)) => {
-                if lease.dataset_id != self.curation_ui.cloud_dataset_id {
+            CurationCloudResult::LeaseAcquired {
+                result: Ok(lease),
+                client,
+                op_lock,
+            } => {
+                let already_released = op_lock.lock().unwrap_or_else(|e| e.into_inner()).released;
+                if already_released {
                     return;
+                }
+                if self.curation_ui.source_tab != CurationSourceTab::Cloud
+                    || lease.dataset_id != self.curation_ui.cloud_dataset_id
+                {
+                    spawn_release_lease_best_effort(
+                        lease.dataset_id,
+                        lease.lease_id,
+                        client,
+                        op_lock,
+                    );
+                    return;
+                }
+                let replaces_different = self
+                    .curation_ui
+                    .active_lease_owner
+                    .as_ref()
+                    .is_some_and(|o| o.dataset_id != lease.dataset_id || o.lease_id != lease.lease_id);
+                if replaces_different {
+                    self.curation_ui.release_active_lease_best_effort();
                 }
                 self.curation_ui.lease_locked_holder = None;
                 self.curation_ui.cloud_remote_rev =
                     self.curation_ui.cloud_remote_rev.max(lease.dataset_revision);
+                self.curation_ui.active_lease_owner = Some(LeaseOwnership {
+                    dataset_id: lease.dataset_id.clone(),
+                    lease_id: lease.lease_id.clone(),
+                    client,
+                    op_lock,
+                });
                 self.curation_ui.active_lease = Some(ActiveLeaseHandle {
                     dataset_id: lease.dataset_id,
                     lease_id: lease.lease_id,
@@ -1294,15 +1506,18 @@ impl RoboticsPanel {
                     last_heartbeat: Instant::now(),
                 });
             }
-            CurationCloudResult::LeaseAcquired(Err(CloudTaskError::EditLocked {
-                holder_subject,
+            CurationCloudResult::LeaseAcquired {
+                result:
+                    Err(CloudTaskError::EditLocked {
+                        holder_subject, ..
+                    }),
                 ..
-            })) => {
+            } => {
                 self.curation_ui.lease_locked_holder = Some(holder_subject.clone());
                 self.notice = format_lease_locked_banner(&holder_subject, self.en);
                 self.notice_error = true;
             }
-            CurationCloudResult::LeaseAcquired(Err(e)) => {
+            CurationCloudResult::LeaseAcquired { result: Err(e), .. } => {
                 self.notice = format!("[{}] {e}", e.contract().error_code);
                 self.notice_error = true;
             }
@@ -1470,10 +1685,60 @@ impl RoboticsPanel {
         });
     }
 
+    fn poll_curation_materialize(&mut self, cx: &mut Cx) {
+        let Some((_, rx)) = self.curation_ui.materialize_in_flight.as_ref() else {
+            return;
+        };
+        let (origin_root, res) = match rx.try_recv() {
+            Ok(r) => {
+                let (origin, _) = self.curation_ui.materialize_in_flight.take().unwrap();
+                (origin, r)
+            }
+            Err(TryRecvError::Disconnected) => {
+                let (origin, _) = self.curation_ui.materialize_in_flight.take().unwrap();
+                (origin, Err("Materialize worker terminated unexpectedly".into()))
+            }
+            Err(TryRecvError::Empty) => return,
+        };
+        if let Some(btn) = &self.curation_ui.btn_materialize {
+            btn.as_button().set_enabled(cx, true);
+        }
+        let still_same_dataset =
+            self.curation_ui.reader_root.as_deref() == Some(origin_root.as_path());
+        match res {
+            Ok(built) => {
+                if still_same_dataset {
+                    self.curation_ui.last_materialized_dir = Some(built.release_dir.clone());
+                    self.curation_ui.qa_report = Some(built.qa_report);
+                }
+                self.runtime
+                    .dispatch_closed_loop(ClosedLoopIntent::RegisterVerifiedRelease {
+                        manifest: built.manifest,
+                    });
+                self.notice = format!(
+                    "{}: {}",
+                    self.tr("已生成不可变锁定发布版", "Materialized immutable release"),
+                    built.release_dir.display()
+                );
+                self.notice_error = false;
+            }
+            Err(e) => {
+                self.notice = if self.en {
+                    format!("Materialize failed: {e}")
+                } else {
+                    format!("生成锁定发布版失败：{}", localize_materialize_error(&e, false))
+                };
+                self.notice_error = true;
+            }
+        }
+        self.root.redraw(cx);
+    }
+
     pub(super) fn sync_curation_ui(&mut self, cx: &mut Cx, s: &RoboticsSnapshot) {
         self.pull_cloud_bridge();
         self.sync_curation_cloud_session_scope(cx);
         self.poll_curation_video_frames(cx);
+        self.poll_curation_materialize(cx);
         let split_view = self.root.widget(cx, ids!(curation_split_view));
         if !split_view.is_empty() {
             split_view.set_visible(cx, self.section == Section::Data);
@@ -1514,13 +1779,44 @@ impl RoboticsPanel {
                 .filter(|h| h.should_renew(Instant::now()))
                 .map(|h| (h.dataset_id.clone(), h.lease_id.clone()));
             if let Some((ds, lid)) = renew_target {
-                if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
+                let owner_match = self
+                    .curation_ui
+                    .active_lease_owner
+                    .as_ref()
+                    .filter(|o| o.dataset_id == ds && o.lease_id == lid)
+                    .map(|o| (Arc::clone(&o.client), Arc::clone(&o.op_lock)));
+                let client_and_lock = if let Some(pair) = owner_match {
+                    Ok(pair)
+                } else {
+                    self.resolve_curation_cloud_client_checked(cx)
+                        .map(|c| (Arc::new(c), Arc::new(Mutex::new(LeaseOpState { released: false }))))
+                };
+                if let Ok((client, op_lock)) = client_and_lock {
                     let req_gen = self.curation_ui.cloud_gen;
                     let (tx, rx) = mpsc::channel();
                     self.curation_ui.cloud_in_flight = Some((req_gen, rx));
                     thread::spawn(move || {
-                        let res = client.acquire_dataset_lease(&ds, Some(&lid), LEASE_TTL_MS);
-                        let _ = tx.send(CurationCloudResult::LeaseAcquired(res));
+                        let res = {
+                            let st = op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.released {
+                                return;
+                            }
+                            client.acquire_dataset_lease(&ds, Some(&lid), LEASE_TTL_MS)
+                        };
+                        let fallback_release = res
+                            .as_ref()
+                            .ok()
+                            .map(|l| (l.dataset_id.clone(), l.lease_id.clone()));
+                        let send_res = tx.send(CurationCloudResult::LeaseAcquired {
+                            result: res,
+                            client: Arc::clone(&client),
+                            op_lock: Arc::clone(&op_lock),
+                        });
+                        if send_res.is_err() {
+                            if let Some((did, lid)) = fallback_release {
+                                spawn_release_lease_best_effort(did, lid, client, op_lock);
+                            }
+                        }
                         SignalToUI::set_ui_signal();
                     });
                 }
@@ -1857,6 +2153,10 @@ impl RoboticsPanel {
         if let Some(gt) = &self.curation_ui.btn_go_train {
             gt.set_visible(cx, self.curation_ui.last_materialized_dir.is_some());
         }
+        if let Some(mb) = &self.curation_ui.btn_materialize {
+            mb.as_button()
+                .set_enabled(cx, self.curation_ui.materialize_in_flight.is_none());
+        }
     }
 
     pub(super) fn sync_curation_frames(&mut self, cx: &mut Cx) -> bool {
@@ -1956,25 +2256,7 @@ impl RoboticsPanel {
                     {
                         self.curation_ui.last_cam_cache_keys[i] = cache_key;
                     }
-                } else if let Some((video_path, seek_s)) = ep.video_seek_spec(key, frame_idx) {
-                    if self.curation_ui.can_request_video_decode(&cache_key, now)
-                        && self.curation_ui.video_decode_requested[i].as_deref()
-                            != Some(cache_key.as_str())
-                    {
-                        let worker = self
-                            .curation_ui
-                            .video_decode_worker
-                            .get_or_insert_with(VideoDecodeWorker::spawn);
-                        worker.submit(VideoDecodeReq {
-                            gen: self.curation_ui.video_decode_gen,
-                            slot_idx: i,
-                            cache_key: cache_key.clone(),
-                            path: video_path,
-                            seek_s,
-                        });
-                        self.curation_ui.video_decode_requested[i] = Some(cache_key);
-                    }
-                } else if let Some(png) = ep.non_video_frame_png_bytes(key, frame_idx) {
+                } else if let Some(png) = ep.embedded_frame_png_bytes(key, frame_idx) {
                     let arc = Arc::new(png);
                     self.curation_ui
                         .cache_cam_frame(cache_key.clone(), arc.clone());
@@ -1985,6 +2267,38 @@ impl RoboticsPanel {
                         .is_ok()
                     {
                         self.curation_ui.last_cam_cache_keys[i] = cache_key;
+                    }
+                } else {
+                    let source = if let Some((video_path, seek_s)) = ep.video_seek_spec(key, frame_idx) {
+                        Some(FrameDecodeSource::Video {
+                            path: video_path,
+                            seek_s,
+                        })
+                    } else {
+                        ep.external_png_candidates(key, frame_idx)
+                            .map(|(primary, fallback)| FrameDecodeSource::ExternalPng {
+                                primary,
+                                fallback,
+                            })
+                    };
+                    if let Some(source) = source {
+                        if self.curation_ui.can_request_video_decode(&cache_key, now)
+                            && self.curation_ui.video_decode_requested[i].as_deref()
+                                != Some(cache_key.as_str())
+                        {
+                            let worker = self
+                                .curation_ui
+                                .video_decode_worker
+                                .get_or_insert_with(VideoDecodeWorker::spawn);
+                            if worker.submit(VideoDecodeReq {
+                                gen: self.curation_ui.video_decode_gen,
+                                slot_idx: i,
+                                cache_key: cache_key.clone(),
+                                source,
+                            }) {
+                                self.curation_ui.video_decode_requested[i] = Some(cache_key);
+                            }
+                        }
                     }
                 }
             }
@@ -2110,13 +2424,7 @@ impl RoboticsPanel {
         }
         if c_clicked(&self.curation_ui.btn_source_local, actions) {
             self.curation_ui.source_tab = CurationSourceTab::Local;
-            if let Some(lease) = self.curation_ui.active_lease.take() {
-                if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
-                    thread::spawn(move || {
-                        let _ = client.release_dataset_lease(&lease.dataset_id, &lease.lease_id);
-                    });
-                }
-            }
+            self.curation_ui.release_active_lease_best_effort();
             self.root.redraw(cx);
             return true;
         }
@@ -2126,11 +2434,13 @@ impl RoboticsPanel {
             return true;
         }
         if c_clicked(&self.curation_ui.btn_cloud_pull, actions) {
-            if let Some(inp) = &self.curation_ui.cloud_ds_input {
-                self.curation_ui.cloud_dataset_id = inp.text().trim().to_string();
-            }
-            let ds_id = self.curation_ui.cloud_dataset_id.clone();
-            if ds_id.is_empty() || self.curation_ui.cloud_in_flight.is_some() {
+            let requested_ds_id = self
+                .curation_ui
+                .cloud_ds_input
+                .as_ref()
+                .map(|inp| inp.text().trim().to_string())
+                .unwrap_or_else(|| self.curation_ui.cloud_dataset_id.clone());
+            if requested_ds_id.is_empty() || self.curation_ui.cloud_in_flight.is_some() {
                 return true;
             }
             if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
@@ -2138,14 +2448,14 @@ impl RoboticsPanel {
                 let (tx, rx) = mpsc::channel();
                 self.curation_ui.cloud_in_flight = Some((req_gen, rx));
                 thread::spawn(move || {
-                    let res = client.get_dataset_manifest(&ds_id).and_then(|m| {
-                        let eps = client.list_dataset_episodes(&ds_id)?;
+                    let res = client.get_dataset_manifest(&requested_ds_id).and_then(|m| {
+                        let eps = client.list_dataset_episodes(&requested_ds_id)?;
                         Ok((m, eps))
                     });
                     match res {
                         Ok((m, eps)) => {
                             let _ = tx.send(CurationCloudResult::Pulled {
-                                dataset_id: ds_id,
+                                dataset_id: requested_ds_id,
                                 revision: eps.revision.max(m.revision),
                                 active_lease: m.active_lease,
                                 episodes: eps.episodes,
@@ -2537,6 +2847,9 @@ impl RoboticsPanel {
             return true;
         }
         if c_clicked(&self.curation_ui.btn_materialize, actions) {
+            if self.curation_ui.materialize_in_flight.is_some() {
+                return true;
+            }
             if let (Some(root), Some(ov)) = (self.curation_ui.reader_root.clone(), self.curation_ui.overlay.clone()) {
                 let _ = save_overlay_sidecar(&s.data_root, &ov);
                 let profile_id = self
@@ -2561,35 +2874,40 @@ impl RoboticsPanel {
                 } else {
                     raw_rel_id
                 };
-                match MaterializedReleaseBuilder::build(
-                    &root,
-                    &s.data_root.join("releases"),
-                    &release_id,
-                    &profile_id,
-                    EnvironmentMode::Sim,
-                    &ov,
-                ) {
-                    Ok(res) => {
-                        self.curation_ui.last_materialized_dir = Some(res.release_dir.clone());
-                        self.curation_ui.qa_report = Some(res.qa_report);
-                        self.runtime.dispatch_closed_loop(ClosedLoopIntent::RegisterVerifiedRelease {
-                            manifest: res.manifest,
-                        });
-                        self.notice = format!(
-                            "{}: {}",
-                            self.tr("已生成不可变锁定发布版", "Materialized immutable release"),
-                            res.release_dir.display()
+                let releases_root = s.data_root.join("releases");
+                let (tx, rx) = mpsc::channel();
+                self.curation_ui.materialize_in_flight = Some((root.clone(), rx));
+                if let Some(btn) = &self.curation_ui.btn_materialize {
+                    btn.as_button().set_enabled(cx, false);
+                }
+                self.notice = self
+                    .tr(
+                        "正在后台生成不可变锁定发布版…",
+                        "Materializing immutable release in background…",
+                    )
+                    .into();
+                self.notice_error = false;
+                if let Err(e) = thread::Builder::new()
+                    .name("curation-materialize".into())
+                    .spawn(move || {
+                        let res = MaterializedReleaseBuilder::build(
+                            &root,
+                            &releases_root,
+                            &release_id,
+                            &profile_id,
+                            EnvironmentMode::Sim,
+                            &ov,
                         );
-                        self.notice_error = false;
+                        let _ = tx.send(res);
+                        SignalToUI::set_ui_signal();
+                    })
+                {
+                    self.curation_ui.materialize_in_flight = None;
+                    if let Some(btn) = &self.curation_ui.btn_materialize {
+                        btn.as_button().set_enabled(cx, true);
                     }
-                    Err(e) => {
-                        self.notice = if self.en {
-                            format!("Materialize failed: {e}")
-                        } else {
-                            format!("生成锁定发布版失败：{}", localize_materialize_error(&e, false))
-                        };
-                        self.notice_error = true;
-                    }
+                    self.notice = format!("Failed to spawn materialize worker: {e}");
+                    self.notice_error = true;
                 }
             }
             self.root.redraw(cx);
@@ -3159,8 +3477,13 @@ mod m1_curation_tests {
         let worker_ref = Arc::clone(&worker_cell);
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let gate_bg = Arc::clone(&gate);
-        let worker = VideoDecodeWorker::spawn_with_decoder(Arc::new(move |p, _, _| {
-            let slot = p.to_string_lossy().parse::<usize>().unwrap_or(99);
+        let worker = VideoDecodeWorker::spawn_with_decoder(Arc::new(move |src, _| {
+            let slot = match src {
+                FrameDecodeSource::Video { path, .. } => {
+                    path.to_string_lossy().parse::<usize>().unwrap_or(99)
+                }
+                _ => 99,
+            };
             if slot == 0 {
                 let (lock, cv) = &*gate_bg;
                 let mut g = lock.lock().unwrap();
@@ -3174,25 +3497,29 @@ mod m1_curation_tests {
             }
             if slot == 0 && log.len() == 1 {
                 if let Some(w) = worker_ref.lock().unwrap().as_ref() {
-                    w.submit(VideoDecodeReq {
+                    let _ = w.submit(VideoDecodeReq {
                         gen: 1,
                         slot_idx: 0,
                         cache_key: "s-0-again".into(),
-                        path: PathBuf::from("0"),
-                        seek_s: 0.0,
+                        source: FrameDecodeSource::Video {
+                            path: PathBuf::from("0"),
+                            seek_s: 0.0,
+                        },
                     });
                 }
             }
             Some(b"\x89PNG\r\n\x1a\nok".to_vec())
         }));
         for s in 0..3usize {
-            worker.submit(VideoDecodeReq {
+            assert!(worker.submit(VideoDecodeReq {
                 gen: 1,
                 slot_idx: s,
                 cache_key: format!("s-{s}"),
-                path: PathBuf::from(s.to_string()),
-                seek_s: 0.0,
-            });
+                source: FrameDecodeSource::Video {
+                    path: PathBuf::from(s.to_string()),
+                    seek_s: 0.0,
+                },
+            }));
         }
         *worker_cell.lock().unwrap() = Some(worker);
         std::thread::sleep(Duration::from_millis(25));
@@ -3210,17 +3537,19 @@ mod m1_curation_tests {
         drop(worker_cell.lock().unwrap().take());
 
         // (e) Dropping a worker with a hung decoder returns promptly without blocking UI thread.
-        let hang_worker = VideoDecodeWorker::spawn_with_decoder(Arc::new(|_, _, _| {
+        let hang_worker = VideoDecodeWorker::spawn_with_decoder(Arc::new(|_, _| {
             std::thread::sleep(Duration::from_secs(2));
             None
         }));
-        hang_worker.submit(VideoDecodeReq {
+        assert!(hang_worker.submit(VideoDecodeReq {
             gen: 1,
             slot_idx: 0,
             cache_key: "hang".into(),
-            path: PathBuf::from("0"),
-            seek_s: 0.0,
-        });
+            source: FrameDecodeSource::Video {
+                path: PathBuf::from("0"),
+                seek_s: 0.0,
+            },
+        }));
         std::thread::sleep(Duration::from_millis(20));
         let t0 = Instant::now();
         drop(hang_worker);
@@ -3491,5 +3820,492 @@ mod m1_curation_tests {
         assert!(panel.curation_ui.active_lease.is_some());
         assert!(panel.curation_ui.cloud_in_flight.is_some());
         assert!(panel.has_cloud_in_flight_for_test());
+    }
+
+    #[test]
+    fn red_green_pr155_worker_cancels_inflight_on_episode_switch_and_handles_external_png_async() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        let ui_tid = thread::current().id();
+        let seen_tids = Arc::new(Mutex::new(Vec::new()));
+        let seen_tids_bg = Arc::clone(&seen_tids);
+        let entered_old = Arc::new(AtomicBool::new(false));
+        let entered_old_bg = Arc::clone(&entered_old);
+        let cancelled_old = Arc::new(AtomicBool::new(false));
+        let cancelled_old_bg = Arc::clone(&cancelled_old);
+        let new_done = Arc::new(AtomicBool::new(false));
+        let new_done_bg = Arc::clone(&new_done);
+        let ext_png_seen = Arc::new(AtomicBool::new(false));
+        let ext_png_seen_bg = Arc::clone(&ext_png_seen);
+        let png_payload = b"\x89PNG\r\n\x1a\nfake-async-png".to_vec();
+        let png_payload_bg = png_payload.clone();
+
+        panel.curation_ui.video_decode_worker = Some(VideoDecodeWorker::spawn_with_decoder(
+            Arc::new(move |src, cancel| {
+                seen_tids_bg.lock().unwrap().push(thread::current().id());
+                match src {
+                    FrameDecodeSource::Video { path, .. } => {
+                        let name = path.to_string_lossy();
+                        if name.contains("old-blocking") {
+                            entered_old_bg.store(true, Ordering::Release);
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            if cancel.load(Ordering::Acquire) {
+                                cancelled_old_bg.store(true, Ordering::Release);
+                            }
+                            None
+                        } else {
+                            new_done_bg.store(true, Ordering::Release);
+                            Some(png_payload_bg.clone())
+                        }
+                    }
+                    FrameDecodeSource::ExternalPng { .. } => {
+                        ext_png_seen_bg.store(true, Ordering::Release);
+                        Some(png_payload_bg.clone())
+                    }
+                }
+            }),
+        ));
+
+        let make_ep = |idx: u64, src: crate::curation::media_reader::CameraMediaSource| {
+            let mut cam_sources = BTreeMap::new();
+            cam_sources.insert("observation.images.head_rgb".to_string(), src);
+            Arc::new(EpisodeMedia::new_for_test(
+                idx,
+                "unitree_g1_23dof_dex1".into(),
+                10.0,
+                vec!["j0".into()],
+                vec![dorobot_studio_core::data::EpisodeFrame {
+                    frame_index: 0,
+                    timestamp: 0.0,
+                    state: vec![0.0],
+                    action: vec![0.0],
+                }],
+                cam_sources,
+            ))
+        };
+        let make_ov = |idx: u64| CurationOverlay {
+            schema_version: "1".into(),
+            dataset_id: "ds-cancel".into(),
+            raw_dataset_root: PathBuf::from("/tmp/ds-cancel"),
+            raw_fingerprint_sha256: "0".repeat(64),
+            updated_at_utc: "2026-12-30T00:00:00Z".into(),
+            episodes: BTreeMap::from([(
+                idx,
+                crate::curation::overlay::EpisodeCuration {
+                    enabled: true,
+                    trim_start_frame: 0,
+                    trim_end_frame: 1,
+                    trim_start_s: 0.0,
+                    trim_end_s: 0.1,
+                    substep_markers: Vec::new(),
+                    quality_tags: Vec::new(),
+                    note: String::new(),
+                    auto_trimmed_idle: false,
+                },
+            )]),
+        };
+
+        // 1. Start blocking video decode on episode 0; UI sync returns immediately.
+        panel.curation_ui.loaded_ep_media = Some(make_ep(
+            0,
+            crate::curation::media_reader::CameraMediaSource::VideoFile {
+                path: PathBuf::from("/tmp/old-blocking.mp4"),
+                from_timestamp_s: 0.0,
+                to_timestamp_s: 1.0,
+            },
+        ));
+        panel.curation_ui.overlay = Some(make_ov(0));
+        let _ = panel.sync_curation_frames(&mut cx);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !entered_old.load(Ordering::Acquire) && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered_old.load(Ordering::Acquire));
+
+        // 2. Switch episode -> reset_video_decode_state MUST cancel in-flight decode so ep 1 runs on the SAME worker thread.
+        panel.curation_ui.loaded_ep_media = Some(make_ep(
+            1,
+            crate::curation::media_reader::CameraMediaSource::VideoFile {
+                path: PathBuf::from("/tmp/new-fast.mp4"),
+                from_timestamp_s: 0.0,
+                to_timestamp_s: 1.0,
+            },
+        ));
+        panel.curation_ui.overlay = Some(make_ov(1));
+        panel.curation_ui.reset_video_decode_state();
+        let _ = panel.sync_curation_frames(&mut cx);
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while (!cancelled_old.load(Ordering::Acquire) || !new_done.load(Ordering::Acquire))
+            && Instant::now() < dl2
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cancelled_old.load(Ordering::Acquire), "switching episode must cancel in-flight decode");
+        assert!(new_done.load(Ordering::Acquire), "new episode decode must complete promptly");
+        // Cancelled old decode must not record failure penalty.
+        assert!(panel.curation_ui.video_decode_failures.is_empty());
+
+        // 3. ExternalPngDir cache miss MUST dispatch to background worker (never UI thread fs::read).
+        let tmp_dir = tempfile::tempdir().unwrap();
+        panel.curation_ui.loaded_ep_media = Some(make_ep(
+            2,
+            crate::curation::media_reader::CameraMediaSource::ExternalPngDir {
+                dir: tmp_dir.path().to_path_buf(),
+            },
+        ));
+        panel.curation_ui.overlay = Some(make_ov(2));
+        panel.curation_ui.reset_video_decode_state();
+        let _ = panel.sync_curation_frames(&mut cx);
+        assert!(panel.curation_ui.cam_frame_cache.is_empty(), "ExternalPngDir miss must not synchronously populate cache on UI thread");
+        let dl3 = Instant::now() + Duration::from_secs(2);
+        while !ext_png_seen.load(Ordering::Acquire) && Instant::now() < dl3 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ext_png_seen.load(Ordering::Acquire));
+        panel.poll_curation_video_frames(&mut cx);
+        assert!(panel.curation_ui.cam_frame_cache.contains_key("cur:ds-cancel:2:0:observation.images.head_rgb"));
+
+        let tids = seen_tids.lock().unwrap();
+        assert!(tids.iter().all(|&t| t != ui_tid));
+        let first_tid = tids[0];
+        assert!(tids.iter().all(|&t| t == first_tid), "must preserve single worker thread invariant");
+        drop(tids);
+        panel.curation_ui.video_decode_worker = None;
+    }
+
+    #[test]
+    fn red_green_pr155_cache_byte_budget_and_bounded_failure_map() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (_cx, mut panel) = setup_curation_panel();
+        // Byte budget evicts oldest frames even when total count << 96.
+        let big = Arc::new(vec![1u8; 25 * 1024 * 1024]);
+        panel.curation_ui.cache_cam_frame("b0".into(), Arc::clone(&big));
+        panel.curation_ui.cache_cam_frame("b1".into(), Arc::clone(&big));
+        panel.curation_ui.cache_cam_frame("b2".into(), Arc::clone(&big));
+        assert!(panel.curation_ui.cam_frame_cache_bytes <= CAM_FRAME_CACHE_MAX_BYTES);
+        assert!(!panel.curation_ui.cam_frame_cache.contains_key("b0"));
+        assert!(panel.curation_ui.cam_frame_cache.contains_key("b1"));
+        assert!(panel.curation_ui.cam_frame_cache.contains_key("b2"));
+
+        // Single oversized frame must NOT wipe existing cache.
+        let huge = Arc::new(vec![2u8; CAM_FRAME_CACHE_MAX_BYTES + 1]);
+        panel.curation_ui.cache_cam_frame("too-big".into(), huge);
+        assert!(!panel.curation_ui.cam_frame_cache.contains_key("too-big"));
+        assert!(panel.curation_ui.cam_frame_cache.contains_key("b1"));
+        assert!(panel.curation_ui.cam_frame_cache.contains_key("b2"));
+
+        // Failure map caps at VIDEO_DECODE_FAILURE_CAP and clears on success.
+        let now = Instant::now();
+        for i in 0..(VIDEO_DECODE_FAILURE_CAP + 10) {
+            panel.curation_ui.record_video_decode_failure(format!("f-{i}"), now);
+        }
+        assert_eq!(panel.curation_ui.video_decode_failures.len(), VIDEO_DECODE_FAILURE_CAP);
+        assert!(!panel.curation_ui.video_decode_failures.contains_key("f-0"));
+        let newest = format!("f-{}", VIDEO_DECODE_FAILURE_CAP + 9);
+        assert!(panel.curation_ui.video_decode_failures.contains_key(&newest));
+        panel.curation_ui.clear_video_decode_failure(&newest);
+        assert!(!panel.curation_ui.video_decode_failures.contains_key(&newest));
+    }
+
+    #[test]
+    fn red_green_pr155_invalidate_releases_lease_with_original_client_and_failed_pull_preserves_dataset() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let mut server =
+            dorobot_studio_core::local_cloud_demo_server::LocalCloudDemoServer::start()
+                .expect("start local cloud demo server");
+        let base_url = server.base_url().to_string();
+        let (alice_client, _) = CloudTaskClient::login_password(
+            &base_url,
+            "dora",
+            "dora123",
+            dorobot_studio_core::collection_task_client::CloudEndpointPolicy::default(),
+        )
+        .expect("dora client");
+        let alice = Arc::new(alice_client);
+        let (bob_client, _) = CloudTaskClient::login_password(
+            &base_url,
+            "bob",
+            "bob123",
+            dorobot_studio_core::collection_task_client::CloudEndpointPolicy::default(),
+        )
+        .expect("bob client");
+        let bob = Arc::new(bob_client);
+        let lease_a = alice
+            .acquire_dataset_lease("ds-pr155-rel", None, LEASE_TTL_MS)
+            .expect("alice lease");
+        assert!(
+            bob.acquire_dataset_lease("ds-pr155-rel", None, LEASE_TTL_MS)
+                .is_err(),
+            "bob must be locked while alice holds lease"
+        );
+
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        panel.curation_ui.cloud_dataset_id = "ds-pr155-rel".into();
+        panel.curation_ui.active_lease = Some(ActiveLeaseHandle {
+            dataset_id: lease_a.dataset_id.clone(),
+            lease_id: lease_a.lease_id.clone(),
+            holder_subject: lease_a.holder_subject.clone(),
+            expires_at_ms: lease_a.expires_at_ms,
+            last_heartbeat: Instant::now(),
+        });
+        panel.curation_ui.active_lease_owner = Some(LeaseOwnership {
+            dataset_id: lease_a.dataset_id.clone(),
+            lease_id: lease_a.lease_id.clone(),
+            client: Arc::clone(&alice),
+            op_lock: Arc::new(Mutex::new(LeaseOpState { released: false })),
+        });
+
+        // 1. Account switch invalidation MUST release Alice's lease using Alice's client so Bob can acquire immediately.
+        panel.curation_ui.invalidate_cloud_state(&mut cx, false);
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut bob_acquired = None;
+        while Instant::now() < dl {
+            if let Ok(lb) = bob.acquire_dataset_lease("ds-pr155-rel", None, LEASE_TTL_MS) {
+                bob_acquired = Some(lb);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let lb = bob_acquired.expect("bob must acquire lease immediately after alice invalidation");
+        let _ = bob.release_dataset_lease("ds-pr155-rel", &lb.lease_id);
+
+        // 2. Late LeaseAcquired arriving after cloud_gen bump MUST be released with the acquiring client.
+        let lease_late = alice
+            .acquire_dataset_lease("ds-pr155-late", None, LEASE_TTL_MS)
+            .expect("alice late lease");
+        let old_gen = panel.curation_ui.cloud_gen;
+        let (tx, rx) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((old_gen, rx));
+        tx.send(CurationCloudResult::LeaseAcquired {
+            result: Ok(lease_late),
+            client: Arc::clone(&alice),
+            op_lock: Arc::new(Mutex::new(LeaseOpState { released: false })),
+        })
+        .unwrap();
+        panel.curation_ui.invalidate_cloud_state(&mut cx, false);
+        let dl2 = Instant::now() + Duration::from_secs(3);
+        let mut bob_late_ok = false;
+        while Instant::now() < dl2 {
+            if let Ok(lb2) = bob.acquire_dataset_lease("ds-pr155-late", None, LEASE_TTL_MS) {
+                let _ = bob.release_dataset_lease("ds-pr155-late", &lb2.lease_id);
+                bob_late_ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(bob_late_ok, "stale buffered LeaseAcquired must release via original client");
+
+        // 3. Failed pull MUST preserve prior cloud_dataset_id.
+        dorobot_studio_core::cloud_bridge::publish_session(
+            "http://127.0.0.1:1".into(),
+            "tok-test".into(),
+            Some("dora".into()),
+            true,
+            false,
+            "ok".into(),
+            1,
+        );
+        panel.pull_cloud_bridge();
+        panel.sync_curation_cloud_session_scope(&mut cx);
+        let ds_inp = cx.with_vm(|vm| {
+            let v = script_eval!(vm, {
+                use mod.prelude.widgets.* use mod.widgets.*
+                mod.widgets.robotics.Input{width:Fill height:26}
+            });
+            WidgetRef::script_from_value(vm, v)
+        });
+        ds_inp.set_text(&mut cx, "ds-nonexistent-switch");
+        panel.curation_ui.cloud_ds_input = Some(ds_inp);
+        panel.curation_ui.cloud_dataset_id = "ds-keep-me".into();
+        let pull_btn = c_btn(&mut cx, "Pull", true);
+        panel.curation_ui.btn_cloud_pull = Some(pull_btn.clone());
+        let acts = cx.capture_actions(|cx| {
+            cx.widget_action(pull_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        let snap = RoboticsSnapshot::default();
+        let _ = panel.handle_curation_actions(&mut cx, &acts, &snap);
+        let dl_pull = Instant::now() + Duration::from_secs(5);
+        while panel.curation_ui.cloud_in_flight.is_some() && Instant::now() < dl_pull {
+            panel.poll_curation_cloud(&mut cx);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(panel.curation_ui.cloud_in_flight.is_none());
+        assert!(panel.notice_error);
+        assert_eq!(panel.curation_ui.cloud_dataset_id, "ds-keep-me");
+        server.stop();
+    }
+
+    #[test]
+    fn red_green_pr155_async_materialize_disables_button_and_completes_via_poll() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        let btn = c_btn(&mut cx, "Materialize", true);
+        panel.curation_ui.btn_materialize = Some(btn.clone());
+        let (tx, rx) = mpsc::channel();
+        let origin_a = PathBuf::from("ds-origin-a");
+        panel.curation_ui.reader_root = Some(origin_a.clone());
+        panel.curation_ui.materialize_in_flight = Some((origin_a.clone(), rx));
+        let snap = RoboticsSnapshot::default();
+        panel.sync_curation_ui(&mut cx, &snap);
+        assert!(panel.curation_ui.materialize_in_flight.is_some());
+        // Deliver completion error -> re-enables button and clears in-flight slot.
+        tx.send(Err("Video frame extraction failed (episode=0, camera=head, frame=0): timed out after 30.0s".into()))
+            .unwrap();
+        panel.poll_curation_materialize(&mut cx);
+        assert!(panel.curation_ui.materialize_in_flight.is_none());
+        assert!(panel.notice_error);
+        assert!(panel.notice.contains("视频抽帧失败") || panel.notice.contains("Video frame extraction failed"));
+
+        // Switching dataset while materialize is in flight must NOT overwrite new dataset's qa_report / last_materialized_dir.
+        let (tx2, rx2) = mpsc::channel();
+        panel.curation_ui.materialize_in_flight = Some((origin_a, rx2));
+        panel.curation_ui.reader_root = Some(PathBuf::from("ds-origin-b"));
+        panel.curation_ui.last_materialized_dir = None;
+        panel.curation_ui.qa_report = None;
+        let fake_manifest = crate::closed_loop::ReleaseManifest {
+            schema_version: "dorobot.closed_loop.release/v1".into(),
+            release_id: "rel-a".into(),
+            robot: crate::closed_loop::RobotProfileId::UnitreeG1Dex1,
+            profile_id: "unitree_g1_23dof_dex1".into(),
+            provenance: EnvironmentMode::Sim,
+            format: crate::closed_loop::DatasetFormat::LeRobotV3,
+            cloud_records: vec![],
+            dataset_root: PathBuf::from("releases/rel-a"),
+            files: BTreeMap::new(),
+            bundle_sha256: "0".repeat(64),
+            qa: crate::closed_loop::QaMetrics {
+                total_frames: 1,
+                dropped_frames: 0,
+                missing_camera_frames: 0,
+                actual_hz: 30.0,
+                target_hz: 30.0,
+            },
+            created_at_utc: "2026-01-01T00:00:00.000Z".into(),
+        };
+        tx2.send(Ok(MaterializedReleaseResult {
+            release_dir: PathBuf::from("releases/rel-a"),
+            manifest: fake_manifest,
+            overlay_sha256: "a".repeat(64),
+            qa_report: crate::curation::PreTrainQaReport {
+                profile_id: "unitree_g1_23dof_dex1".into(),
+                enabled_episodes: 1,
+                total_episodes: 1,
+                kept_frames: 1,
+                trimmed_frames: 0,
+                actual_hz: 30.0,
+                target_hz: 30.0,
+                drop_rate_pct: 0.0,
+                missing_camera_frames: 0,
+                overall: crate::curation::QaSeverity::Pass,
+                items: vec![],
+                blockers: vec![],
+            },
+        }))
+        .unwrap();
+        panel.poll_curation_materialize(&mut cx);
+        assert!(panel.curation_ui.materialize_in_flight.is_none());
+        assert!(panel.curation_ui.last_materialized_dir.is_none());
+        assert!(panel.curation_ui.qa_report.is_none());
+        assert!(!panel.notice_error);
+    }
+
+    #[test]
+    fn red_green_pr155_switching_to_local_blocks_inflight_pulled_and_releases_inflight_lease() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let mut server =
+            dorobot_studio_core::local_cloud_demo_server::LocalCloudDemoServer::start()
+                .expect("start local cloud demo server");
+        let base_url = server.base_url().to_string();
+        let (alice_client, _) = CloudTaskClient::login_password(
+            &base_url,
+            "dora",
+            "dora123",
+            dorobot_studio_core::collection_task_client::CloudEndpointPolicy::default(),
+        )
+        .expect("dora client");
+        let alice = Arc::new(alice_client);
+        let (bob_client, _) = CloudTaskClient::login_password(
+            &base_url,
+            "bob",
+            "bob123",
+            dorobot_studio_core::collection_task_client::CloudEndpointPolicy::default(),
+        )
+        .expect("bob client");
+        let bob = Arc::new(bob_client);
+
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        dorobot_studio_core::cloud_bridge::publish_session(
+            base_url.clone(),
+            "tok-test".into(),
+            Some("dora".into()),
+            true,
+            false,
+            "ok".into(),
+            1,
+        );
+        panel.pull_cloud_bridge();
+        panel.sync_curation_cloud_session_scope(&mut cx);
+        panel.curation_ui.source_tab = CurationSourceTab::Local;
+        panel.curation_ui.cloud_dataset_id = "ds-pr155-tab".into();
+
+        // 1. Pulled arriving while on Local tab MUST NOT spawn lease acquisition.
+        let (tx_pull, rx_pull) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx_pull));
+        tx_pull
+            .send(CurationCloudResult::Pulled {
+                dataset_id: "ds-pr155-tab".into(),
+                revision: 1,
+                episodes: vec![],
+                active_lease: None,
+            })
+            .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert!(
+            panel.curation_ui.cloud_in_flight.is_none(),
+            "Pulled on Local tab must NOT spawn acquire_dataset_lease"
+        );
+        assert!(panel.curation_ui.active_lease.is_none());
+
+        // 2. In-flight LeaseAcquired arriving after switching to Local tab MUST NOT retain lease
+        //    and MUST release it so another user can acquire immediately.
+        let lease_a = alice
+            .acquire_dataset_lease("ds-pr155-tab", None, LEASE_TTL_MS)
+            .expect("alice lease");
+        assert!(bob.acquire_dataset_lease("ds-pr155-tab", None, LEASE_TTL_MS).is_err());
+
+        let (tx_lease, rx_lease) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx_lease));
+        tx_lease
+            .send(CurationCloudResult::LeaseAcquired {
+                result: Ok(lease_a),
+                client: Arc::clone(&alice),
+                op_lock: Arc::new(Mutex::new(LeaseOpState { released: false })),
+            })
+            .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert!(panel.curation_ui.active_lease.is_none());
+        assert!(panel.curation_ui.active_lease_owner.is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut bob_acquired = false;
+        while Instant::now() < deadline {
+            if bob
+                .acquire_dataset_lease("ds-pr155-tab", None, LEASE_TTL_MS)
+                .is_ok()
+            {
+                bob_acquired = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(bob_acquired, "in-flight lease arriving on Local tab must be released");
+        server.stop();
     }
 }

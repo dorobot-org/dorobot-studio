@@ -19,6 +19,32 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+pub(crate) const MAX_PREVIEW_FRAME_PNG_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FrameExtractError {
+    InvalidInput(String),
+    Cancelled,
+    SpawnFailed(String),
+    Timeout(Duration),
+    NonZeroExit(Option<i32>),
+    OutputTooLarge(usize),
+    InvalidPng,
+}
+
+impl std::fmt::Display for FrameExtractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::SpawnFailed(msg) => write!(f, "spawn failed: {msg}"),
+            Self::Timeout(d) => write!(f, "timed out after {:.1}s", d.as_secs_f64()),
+            Self::NonZeroExit(code) => write!(f, "decoder exited with status {code:?}"),
+            Self::OutputTooLarge(limit) => write!(f, "decoded frame exceeded {limit} bytes"),
+            Self::InvalidPng => write!(f, "decoder output was not a valid PNG"),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum CameraMediaSource {
@@ -90,7 +116,15 @@ impl EpisodeMedia {
                 let p_h = dir.join(format!("frame-{:06}.png", f.frame_index));
                 let p_u = dir.join(format!("frame_{:06}.png", f.frame_index));
                 let path = if p_h.is_file() { p_h } else { p_u };
-                fs::read(path).is_ok_and(|b| b.starts_with(PNG_MAGIC))
+                let mut file = match File::open(path) {
+                    Ok(f) => f,
+                    Err(_) => return false,
+                };
+                if !file.metadata().ok().is_some_and(|m| m.is_file()) {
+                    return false;
+                }
+                let mut magic = [0u8; 8];
+                file.read_exact(&mut magic).is_ok() && &magic == PNG_MAGIC
             }
             Some(CameraMediaSource::VideoFile { path, .. }) => path.is_file(),
             None => false,
@@ -113,22 +147,126 @@ impl EpisodeMedia {
         Some((path.clone(), seek_s))
     }
 
-    pub fn non_video_frame_png_bytes(&self, cam_key: &str, local_frame: usize) -> Option<Vec<u8>> {
+    pub fn embedded_frame_png_bytes(&self, cam_key: &str, local_frame: usize) -> Option<Vec<u8>> {
         match self.camera_sources.get(cam_key)? {
             CameraMediaSource::EmbeddedParquetPng { .. } => self
                 .embedded_pngs
                 .get(cam_key)?
                 .get(local_frame)?
                 .clone(),
-            CameraMediaSource::ExternalPngDir { dir } => {
-                let f = self.frames.get(local_frame)?;
-                let p_h = dir.join(format!("frame-{:06}.png", f.frame_index));
-                let p_u = dir.join(format!("frame_{:06}.png", f.frame_index));
-                let path = if p_h.is_file() { p_h } else { p_u };
-                let bytes = fs::read(path).ok()?;
-                bytes.starts_with(PNG_MAGIC).then_some(bytes)
+            _ => None,
+        }
+    }
+
+    pub fn external_png_candidates(&self, cam_key: &str, local_frame: usize) -> Option<(PathBuf, PathBuf)> {
+        let CameraMediaSource::ExternalPngDir { dir } = self.camera_sources.get(cam_key)? else {
+            return None;
+        };
+        let f = self.frames.get(local_frame)?;
+        Some((
+            dir.join(format!("frame-{:06}.png", f.frame_index)),
+            dir.join(format!("frame_{:06}.png", f.frame_index)),
+        ))
+    }
+
+    pub fn non_video_frame_png_bytes(&self, cam_key: &str, local_frame: usize) -> Option<Vec<u8>> {
+        match self.camera_sources.get(cam_key)? {
+            CameraMediaSource::EmbeddedParquetPng { .. } => {
+                self.embedded_frame_png_bytes(cam_key, local_frame)
+            }
+            CameraMediaSource::ExternalPngDir { .. } => {
+                let (p_h, p_u) = self.external_png_candidates(cam_key, local_frame)?;
+                read_external_png_bounded(
+                    &p_h,
+                    &p_u,
+                    MAX_PREVIEW_FRAME_PNG_BYTES,
+                    &AtomicBool::new(false),
+                )
             }
             CameraMediaSource::VideoFile { .. } => None,
+        }
+    }
+
+    pub(crate) fn frame_png_bytes_for_materialize(
+        &self,
+        cam_key: &str,
+        local_frame: usize,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let ep = self.episode_index;
+        match self.camera_sources.get(cam_key) {
+            Some(CameraMediaSource::VideoFile { .. }) => {
+                let Some((path, seek_s)) = self.video_seek_spec(cam_key, local_frame) else {
+                    return Err(format!(
+                        "Video frame extraction failed (episode={ep}, camera={cam_key}, frame={local_frame}): seek spec out of bounds"
+                    ));
+                };
+                extract_mp4_frame_png_detailed(
+                    &path,
+                    seek_s,
+                    timeout,
+                    &AtomicBool::new(false),
+                    None,
+                )
+                .map(Some)
+                .map_err(|e| {
+                    format!(
+                        "Video frame extraction failed (episode={ep}, camera={cam_key}, frame={local_frame}): {e}"
+                    )
+                })
+            }
+            Some(CameraMediaSource::ExternalPngDir { .. }) => {
+                let Some((p_h, p_u)) = self.external_png_candidates(cam_key, local_frame) else {
+                    return Err(format!(
+                        "External PNG frame read failed (episode={ep}, camera={cam_key}, frame={local_frame}): frame index out of bounds"
+                    ));
+                };
+                let path = if p_h.is_file() {
+                    p_h
+                } else if p_u.is_file() {
+                    p_u
+                } else {
+                    return Err(format!(
+                        "External PNG frame read failed (episode={ep}, camera={cam_key}, frame={local_frame}): missing file ({})",
+                        p_h.display()
+                    ));
+                };
+                let meta = fs::metadata(&path).map_err(|e| {
+                    format!(
+                        "External PNG frame read failed (episode={ep}, camera={cam_key}, frame={local_frame}): {e}"
+                    )
+                })?;
+                if !meta.is_file() {
+                    return Err(format!(
+                        "External PNG frame read failed (episode={ep}, camera={cam_key}, frame={local_frame}): not a regular file"
+                    ));
+                }
+                let bytes = fs::read(&path).map_err(|e| {
+                    format!(
+                        "External PNG frame read failed (episode={ep}, camera={cam_key}, frame={local_frame}): {e}"
+                    )
+                })?;
+                if !bytes.starts_with(PNG_MAGIC) {
+                    return Err(format!(
+                        "External PNG frame read failed (episode={ep}, camera={cam_key}, frame={local_frame}): invalid PNG header"
+                    ));
+                }
+                Ok(Some(bytes))
+            }
+            Some(CameraMediaSource::EmbeddedParquetPng { .. }) => {
+                let Some(bytes) = self.embedded_frame_png_bytes(cam_key, local_frame) else {
+                    return Err(format!(
+                        "Embedded PNG frame read failed (episode={ep}, camera={cam_key}, frame={local_frame}): missing frame bytes"
+                    ));
+                };
+                if !bytes.starts_with(PNG_MAGIC) {
+                    return Err(format!(
+                        "Embedded PNG frame read failed (episode={ep}, camera={cam_key}, frame={local_frame}): invalid PNG header"
+                    ));
+                }
+                Ok(Some(bytes))
+            }
+            None => Ok(None),
         }
     }
 
@@ -138,6 +276,39 @@ impl EpisodeMedia {
         }
         self.non_video_frame_png_bytes(cam_key, local_frame)
     }
+}
+
+pub(crate) fn read_external_png_bounded(
+    primary: &Path,
+    fallback: &Path,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> Option<Vec<u8>> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let path = if primary.is_file() {
+        primary
+    } else if fallback.is_file() {
+        fallback
+    } else {
+        return None;
+    };
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    if cancel.load(Ordering::Acquire) || bytes.len() > max_bytes || !bytes.starts_with(PNG_MAGIC) {
+        return None;
+    }
+    Some(bytes)
 }
 
 fn build_ffmpeg_extract_args(path: &Path, seek_s: f64) -> Vec<std::ffi::OsString> {
@@ -160,54 +331,117 @@ fn build_ffmpeg_extract_args(path: &Path, seek_s: f64) -> Vec<std::ffi::OsString
     ]
 }
 
+fn run_png_extract_command(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, FrameExtractError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(FrameExtractError::Cancelled);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| FrameExtractError::SpawnFailed(e.to_string()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| FrameExtractError::SpawnFailed("missing stdout pipe".into()))?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(cap) = max_bytes {
+            let _ = stdout.take((cap as u64).saturating_add(1)).read_to_end(&mut buf);
+        } else {
+            let mut out = stdout;
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) => {
+                if cancel.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(FrameExtractError::Cancelled);
+                }
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(FrameExtractError::Timeout(timeout));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(FrameExtractError::SpawnFailed(e.to_string()));
+            }
+        }
+    };
+    let bytes = reader
+        .join()
+        .map_err(|_| FrameExtractError::SpawnFailed("stdout reader thread panicked".into()))?;
+    let status = status?;
+    if let Some(cap) = max_bytes {
+        if bytes.len() > cap {
+            return Err(FrameExtractError::OutputTooLarge(cap));
+        }
+    }
+    if !status.success() {
+        return Err(FrameExtractError::NonZeroExit(status.code()));
+    }
+    if !bytes.starts_with(PNG_MAGIC) {
+        return Err(FrameExtractError::InvalidPng);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn extract_mp4_frame_png_detailed(
+    path: &Path,
+    seek_s: f64,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, FrameExtractError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(FrameExtractError::Cancelled);
+    }
+    if !path.is_file() {
+        return Err(FrameExtractError::InvalidInput(format!(
+            "video file not found: {}",
+            path.display()
+        )));
+    }
+    if !seek_s.is_finite() || seek_s < 0.0 {
+        return Err(FrameExtractError::InvalidInput(format!(
+            "invalid seek timestamp: {seek_s}"
+        )));
+    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(build_ffmpeg_extract_args(path, seek_s));
+    run_png_extract_command(&mut cmd, timeout, cancel, max_bytes)
+}
+
 pub fn extract_mp4_frame_png_cancellable(
     path: &Path,
     seek_s: f64,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Option<Vec<u8>> {
-    if !path.is_file() || !seek_s.is_finite() || cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    let mut child = Command::new("ffmpeg")
-        .args(build_ffmpeg_extract_args(path, seek_s))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut out = stdout;
-        let _ = out.read_to_end(&mut buf);
-        buf
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if cancel.load(Ordering::Acquire) || start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let bytes = reader.join().ok()?;
-    let status = status?;
-    if !status.success() || !bytes.starts_with(PNG_MAGIC) {
-        return None;
-    }
-    Some(bytes)
+    extract_mp4_frame_png_detailed(
+        path,
+        seek_s,
+        timeout,
+        cancel,
+        Some(MAX_PREVIEW_FRAME_PNG_BYTES),
+    )
+    .ok()
 }
 
 pub fn extract_mp4_frame_png(path: &Path, seek_s: f64) -> Option<Vec<u8>> {
@@ -966,5 +1200,278 @@ mod tests {
         );
         let _ = fs::remove_file(&tmp);
         assert!(res.is_none());
+    }
+
+    #[test]
+    #[ignore = "subprocess helper invoked by run_png_extract_command lifecycle tests"]
+    fn helper_child_proc() {
+        use std::io::Write;
+        let mode = std::env::var("DOROBOT_MEDIA_READER_TEST_CHILD").unwrap_or_default();
+        match mode.as_str() {
+            "hang" => {
+                if let Some(ready) = std::env::var_os("DOROBOT_MEDIA_READER_READY_FILE") {
+                    let _ = fs::write(ready, b"ready");
+                }
+                // Safety ceiling so orphaned child always exits if parent crashes.
+                thread::sleep(Duration::from_secs(15));
+            }
+            "nonzero" => std::process::exit(7),
+            "bad_png" => {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(b"not-a-png");
+                let _ = out.flush();
+            }
+            "oversize" => {
+                let mut out = std::io::stdout().lock();
+                let payload = vec![0x55u8; 4096];
+                let _ = out.write_all(&payload);
+                let _ = out.flush();
+            }
+            _ => {}
+        }
+    }
+
+    fn helper_command(mode: &str, ready_file: Option<&Path>) -> Command {
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "curation::media_reader::tests::helper_child_proc",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("DOROBOT_MEDIA_READER_TEST_CHILD", mode);
+        if let Some(path) = ready_file {
+            cmd.env("DOROBOT_MEDIA_READER_READY_FILE", path);
+        }
+        cmd
+    }
+
+    #[test]
+    fn red_green_pr155_subprocess_timeout_cancel_errors_and_bounded_external_png() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Timeout kills and reaps hanging child promptly.
+        let ready_to = tmp.path().join("ready-timeout");
+        let mut cmd_to = helper_command("hang", Some(&ready_to));
+        let t0 = Instant::now();
+        let err_to = run_png_extract_command(
+            &mut cmd_to,
+            Duration::from_millis(180),
+            &AtomicBool::new(false),
+            Some(MAX_PREVIEW_FRAME_PNG_BYTES),
+        )
+        .unwrap_err();
+        assert!(matches!(err_to, FrameExtractError::Timeout(_)), "got: {err_to:?}");
+        assert!(t0.elapsed() < Duration::from_secs(3), "timeout took {:?}", t0.elapsed());
+
+        // 2. Mid-flight cancel kills and reaps running child promptly.
+        let ready_cancel = tmp.path().join("ready-cancel");
+        let ready_wait = ready_cancel.clone();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let flipper = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready_wait.is_file() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let mut cmd_cancel = helper_command("hang", Some(&ready_cancel));
+        let t1 = Instant::now();
+        let err_cancel = run_png_extract_command(
+            &mut cmd_cancel,
+            Duration::from_secs(10),
+            &cancel,
+            Some(MAX_PREVIEW_FRAME_PNG_BYTES),
+        )
+        .unwrap_err();
+        let _ = flipper.join();
+        assert_eq!(err_cancel, FrameExtractError::Cancelled);
+        assert!(t1.elapsed() < Duration::from_secs(4), "cancel took {:?}", t1.elapsed());
+
+        // 3. Non-zero exit code.
+        let mut cmd_nz = helper_command("nonzero", None);
+        let err_nz = run_png_extract_command(
+            &mut cmd_nz,
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            Some(MAX_PREVIEW_FRAME_PNG_BYTES),
+        )
+        .unwrap_err();
+        assert_eq!(err_nz, FrameExtractError::NonZeroExit(Some(7)));
+
+        // 4. Invalid PNG output (test runner prints header/non-PNG bytes).
+        let mut cmd_bad = helper_command("bad_png", None);
+        let err_bad = run_png_extract_command(
+            &mut cmd_bad,
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            Some(MAX_PREVIEW_FRAME_PNG_BYTES),
+        )
+        .unwrap_err();
+        assert_eq!(err_bad, FrameExtractError::InvalidPng);
+
+        // 5. Output exceeding byte cap fails closed with OutputTooLarge.
+        let mut cmd_big = helper_command("oversize", None);
+        let err_big = run_png_extract_command(
+            &mut cmd_big,
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            Some(128),
+        )
+        .unwrap_err();
+        assert_eq!(err_big, FrameExtractError::OutputTooLarge(128));
+
+        // 6. Valid PNG bytes piped raw on stdout succeed cleanly.
+        let png_bytes = b"\x89PNG\r\n\x1a\nvalid-png-payload".to_vec();
+        let png_path = tmp.path().join("frame.png");
+        fs::write(&png_path, &png_bytes).unwrap();
+        #[cfg(windows)]
+        let mut cmd_ok = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "type"]).arg(&png_path);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd_ok = {
+            let mut c = Command::new("cat");
+            c.arg(&png_path);
+            c
+        };
+        let ok = run_png_extract_command(
+            &mut cmd_ok,
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            Some(1024),
+        )
+        .expect("valid png pipe must succeed");
+        assert_eq!(ok, png_bytes);
+
+        // 7. Bounded external PNG reader rejects oversized files and respects cancel flag.
+        let huge = tmp.path().join("frame-000000.png");
+        let missing = tmp.path().join("frame_000000.png");
+        let mut huge_data = PNG_MAGIC.to_vec();
+        huge_data.resize(2048, 0);
+        fs::write(&huge, &huge_data).unwrap();
+        assert!(read_external_png_bounded(&huge, &missing, 1024, &AtomicBool::new(false)).is_none());
+        assert!(read_external_png_bounded(&png_path, &missing, 1024, &AtomicBool::new(true)).is_none());
+        assert_eq!(
+            read_external_png_bounded(&png_path, &missing, 1024, &AtomicBool::new(false)),
+            Some(png_bytes)
+        );
+    }
+
+    #[test]
+    fn red_green_pr155_materialize_source_dispatch_negative_seek_and_header_only_qa() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ext_dir = tmp.path().join("ext");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let vid_path = tmp.path().join("dummy.mp4");
+        fs::write(&vid_path, b"not-a-video").unwrap();
+
+        // 1. Negative seek_s is rejected before spawning ffmpeg.
+        let err_neg = extract_mp4_frame_png_detailed(
+            &vid_path,
+            -0.5,
+            Duration::from_secs(2),
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_neg, FrameExtractError::InvalidInput(_)), "got: {err_neg:?}");
+
+        // 2. ExternalPngDir valid PNG larger than 16 MiB preview cap succeeds in materialize
+        //    while preview bounded reader rejects it.
+        let big_png_path = ext_dir.join("frame-000000.png");
+        let mut big_png = PNG_MAGIC.to_vec();
+        big_png.resize(MAX_PREVIEW_FRAME_PNG_BYTES + 64, 0x42);
+        fs::write(&big_png_path, &big_png).unwrap();
+        let missing_alt = ext_dir.join("frame_000000.png");
+        assert!(
+            read_external_png_bounded(
+                &big_png_path,
+                &missing_alt,
+                MAX_PREVIEW_FRAME_PNG_BYTES,
+                &AtomicBool::new(false),
+            )
+            .is_none()
+        );
+
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "ext_cam".into(),
+            CameraMediaSource::ExternalPngDir { dir: ext_dir.clone() },
+        );
+        sources.insert(
+            "vid_cam".into(),
+            CameraMediaSource::VideoFile {
+                path: vid_path.clone(),
+                from_timestamp_s: 0.0,
+                to_timestamp_s: 1.0,
+            },
+        );
+        sources.insert(
+            "emb_cam".into(),
+            CameraMediaSource::EmbeddedParquetPng {
+                parquet_path: tmp.path().join("emb.parquet"),
+                column: "observation.images.emb_cam".into(),
+            },
+        );
+        let mut embedded_pngs = BTreeMap::new();
+        embedded_pngs.insert("emb_cam".into(), vec![Some(b"not-a-png".to_vec())]);
+        let ep = EpisodeMedia {
+            episode_index: 3,
+            profile_id: "unitree_g1_23dof_dex1".into(),
+            fps: 30.0,
+            frames: vec![EpisodeFrame {
+                timestamp: 0.0,
+                frame_index: 0,
+                state: vec![],
+                action: vec![],
+            }],
+            joint_names: vec![],
+            camera_sources: sources,
+            embedded_pngs,
+        };
+
+        assert!(ep.has_valid_frame_png("ext_cam", 0));
+        let mat_big = ep
+            .frame_png_bytes_for_materialize("ext_cam", 0, Duration::from_secs(2))
+            .expect("materialize must accept >16 MiB valid external PNG")
+            .expect("bytes present");
+        assert_eq!(mat_big.len(), big_png.len());
+
+        // 3. Corrupt/short external PNG fails has_valid_frame_png and materialize fails fast with context.
+        fs::write(&big_png_path, b"short").unwrap();
+        assert!(!ep.has_valid_frame_png("ext_cam", 0));
+        let err_ext_bad = ep
+            .frame_png_bytes_for_materialize("ext_cam", 0, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err_ext_bad.contains("episode=3") && err_ext_bad.contains("camera=ext_cam") && err_ext_bad.contains("frame=0"), "got: {err_ext_bad}");
+
+        fs::remove_file(&big_png_path).unwrap();
+        assert!(!ep.has_valid_frame_png("ext_cam", 0));
+        let err_ext_miss = ep
+            .frame_png_bytes_for_materialize("ext_cam", 0, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err_ext_miss.contains("episode=3") && err_ext_miss.contains("camera=ext_cam") && err_ext_miss.contains("frame=0"), "got: {err_ext_miss}");
+
+        // 4. Out-of-bounds video seek spec fails fast instead of returning Ok(None).
+        let err_vid_oob = ep
+            .frame_png_bytes_for_materialize("vid_cam", 9, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err_vid_oob.contains("episode=3") && err_vid_oob.contains("camera=vid_cam") && err_vid_oob.contains("frame=9"), "got: {err_vid_oob}");
+
+        // 5. Corrupt & missing embedded PNG fail fast with context.
+        let err_emb_bad = ep
+            .frame_png_bytes_for_materialize("emb_cam", 0, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err_emb_bad.contains("episode=3") && err_emb_bad.contains("camera=emb_cam") && err_emb_bad.contains("frame=0"), "got: {err_emb_bad}");
+        let err_emb_miss = ep
+            .frame_png_bytes_for_materialize("emb_cam", 5, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err_emb_miss.contains("episode=3") && err_emb_miss.contains("camera=emb_cam") && err_emb_miss.contains("frame=5"), "got: {err_emb_miss}");
     }
 }
