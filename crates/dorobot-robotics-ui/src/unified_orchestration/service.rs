@@ -293,11 +293,32 @@ pub(crate) struct ManagedDsimLaunch {
     pid: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackedRearmMode {
+    HostEpoch {
+        expected_epoch: u64,
+        expected_backend_epoch: u64,
+    },
+    BackendOnlyIfEstopped {
+        expected_host_epoch: u64,
+        expected_backend_epoch: u64,
+    },
+    VerifyAlreadyCleared {
+        expected_host_epoch: u64,
+        expected_backend_epoch: u64,
+    },
+}
+
 pub(crate) enum WorkerMsg {
     Intent {
         intent: UnifiedOrchIntent,
         source: &'static str,
         reply: Option<Sender<Result<UnifiedOrchSnapshot, UnifiedOrchError>>>,
+    },
+    TrackedRearm {
+        mode: TrackedRearmMode,
+        source: &'static str,
+        reply: Sender<Result<UnifiedOrchSnapshot, UnifiedOrchError>>,
     },
     ManagedDsimReady {
         gen: u64,
@@ -312,8 +333,8 @@ pub(crate) enum WorkerMsg {
 
 pub struct UnifiedOrchService {
     state: UnifiedOrchSnapshot,
-    #[cfg(test)]
     shared_snap: Arc<RwLock<UnifiedOrchSnapshot>>,
+    shared_backend_estop_epoch: Arc<AtomicU64>,
     #[cfg(test)]
     robot_state_rx_count: Arc<AtomicU64>,
     #[cfg(test)]
@@ -387,6 +408,7 @@ impl UnifiedOrchService {
     fn new_inner(#[cfg(test)] pico4_test_cert_dir: Option<PathBuf>) -> Self {
         let initial = UnifiedOrchSnapshot::default();
         let shared_snap = Arc::new(RwLock::new(initial.clone()));
+        let shared_backend_estop_epoch = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let robot_state_rx_count = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
@@ -399,6 +421,7 @@ impl UnifiedOrchService {
         let (snap_tx, snap_rx) = mpsc::channel();
         let worker_tx = cmd_tx.clone();
         let worker_shared = Arc::clone(&shared_snap);
+        let worker_shared_backend_epoch = Arc::clone(&shared_backend_estop_epoch);
         #[cfg(test)]
         let worker_rx_count = Arc::clone(&robot_state_rx_count);
         #[cfg(test)]
@@ -414,6 +437,7 @@ impl UnifiedOrchService {
                     snap_tx,
                     worker_tx,
                     worker_shared,
+                    worker_shared_backend_epoch,
                     worker_estop,
                     worker_orbit,
                     worker_orbit_flag,
@@ -428,8 +452,8 @@ impl UnifiedOrchService {
             .ok();
         Self {
             state: initial,
-            #[cfg(test)]
             shared_snap,
+            shared_backend_estop_epoch,
             #[cfg(test)]
             robot_state_rx_count,
             #[cfg(test)]
@@ -450,6 +474,29 @@ impl UnifiedOrchService {
     #[cfg(test)]
     pub(crate) fn shared_snapshot(&self) -> Arc<RwLock<UnifiedOrchSnapshot>> {
         Arc::clone(&self.shared_snap)
+    }
+
+    pub(crate) fn rearm_state_snapshot(&self) -> (UnifiedOrchSnapshot, u64) {
+        let guard = self.shared_snap.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.shared_backend_estop_epoch.load(Ordering::Acquire);
+        (guard.clone(), epoch)
+    }
+
+    pub(crate) fn dispatch_tracked_rearm_with_reply(
+        &self,
+        mode: TrackedRearmMode,
+    ) -> Result<mpsc::Receiver<Result<UnifiedOrchSnapshot, UnifiedOrchError>>, String> {
+        let Some(tx) = &self.tx else {
+            return Err("[E_ORCH_UNREACHABLE] Unified orchestration worker stopped".into());
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(WorkerMsg::TrackedRearm {
+            mode,
+            source: "sim_ui",
+            reply: reply_tx,
+        })
+        .map_err(|_| "[E_ORCH_UNREACHABLE] Unified orchestration worker stopped".to_string())?;
+        Ok(reply_rx)
     }
 
     #[cfg(test)]
@@ -551,6 +598,8 @@ struct ActiveSequence {
 struct WorkerState {
     snap: UnifiedOrchSnapshot,
     shared_snap: Arc<RwLock<UnifiedOrchSnapshot>>,
+    backend_estop_epoch: u64,
+    shared_backend_estop_epoch: Arc<AtomicU64>,
     cmd_tx: Sender<WorkerMsg>,
     preferred_web_vr_port: u16,
     web_vr: Option<WebVrServer>,
@@ -570,6 +619,7 @@ struct WorkerState {
     needs_measured_joint_seed: bool,
     prev_left_grip_held: bool,
     prev_right_grip_held: bool,
+    prev_backend_estopped: bool,
     last_dsim_poll: Instant,
     dsim_preview_seq: u64,
     review_ready_since: Option<Instant>,
@@ -599,6 +649,7 @@ impl WorkerState {
     fn new(
         cmd_tx: Sender<WorkerMsg>,
         shared_snap: Arc<RwLock<UnifiedOrchSnapshot>>,
+        shared_backend_estop_epoch: Arc<AtomicU64>,
         estop_pending: Arc<AtomicBool>,
     ) -> Self {
         let lan_candidates = list_lan_ipv4_candidates(false);
@@ -609,6 +660,8 @@ impl WorkerState {
         Self {
             snap,
             shared_snap,
+            backend_estop_epoch: 0,
+            shared_backend_estop_epoch,
             cmd_tx,
             preferred_web_vr_port: 18421,
             web_vr: None,
@@ -628,6 +681,7 @@ impl WorkerState {
             needs_measured_joint_seed: false,
             prev_left_grip_held: false,
             prev_right_grip_held: false,
+            prev_backend_estopped: false,
             last_dsim_poll: Instant::now(),
             dsim_preview_seq: 0,
             review_ready_since: None,
@@ -714,6 +768,8 @@ impl WorkerState {
     fn publish_shared_snap(&self) {
         if let Ok(mut guard) = self.shared_snap.write() {
             *guard = self.snap.clone();
+            self.shared_backend_estop_epoch
+                .store(self.backend_estop_epoch, Ordering::Release);
         }
     }
 
@@ -1555,10 +1611,18 @@ impl WorkerState {
         self.active_sequence = Some(active);
     }
 
-    fn handle_rearm_intent(
-        &mut self,
-        authorized_host_epoch: Option<u64>,
-    ) -> Result<(), UnifiedOrchError> {
+    fn drain_robot_state_inbox(&mut self) {
+        let pending = if let Some((_, inbox)) = &self.robot_state_sub {
+            inbox.lock().unwrap_or_else(|e| e.into_inner()).drain_all()
+        } else {
+            Vec::new()
+        };
+        if !pending.is_empty() {
+            self.apply_robot_state_updates(pending);
+        }
+    }
+
+    fn sync_arp_heartbeat_estop_if_needed(&mut self) -> Result<(), UnifiedOrchError> {
         // Synchronize any vendor heartbeat failure that tripped between ticks BEFORE
         // checking `stop_confirmed` or invoking `rearm_disarmed` so a racing rearm never
         // no-ops over an unconfirmed heartbeat-loss E-STOP.
@@ -1576,6 +1640,169 @@ impl WorkerState {
                 self.set_error(UnifiedOrchError::EstopLatched)
             });
         }
+        Ok(())
+    }
+
+    fn is_backend_estopped(&self) -> bool {
+        self.snap.arp_state == ArpState::Estopped
+            || self.arp.as_ref().is_some_and(|a| a.state() == ArpState::Estopped)
+            || self.snap.dsim_phase == "estopped"
+    }
+
+    fn sync_backend_estop_epoch(&mut self) {
+        let now = self.is_backend_estopped();
+        if now && !self.prev_backend_estopped {
+            self.backend_estop_epoch = self.backend_estop_epoch.wrapping_add(1);
+        }
+        self.prev_backend_estopped = now;
+    }
+
+    fn has_concurrent_estop_during_rearm(
+        &self,
+        authorized_host_epoch: Option<u64>,
+        host_epoch_before_rpc: u64,
+        host_latched_before_rpc: bool,
+    ) -> bool {
+        if self.estop_pending.load(Ordering::SeqCst) {
+            return true;
+        }
+        let cur_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
+        let cur_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+        let epoch_changed = match authorized_host_epoch {
+            Some(expected_epoch) => cur_epoch != expected_epoch,
+            None => cur_epoch != host_epoch_before_rpc,
+        };
+        epoch_changed || (!host_latched_before_rpc && cur_latched)
+    }
+
+    fn abort_rearm_on_concurrent_estop(&mut self, stage: &str) -> UnifiedOrchError {
+        self.snap.vr_pose.calibrated = false;
+        self.snap.vr_pose.left_grip_held = false;
+        self.snap.vr_pose.right_grip_held = false;
+        self.prev_left_grip_held = false;
+        self.prev_right_grip_held = false;
+        let stop_res = self.trigger_estop_internal();
+        self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
+        self.refresh_start_gate_authority();
+        self.push_trace(format!(
+            "rearm aborted: concurrent E-STOP latched {stage} (stop_confirmed={})",
+            self.snap.stop_confirmed
+        ));
+        self.dirty = true;
+        match stop_res {
+            Err(err) => err,
+            Ok(()) => {
+                let err = self.set_error(UnifiedOrchError::EstopLatched);
+                self.snap.status =
+                    format!("[E_ESTOP_LATCHED] Rearm aborted: concurrent E-STOP latched {stage}");
+                err
+            }
+        }
+    }
+
+    fn handle_tracked_rearm(&mut self, mode: TrackedRearmMode) -> Result<(), UnifiedOrchError> {
+        let res = match mode {
+            TrackedRearmMode::HostEpoch {
+                expected_epoch,
+                expected_backend_epoch,
+            } => {
+                let inner = (|| {
+                    self.sync_arp_heartbeat_estop_if_needed()?;
+                    self.drain_robot_state_inbox();
+                    self.sync_backend_estop_epoch();
+                    if self.estop_pending.load(Ordering::SeqCst) {
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    if !self.snap.stop_confirmed {
+                        return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
+                            "Cannot rearm before backend confirms E-STOP".into(),
+                        )));
+                    }
+                    if self.backend_estop_epoch != expected_backend_epoch {
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    self.handle_rearm_intent(Some(expected_epoch))
+                })();
+                inner
+            }
+            TrackedRearmMode::BackendOnlyIfEstopped {
+                expected_host_epoch,
+                expected_backend_epoch,
+            } => {
+                let inner = (|| {
+                    self.sync_arp_heartbeat_estop_if_needed()?;
+                    self.drain_robot_state_inbox();
+                    self.sync_backend_estop_epoch();
+                    if self.estop_pending.load(Ordering::SeqCst) {
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    if dorobot_studio_core::whole_body::is_host_estop_latched()
+                        || dorobot_studio_core::whole_body::host_estop_epoch()
+                            != expected_host_epoch
+                    {
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    if !self.snap.stop_confirmed {
+                        return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
+                            "Cannot rearm before backend confirms E-STOP".into(),
+                        )));
+                    }
+                    if self.backend_estop_epoch != expected_backend_epoch {
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    if !self.is_backend_estopped() {
+                        self.push_trace("rearm skipped: backend already cleared");
+                        return Ok(());
+                    }
+                    self.handle_rearm_intent(None)
+                })();
+                inner
+            }
+            TrackedRearmMode::VerifyAlreadyCleared {
+                expected_host_epoch,
+                expected_backend_epoch,
+            } => {
+                let inner = (|| {
+                    self.sync_arp_heartbeat_estop_if_needed()?;
+                    self.drain_robot_state_inbox();
+                    self.sync_backend_estop_epoch();
+                    if !self.snap.stop_confirmed {
+                        return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
+                            "Cannot rearm before backend confirms E-STOP".into(),
+                        )));
+                    }
+                    if dorobot_studio_core::whole_body::is_host_estop_latched()
+                        || dorobot_studio_core::whole_body::host_estop_epoch()
+                            != expected_host_epoch
+                        || self.backend_estop_epoch != expected_backend_epoch
+                        || self.is_backend_estopped()
+                        || self.estop_pending.load(Ordering::SeqCst)
+                    {
+                        return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                    }
+                    self.push_trace("rearm skipped: host and backend already cleared");
+                    Ok(())
+                })();
+                inner
+            }
+        };
+        self.snap.rearm_seq = self.snap.rearm_seq.wrapping_add(1);
+        self.snap.last_rearm_error = res
+            .as_ref()
+            .err()
+            .map(|e| format!("[{}] {e}", e.contract().1));
+        self.dirty = true;
+        res
+    }
+
+    fn handle_rearm_intent(
+        &mut self,
+        authorized_host_epoch: Option<u64>,
+    ) -> Result<(), UnifiedOrchError> {
+        self.sync_arp_heartbeat_estop_if_needed()?;
+        if self.estop_pending.load(Ordering::SeqCst) {
+            return Err(self.set_error(UnifiedOrchError::EstopLatched));
+        }
         if !self.snap.stop_confirmed {
             return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
                 "Cannot rearm before backend confirms E-STOP; retry E-STOP or verify physical remote".into(),
@@ -1584,10 +1811,31 @@ impl WorkerState {
         let mut host_estop_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
         let host_latched_before_rpc = host_estop_latched;
         let host_epoch_before_rpc = dorobot_studio_core::whole_body::host_estop_epoch();
+        let backend_epoch_before_rpc = self.backend_estop_epoch;
         if let Some(expected_epoch) = authorized_host_epoch {
-            if host_estop_latched
-                && dorobot_studio_core::whole_body::host_estop_epoch() != expected_epoch
-            {
+            if host_estop_latched {
+                if host_epoch_before_rpc != expected_epoch {
+                    return Err(self.set_error(UnifiedOrchError::EstopLatched));
+                }
+            } else {
+                self.drain_robot_state_inbox();
+                self.sync_backend_estop_epoch();
+                if !self.snap.stop_confirmed {
+                    return Err(self.set_error(UnifiedOrchError::StopUnconfirmed(
+                        "Cannot rearm before backend confirms E-STOP".into(),
+                    )));
+                }
+                let backend_estopped = self.is_backend_estopped();
+                if host_epoch_before_rpc == expected_epoch
+                    && !backend_estopped
+                    && !self.estop_pending.load(Ordering::SeqCst)
+                {
+                    self.push_trace(&format!(
+                        "rearm skipped: host epoch {expected_epoch} already cleared"
+                    ));
+                    self.dirty = true;
+                    return Ok(());
+                }
                 return Err(self.set_error(UnifiedOrchError::EstopLatched));
             }
         } else if host_estop_latched
@@ -1596,11 +1844,13 @@ impl WorkerState {
             return Err(self.set_error(UnifiedOrchError::EstopLatched));
         }
         self.clear_error();
-        if let Some(dsim) = &mut self.dsim {
-            match dsim
-                .send_control(ControlAction::Rearm)
-                .and_then(|_| dsim.send_control(ControlAction::Reset))
-            {
+        if self.dsim.is_some() {
+            let rearm_res = self
+                .dsim
+                .as_mut()
+                .unwrap()
+                .send_control(ControlAction::Rearm);
+            match rearm_res {
                 Ok(resp) => {
                     self.snap.dsim_phase = resp.snapshot.phase;
                     self.snap.dsim_frames = resp.snapshot.recorded_frames;
@@ -1609,27 +1859,74 @@ impl WorkerState {
                 }
                 Err(e) => return Err(self.set_error(map_dsim_error(e))),
             }
+            if self.has_concurrent_estop_during_rearm(
+                authorized_host_epoch,
+                host_epoch_before_rpc,
+                host_latched_before_rpc,
+            ) {
+                return Err(self.abort_rearm_on_concurrent_estop("after DSIM rearm"));
+            }
+            let reset_res = self
+                .dsim
+                .as_mut()
+                .unwrap()
+                .send_control(ControlAction::Reset);
+            match reset_res {
+                Ok(resp) => {
+                    self.snap.dsim_phase = resp.snapshot.phase;
+                    self.snap.dsim_frames = resp.snapshot.recorded_frames;
+                    self.snap.dsim_sim_tick = resp.snapshot.sim_tick;
+                    self.snap.dsim_control_epoch = resp.snapshot.control_epoch;
+                }
+                Err(e) => return Err(self.set_error(map_dsim_error(e))),
+            }
+            if self.has_concurrent_estop_during_rearm(
+                authorized_host_epoch,
+                host_epoch_before_rpc,
+                host_latched_before_rpc,
+            ) {
+                return Err(self.abort_rearm_on_concurrent_estop("after DSIM reset"));
+            }
         }
         let before_rearm = Instant::now();
         let mut rearmed_at: Option<Instant> = None;
         let mut skipped_noop_external = false;
-        if let Some(arp) = &mut self.arp {
-            if !self.arp_is_external && self.snap.sim_loopback_active {
+        let is_loopback_arp = self.arp.is_some()
+            && !self.arp_is_external
+            && self.snap.sim_loopback_active;
+        if is_loopback_arp {
+            let (mode, stand_res, state_after_stand) = {
+                let arp = self.arp.as_mut().unwrap();
                 let mode = select_teleop_mode(arp, &self.snap.profile_id);
-                if let Err(e) = arp
-                    .stand_up_reset()
-                    .and_then(|()| arp.enable_teleop(mode))
-                {
-                    self.snap.arp_state = arp.state();
-                    self.snap.heartbeat_ok = false;
-                    return Err(self.set_error(map_arp_error(e)));
-                }
-                self.snap.arp_state = arp.state();
-                self.snap.heartbeat_ok = true;
-                rearmed_at = Some(Instant::now());
-            } else if arp.state() == ArpState::Estopped
-                || self.snap.arp_state == ArpState::Estopped
-            {
+                let stand_res = arp.stand_up_reset();
+                (mode, stand_res, arp.state())
+            };
+            self.snap.arp_state = state_after_stand;
+            if let Err(e) = stand_res {
+                self.snap.heartbeat_ok = false;
+                return Err(self.set_error(map_arp_error(e)));
+            }
+            if self.has_concurrent_estop_during_rearm(
+                authorized_host_epoch,
+                host_epoch_before_rpc,
+                host_latched_before_rpc,
+            ) {
+                return Err(self.abort_rearm_on_concurrent_estop("after stand_up_reset"));
+            }
+            let (enable_res, state_after_enable) = {
+                let arp = self.arp.as_mut().unwrap();
+                let enable_res = arp.enable_teleop(mode);
+                (enable_res, arp.state())
+            };
+            self.snap.arp_state = state_after_enable;
+            if let Err(e) = enable_res {
+                self.snap.heartbeat_ok = false;
+                return Err(self.set_error(map_arp_error(e)));
+            }
+            self.snap.heartbeat_ok = true;
+            rearmed_at = Some(Instant::now());
+        } else if let Some(arp) = &mut self.arp {
+            if arp.state() == ArpState::Estopped || self.snap.arp_state == ArpState::Estopped {
                 // External physical ARP: call backend rearm into disarmed Connected state only.
                 // Never auto-stand or auto-enable teleop; operator must explicitly re-enable.
                 if let Err(e) = arp.rearm_disarmed("Studio operator rearm") {
@@ -1648,6 +1945,9 @@ impl WorkerState {
         } else {
             self.snap.arp_state = ArpState::Disconnected;
         }
+        // Update `prev_backend_estopped` once DSIM and ARP have transitioned out of Estopped so
+        // any trailing remote ESTOPPED re-latch bumps `backend_estop_epoch` cleanly.
+        self.sync_backend_estop_epoch();
         if skipped_noop_external {
             #[cfg(test)]
             if let Some(hook) = self
@@ -1665,6 +1965,10 @@ impl WorkerState {
             };
             self.apply_robot_state_updates(pending);
             if self.snap.arp_state == ArpState::Estopped {
+                if self.backend_estop_epoch == backend_epoch_before_rpc {
+                    self.backend_estop_epoch = self.backend_estop_epoch.wrapping_add(1);
+                }
+                self.prev_backend_estopped = true;
                 return Err(self.set_error(UnifiedOrchError::EstopLatched));
             }
             if !self.snap.stop_confirmed {
@@ -1681,23 +1985,12 @@ impl WorkerState {
                 self.trigger_estop_internal()?;
                 return Err(self.set_error(UnifiedOrchError::EstopLatched));
             }
-            if self.estop_pending.load(Ordering::SeqCst)
-                || (authorized_host_epoch.is_none()
-                    && (dorobot_studio_core::whole_body::host_estop_epoch()
-                        != host_epoch_before_rpc
-                        || (!host_latched_before_rpc
-                            && dorobot_studio_core::whole_body::is_host_estop_latched())))
-            {
-                self.snap.vr_pose.calibrated = false;
-                self.snap.vr_pose.left_grip_held = false;
-                self.snap.vr_pose.right_grip_held = false;
-                self.prev_left_grip_held = false;
-                self.prev_right_grip_held = false;
-                let _ = self.trigger_estop_internal();
-                self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
-                self.push_trace("rearm aborted: concurrent E-STOP arrived during no-op rearm");
-                self.dirty = true;
-                return Err(self.set_error(UnifiedOrchError::EstopLatched));
+            if self.has_concurrent_estop_during_rearm(
+                authorized_host_epoch,
+                host_epoch_before_rpc,
+                host_latched_before_rpc,
+            ) {
+                return Err(self.abort_rearm_on_concurrent_estop("during no-op rearm"));
             }
             self.snap.vr_pose.calibrated = false;
             self.snap.vr_pose.left_grip_held = false;
@@ -1725,6 +2018,7 @@ impl WorkerState {
                 SafetyState::FrozenLost
             };
             self.publish_tracking(kept_tracking, safety);
+            self.sync_backend_estop_epoch();
             self.dirty = true;
             return Ok(());
         }
@@ -1768,6 +2062,10 @@ impl WorkerState {
                 self.rearm_fence = None;
                 self.apply_robot_state_updates(drain.post_marker_in_rpc);
                 if self.snap.arp_state == ArpState::Estopped {
+                    if self.backend_estop_epoch == backend_epoch_before_rpc {
+                        self.backend_estop_epoch = self.backend_estop_epoch.wrapping_add(1);
+                    }
+                    self.prev_backend_estopped = true;
                     self.snap.vr_pose.calibrated = false;
                     self.snap.vr_pose.left_grip_held = false;
                     self.snap.vr_pose.right_grip_held = false;
@@ -1790,26 +2088,12 @@ impl WorkerState {
         } else {
             self.rearm_fence = None;
         }
-        if self.estop_pending.load(Ordering::SeqCst)
-            || (authorized_host_epoch.is_none()
-                && (dorobot_studio_core::whole_body::host_estop_epoch() != host_epoch_before_rpc
-                    || (!host_latched_before_rpc
-                        && dorobot_studio_core::whole_body::is_host_estop_latched())))
-        {
-            self.snap.vr_pose.calibrated = false;
-            self.snap.vr_pose.left_grip_held = false;
-            self.snap.vr_pose.right_grip_held = false;
-            self.prev_left_grip_held = false;
-            self.prev_right_grip_held = false;
-            let _ = self.trigger_estop_internal();
-            self.publish_tracking(self.snap.vr_pose.tracking_state, SafetyState::Estopped);
-            self.refresh_start_gate_authority();
-            self.push_trace("rearm aborted: concurrent E-STOP arrived during RPC");
-            let err = self.set_error(UnifiedOrchError::EstopLatched);
-            self.snap.status =
-                "[E_ESTOP_LATCHED] Rearm aborted: concurrent E-STOP latched during RPC".into();
-            self.dirty = true;
-            return Err(err);
+        if self.has_concurrent_estop_during_rearm(
+            authorized_host_epoch,
+            host_epoch_before_rpc,
+            host_latched_before_rpc,
+        ) {
+            return Err(self.abort_rearm_on_concurrent_estop("during RPC"));
         }
         if let Some(expected_epoch) = authorized_host_epoch {
             if dorobot_studio_core::whole_body::is_host_estop_latched() {
@@ -1878,6 +2162,7 @@ impl WorkerState {
         self.refresh_start_gate_authority();
         self.push_trace("rearm & reset complete (calibration cleared; tracking preserved)");
         // Never clear the global host E-STOP latch from orchestration.
+        self.sync_backend_estop_epoch();
         self.dirty = true;
         Ok(())
     }
@@ -1915,6 +2200,8 @@ impl WorkerState {
         } else {
             self.snap.arp_state = ArpState::Estopped;
         }
+        self.backend_estop_epoch = self.backend_estop_epoch.wrapping_add(1);
+        self.prev_backend_estopped = true;
         if let Some(dsim) = &mut self.dsim {
             had_backend = true;
             match dsim.send_control(ControlAction::Estop) {
@@ -3427,6 +3714,7 @@ impl WorkerState {
                     }
                     self.snap.capture_stage = CaptureStage::Idle;
                     self.refresh_start_gate_authority();
+                    self.sync_backend_estop_epoch();
                     self.dirty = true;
                 }
             } else if let Some(fence) = &self.rearm_fence {
@@ -3482,6 +3770,7 @@ impl WorkerState {
             if self.snap.arp_state != prev_state || self.snap.heartbeat_ok != prev_hb {
                 self.dirty = true;
             }
+            self.sync_backend_estop_epoch();
         }
     }
 
@@ -3820,6 +4109,7 @@ fn run_worker(
     snap_tx: Sender<UnifiedOrchSnapshot>,
     cmd_tx: Sender<WorkerMsg>,
     shared_snap: Arc<RwLock<UnifiedOrchSnapshot>>,
+    shared_backend_estop_epoch: Arc<AtomicU64>,
     estop_pending: Arc<AtomicBool>,
     pending_orbit: Arc<Mutex<Option<PendingDsimOrbit>>>,
     orbit_notified: Arc<AtomicBool>,
@@ -3827,7 +4117,12 @@ fn run_worker(
     #[cfg(test)] robot_state_rx_count: Arc<AtomicU64>,
     #[cfg(test)] noop_external_hook: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 ) {
-    let mut state = WorkerState::new(cmd_tx, shared_snap, Arc::clone(&estop_pending));
+    let mut state = WorkerState::new(
+        cmd_tx,
+        shared_snap,
+        shared_backend_estop_epoch,
+        Arc::clone(&estop_pending),
+    );
     #[cfg(test)]
     {
         state.robot_state_rx_count = robot_state_rx_count;
@@ -3855,6 +4150,10 @@ fn run_worker(
                 state.publish_shared_snap();
                 break;
             }
+        }
+        enum QueuedNormalOp {
+            Intent(UnifiedOrchIntent),
+            TrackedRearm(TrackedRearmMode),
         }
         let mut shutdown = false;
         let mut estop_intents = Vec::new();
@@ -3891,8 +4190,15 @@ fn run_worker(
                     if is_estop {
                         estop_intents.push((intent, source, reply));
                     } else {
-                        normal_intents.push((intent, source, reply));
+                        normal_intents.push((QueuedNormalOp::Intent(intent), source, reply));
                     }
+                }
+                WorkerMsg::TrackedRearm {
+                    mode,
+                    source,
+                    reply,
+                } => {
+                    normal_intents.push((QueuedNormalOp::TrackedRearm(mode), source, Some(reply)));
                 }
             }
         }
@@ -3923,23 +4229,30 @@ fn run_worker(
             state.handle_managed_dsim_ready(gen, output_root, task_title, result);
             state.publish_shared_snap();
         }
-        for (intent, source, reply) in normal_intents {
+        for (op, source, reply) in normal_intents {
             state.snap.last_action_source = Some(source.to_string());
             state.dirty = true;
             let blocked_by_estop = matches!(
-                intent,
-                UnifiedOrchIntent::SimVrUpdatePose(_)
-                    | UnifiedOrchIntent::RunSkillSequence { .. }
-                    | UnifiedOrchIntent::HomeRobot
-                    | UnifiedOrchIntent::SendDsimControl(_)
-                    | UnifiedOrchIntent::RearmAndReset
-                    | UnifiedOrchIntent::RearmWithHostEpoch { .. }
-                    | UnifiedOrchIntent::ConnectExternal { .. }
-                    | UnifiedOrchIntent::StartSimLoopback { .. }
+                op,
+                QueuedNormalOp::TrackedRearm(_)
+                    | QueuedNormalOp::Intent(
+                        UnifiedOrchIntent::SimVrUpdatePose(_)
+                            | UnifiedOrchIntent::RunSkillSequence { .. }
+                            | UnifiedOrchIntent::HomeRobot
+                            | UnifiedOrchIntent::SendDsimControl(_)
+                            | UnifiedOrchIntent::RearmAndReset
+                            | UnifiedOrchIntent::RearmWithHostEpoch { .. }
+                            | UnifiedOrchIntent::ConnectExternal { .. }
+                            | UnifiedOrchIntent::StartSimLoopback { .. }
+                    )
             );
             let is_rearm = matches!(
-                intent,
-                UnifiedOrchIntent::RearmAndReset | UnifiedOrchIntent::RearmWithHostEpoch { .. }
+                op,
+                QueuedNormalOp::TrackedRearm(_)
+                    | QueuedNormalOp::Intent(
+                        UnifiedOrchIntent::RearmAndReset
+                            | UnifiedOrchIntent::RearmWithHostEpoch { .. }
+                    )
             );
             let res = if blocked_by_estop
                 && (estop_ran_this_batch || estop_pending.load(Ordering::SeqCst))
@@ -3952,8 +4265,12 @@ fn run_worker(
                 }
                 Err(err)
             } else {
-                state.handle_intent(intent)
+                match op {
+                    QueuedNormalOp::Intent(intent) => state.handle_intent(intent),
+                    QueuedNormalOp::TrackedRearm(mode) => state.handle_tracked_rearm(mode),
+                }
             };
+            state.sync_backend_estop_epoch();
             state.publish_shared_snap();
             if let Some(reply_tx) = reply {
                 let _ = reply_tx.send(res.map(|()| state.snap.clone()));
@@ -3971,9 +4288,11 @@ fn run_worker(
                 lookat: orbit.lookat,
                 reset: orbit.reset,
             });
+            state.sync_backend_estop_epoch();
             state.publish_shared_snap();
         }
         state.tick();
+        state.sync_backend_estop_epoch();
         if state.dirty {
             state.dirty = false;
             state.publish_shared_snap();
@@ -4343,8 +4662,9 @@ mod tests {
     fn p1_b_tick_reaps_exited_managed_dsim_and_marks_failed() {
         let (tx, _rx) = mpsc::channel();
         let shared = Arc::new(RwLock::new(UnifiedOrchSnapshot::default()));
+        let shared_backend_epoch = Arc::new(AtomicU64::new(0));
         let estop = Arc::new(AtomicBool::new(false));
-        let mut state = WorkerState::new(tx, shared, estop);
+        let mut state = WorkerState::new(tx, shared, shared_backend_epoch, estop);
         let cmd = if cfg!(windows) { "exit /b 1" } else { "exit 1" };
         let child = ManagedChild::spawn_test_shell(ManagedServiceKind::DsimMujoco, cmd);
         state.managed_dsim = Some(child);
@@ -4803,5 +5123,154 @@ mod tests {
             assert!(d.post_marker_in_rpc.is_empty());
             assert!(d.post_marker_same_host_at.is_none());
         }
+    }
+
+    #[test]
+    fn red_green_pr159_estop_pending_blocks_rearm_before_sending_dsim_rpc() {
+        use std::io::{Read, Write};
+        let _estop_guard = crate::HostEstopTestGuard::acquire();
+        dorobot_studio_core::whole_body::clear_host_estop();
+        let expected_host_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
+
+        let ctrl_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+        let data_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let data_port = data_listener.local_addr().unwrap().port();
+        ctrl_listener.set_nonblocking(true).unwrap();
+        data_listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let stop_d = Arc::clone(&stop);
+        let post_actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let post_actions_c = Arc::clone(&post_actions);
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = ctrl_listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.starts_with("GET /capabilities ") {
+                    serde_json::json!({
+                        "protocol_version": 1,
+                        "backend_id": "mock-dsim-pending",
+                        "robot_id": "unitree_g1_23dof_dex1",
+                        "joint_names": [],
+                        "cameras": [],
+                        "transports": ["tcp-framed"],
+                        "capabilities": {"reset": true, "pause_step": true, "record_episode": true, "export_lerobot_v3": false, "remote_host": true, "estop": true},
+                        "data_port": data_port
+                    })
+                    .to_string()
+                } else if first.starts_with("POST ") {
+                    let json_part = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                    let action = serde_json::from_str::<serde_json::Value>(json_part)
+                        .ok()
+                        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_string))
+                        .unwrap_or_default();
+                    post_actions_c.lock().unwrap_or_else(|e| e.into_inner()).push(action);
+                    serde_json::json!({
+                        "ok": true,
+                        "code": "OK",
+                        "snapshot": {
+                            "version": 1,
+                            "phase": "ready",
+                            "message": "ok",
+                            "ack": 1,
+                            "control_epoch": 2,
+                            "reset_id": 1,
+                            "sim_tick": 0,
+                            "paused": false,
+                            "estop_latched": false,
+                            "recorded_frames": 0,
+                            "saved_episodes": 0,
+                            "task_success": false
+                        }
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "version": 1,
+                        "phase": "estopped",
+                        "message": "estopped",
+                        "ack": 0,
+                        "control_epoch": 1,
+                        "reset_id": 0,
+                        "sim_tick": 0,
+                        "paused": false,
+                        "estop_latched": true,
+                        "recorded_frames": 0,
+                        "saved_episodes": 0,
+                        "task_success": false
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let data_srv = std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            while !stop_d.load(Ordering::Acquire) {
+                match data_listener.accept() {
+                    Ok((s, _)) => kept.push(s),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let (tx, _rx) = mpsc::channel();
+        let shared = Arc::new(RwLock::new(UnifiedOrchSnapshot::default()));
+        let shared_backend_epoch = Arc::new(AtomicU64::new(0));
+        let estop_pending = Arc::new(AtomicBool::new(false));
+        let mut state = WorkerState::new(
+            tx,
+            shared,
+            shared_backend_epoch,
+            Arc::clone(&estop_pending),
+        );
+        state.dsim = Some(
+            StudioSimClient::connect("127.0.0.1", data_port, ctrl_port, Duration::from_secs(2))
+                .expect("connect mock dsim"),
+        );
+        state.snap.dsim_connected = true;
+        state.snap.dsim_phase = "estopped".into();
+        state.snap.stop_confirmed = true;
+        state.sync_backend_estop_epoch();
+        let expected_backend_epoch = state.backend_estop_epoch;
+
+        // Simulate a new E-STOP arriving after outer `blocked_by_estop` check and before RPC.
+        estop_pending.store(true, Ordering::SeqCst);
+        let r1 = state.handle_tracked_rearm(TrackedRearmMode::BackendOnlyIfEstopped {
+            expected_host_epoch,
+            expected_backend_epoch,
+        });
+        assert!(
+            matches!(r1, Err(UnifiedOrchError::EstopLatched)),
+            "BackendOnlyIfEstopped must reject when estop_pending=true: {r1:?}"
+        );
+        let r2 = state.handle_rearm_intent(None);
+        assert!(
+            matches!(r2, Err(UnifiedOrchError::EstopLatched)),
+            "handle_rearm_intent(None) must reject when estop_pending=true: {r2:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        let _ = data_srv.join();
+        assert!(
+            post_actions.lock().unwrap().is_empty(),
+            "DSIM rearm/reset RPC must NOT be sent when estop_pending=true: {:?}",
+            *post_actions.lock().unwrap()
+        );
     }
 }

@@ -5,13 +5,54 @@
 
 use crate::{
     closed_loop::{ClosedLoopIntent, ClosedLoopService, ClosedLoopState},
-    unified_orchestration::{UnifiedOrchIntent, UnifiedOrchService, UnifiedOrchSnapshot},
+    unified_orchestration::{
+        UnifiedOrchError, UnifiedOrchIntent, UnifiedOrchService, UnifiedOrchSnapshot,
+    },
 };
 #[cfg(test)]
 use dorobot_studio_core::local_cloud_demo_server::LocalCloudDemoServer;
 use dorobot_studio_core::real_teleop::controller::RealCaptureController;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::cell::OnceCell;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    mpsc::{Receiver, Sender, TryRecvError},
+    Arc, Mutex, OnceLock,
+};
 use std::time::Instant;
+
+static NEXT_HOST_REARM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn alloc_host_rearm_id() -> u64 {
+    NEXT_HOST_REARM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Per-request handle for tracking an asynchronous backend host E-STOP rearm attempt
+/// without relying on a global sequence counter that can be overwritten by retries or
+/// requests from other panels.
+pub struct HostRearmTicket {
+    request_id: u64,
+    rx: Receiver<Result<UnifiedOrchSnapshot, UnifiedOrchError>>,
+    cached: OnceCell<Result<(), String>>,
+}
+
+impl HostRearmTicket {
+    pub fn try_result(&self) -> Option<Result<(), String>> {
+        if let Some(done) = self.cached.get() {
+            return Some(done.clone());
+        }
+        let outcome = match self.rx.try_recv() {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(format!("[{}] {e}", e.contract().1)),
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(format!(
+                "[E_ORCH_UNREACHABLE] Unified orchestration worker stopped (rearm #{})",
+                self.request_id
+            )),
+        };
+        let _ = self.cached.set(outcome.clone());
+        Some(outcome)
+    }
+}
 
 pub struct RoboticsPluginRuntime {
     pub unified_orch: UnifiedOrchService,
@@ -85,6 +126,7 @@ pub(crate) struct MockPluginRuntime {
     pub unified: UnifiedOrchSnapshot,
     pub closed_loop: ClosedLoopState,
     pub orch_intents: Vec<UnifiedOrchIntent>,
+    pub rearm_reply_txs: Vec<Sender<Result<UnifiedOrchSnapshot, UnifiedOrchError>>>,
     pub closed_loop_intents: Vec<ClosedLoopIntent>,
     pub real_capture: RealCaptureController,
     pub local_cloud_demo: Option<LocalCloudDemoServer>,
@@ -235,6 +277,18 @@ impl PluginRuntimeHandle {
         }
     }
 
+    fn rearm_state_snapshot(&self) -> (UnifiedOrchSnapshot, u64) {
+        match self {
+            Self::Live(rt) => rt
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unified_orch
+                .rearm_state_snapshot(),
+            #[cfg(test)]
+            Self::Mock(m) => (m.lock().unwrap_or_else(|e| e.into_inner()).unified.clone(), 0),
+        }
+    }
+
     pub(crate) fn closed_loop_snapshot(&self) -> ClosedLoopState {
         match self {
             Self::Live(rt) => rt.lock().unwrap_or_else(|e| e.into_inner()).closed_loop.state().clone(),
@@ -277,11 +331,14 @@ impl PluginRuntimeHandle {
     /// false. When orchestration has an active session, holds the host latch until
     /// `RearmWithHostEpoch` succeeds. When no orchestration backend is attached, verifies
     /// real-capture confirmation and clears the host latch via CAS on `expected_epoch`.
-    /// Returns `Ok(true)` if cleared immediately (no active orch session), `Ok(false)` if
-    /// queued for backend acknowledgment.
-    pub(crate) fn request_authorized_host_rearm(&self, expected_epoch: u64) -> Result<bool, String> {
+    /// Returns `Ok(None)` if cleared immediately (no active orch session), or
+    /// `Ok(Some(HostRearmTicket))` if queued for backend acknowledgment.
+    pub(crate) fn request_tracked_host_rearm(
+        &self,
+        expected_epoch: u64,
+    ) -> Result<Option<HostRearmTicket>, String> {
         let host_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
-        if host_latched && dorobot_studio_core::whole_body::host_estop_epoch() != expected_epoch {
+        if dorobot_studio_core::whole_body::host_estop_epoch() != expected_epoch {
             return Err("Host E-STOP epoch changed concurrently (E_ESTOP_LATCHED)".into());
         }
         if self.with_real_capture(|rc| rc.has_pending_or_unconfirmed_stop()) {
@@ -289,7 +346,7 @@ impl PluginRuntimeHandle {
                 "Cannot clear host E-STOP before stop is confirmed (E_STOP_UNCONFIRMED)".into(),
             );
         }
-        let orch = self.orch_snapshot();
+        let (orch, backend_estop_epoch) = self.rearm_state_snapshot();
         if !orch.stop_confirmed {
             return Err(
                 "Cannot clear host E-STOP before backend confirms E-STOP (E_STOP_UNCONFIRMED)"
@@ -299,13 +356,53 @@ impl PluginRuntimeHandle {
         let orch_active = orch.sim_loopback_active
             || orch.dsim_connected
             || orch.arp_state != dorobot_studio_core::arp_backend::ArpState::Disconnected;
+        let backend_estopped =
+            orch.arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped
+                || orch.dsim_phase == "estopped";
         if orch_active {
-            if host_latched {
-                self.dispatch_orch(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch });
+            // Route every active-session rearm/verification through the worker so it
+            // inspects live `robot_state_sub`, `estop_pending`, and `stop_confirmed`
+            // strictly behind queued E-STOP intents rather than trusting a stale snapshot.
+            let mode = if host_latched {
+                crate::unified_orchestration::service::TrackedRearmMode::HostEpoch {
+                    expected_epoch,
+                    expected_backend_epoch: backend_estop_epoch,
+                }
+            } else if backend_estopped {
+                crate::unified_orchestration::service::TrackedRearmMode::BackendOnlyIfEstopped {
+                    expected_host_epoch: expected_epoch,
+                    expected_backend_epoch: backend_estop_epoch,
+                }
             } else {
-                self.dispatch_orch(UnifiedOrchIntent::RearmAndReset);
-            }
-            return Ok(false);
+                crate::unified_orchestration::service::TrackedRearmMode::VerifyAlreadyCleared {
+                    expected_host_epoch: expected_epoch,
+                    expected_backend_epoch: backend_estop_epoch,
+                }
+            };
+            let rx = match self {
+                Self::Live(rt) => {
+                    let g = rt.lock().unwrap_or_else(|e| e.into_inner());
+                    g.unified_orch.dispatch_tracked_rearm_with_reply(mode)?
+                }
+                #[cfg(test)]
+                Self::Mock(m) => {
+                    let intent = if host_latched {
+                        UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch }
+                    } else {
+                        UnifiedOrchIntent::RearmAndReset
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    g.orch_intents.push(intent);
+                    g.rearm_reply_txs.push(tx);
+                    rx
+                }
+            };
+            return Ok(Some(HostRearmTicket {
+                request_id: alloc_host_rearm_id(),
+                rx,
+                cached: OnceCell::new(),
+            }));
         }
         if host_latched
             && !dorobot_studio_core::whole_body::clear_host_estop_if_epoch(expected_epoch)
@@ -313,11 +410,16 @@ impl PluginRuntimeHandle {
             return Err("Host E-STOP epoch changed concurrently (E_ESTOP_LATCHED)".into());
         }
         self.with_real_capture(|rc| rc.clear_estop_if_active());
-        Ok(true)
+        Ok(None)
+    }
+
+    pub(crate) fn request_authorized_host_rearm(&self, expected_epoch: u64) -> Result<bool, String> {
+        self.request_tracked_host_rearm(expected_epoch)
+            .map(|ticket| ticket.is_none())
     }
 
     pub(crate) fn host_rearm_outcome(&self) -> (u64, Option<String>) {
-        let snap = self.orch_snapshot();
+        let (snap, _) = self.rearm_state_snapshot();
         (snap.rearm_seq, snap.last_rearm_error)
     }
 
@@ -348,5 +450,90 @@ impl PluginRuntimeHandle {
                     .push(intent);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn make_ticket(
+        request_id: u64,
+    ) -> (Sender<Result<UnifiedOrchSnapshot, UnifiedOrchError>>, HostRearmTicket) {
+        let (tx, rx) = mpsc::channel();
+        (
+            tx,
+            HostRearmTicket {
+                request_id,
+                rx,
+                cached: OnceCell::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn red_green_pr159_ticket_try_result_caches_terminal_outcomes_across_polls() {
+        // 1. Success remains Ok(()) after sender drops (never flips to E_ORCH_UNREACHABLE).
+        let (tx_ok, ticket_ok) = make_ticket(7);
+        assert_eq!(ticket_ok.try_result(), None);
+        tx_ok.send(Ok(UnifiedOrchSnapshot::default())).unwrap();
+        drop(tx_ok);
+        assert_eq!(ticket_ok.try_result(), Some(Ok(())));
+        assert_eq!(ticket_ok.try_result(), Some(Ok(())));
+        assert_eq!(ticket_ok.try_result(), Some(Ok(())));
+
+        // 2. Backend error variants preserve S3 contract error codes across repeated polls.
+        let cases = [
+            (
+                UnifiedOrchError::InvalidConfig("bad".into()),
+                "[E_INPUT_INVALID]",
+            ),
+            (UnifiedOrchError::EstopLatched, "[E_ESTOP_LATCHED]"),
+            (
+                UnifiedOrchError::StopUnconfirmed("pending stop".into()),
+                "[E_STOP_UNCONFIRMED]",
+            ),
+            (UnifiedOrchError::NotConnected, "[E_NOT_CONNECTED]"),
+            (UnifiedOrchError::Cancelled, "[E_CANCELLED]"),
+            (
+                UnifiedOrchError::Timeout("rearm timeout".into()),
+                "[E_ORCH_TIMEOUT]",
+            ),
+            (
+                UnifiedOrchError::TransportUnreachable("socket down".into()),
+                "[E_ORCH_UNREACHABLE]",
+            ),
+            (
+                UnifiedOrchError::Internal("boom".into()),
+                "[E_INTERNAL]",
+            ),
+        ];
+        for (idx, (err, expected_code)) in cases.into_iter().enumerate() {
+            let (tx_err, ticket_err) = make_ticket(100 + idx as u64);
+            tx_err.send(Err(err)).unwrap();
+            drop(tx_err);
+            let first = ticket_err.try_result();
+            let second = ticket_err.try_result();
+            assert_eq!(first, second, "repeated poll must preserve error for {expected_code}");
+            assert!(
+                matches!(first, Some(Err(ref msg)) if msg.starts_with(expected_code)),
+                "expected code {expected_code}, got {first:?}"
+            );
+        }
+
+        // 3. True sender drop before sending returns and caches E_ORCH_UNREACHABLE.
+        let (tx_drop, ticket_drop) = make_ticket(42);
+        drop(tx_drop);
+        let first_drop = ticket_drop.try_result();
+        let second_drop = ticket_drop.try_result();
+        assert_eq!(first_drop, second_drop);
+        assert!(
+            matches!(
+                first_drop,
+                Some(Err(ref msg)) if msg.contains("[E_ORCH_UNREACHABLE]") && msg.contains("rearm #42")
+            ),
+            "unexpected disconnect error: {first_drop:?}"
+        );
     }
 }

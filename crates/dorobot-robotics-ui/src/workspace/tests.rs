@@ -6888,20 +6888,82 @@ fn red_green_pr156_scene_thumbnail_reader_and_picker_enforce_confinement_and_siz
     assert!(super::scene_editor_ui::read_safe_scene_thumbnail(&root, "thumbs/empty.jpg").is_none());
     assert!(super::scene_editor_ui::read_safe_scene_thumbnail(&root, "").is_none());
 
-    // Scene picker modal must safely ignore outside/oversized thumbnail_rel_path and fall back to rendered JPEG.
+    // Scene picker modal must safely ignore outside/oversized/symlink thumbnail_rel_path
+    // and submit the exact fallback rendered JPEG (never outside or oversized bytes).
     let (mut cx, mut panel) = setup();
     let mut snap = RoboticsSnapshot::default();
     snap.data_root = root.clone();
     dorobot_studio_core::api::robotics::migrate_and_seed_v2(&mut snap.resources, &root);
-    let scene_mut = snap.resources.scenes.values_mut().next().unwrap();
-    let obj = scene_mut.layout.as_object_mut().unwrap();
-    obj.insert("thumbnail_rel_path".into(), serde_json::json!(outside.to_string_lossy()));
-    panel.scene_picker_open = true;
-    panel.sync_scene_picker_modal(&mut cx, &snap);
-    assert!(!panel.scene_picker_rows.is_empty());
+    let scene_key = snap.resources.scenes.keys().next().unwrap().clone();
+    let fallback_jpg = {
+        let sc = &snap.resources.scenes[&scene_key];
+        let dev = snap.resources.devices.get(&sc.principal_device.key());
+        crate::scene_thumbnail::render_scene_thumbnail_jpeg(sc, dev).unwrap()
+    };
+
+    let set_thumb_and_sync = |cx: &mut Cx,
+                              panel: &mut RoboticsPanel,
+                              snap: &mut RoboticsSnapshot,
+                              rel: &str|
+     -> Vec<u8> {
+        snap.resources
+            .scenes
+            .get_mut(&scene_key)
+            .unwrap()
+            .layout
+            .as_object_mut()
+            .unwrap()
+            .insert("thumbnail_rel_path".into(), serde_json::json!(rel));
+        panel.scene_picker_open = true;
+        panel.scene_picker_modal_opened = false;
+        panel.sync_scene_picker_modal(cx, snap);
+        panel
+            .scene_picker_submitted_thumbs
+            .get(&scene_key)
+            .expect("picker must submit thumbnail bytes")
+            .to_vec()
+    };
+
+    // Valid relative file submits raw bytes.
+    assert_eq!(
+        set_thumb_and_sync(&mut cx, &mut panel, &mut snap, "thumbs/ok.jpg"),
+        b"ok-bytes"
+    );
+    // Outside absolute path and oversized file submit exact fallback JPEG.
+    assert_eq!(
+        set_thumb_and_sync(&mut cx, &mut panel, &mut snap, &outside.to_string_lossy()),
+        fallback_jpg
+    );
+    assert_eq!(
+        set_thumb_and_sync(&mut cx, &mut panel, &mut snap, "thumbs/huge.jpg"),
+        fallback_jpg
+    );
+
+    // Symlink inside data_root pointing outside data_root must be rejected.
+    let escape_link = root.join("thumbs/escape.jpg");
+    #[cfg(unix)]
+    let symlink_created = {
+        std::os::unix::fs::symlink(&outside, &escape_link).expect("create escape symlink");
+        true
+    };
+    #[cfg(windows)]
+    let symlink_created = match std::os::windows::fs::symlink_file(&outside, &escape_link) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => false, // ERROR_PRIVILEGE_NOT_HELD
+        Err(e) => panic!("unexpected symlink_file error: {e}"),
+    };
+    if symlink_created {
+        assert!(
+            super::scene_editor_ui::read_safe_scene_thumbnail(&root, "thumbs/escape.jpg").is_none(),
+            "symlink escaping data_root must be rejected"
+        );
+        assert_eq!(
+            set_thumb_and_sync(&mut cx, &mut panel, &mut snap, "thumbs/escape.jpg"),
+            fallback_jpg
+        );
+    }
 
     // Scene editor card grid must NOT mark oversized thumbnail as Cached ("已缓存").
-    let scene_key = snap.resources.scenes.keys().next().unwrap().clone();
     snap.resources
         .scenes
         .get_mut(&scene_key)
@@ -7132,57 +7194,464 @@ fn red_green_pr142_fu_run_command_blocked_on_dsim_only_estop_and_flush_filters_m
 fn red_green_pr156_workspace_rearm_wait_clears_on_backend_error_timeout_and_new_epoch() {
     let _estop_guard = crate::HostEstopTestGuard::acquire();
     let (mut cx, mut panel) = setup();
+    let mock = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    mock.lock().unwrap().unified.stop_confirmed = true;
+    mock.lock().unwrap().unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Estopped;
+    panel.runtime = crate::plugin_runtime::PluginRuntimeHandle::mock(mock.clone());
     let epoch = dorobot_studio_core::whole_body::trigger_host_estop("ws_rearm_wait_test");
     panel.last_host_estop_epoch = epoch;
 
-    // 1. Backend rearm failure (rearm_seq advances with last_rearm_error) replaces waiting notice immediately.
-    panel.pending_rearm_wait = Some((epoch, 3, Instant::now()));
-    panel.notice = super::WORKSPACE_REARM_WAIT_ZH.into();
-    panel.notice_error = false;
-    let mut snap = crate::unified_orchestration::UnifiedOrchSnapshot::default();
-    snap.rearm_seq = 4;
-    snap.last_rearm_error = Some("E_ESTOP_LATCHED: stop unconfirmed".into());
-    panel.poll_pending_rearm_wait(&snap, true);
+    // 1. Real ticket failure replaces waiting notice immediately.
+    panel.request_host_rearm(&mut cx);
+    assert!(panel.pending_rearm_wait.is_some());
+    let tx1 = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    tx1.send(Err(crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+        "stop unconfirmed".into(),
+    )))
+    .unwrap();
+    panel.poll_pending_rearm_wait(true);
     assert!(panel.pending_rearm_wait.is_none());
     assert!(panel.notice_error);
     assert!(
-        panel.notice.contains("E_ESTOP_LATCHED"),
+        panel.notice.contains("E_STOP_UNCONFIRMED"),
         "expected backend error in notice, got: {}",
         panel.notice
     );
 
-    // 2. 10s wait timeout clears pending wait and reports timeout error.
-    panel.pending_rearm_wait = Some((epoch, 4, Instant::now() - Duration::from_secs(11)));
-    panel.notice = super::WORKSPACE_REARM_WAIT_ZH.into();
-    panel.notice_error = false;
-    panel.poll_pending_rearm_wait(&snap, true);
-    assert!(panel.pending_rearm_wait.is_none());
+    // 2. Timeout keeps ticket alive; a late failure upgrades the generic timeout text when
+    //    no unrelated notice replaced it.
+    panel.request_host_rearm(&mut cx);
+    let tx2 = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    panel.pending_rearm_wait.as_mut().unwrap().since = Instant::now() - Duration::from_secs(11);
+    panel.poll_pending_rearm_wait(true);
+    assert!(
+        panel.pending_rearm_wait.as_ref().is_some_and(|w| w.timed_out),
+        "timeout must keep ticket alive for late failure"
+    );
     assert!(panel.notice_error);
     assert!(
         panel.notice.contains("超时") || panel.notice.contains("Timed out"),
         "expected timeout error in notice, got: {}",
         panel.notice
     );
+    tx2.send(Err(crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+        "late backend reject".into(),
+    )))
+    .unwrap();
+    panel.poll_pending_rearm_wait(true);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert!(
+        panel.notice.contains("late backend reject"),
+        "late failure must upgrade timeout notice, got: {}",
+        panel.notice
+    );
 
-    // 3. New host E-STOP epoch clears pending_rearm_wait without clobbering the new E-STOP notice.
-    panel.pending_rearm_wait = Some((epoch, 4, Instant::now()));
+    // 3. Stale ticket A finishing after retry B must NOT affect B.
+    panel.request_host_rearm(&mut cx);
+    let tx_a = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    panel.request_host_rearm(&mut cx);
+    let tx_b = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    let _ = tx_a.send(Err(
+        crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed("stale A".into()),
+    ));
+    panel.poll_pending_rearm_wait(true);
+    assert!(panel.pending_rearm_wait.is_some(), "stale ticket A must not clear ticket B");
+    assert_eq!(panel.notice, super::WORKSPACE_REARM_WAIT_ZH);
+    drop(tx_b);
+
+    // 4. Late failure must NOT clobber an unrelated notice submitted after timeout.
+    panel.request_host_rearm(&mut cx);
+    let tx_late = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    panel.pending_rearm_wait.as_mut().unwrap().since = Instant::now() - Duration::from_secs(11);
+    panel.poll_pending_rearm_wait(true);
+    panel.notice_epoch = panel.notice_epoch.wrapping_add(1);
+    panel.notice = "unrelated later error".into();
+    tx_late
+        .send(Err(
+            crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+                "should not overwrite".into(),
+            ),
+        ))
+        .unwrap();
+    panel.poll_pending_rearm_wait(true);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert_eq!(panel.notice, "unrelated later error");
+
+    // 4b. Safety warning written WITHOUT incrementing notice_epoch must survive both timeout and late failure.
+    const STOP_WARN: &str = "停机尚未确认，已保留当前页面。请确认机器人静止或按 F12 急停。";
+    panel.request_host_rearm(&mut cx);
+    let tx_warn_late = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    panel.notice = STOP_WARN.into();
+    panel.notice_error = true;
+    panel.pending_rearm_wait.as_mut().unwrap().since = Instant::now() - Duration::from_secs(11);
+    panel.poll_pending_rearm_wait(true);
+    assert!(panel.pending_rearm_wait.as_ref().is_some_and(|w| w.timed_out));
+    assert_eq!(panel.notice, STOP_WARN);
+    tx_warn_late
+        .send(Err(
+            crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+                "late fail must not overwrite".into(),
+            ),
+        ))
+        .unwrap();
+    panel.poll_pending_rearm_wait(true);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert_eq!(panel.notice, STOP_WARN);
+
+    // 4c. Safety warning written WITHOUT incrementing notice_epoch must also survive pre-timeout failure.
+    panel.request_host_rearm(&mut cx);
+    let tx_warn_early = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    panel.notice = STOP_WARN.into();
+    panel.notice_error = true;
+    tx_warn_early
+        .send(Err(
+            crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+                "early fail must not overwrite".into(),
+            ),
+        ))
+        .unwrap();
+    panel.poll_pending_rearm_wait(true);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert_eq!(panel.notice, STOP_WARN);
+
+    // 5. New host E-STOP epoch clears pending_rearm_wait without clobbering the new E-STOP notice.
+    panel.request_host_rearm(&mut cx);
+    let _tx_ep = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
     panel.notice = "new E-STOP notice".into();
     panel.notice_error = true;
     let _newer_epoch = dorobot_studio_core::whole_body::trigger_host_estop("ws_rearm_wait_newer");
-    panel.poll_pending_rearm_wait(&snap, true);
+    panel.poll_pending_rearm_wait(true);
     assert!(panel.pending_rearm_wait.is_none());
     assert_eq!(panel.notice, "new E-STOP notice");
     assert!(panel.notice_error);
 
-    // 4. Clearing both host latch and backend estopped clears the waiting notice and pending_rearm_wait.
+    // 6. Clearing host latch + worker Ok(()) clears the waiting notice and ticket.
     let e_clear = dorobot_studio_core::whole_body::trigger_host_estop("ws_rearm_wait_clear");
+    panel.last_host_estop_epoch = e_clear;
+    panel.request_host_rearm(&mut cx);
+    let tx_clr = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
     assert!(dorobot_studio_core::whole_body::clear_host_estop_if_epoch(e_clear));
-    panel.pending_rearm_wait = Some((e_clear, 4, Instant::now()));
-    panel.notice = super::WORKSPACE_REARM_WAIT_ZH.into();
-    panel.notice_error = false;
-    panel.poll_pending_rearm_wait(&snap, false);
+    tx_clr
+        .send(Ok(crate::unified_orchestration::UnifiedOrchSnapshot::default()))
+        .unwrap();
+    panel.poll_pending_rearm_wait(false);
     assert!(panel.pending_rearm_wait.is_none());
     assert!(panel.notice.is_empty());
     assert!(!panel.notice_error);
-    let _ = &mut cx;
+
+    // 7. When host latch is already clear and UI frame shows estopped=false, an in-flight
+    //    ticket MUST remain tracked and surface an authoritative worker error on arrival
+    //    (without clobbering unrelated notices).
+    panel.request_host_rearm(&mut cx);
+    let tx_stale_ui = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    panel.poll_pending_rearm_wait(false);
+    assert!(
+        panel.pending_rearm_wait.is_some(),
+        "stale !host_latched && !estopped UI frame must NOT drop in-flight ticket"
+    );
+    assert_eq!(panel.notice, super::WORKSPACE_REARM_WAIT_ZH);
+    tx_stale_ui
+        .send(Err(
+            crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+                "paused stop failed".into(),
+            ),
+        ))
+        .unwrap();
+    panel.poll_pending_rearm_wait(false);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert!(panel.notice_error);
+    assert!(
+        panel.notice.contains("E_STOP_UNCONFIRMED"),
+        "expected E_STOP_UNCONFIRMED on stale UI frame, got: {}",
+        panel.notice
+    );
+
+    // 7b. Same scenario with an unrelated notice replacing self.notice must NOT overwrite it.
+    panel.request_host_rearm(&mut cx);
+    let tx_stale_other = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    panel.notice = "other safety notice".into();
+    panel.notice_error = true;
+    panel.poll_pending_rearm_wait(false);
+    assert!(panel.pending_rearm_wait.is_some());
+    tx_stale_other
+        .send(Err(
+            crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+                "must not overwrite".into(),
+            ),
+        ))
+        .unwrap();
+    panel.poll_pending_rearm_wait(false);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert_eq!(panel.notice, "other safety notice");
+}
+
+#[test]
+fn red_green_pr159_isolated_live_rearm_reads_worker_shared_snapshot_without_poll() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let rt = crate::plugin_runtime::PluginRuntimeHandle::isolated_live();
+
+    // 1. Trigger E-STOP on worker and wait ONLY on shared_snapshot (never calling rt.poll()).
+    rt.dispatch_orch(crate::unified_orchestration::UnifiedOrchIntent::TriggerEstop);
+    let shared = match &rt {
+        crate::plugin_runtime::PluginRuntimeHandle::Live(inner) => {
+            inner.lock().unwrap().unified_orch.shared_snapshot()
+        }
+        #[cfg(test)]
+        _ => unreachable!(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if shared.read().unwrap().arp_state == dorobot_studio_core::arp_backend::ArpState::Estopped {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        shared.read().unwrap().arp_state,
+        dorobot_studio_core::arp_backend::ArpState::Estopped
+    );
+    // Confirm stale unpolled state() is still Disconnected.
+    assert_eq!(
+        rt.orch_snapshot().arp_state,
+        dorobot_studio_core::arp_backend::ArpState::Disconnected
+    );
+
+    // 2. Request rearm WITHOUT calling rt.poll(): must see Estopped via shared_snapshot
+    //    and queue a tracked ticket instead of clearing immediately (Ok(None)).
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("pr159_live_snap");
+    let ticket = rt
+        .request_tracked_host_rearm(e1)
+        .expect("rearm request should queue")
+        .expect("active Estopped worker must return Some(ticket), not immediate Ok(None)");
+
+    // 3. Stale-epoch direct worker dispatch updates host_rearm_outcome() without calling rt.poll().
+    let before_seq = rt.host_rearm_outcome().0;
+    let e2 = dorobot_studio_core::whole_body::trigger_host_estop("pr159_live_snap_newer");
+    assert!(e2 > e1);
+    let wait_ticket = Instant::now() + Duration::from_secs(3);
+    let mut ticket_res = ticket.try_result();
+    while ticket_res.is_none() && Instant::now() < wait_ticket {
+        std::thread::sleep(Duration::from_millis(10));
+        ticket_res = ticket.try_result();
+    }
+    assert!(
+        ticket_res.is_some(),
+        "tracked rearm ticket must receive a terminal outcome from live worker"
+    );
+    assert_eq!(
+        ticket.try_result(),
+        ticket_res,
+        "repeated try_result must return cached terminal outcome"
+    );
+    {
+        let (stale_rx, expected_backend_epoch) = match &rt {
+            crate::plugin_runtime::PluginRuntimeHandle::Live(inner) => {
+                let g = inner.lock().unwrap();
+                let (_, backend_epoch) = g.unified_orch.rearm_state_snapshot();
+                let rx = g
+                    .unified_orch
+                    .dispatch_tracked_rearm_with_reply(
+                        crate::unified_orchestration::service::TrackedRearmMode::HostEpoch {
+                            expected_epoch: e1,
+                            expected_backend_epoch: backend_epoch,
+                        },
+                    )
+                    .unwrap();
+                (rx, backend_epoch)
+            }
+            #[cfg(test)]
+            _ => unreachable!(),
+        };
+        let _ = expected_backend_epoch;
+        let stale_res = stale_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(stale_res.is_err(), "stale epoch must be rejected by worker");
+    }
+    let after = rt.host_rearm_outcome();
+    assert!(
+        after.0 > before_seq,
+        "host_rearm_outcome must advance without calling poll(): before={before_seq}, after={after:?}"
+    );
+    assert!(
+        after.1.as_deref().is_some_and(|s| s.contains("E_ESTOP_LATCHED")),
+        "expected E_ESTOP_LATCHED from shared_snap, got: {after:?}"
+    );
+}
+
+#[test]
+fn red_green_pr159_workspace_sync_preserves_pending_rearm_error_and_user_notice() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
+    struct SyncTestBackend {
+        inner: MockBackend,
+        snapshot: RoboticsSnapshot,
+    }
+    impl Backend for SyncTestBackend {
+        fn screen(&self) -> Screen {
+            self.inner.screen()
+        }
+        fn library(&self) -> &LibraryState {
+            self.inner.library()
+        }
+        fn hardware(&self) -> &HardwareState {
+            self.inner.hardware()
+        }
+        fn record(&self) -> &RecordState {
+            self.inner.record()
+        }
+        fn playback(&self) -> &PlaybackState {
+            self.inner.playback()
+        }
+        fn eval(&self) -> &EvalState {
+            self.inner.eval()
+        }
+        fn dispatch(&mut self, intent: Intent) {
+            self.inner.dispatch(intent);
+        }
+        fn robotics(&self) -> Option<&RoboticsSnapshot> {
+            Some(&self.snapshot)
+        }
+    }
+
+    let (mut cx, mut panel) = setup();
+    let mock = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::plugin_runtime::MockPluginRuntime::default(),
+    ));
+    panel.runtime = crate::plugin_runtime::PluginRuntimeHandle::mock(mock.clone());
+    let backend = SyncTestBackend {
+        inner: MockBackend::default(),
+        snapshot: RoboticsSnapshot::default(),
+    };
+    let ctx = PanelContext {
+        backend: &backend,
+        language: dorobot_studio_core::i18n::Language::Chinese,
+        rig_editing: false,
+        show_help: false,
+        show_details: false,
+        live_controls: false,
+    };
+
+    // Sub-case A: host_estop_clear_epoch advancing during sync() must NOT clear an in-flight
+    // rearm waiting notice so a delayed worker error still surfaces in notice + widget label.
+    mock.lock().unwrap().unified.stop_confirmed = true;
+    mock.lock().unwrap().unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Estopped;
+    let e_a = dorobot_studio_core::whole_body::trigger_host_estop("ws_sync_rearm_a");
+    panel.last_host_estop_epoch = e_a;
+    panel.last_host_estop_clear_epoch = dorobot_studio_core::whole_body::host_estop_clear_epoch();
+    panel.request_host_rearm(&mut cx);
+    let tx_a = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    assert!(panel.pending_rearm_wait.is_some());
+    assert!(dorobot_studio_core::whole_body::clear_host_estop_if_epoch(e_a));
+    panel.sync(&mut cx, &ctx);
+    assert!(
+        panel.pending_rearm_wait.is_some(),
+        "sync() must keep pending_rearm_wait alive across host_estop_clear_epoch"
+    );
+    assert_eq!(panel.notice, super::WORKSPACE_REARM_WAIT_ZH);
+    tx_a.send(Err(
+        crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+            "clear race fail".into(),
+        ),
+    ))
+    .unwrap();
+    panel.sync(&mut cx, &ctx);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert!(panel.notice_error);
+    assert!(
+        panel.notice.contains("E_STOP_UNCONFIRMED"),
+        "expected E_STOP_UNCONFIRMED after host clear epoch sync, got: {}",
+        panel.notice
+    );
+    assert!(
+        panel
+            .root
+            .label(&cx, ids!(robotics_notice))
+            .text()
+            .contains("E_STOP_UNCONFIRMED"),
+        "robotics_notice label must display delayed error"
+    );
+
+    // Sub-case B: prev_estopped true->false transition during sync() must NOT clear an in-flight
+    // rearm waiting notice before poll_pending_rearm_wait surfaces the worker error.
+    mock.lock().unwrap().unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Estopped;
+    panel.prev_estopped = true;
+    panel.request_host_rearm(&mut cx);
+    let tx_b = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    mock.lock().unwrap().unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Connected;
+    tx_b.send(Err(
+        crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+            "estop edge fail".into(),
+        ),
+    ))
+    .unwrap();
+    panel.sync(&mut cx, &ctx);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert!(panel.notice_error);
+    assert!(
+        panel.notice.contains("E_STOP_UNCONFIRMED"),
+        "expected E_STOP_UNCONFIRMED across prev_estopped edge, got: {}",
+        panel.notice
+    );
+    assert!(
+        panel
+            .root
+            .label(&cx, ids!(robotics_notice))
+            .text()
+            .contains("E_STOP_UNCONFIRMED"),
+        "robotics_notice label must show E_STOP_UNCONFIRMED"
+    );
+
+    // Sub-case C1: Ticket Ok(()) clears waiting notice and toast cleanly via sync().
+    mock.lock().unwrap().unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Estopped;
+    panel.request_host_rearm(&mut cx);
+    let tx_ok = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    panel.sync(&mut cx, &ctx);
+    assert!(!panel.notice.is_empty());
+    tx_ok
+        .send(Ok(crate::unified_orchestration::UnifiedOrchSnapshot::default()))
+        .unwrap();
+    panel.sync(&mut cx, &ctx);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert!(panel.notice.is_empty());
+    assert!(!panel.notice_error);
+    assert!(panel.toast_until.is_none());
+    assert!(panel.last_toast.is_empty());
+
+    // Sub-case C2: Unrelated user/safety notice written without incrementing notice_epoch survives
+    // both sync() auto-clear and delayed ticket error.
+    let e_c = dorobot_studio_core::whole_body::trigger_host_estop("ws_sync_rearm_c");
+    panel.last_host_estop_epoch = e_c;
+    panel.last_host_estop_clear_epoch = dorobot_studio_core::whole_body::host_estop_clear_epoch();
+    panel.request_host_rearm(&mut cx);
+    let tx_c = mock.lock().unwrap().rearm_reply_txs.pop().unwrap();
+    const USER_SAFETY_WARN: &str = "停机尚未确认，请人工确认机器人静止。";
+    panel.notice = USER_SAFETY_WARN.into();
+    panel.notice_error = true;
+    assert!(dorobot_studio_core::whole_body::clear_host_estop_if_epoch(e_c));
+    mock.lock().unwrap().unified.arp_state = dorobot_studio_core::arp_backend::ArpState::Connected;
+    panel.prev_estopped = true;
+    panel.sync(&mut cx, &ctx);
+    assert_eq!(panel.notice, USER_SAFETY_WARN);
+    tx_c.send(Err(
+        crate::unified_orchestration::UnifiedOrchError::StopUnconfirmed(
+            "must not overwrite user warn".into(),
+        ),
+    ))
+    .unwrap();
+    panel.sync(&mut cx, &ctx);
+    assert!(panel.pending_rearm_wait.is_none());
+    assert_eq!(panel.notice, USER_SAFETY_WARN);
+
+    // Sub-case C3: When pending_rearm_wait is None, host_estop_clear_epoch advancing still clears
+    // old E-STOP notice during sync().
+    let e_d = dorobot_studio_core::whole_body::trigger_host_estop("ws_sync_rearm_d");
+    panel.last_host_estop_epoch = e_d;
+    panel.last_host_estop_clear_epoch = dorobot_studio_core::whole_body::host_estop_clear_epoch();
+    panel.notice = "old estop notice".into();
+    panel.notice_error = true;
+    assert!(dorobot_studio_core::whole_body::clear_host_estop_if_epoch(e_d));
+    panel.sync(&mut cx, &ctx);
+    assert!(panel.notice.is_empty());
+    assert!(!panel.notice_error);
 }

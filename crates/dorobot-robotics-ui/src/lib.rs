@@ -38,6 +38,8 @@ pub use web_kit::{
 };
 pub use workspace::{open_training_capture, select_robot_scene, Lab, RoboticsPanel};
 
+pub use plugin_runtime::HostRearmTicket;
+
 /// Unified operator-authorized host E-STOP rearm gate shared across workspaces and plugins.
 /// Caller passes the `host_estop_epoch()` observed by the UI to preserve ABA safety through
 /// backend confirmation.
@@ -45,9 +47,15 @@ pub fn request_authorized_host_rearm(expected_epoch: u64) -> Result<bool, String
     plugin_runtime::PluginRuntimeHandle::shared_live().request_authorized_host_rearm(expected_epoch)
 }
 
+/// Request host E-STOP rearm and return a per-request completion ticket when queued on the
+/// active orchestration worker (`Ok(Some(ticket))`), or `Ok(None)` when cleared immediately.
+pub fn request_tracked_host_rearm(expected_epoch: u64) -> Result<Option<HostRearmTicket>, String> {
+    plugin_runtime::PluginRuntimeHandle::shared_live().request_tracked_host_rearm(expected_epoch)
+}
+
 /// Latest completed backend rearm sequence number and optional `[ERROR_CODE] message` failure,
-/// allowing callers (e.g. Robot Manager) to clear pending "waiting for backend" feedback as soon
-/// as the backend responds.
+/// read directly from the worker's published snapshot so callers stay fresh even when
+/// `RoboticsPanel` is not the active tab.
 pub fn host_rearm_outcome() -> (u64, Option<String>) {
     plugin_runtime::PluginRuntimeHandle::shared_live().host_rearm_outcome()
 }

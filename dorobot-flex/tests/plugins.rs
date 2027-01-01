@@ -2,29 +2,87 @@ use dorobot_flex::api::{mock::MockBackend, Backend, Intent};
 use dorobot_plugin_control::screen::HardwareScreenWidgetRefExt;
 use dorobot_studio_plugin::*;
 
+fn is_isolated_child_invocation(test_name: &str) -> bool {
+    const ISOLATED_ARG_PREFIX: &str = "__dorobot_flex_isolated_v1__=";
+    let expected_skip = std::ffi::OsString::from(format!("{ISOLATED_ARG_PREFIX}{test_name}"));
+    let expected_name = std::ffi::OsStr::new(test_name);
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let has_exact = args
+        .windows(2)
+        .any(|w| w[0] == std::ffi::OsStr::new("--exact") && w[1] == expected_name);
+    let has_skip = args
+        .windows(2)
+        .any(|w| w[0] == std::ffi::OsStr::new("--skip") && w[1] == expected_skip);
+    has_exact && has_skip
+}
+
 fn run_with_isolated_state_dir(test_name: &str, body: impl FnOnce()) {
-    const ENV_FLAG: &str = "DOROBOT_FLEX_PLUGIN_TEST_ISOLATED";
-    if let Some(marker) = std::env::var_os(ENV_FLAG) {
+    use std::io::Write;
+    const ISOLATED_ARG_PREFIX: &str = "__dorobot_flex_isolated_v1__=";
+    const READY_MARKER_NAME: &str = "isolated.ready";
+    if is_isolated_child_invocation(test_name) {
+        let state_dir = std::path::PathBuf::from(
+            std::env::var_os("DOROBOT_STUDIO_STATE_DIR")
+                .expect("isolated child missing DOROBOT_STUDIO_STATE_DIR"),
+        );
+        assert!(
+            state_dir.is_dir(),
+            "isolated child DOROBOT_STUDIO_STATE_DIR is not an existing directory: {}",
+            state_dir.display()
+        );
+        let parent_dir = state_dir.parent().expect("isolated state dir parent");
+        let ready = parent_dir.join(READY_MARKER_NAME);
+        let ready_text = std::fs::read_to_string(&ready)
+            .unwrap_or_else(|e| panic!("isolated child missing ready marker {}: {e}", ready.display()));
+        assert_eq!(
+            ready_text, test_name,
+            "isolated child ready marker mismatch for {test_name}"
+        );
         body();
-        std::fs::write(marker, b"ok").expect("write isolated test execution marker");
+        let marker = parent_dir.join("ran.marker");
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&marker)
+            .expect("create isolated test execution marker");
+        f.write_all(test_name.as_bytes())
+            .expect("write isolated test execution marker");
         return;
     }
     let tmp = tempfile::tempdir().expect("isolated DOROBOT_STUDIO_STATE_DIR tempdir");
     let state_dir = tmp.path().join("state");
     std::fs::create_dir_all(&state_dir).expect("create isolated state dir");
+    let ready = tmp.path().join(READY_MARKER_NAME);
+    {
+        let mut rf = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&ready)
+            .expect("create isolated ready marker");
+        rf.write_all(test_name.as_bytes())
+            .expect("write isolated ready marker");
+    }
     let marker = tmp.path().join("ran.marker");
+    let skip_arg = format!("{ISOLATED_ARG_PREFIX}{test_name}");
     let exe = std::env::current_exe().expect("current_exe");
     let status = std::process::Command::new(exe)
-        .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
-        .env(ENV_FLAG, &marker)
+        .args([
+            "--exact",
+            test_name,
+            "--skip",
+            &skip_arg,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_remove("DOROBOT_FLEX_PLUGIN_TEST_ISOLATED")
+        .env_remove("DOROBOT_FLEX_BODY_RAN_MARKER")
         .env("DOROBOT_STUDIO_STATE_DIR", &state_dir)
         .status()
         .expect("spawn isolated plugin test");
     assert!(status.success(), "isolated test {test_name} failed: {status}");
-    assert!(
-        marker.is_file(),
-        "isolated test {test_name} matched 0 tests (check test name/module path)"
-    );
+    let recorded = std::fs::read_to_string(&marker)
+        .unwrap_or_else(|_| panic!("isolated test {test_name} matched 0 tests (missing marker)"));
+    assert_eq!(recorded, test_name, "isolated marker mismatch for {test_name}");
 }
 
 fn setup() -> (Cx, PluginRegistry) {
@@ -4569,4 +4627,87 @@ fn robot_manager_cfg_section_stays_top_aligned_and_accepts_typed_text() {
         assert!(errs.is_empty(), "{errs:?}");
     });
     });
+}
+
+#[test]
+fn ambient_isolated_env_flag_cannot_bypass_subprocess_isolation() {
+    const SELF_NAME: &str = "ambient_isolated_env_flag_cannot_bypass_subprocess_isolation";
+    const OUTER_ARG: &str = "__dorobot_flex_env_decoy_outer__=1";
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.iter().any(|a| a == OUTER_ARG) {
+        let decoy = std::path::PathBuf::from(
+            std::env::var_os("DOROBOT_FLEX_PLUGIN_TEST_ISOLATED").expect("decoy env set"),
+        );
+        run_with_isolated_state_dir(SELF_NAME, || {
+            let state_dir = std::path::PathBuf::from(
+                std::env::var_os("DOROBOT_STUDIO_STATE_DIR").expect("isolated state dir"),
+            );
+            assert_ne!(
+                state_dir,
+                decoy.parent().unwrap(),
+                "must run in fresh isolated state dir, not decoy parent"
+            );
+        });
+        assert!(
+            !decoy.exists(),
+            "ambient DOROBOT_FLEX_PLUGIN_TEST_ISOLATED must NOT be treated as child marker"
+        );
+        return;
+    }
+    if is_isolated_child_invocation(SELF_NAME) {
+        run_with_isolated_state_dir(SELF_NAME, || {
+            use std::io::Write;
+            let state_dir = std::path::PathBuf::from(
+                std::env::var_os("DOROBOT_STUDIO_STATE_DIR").expect("isolated state dir"),
+            );
+            let body_ran = state_dir.parent().expect("state dir parent").join("body.ran");
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&body_ran)
+                .expect("create internal body.ran marker");
+            f.write_all(b"ran").expect("write internal body.ran marker");
+            assert!(std::env::var_os("DOROBOT_FLEX_PLUGIN_TEST_ISOLATED").is_none());
+            assert!(std::env::var_os("DOROBOT_FLEX_BODY_RAN_MARKER").is_none());
+        });
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let decoy = tmp.path().join("decoy.marker");
+    let env_sentinel = tmp.path().join("sentinel.txt");
+    std::fs::write(&env_sentinel, b"untouched").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(&exe)
+        .args(["--exact", SELF_NAME, "--skip", OUTER_ARG, "--nocapture", "--test-threads=1"])
+        .env("DOROBOT_FLEX_PLUGIN_TEST_ISOLATED", &decoy)
+        .env("DOROBOT_FLEX_BODY_RAN_MARKER", &env_sentinel)
+        .status()
+        .unwrap();
+    assert!(status.success(), "env decoy outer check failed: {status}");
+    assert!(!decoy.exists(), "ambient env flag bypassed isolation and wrote decoy");
+    assert_eq!(
+        std::fs::read(&env_sentinel).unwrap(),
+        b"untouched",
+        "ambient DOROBOT_FLEX_BODY_RAN_MARKER must NOT be written by isolated child"
+    );
+
+    // Verify manually passing exact+skip without parent-created ready marker panics BEFORE body().
+    let bad_tmp = tempfile::tempdir().unwrap();
+    let bad_state = bad_tmp.path().join("state");
+    let body_ran = bad_tmp.path().join("body.ran");
+    std::fs::create_dir_all(&bad_state).unwrap();
+    let skip_self = format!("__dorobot_flex_isolated_v1__={SELF_NAME}");
+    let bad_status = std::process::Command::new(&exe)
+        .args(["--exact", SELF_NAME, "--skip", &skip_self, "--nocapture", "--test-threads=1"])
+        .env("DOROBOT_STUDIO_STATE_DIR", &bad_state)
+        .status()
+        .unwrap();
+    assert!(
+        !bad_status.success(),
+        "manual child args without parent ready marker must be rejected before body()"
+    );
+    assert!(
+        !body_ran.exists(),
+        "body() must NOT execute before isolated.ready validation"
+    );
 }

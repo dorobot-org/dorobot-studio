@@ -19,11 +19,34 @@ use std::{
 };
 const REARM_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+enum RearmWaitSource {
+    Ticket(dorobot_robotics_ui::HostRearmTicket),
+    #[cfg(test)]
+    TestRx(Receiver<Result<(), String>>),
+}
+
+impl RearmWaitSource {
+    fn try_result(&self) -> Option<Result<(), String>> {
+        match self {
+            Self::Ticket(ticket) => ticket.try_result(),
+            #[cfg(test)]
+            Self::TestRx(rx) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("[E_ORCH_UNREACHABLE] mock channel disconnected".into()))
+                }
+            },
+        }
+    }
+}
+
 enum RearmFeedback {
     Waiting {
         epoch: u64,
-        seq_at_request: u64,
+        source: RearmWaitSource,
         since: Instant,
+        timed_out: bool,
     },
     Message {
         epoch: u64,
@@ -150,8 +173,6 @@ pub struct RobotManagerPanel {
     last_host_estop_epoch: u64,
     last_host_estop_clear_epoch: u64,
     rearm_feedback: Option<RearmFeedback>,
-    #[cfg(test)]
-    rearm_outcome_override: Option<(u64, Option<String>)>,
     hw_loader: dorobot_studio_core::data::robot_model::RobotModelLoader,
     hw_urdf_loaded: Option<(PathBuf, PathBuf)>,
     hw_urdf_ready: bool,
@@ -984,8 +1005,6 @@ impl RobotManagerPanel {
             last_host_estop_epoch: dorobot_studio_core::whole_body::host_estop_epoch(),
             last_host_estop_clear_epoch: dorobot_studio_core::whole_body::host_estop_clear_epoch(),
             rearm_feedback: None,
-            #[cfg(test)]
-            rearm_outcome_override: None,
             hw_loader: dorobot_studio_core::data::robot_model::RobotModelLoader::default(),
             hw_urdf_loaded: None,
             hw_urdf_ready: false,
@@ -2088,20 +2107,25 @@ impl RobotManagerPanel {
         self.sync_teleop_tab(cx);
         self.sync_header_estop(cx, backend);
     }
-    fn query_host_rearm_outcome(&self) -> (u64, Option<String>) {
-        #[cfg(test)]
-        if let Some(over) = &self.rearm_outcome_override {
-            return over.clone();
-        }
-        dorobot_robotics_ui::host_rearm_outcome()
-    }
     fn rearm_feedback_text(&self, zh: bool) -> Option<String> {
         match self.rearm_feedback.as_ref()? {
-            RearmFeedback::Waiting { .. } => Some(
+            RearmFeedback::Waiting {
+                timed_out: false, ..
+            } => Some(
                 if zh {
                     "已向后端请求复位确认，等待确认后解除全局急停…"
                 } else {
                     "Rearm requested; waiting for backend confirmation before clearing host E-STOP…"
+                }
+                .to_string(),
+            ),
+            RearmFeedback::Waiting {
+                timed_out: true, ..
+            } => Some(
+                if zh {
+                    "尚未收到后端复位确认，急停仍锁存，请核查后端后重试。"
+                } else {
+                    "Backend rearm confirmation timed out; E-STOP remains latched. Check backend and retry."
                 }
                 .to_string(),
             ),
@@ -2119,12 +2143,13 @@ impl RobotManagerPanel {
             self.sync_teleop_tab(cx);
             return;
         }
-        let (epoch, seq_at_request, since) = match state {
+        let (epoch, result, elapsed, already_timed_out) = match state {
             RearmFeedback::Waiting {
                 epoch,
-                seq_at_request,
+                source,
                 since,
-            } => (*epoch, *seq_at_request, *since),
+                timed_out,
+            } => (*epoch, source.try_result(), since.elapsed(), *timed_out),
             RearmFeedback::Message { epoch, .. } => {
                 if *epoch != cur_epoch {
                     self.rearm_feedback = None;
@@ -2138,43 +2163,50 @@ impl RobotManagerPanel {
             self.sync_teleop_tab(cx);
             return;
         }
-        let (seq, err) = self.query_host_rearm_outcome();
-        if seq != seq_at_request {
-            if let Some(err_msg) = err {
+        match result {
+            Some(Ok(())) => {
+                let latest_latched = dorobot_studio_core::whole_body::is_host_estop_latched();
+                let latest_epoch = dorobot_studio_core::whole_body::host_estop_epoch();
+                if !latest_latched || latest_epoch != epoch {
+                    self.rearm_feedback = None;
+                } else {
+                    let msg = self
+                        .tr(
+                            "后端已响应复位，但全局急停仍处于锁存状态，请重新检查并确认。",
+                            "Backend responded to rearm, but host E-STOP remains latched. Verify state and retry.",
+                        )
+                        .to_string();
+                    self.rearm_feedback = Some(RearmFeedback::Message {
+                        epoch,
+                        text: msg.clone(),
+                    });
+                    self.notice_error(cx, &msg);
+                }
+                self.sync_teleop_tab(cx);
+            }
+            Some(Err(err_msg)) => {
                 self.rearm_feedback = Some(RearmFeedback::Message {
                     epoch,
                     text: err_msg.clone(),
                 });
                 self.notice_error(cx, &err_msg);
-            } else if !dorobot_studio_core::whole_body::is_host_estop_latched() {
-                self.rearm_feedback = None;
-            } else {
+                self.sync_teleop_tab(cx);
+            }
+            None if !already_timed_out && elapsed >= REARM_WAIT_TIMEOUT => {
+                if let Some(RearmFeedback::Waiting { timed_out, .. }) = self.rearm_feedback.as_mut()
+                {
+                    *timed_out = true;
+                }
                 let msg = self
                     .tr(
-                        "后端已响应复位，但全局急停仍处于锁存状态，请重新检查并确认。",
-                        "Backend responded to rearm, but host E-STOP remains latched. Verify state and retry.",
+                        "尚未收到后端复位确认，急停仍锁存，请核查后端后重试。",
+                        "Backend rearm confirmation timed out; E-STOP remains latched. Check backend and retry.",
                     )
                     .to_string();
-                self.rearm_feedback = Some(RearmFeedback::Message {
-                    epoch,
-                    text: msg.clone(),
-                });
                 self.notice_error(cx, &msg);
+                self.sync_teleop_tab(cx);
             }
-            self.sync_teleop_tab(cx);
-        } else if since.elapsed() >= REARM_WAIT_TIMEOUT {
-            let msg = self
-                .tr(
-                    "尚未收到后端复位确认，急停仍锁存，请核查后端后重试。",
-                    "Backend rearm confirmation timed out; E-STOP remains latched. Check backend and retry.",
-                )
-                .to_string();
-            self.rearm_feedback = Some(RearmFeedback::Message {
-                epoch,
-                text: msg.clone(),
-            });
-            self.notice_error(cx, &msg);
-            self.sync_teleop_tab(cx);
+            None => {}
         }
     }
     fn sync_header_estop(&self, cx: &mut Cx, backend: &dyn Backend) {
@@ -6443,16 +6475,15 @@ impl PluginPanel for RobotManagerPanel {
             || self.clicked(cx, ids!(rm_teleop_rearm_btn), a)
         {
             if dorobot_studio_core::whole_body::is_host_estop_latched() {
-                let seq_before = self.query_host_rearm_outcome().0;
-                match dorobot_robotics_ui::request_authorized_host_rearm(
+                match dorobot_robotics_ui::request_tracked_host_rearm(
                     self.last_host_estop_epoch,
                 ) {
-                    Ok(true) => {
+                    Ok(None) => {
                         self.rearm_feedback = None;
                         self.last_host_estop_clear_epoch =
                             dorobot_studio_core::whole_body::host_estop_clear_epoch();
                     }
-                    Ok(false) => {
+                    Ok(Some(ticket)) => {
                         let msg = self
                             .tr(
                                 "已向后端请求复位确认，等待确认后解除全局急停…",
@@ -6461,8 +6492,9 @@ impl PluginPanel for RobotManagerPanel {
                             .to_string();
                         self.rearm_feedback = Some(RearmFeedback::Waiting {
                             epoch: self.last_host_estop_epoch,
-                            seq_at_request: seq_before,
+                            source: RearmWaitSource::Ticket(ticket),
                             since: Instant::now(),
+                            timed_out: false,
                         });
                         self.notice(cx, &msg);
                     }
@@ -10077,12 +10109,14 @@ mod tests {
         let e1 = whole_body::trigger_host_estop("test_rearm_fb");
         panel.last_host_estop_epoch = e1;
 
-        // 1. Backend rearm failure increments rearm_seq -> Waiting clears immediately and shows real error.
-        panel.rearm_outcome_override = Some((4, Some("[E_STOP_UNCONFIRMED] mock fail".into())));
+        // 1. Timeout followed by a retry keeps the old ticket isolated, and late failure after
+        //    timeout updates the generic timeout text when epoch and latch still match.
+        let (tx_a, rx_a) = mpsc::channel();
         panel.rearm_feedback = Some(RearmFeedback::Waiting {
             epoch: e1,
-            seq_at_request: 3,
-            since: Instant::now(),
+            source: RearmWaitSource::TestRx(rx_a),
+            since: Instant::now() - REARM_WAIT_TIMEOUT - Duration::from_secs(1),
+            timed_out: false,
         });
         let ctx = PanelContext {
             language: Language::Chinese,
@@ -10094,21 +10128,85 @@ mod tests {
         };
         panel.sync(&mut cx, &ctx);
         assert_eq!(panel.physical.status_text, corrupt_msg);
-        let card = panel.root.label(&cx, ids!(rm_teleop_status_card)).text();
-        assert!(card.contains("E_STOP_UNCONFIRMED"), "got: {card}");
-        assert!(matches!(panel.rearm_feedback, Some(RearmFeedback::Message { .. })));
-
-        // 2. Waiting timeout clears pending waiting text without overwriting physical.status_text.
-        panel.rearm_outcome_override = Some((4, None));
-        panel.rearm_feedback = Some(RearmFeedback::Waiting {
-            epoch: e1,
-            seq_at_request: 4,
-            since: Instant::now() - REARM_WAIT_TIMEOUT - Duration::from_secs(1),
-        });
-        panel.sync(&mut cx, &ctx);
-        assert_eq!(panel.physical.status_text, corrupt_msg);
         let timed_out = panel.root.label(&cx, ids!(rm_teleop_status_card)).text();
         assert!(timed_out.contains("尚未收到后端复位确认"), "got: {timed_out}");
+        assert!(matches!(
+            panel.rearm_feedback,
+            Some(RearmFeedback::Waiting { timed_out: true, .. })
+        ));
+
+        // Retry replaces ticket A with ticket B; completing A must NOT affect B.
+        let (tx_b, rx_b) = mpsc::channel();
+        panel.rearm_feedback = Some(RearmFeedback::Waiting {
+            epoch: e1,
+            source: RearmWaitSource::TestRx(rx_b),
+            since: Instant::now(),
+            timed_out: false,
+        });
+        assert!(
+            tx_a.send(Err("[E_STOP_UNCONFIRMED] stale A failure".into())).is_err(),
+            "replacing ticket A with ticket B must drop ticket A's receiver"
+        );
+        panel.sync(&mut cx, &ctx);
+        assert!(matches!(
+            panel.rearm_feedback,
+            Some(RearmFeedback::Waiting { timed_out: false, .. })
+        ));
+        let still_waiting = panel.root.label(&cx, ids!(rm_teleop_status_card)).text();
+        assert!(still_waiting.contains("等待确认"), "got: {still_waiting}");
+
+        // Late failure on ticket B after timeout upgrades generic timeout to exact backend error.
+        let (tx_c, rx_c) = mpsc::channel();
+        panel.rearm_feedback = Some(RearmFeedback::Waiting {
+            epoch: e1,
+            source: RearmWaitSource::TestRx(rx_c),
+            since: Instant::now() - REARM_WAIT_TIMEOUT - Duration::from_secs(1),
+            timed_out: false,
+        });
+        panel.sync(&mut cx, &ctx);
+        assert!(matches!(
+            panel.rearm_feedback,
+            Some(RearmFeedback::Waiting { timed_out: true, .. })
+        ));
+        tx_c.send(Err("[E_STOP_UNCONFIRMED] late real fail".into())).unwrap();
+        panel.sync(&mut cx, &ctx);
+        assert_eq!(panel.physical.status_text, corrupt_msg);
+        let card = panel.root.label(&cx, ids!(rm_teleop_status_card)).text();
+        assert!(card.contains("E_STOP_UNCONFIRMED") && card.contains("late real fail"), "got: {card}");
+        assert!(matches!(panel.rearm_feedback, Some(RearmFeedback::Message { .. })));
+        drop(tx_b);
+
+        // 2. Real plugin_runtime::shared() query path works while ONLY RobotManagerPanel syncs
+        //    (no RoboticsPanel::sync / no override): stale epoch triggers immediate rejection
+        //    via request_tracked_host_rearm, and host_rearm_outcome reads worker's shared_snap.
+        let before = dorobot_robotics_ui::host_rearm_outcome().0;
+        let stale_err = dorobot_robotics_ui::request_tracked_host_rearm(e1.saturating_sub(1))
+            .err()
+            .expect("stale epoch must be rejected");
+        assert!(stale_err.contains("E_ESTOP_LATCHED"), "got: {stale_err}");
+        {
+            let rt = dorobot_robotics_ui::plugin_runtime::shared();
+            let mut g = rt.lock().unwrap();
+            g.unified_orch
+                .dispatch(dorobot_robotics_ui::unified_orchestration::UnifiedOrchIntent::RearmWithHostEpoch {
+                    expected_epoch: e1.saturating_sub(1),
+                });
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut live_outcome = dorobot_robotics_ui::host_rearm_outcome();
+        while live_outcome.0 == before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            live_outcome = dorobot_robotics_ui::host_rearm_outcome();
+        }
+        assert!(
+            live_outcome.0 > before,
+            "host_rearm_outcome must update from worker shared_snap without calling RoboticsPanel::sync"
+        );
+        assert!(
+            live_outcome.1.as_deref().is_some_and(|s| s.contains("E_ESTOP_LATCHED")),
+            "expected E_ESTOP_LATCHED from worker, got: {live_outcome:?}"
+        );
+        assert_eq!(panel.physical.status_text, corrupt_msg);
 
         // 3. Newer host E-STOP epoch clears stale rearm_feedback completely.
         let e2 = whole_body::trigger_host_estop("test_rearm_fb_new");
@@ -10229,5 +10327,14 @@ mod tests {
         assert!(panel.handle_actions(&mut cx, &acc_acts, &mut no_snap));
         assert_eq!(panel.physical.registry.robots.len(), 1, "must fail closed when robotics snapshot is None");
         assert!(panel.toast_is_error);
+    }
+
+    #[test]
+    fn red_green_pr159_unified_orch_snapshot_external_struct_literal_compat() {
+        let snap = dorobot_robotics_ui::unified_orchestration::UnifiedOrchSnapshot {
+            stop_confirmed: false,
+            ..Default::default()
+        };
+        assert!(!snap.stop_confirmed);
     }
 }

@@ -247,42 +247,120 @@ impl Drop for VideoDecodeWorker {
     }
 }
 
+#[cfg(test)]
+type ReleaseSpawnOverride =
+    Arc<dyn Fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> + Send + Sync>;
+
 struct LeaseOpState {
-    released: bool,
+    released: AtomicBool,
+    http_lock: Mutex<()>,
+    #[cfg(test)]
+    spawn_override: Option<ReleaseSpawnOverride>,
+}
+
+impl Default for LeaseOpState {
+    fn default() -> Self {
+        Self {
+            released: AtomicBool::new(false),
+            http_lock: Mutex::new(()),
+            #[cfg(test)]
+            spawn_override: None,
+        }
+    }
 }
 
 struct LeaseOwnership {
     dataset_id: String,
     lease_id: String,
     client: Arc<CloudTaskClient>,
-    op_lock: Arc<Mutex<LeaseOpState>>,
+    op_lock: Arc<LeaseOpState>,
 }
 
 fn spawn_release_lease_best_effort(
     dataset_id: String,
     lease_id: String,
     client: Arc<CloudTaskClient>,
-    op_lock: Arc<Mutex<LeaseOpState>>,
+    op_lock: Arc<LeaseOpState>,
 ) {
-    thread::spawn(move || {
-        let mut st = op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if st.released {
-            return;
-        }
-        st.released = true;
+    // Flip `released` synchronously on the calling thread before spawning so any
+    // concurrent in-flight renew reply is immediately ignored on tab switch / re-switch.
+    if op_lock.released.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    #[cfg(test)]
+    let spawn_override = op_lock.spawn_override.clone();
+    let job = move || {
+        let _guard = op_lock.http_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _ = client.release_dataset_lease(&dataset_id, &lease_id);
-    });
+    };
+    #[cfg(test)]
+    if let Some(spawner) = spawn_override {
+        let _ = spawner(Box::new(job));
+        return;
+    }
+    // Use `Builder::spawn` and ignore failure so `PendingLeaseGrant::drop` never panics.
+    let _ = thread::Builder::new()
+        .name("curation-lease-release".into())
+        .spawn(job);
 }
 
-fn drain_and_release_stale_cloud_rx(rx: Receiver<CurationCloudResult>) {
-    while let Ok(msg) = rx.try_recv() {
-        if let CurationCloudResult::LeaseAcquired {
-            result: Ok(lease),
+struct PendingLeaseGrant {
+    lease: Option<DatasetLeaseInfo>,
+    client: Arc<CloudTaskClient>,
+    op_lock: Arc<LeaseOpState>,
+}
+
+impl PendingLeaseGrant {
+    fn new(
+        lease: DatasetLeaseInfo,
+        client: Arc<CloudTaskClient>,
+        op_lock: Arc<LeaseOpState>,
+    ) -> Self {
+        Self {
+            lease: Some(lease),
             client,
             op_lock,
-        } = msg
-        {
-            spawn_release_lease_best_effort(lease.dataset_id, lease.lease_id, client, op_lock);
+        }
+    }
+
+    fn dataset_id(&self) -> Option<&str> {
+        self.lease.as_ref().map(|l| l.dataset_id.as_str())
+    }
+
+    fn disarm(mut self) -> (DatasetLeaseInfo, Arc<CloudTaskClient>, Arc<LeaseOpState>) {
+        let lease = self.lease.take().expect("PendingLeaseGrant already disarmed");
+        (lease, Arc::clone(&self.client), Arc::clone(&self.op_lock))
+    }
+}
+
+/// Bind a renew response to the active lease's `LeaseOpState` only when `(dataset_id, lease_id)`
+/// matches; a mismatched or rotated lease gets its own release flag so dropping it never marks
+/// the still-held active lease as already released.
+fn pending_grant_for_renew(
+    expected_dataset_id: &str,
+    expected_lease_id: &str,
+    lease: DatasetLeaseInfo,
+    client: Arc<CloudTaskClient>,
+    owner_op_lock: &Arc<LeaseOpState>,
+) -> PendingLeaseGrant {
+    let op_lock = if lease.dataset_id == expected_dataset_id && lease.lease_id == expected_lease_id
+    {
+        Arc::clone(owner_op_lock)
+    } else {
+        Arc::new(LeaseOpState::default())
+    };
+    PendingLeaseGrant::new(lease, client, op_lock)
+}
+
+impl Drop for PendingLeaseGrant {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            spawn_release_lease_best_effort(
+                lease.dataset_id,
+                lease.lease_id,
+                Arc::clone(&self.client),
+                Arc::clone(&self.op_lock),
+            );
         }
     }
 }
@@ -306,9 +384,9 @@ enum CurationCloudResult {
         episodes: Vec<CloudEpisodeMeta>,
     },
     LeaseAcquired {
-        result: Result<DatasetLeaseInfo, CloudTaskError>,
-        client: Arc<CloudTaskClient>,
-        op_lock: Arc<Mutex<LeaseOpState>>,
+        dataset_id: String,
+        result: Result<PendingLeaseGrant, CloudTaskError>,
+        op_lock: Arc<LeaseOpState>,
     },
     Committed {
         dataset_id: String,
@@ -421,9 +499,9 @@ pub(super) struct CurationUi {
 
 impl Drop for CurationUi {
     fn drop(&mut self) {
-        if let Some((_, rx)) = self.cloud_in_flight.take() {
-            drain_and_release_stale_cloud_rx(rx);
-        }
+        // Dropping `rx` invokes `PendingLeaseGrant::drop` on any buffered reply and
+        // causes any in-flight sender to fail and immediately drop its grant as well.
+        drop(self.cloud_in_flight.take());
         self.release_active_lease_best_effort();
     }
 }
@@ -513,9 +591,7 @@ impl CurationUi {
 
     fn invalidate_cloud_state(&mut self, cx: &mut Cx, preserve_local_pending_uploads: bool) {
         self.cloud_gen = self.cloud_gen.wrapping_add(1);
-        if let Some((_, rx)) = self.cloud_in_flight.take() {
-            drain_and_release_stale_cloud_rx(rx);
-        }
+        drop(self.cloud_in_flight.take());
         self.release_active_lease_best_effort();
         self.lease_locked_holder = None;
         self.cloud_dataset_id.clear();
@@ -1334,9 +1410,7 @@ impl RoboticsPanel {
         };
         let req_gen = *req_gen;
         if req_gen != self.curation_ui.cloud_gen {
-            if let Some((_, stale_rx)) = self.curation_ui.cloud_in_flight.take() {
-                drain_and_release_stale_cloud_rx(stale_rx);
-            }
+            drop(self.curation_ui.cloud_in_flight.take());
             return;
         }
         let msg = match rx.try_recv() {
@@ -1432,26 +1506,27 @@ impl RoboticsPanel {
                 if need_lease {
                     if let Ok(client) = self.resolve_curation_cloud_client_checked(cx) {
                         let client = Arc::new(client);
-                        let op_lock = Arc::new(Mutex::new(LeaseOpState { released: false }));
+                        let op_lock = Arc::new(LeaseOpState::default());
                         let req_gen = self.curation_ui.cloud_gen;
                         let (tx, rx) = mpsc::channel();
                         self.curation_ui.cloud_in_flight = Some((req_gen, rx));
                         thread::spawn(move || {
-                            let res = client.acquire_dataset_lease(&ds_for_lease, None, LEASE_TTL_MS);
-                            let fallback_release = res
-                                .as_ref()
-                                .ok()
-                                .map(|l| (l.dataset_id.clone(), l.lease_id.clone()));
-                            let send_res = tx.send(CurationCloudResult::LeaseAcquired {
+                            let res = client
+                                .acquire_dataset_lease(&ds_for_lease, None, LEASE_TTL_MS)
+                                .map(|lease| {
+                                    PendingLeaseGrant::new(
+                                        lease,
+                                        Arc::clone(&client),
+                                        Arc::clone(&op_lock),
+                                    )
+                                });
+                            // If `rx` was already dropped, `SendError` drops the `PendingLeaseGrant`
+                            // and spawns a best-effort release immediately.
+                            let _ = tx.send(CurationCloudResult::LeaseAcquired {
+                                dataset_id: ds_for_lease,
                                 result: res,
-                                client: Arc::clone(&client),
-                                op_lock: Arc::clone(&op_lock),
+                                op_lock,
                             });
-                            if send_res.is_err() {
-                                if let Some((did, lid)) = fallback_release {
-                                    spawn_release_lease_best_effort(did, lid, client, op_lock);
-                                }
-                            }
                             SignalToUI::set_ui_signal();
                         });
                     }
@@ -1462,25 +1537,19 @@ impl RoboticsPanel {
                 self.notice_error = true;
             }
             CurationCloudResult::LeaseAcquired {
-                result: Ok(lease),
-                client,
+                dataset_id,
+                result: Ok(grant),
                 op_lock,
             } => {
-                let already_released = op_lock.lock().unwrap_or_else(|e| e.into_inner()).released;
-                if already_released {
-                    return;
-                }
-                if self.curation_ui.source_tab != CurationSourceTab::Cloud
-                    || lease.dataset_id != self.curation_ui.cloud_dataset_id
+                if op_lock.released.load(Ordering::Acquire)
+                    || self.curation_ui.source_tab != CurationSourceTab::Cloud
+                    || dataset_id != self.curation_ui.cloud_dataset_id
+                    || grant.dataset_id() != Some(dataset_id.as_str())
                 {
-                    spawn_release_lease_best_effort(
-                        lease.dataset_id,
-                        lease.lease_id,
-                        client,
-                        op_lock,
-                    );
+                    // Dropping `grant` automatically triggers idempotent best-effort release.
                     return;
                 }
+                let (lease, client, op_lock) = grant.disarm();
                 let replaces_different = self
                     .curation_ui
                     .active_lease_owner
@@ -1507,17 +1576,34 @@ impl RoboticsPanel {
                 });
             }
             CurationCloudResult::LeaseAcquired {
+                dataset_id,
                 result:
                     Err(CloudTaskError::EditLocked {
                         holder_subject, ..
                     }),
-                ..
+                op_lock,
             } => {
+                if op_lock.released.load(Ordering::Acquire)
+                    || self.curation_ui.source_tab != CurationSourceTab::Cloud
+                    || dataset_id != self.curation_ui.cloud_dataset_id
+                {
+                    return;
+                }
                 self.curation_ui.lease_locked_holder = Some(holder_subject.clone());
                 self.notice = format_lease_locked_banner(&holder_subject, self.en);
                 self.notice_error = true;
             }
-            CurationCloudResult::LeaseAcquired { result: Err(e), .. } => {
+            CurationCloudResult::LeaseAcquired {
+                dataset_id,
+                result: Err(e),
+                op_lock,
+            } => {
+                if op_lock.released.load(Ordering::Acquire)
+                    || self.curation_ui.source_tab != CurationSourceTab::Cloud
+                    || dataset_id != self.curation_ui.cloud_dataset_id
+                {
+                    return;
+                }
                 self.notice = format!("[{}] {e}", e.contract().error_code);
                 self.notice_error = true;
             }
@@ -1789,7 +1875,7 @@ impl RoboticsPanel {
                     Ok(pair)
                 } else {
                     self.resolve_curation_cloud_client_checked(cx)
-                        .map(|c| (Arc::new(c), Arc::new(Mutex::new(LeaseOpState { released: false }))))
+                        .map(|c| (Arc::new(c), Arc::new(LeaseOpState::default())))
                 };
                 if let Ok((client, op_lock)) = client_and_lock {
                     let req_gen = self.curation_ui.cloud_gen;
@@ -1797,26 +1883,27 @@ impl RoboticsPanel {
                     self.curation_ui.cloud_in_flight = Some((req_gen, rx));
                     thread::spawn(move || {
                         let res = {
-                            let st = op_lock.lock().unwrap_or_else(|e| e.into_inner());
-                            if st.released {
+                            let _guard = op_lock.http_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if op_lock.released.load(Ordering::Acquire) {
                                 return;
                             }
-                            client.acquire_dataset_lease(&ds, Some(&lid), LEASE_TTL_MS)
+                            client
+                                .acquire_dataset_lease(&ds, Some(&lid), LEASE_TTL_MS)
+                                .map(|lease| {
+                                    pending_grant_for_renew(
+                                        &ds,
+                                        &lid,
+                                        lease,
+                                        Arc::clone(&client),
+                                        &op_lock,
+                                    )
+                                })
                         };
-                        let fallback_release = res
-                            .as_ref()
-                            .ok()
-                            .map(|l| (l.dataset_id.clone(), l.lease_id.clone()));
-                        let send_res = tx.send(CurationCloudResult::LeaseAcquired {
+                        let _ = tx.send(CurationCloudResult::LeaseAcquired {
+                            dataset_id: ds,
                             result: res,
-                            client: Arc::clone(&client),
-                            op_lock: Arc::clone(&op_lock),
+                            op_lock,
                         });
-                        if send_res.is_err() {
-                            if let Some((did, lid)) = fallback_release {
-                                spawn_release_lease_best_effort(did, lid, client, op_lock);
-                            }
-                        }
                         SignalToUI::set_ui_signal();
                     });
                 }
@@ -4057,7 +4144,7 @@ mod m1_curation_tests {
             dataset_id: lease_a.dataset_id.clone(),
             lease_id: lease_a.lease_id.clone(),
             client: Arc::clone(&alice),
-            op_lock: Arc::new(Mutex::new(LeaseOpState { released: false })),
+            op_lock: Arc::new(LeaseOpState::default()),
         });
 
         // 1. Account switch invalidation MUST release Alice's lease using Alice's client so Bob can acquire immediately.
@@ -4081,10 +4168,15 @@ mod m1_curation_tests {
         let old_gen = panel.curation_ui.cloud_gen;
         let (tx, rx) = mpsc::channel();
         panel.curation_ui.cloud_in_flight = Some((old_gen, rx));
+        let op_late = Arc::new(LeaseOpState::default());
         tx.send(CurationCloudResult::LeaseAcquired {
-            result: Ok(lease_late),
-            client: Arc::clone(&alice),
-            op_lock: Arc::new(Mutex::new(LeaseOpState { released: false })),
+            dataset_id: lease_late.dataset_id.clone(),
+            result: Ok(PendingLeaseGrant::new(
+                lease_late,
+                Arc::clone(&alice),
+                Arc::clone(&op_late),
+            )),
+            op_lock: op_late,
         })
         .unwrap();
         panel.curation_ui.invalidate_cloud_state(&mut cx, false);
@@ -4282,11 +4374,16 @@ mod m1_curation_tests {
 
         let (tx_lease, rx_lease) = mpsc::channel();
         panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx_lease));
+        let op_tab = Arc::new(LeaseOpState::default());
         tx_lease
             .send(CurationCloudResult::LeaseAcquired {
-                result: Ok(lease_a),
-                client: Arc::clone(&alice),
-                op_lock: Arc::new(Mutex::new(LeaseOpState { released: false })),
+                dataset_id: lease_a.dataset_id.clone(),
+                result: Ok(PendingLeaseGrant::new(
+                    lease_a,
+                    Arc::clone(&alice),
+                    Arc::clone(&op_tab),
+                )),
+                op_lock: op_tab,
             })
             .unwrap();
         panel.poll_curation_cloud(&mut cx);
@@ -4307,5 +4404,466 @@ mod m1_curation_tests {
         }
         assert!(bob_acquired, "in-flight lease arriving on Local tab must be released");
         server.stop();
+    }
+
+    fn read_http_request_head_and_body(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break raw.windows(4).position(|w| w == b"\r\n\r\n"),
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos);
+                    }
+                    if raw.len() > 64 * 1024 {
+                        break None;
+                    }
+                }
+                Err(_) => break None,
+            }
+        };
+        if let Some(pos) = header_end {
+            let head = String::from_utf8_lossy(&raw[..pos]);
+            let content_len = head
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let target = (pos + 4).saturating_add(content_len);
+            while raw.len() < target {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    #[test]
+    fn red_green_pr160_pending_lease_grant_releases_on_drop_and_account_switch() {
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let mut server =
+            dorobot_studio_core::local_cloud_demo_server::LocalCloudDemoServer::start()
+                .expect("start local cloud demo server");
+        let base_url = server.base_url().to_string();
+        let (alice_client, _) = CloudTaskClient::login_password(
+            &base_url,
+            "dora",
+            "dora123",
+            dorobot_studio_core::collection_task_client::CloudEndpointPolicy::default(),
+        )
+        .expect("dora client");
+        let alice = Arc::new(alice_client);
+        let (bob_client, _) = CloudTaskClient::login_password(
+            &base_url,
+            "bob",
+            "bob123",
+            dorobot_studio_core::collection_task_client::CloudEndpointPolicy::default(),
+        )
+        .expect("bob client");
+        let bob = Arc::new(bob_client);
+
+        let wait_bob_acquires = |ds: &str| {
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl {
+                if let Ok(lb) = bob.acquire_dataset_lease(ds, None, LEASE_TTL_MS) {
+                    let _ = bob.release_dataset_lease(ds, &lb.lease_id);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            panic!("bob could not acquire lease for {ds} after pending grant drop");
+        };
+
+        // (a) Panel Drop with buffered initial-acquire LeaseAcquired (no active_lease_owner).
+        let lease_drop = alice
+            .acquire_dataset_lease("ds-pr160-drop", None, LEASE_TTL_MS)
+            .expect("alice drop lease");
+        assert!(bob.acquire_dataset_lease("ds-pr160-drop", None, LEASE_TTL_MS).is_err());
+        {
+            let (_cx, mut panel) = setup_curation_panel();
+            let (tx, rx) = mpsc::channel();
+            panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx));
+            // Simulate worker sending AFTER UI poll saw Empty, right before panel drops.
+            tx.send(CurationCloudResult::LeaseAcquired {
+                dataset_id: "ds-pr160-drop".into(),
+                result: Ok(PendingLeaseGrant::new(
+                    lease_drop,
+                    Arc::clone(&alice),
+                    Arc::new(LeaseOpState::default()),
+                )),
+                op_lock: Arc::new(LeaseOpState::default()),
+            })
+            .unwrap();
+            assert!(panel.curation_ui.active_lease_owner.is_none());
+        }
+        wait_bob_acquires("ds-pr160-drop");
+
+        // (b) Account switch invalidation with buffered initial-acquire LeaseAcquired (no owner).
+        let lease_sw = alice
+            .acquire_dataset_lease("ds-pr160-switch", None, LEASE_TTL_MS)
+            .expect("alice switch lease");
+        assert!(bob.acquire_dataset_lease("ds-pr160-switch", None, LEASE_TTL_MS).is_err());
+        let (mut cx, mut panel) = setup_curation_panel();
+        let (tx_sw, rx_sw) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx_sw));
+        let op_sw = Arc::new(LeaseOpState::default());
+        tx_sw
+            .send(CurationCloudResult::LeaseAcquired {
+                dataset_id: "ds-pr160-switch".into(),
+                result: Ok(PendingLeaseGrant::new(
+                    lease_sw,
+                    Arc::clone(&alice),
+                    Arc::clone(&op_sw),
+                )),
+                op_lock: op_sw,
+            })
+            .unwrap();
+        panel.curation_ui.invalidate_cloud_state(&mut cx, false);
+        wait_bob_acquires("ds-pr160-switch");
+
+        // (c) Stale EditLocked and generic Err arriving after switching to Local or another dataset
+        //     must NOT set lease_locked_holder or overwrite panel.notice.
+        panel.curation_ui.source_tab = CurationSourceTab::Local;
+        panel.curation_ui.cloud_dataset_id = "ds-pr160-err".into();
+        panel.curation_ui.lease_locked_holder = None;
+        panel.notice = "existing notice".into();
+        panel.notice_error = false;
+        let (tx_e1, rx_e1) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx_e1));
+        tx_e1
+            .send(CurationCloudResult::LeaseAcquired {
+                dataset_id: "ds-pr160-err".into(),
+                result: Err(CloudTaskError::EditLocked {
+                    holder_subject: "alice".into(),
+                    expires_at_ms: 9_999_999_999_999.0,
+                }),
+                op_lock: Arc::new(LeaseOpState::default()),
+            })
+            .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert!(panel.curation_ui.lease_locked_holder.is_none());
+        assert_eq!(panel.notice, "existing notice");
+        assert!(!panel.notice_error);
+
+        panel.curation_ui.source_tab = CurationSourceTab::Cloud;
+        panel.curation_ui.cloud_dataset_id = "ds-new".into();
+        let (tx_e2, rx_e2) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx_e2));
+        tx_e2
+            .send(CurationCloudResult::LeaseAcquired {
+                dataset_id: "ds-old".into(),
+                result: Err(CloudTaskError::Unreachable),
+                op_lock: Arc::new(LeaseOpState::default()),
+            })
+            .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert!(panel.curation_ui.lease_locked_holder.is_none());
+        assert_eq!(panel.notice, "existing notice");
+        assert!(!panel.notice_error);
+
+        // (d) Server-returned lease.dataset_id mismatch during renew MUST be rejected and
+        //     released using an independent LeaseOpState so the still-active lease on
+        //     "ds-pr160-expected" stays intact and remains releasable on subsequent switch.
+        let expected_lease = alice
+            .acquire_dataset_lease("ds-pr160-expected", None, LEASE_TTL_MS)
+            .expect("alice expected lease");
+        assert!(bob
+            .acquire_dataset_lease("ds-pr160-expected", None, LEASE_TTL_MS)
+            .is_err());
+        let mut wrong_lease = alice
+            .acquire_dataset_lease("ds-pr160-wrong", None, LEASE_TTL_MS)
+            .expect("alice wrong lease");
+        assert!(bob
+            .acquire_dataset_lease("ds-pr160-wrong", None, LEASE_TTL_MS)
+            .is_err());
+        wrong_lease.dataset_revision = 99;
+        let owner_op_lock = Arc::new(LeaseOpState::default());
+        panel.curation_ui.source_tab = CurationSourceTab::Cloud;
+        panel.curation_ui.cloud_dataset_id = "ds-pr160-expected".into();
+        panel.curation_ui.cloud_remote_rev = 1;
+        panel.curation_ui.active_lease = Some(ActiveLeaseHandle {
+            dataset_id: expected_lease.dataset_id.clone(),
+            lease_id: expected_lease.lease_id.clone(),
+            holder_subject: expected_lease.holder_subject.clone(),
+            expires_at_ms: expected_lease.expires_at_ms,
+            last_heartbeat: Instant::now(),
+        });
+        panel.curation_ui.active_lease_owner = Some(LeaseOwnership {
+            dataset_id: expected_lease.dataset_id.clone(),
+            lease_id: expected_lease.lease_id.clone(),
+            client: Arc::clone(&alice),
+            op_lock: Arc::clone(&owner_op_lock),
+        });
+        let (tx_mismatch, rx_mismatch) = mpsc::channel();
+        panel.curation_ui.cloud_in_flight = Some((panel.curation_ui.cloud_gen, rx_mismatch));
+        let wrong_grant = pending_grant_for_renew(
+            "ds-pr160-expected",
+            &expected_lease.lease_id,
+            wrong_lease,
+            Arc::clone(&alice),
+            &owner_op_lock,
+        );
+        tx_mismatch
+            .send(CurationCloudResult::LeaseAcquired {
+                dataset_id: "ds-pr160-expected".into(),
+                result: Ok(wrong_grant),
+                op_lock: Arc::clone(&owner_op_lock),
+            })
+            .unwrap();
+        panel.poll_curation_cloud(&mut cx);
+        assert_eq!(panel.curation_ui.cloud_remote_rev, 1);
+        assert_eq!(
+            panel
+                .curation_ui
+                .active_lease
+                .as_ref()
+                .map(|l| l.dataset_id.as_str()),
+            Some("ds-pr160-expected")
+        );
+        assert!(
+            !owner_op_lock.released.load(Ordering::Acquire),
+            "mismatched renew reply must NOT mark active lease op_lock as released"
+        );
+        wait_bob_acquires("ds-pr160-wrong");
+        // Now switching/releasing active lease MUST still release "ds-pr160-expected".
+        panel.curation_ui.release_active_lease_best_effort();
+        assert!(owner_op_lock.released.load(Ordering::Acquire));
+        wait_bob_acquires("ds-pr160-expected");
+
+        // (e) Thread spawn failure during PendingLeaseGrant::drop must NOT panic.
+        let op_fail_spawn = Arc::new(LeaseOpState {
+            released: AtomicBool::new(false),
+            http_lock: Mutex::new(()),
+            spawn_override: Some(Arc::new(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated EAGAIN",
+                ))
+            })),
+        });
+        let dummy_lease = DatasetLeaseInfo {
+            dataset_id: "ds-pr160-spawn-fail".into(),
+            lease_id: "lease-spawn-fail".into(),
+            holder_subject: "dora".into(),
+            expires_at_ms: 9_999_999_999_999.0,
+            dataset_revision: 1,
+        };
+        let drop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let grant = PendingLeaseGrant::new(
+                dummy_lease,
+                Arc::clone(&alice),
+                Arc::clone(&op_fail_spawn),
+            );
+            drop(grant);
+        }));
+        assert!(drop_res.is_ok(), "PendingLeaseGrant::drop panicked on spawn failure");
+        assert!(op_fail_spawn.released.load(Ordering::Acquire));
+
+        server.stop();
+    }
+
+    #[test]
+    fn red_green_pr160_concurrent_renew_and_local_release_never_blocks_ui_thread() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        struct MockServerGuard {
+            stop: Arc<AtomicBool>,
+            post_release: Option<mpsc::Sender<()>>,
+            ui_polled: Option<mpsc::Sender<()>>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for MockServerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(tx) = self.post_release.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(tx) = self.ui_polled.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        let _bridge_guard = crate::CloudBridgeTestGuard::acquire();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://127.0.0.1:{port}");
+
+        let (post_entered_tx, post_entered_rx) = mpsc::channel();
+        let (post_release_tx, post_release_rx) = mpsc::channel();
+        let (del_entered_tx, del_entered_rx) = mpsc::channel();
+        let (ui_polled_tx, ui_polled_rx) = mpsc::channel();
+        let req_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log_srv = Arc::clone(&req_log);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_c = Arc::clone(&stop_srv);
+
+        let srv = thread::spawn(move || {
+            let mut post_tx = Some(post_entered_tx);
+            let mut post_rx = Some(post_release_rx);
+            let mut del_tx = Some(del_entered_tx);
+            let mut ui_rx = Some(ui_polled_rx);
+            while !stop_srv_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req = read_http_request_head_and_body(&mut stream);
+                        let first_line = req.lines().next().unwrap_or("").to_string();
+                        if first_line.starts_with("POST ") {
+                            req_log_srv.lock().unwrap().push("POST".into());
+                            if let Some(tx) = post_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = post_rx.take() {
+                                let _ = rx.recv_timeout(Duration::from_secs(3));
+                            }
+                            let body = serde_json::json!({
+                                "dataset_id": "ds-race",
+                                "lease_id": "lease-1",
+                                "holder_subject": "dora",
+                                "expires_at_ms": 9_999_999_999_999.0,
+                                "dataset_revision": 2
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if first_line.starts_with("DELETE ") {
+                            req_log_srv.lock().unwrap().push("DELETE".into());
+                            if let Some(tx) = del_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            // Hold DELETE open until UI poll completes (proves UI is NOT blocked on http_lock).
+                            if let Some(rx) = ui_rx.take() {
+                                let _ = rx.recv_timeout(Duration::from_secs(3));
+                            }
+                            let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut srv_guard = MockServerGuard {
+            stop: Arc::clone(&stop_srv),
+            post_release: Some(post_release_tx),
+            ui_polled: Some(ui_polled_tx),
+            handle: Some(srv),
+        };
+
+        let client = Arc::new(CloudTaskClient::new(&base_url, "tok-race").expect("client"));
+        let op_lock = Arc::new(LeaseOpState::default());
+        dorobot_studio_core::cloud_bridge::publish_session(
+            base_url.clone(),
+            "tok-race".into(),
+            Some("dora".into()),
+            true,
+            false,
+            "ok".into(),
+            1,
+        );
+        let (mut cx, mut panel) = setup_curation_panel();
+        panel.section = Section::Data;
+        panel.pull_cloud_bridge();
+        panel.sync_curation_cloud_session_scope(&mut cx);
+        panel.curation_ui.source_tab = CurationSourceTab::Cloud;
+        panel.curation_ui.cloud_dataset_id = "ds-race".into();
+        panel.curation_ui.active_lease = Some(ActiveLeaseHandle {
+            dataset_id: "ds-race".into(),
+            lease_id: "lease-1".into(),
+            holder_subject: "dora".into(),
+            expires_at_ms: 9_999_999_999_999.0,
+            // Force immediate heartbeat renewal inside sync_curation_ui.
+            last_heartbeat: Instant::now() - Duration::from_secs(21),
+        });
+        panel.curation_ui.active_lease_owner = Some(LeaseOwnership {
+            dataset_id: "ds-race".into(),
+            lease_id: "lease-1".into(),
+            client: Arc::clone(&client),
+            op_lock: Arc::clone(&op_lock),
+        });
+        let local_btn = c_btn(&mut cx, "Local", true);
+        panel.curation_ui.btn_source_local = Some(local_btn.clone());
+
+        // 1. Trigger renew POST and pause server inside POST.
+        let snap = RoboticsSnapshot::default();
+        panel.sync_curation_ui(&mut cx, &snap);
+        post_entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("renew POST must enter mock server");
+
+        // 2. Click Local while renew POST holds http_lock: spawns release thread waiting on http_lock.
+        let acts = cx.capture_actions(|cx| {
+            cx.widget_action(local_btn.widget_uid(), ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        assert!(panel.handle_curation_actions(&mut cx, &acts, &snap));
+        assert_eq!(panel.curation_ui.source_tab, CurationSourceTab::Local);
+        assert!(panel.curation_ui.active_lease_owner.is_none());
+        assert!(op_lock.released.load(Ordering::Acquire));
+
+        // 3. Release POST and wait until DELETE enters (and stays paused holding http_lock!).
+        if let Some(tx) = srv_guard.post_release.take() {
+            tx.send(()).unwrap();
+        }
+        del_entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("DELETE must enter mock server after POST finishes");
+
+        // 4. Bounded poll until the renew worker's LeaseAcquired reply arrives while DELETE
+        //    remains paused holding http_lock; each UI poll must complete without blocking (< 1s).
+        let poll_deadline = Instant::now() + Duration::from_secs(2);
+        let mut max_poll_elapsed = Duration::ZERO;
+        while panel.curation_ui.cloud_in_flight.is_some() && Instant::now() < poll_deadline {
+            let t0 = Instant::now();
+            panel.poll_curation_cloud(&mut cx);
+            max_poll_elapsed = max_poll_elapsed.max(t0.elapsed());
+            if panel.curation_ui.cloud_in_flight.is_some() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            panel.curation_ui.cloud_in_flight.is_none(),
+            "renew LeaseAcquired reply must be drained by poll_curation_cloud while DELETE is paused"
+        );
+        if let Some(tx) = srv_guard.ui_polled.take() {
+            let _ = tx.send(());
+        }
+        assert!(
+            max_poll_elapsed < Duration::from_secs(1),
+            "UI thread blocked on release HTTP lock for {max_poll_elapsed:?}"
+        );
+        assert!(panel.curation_ui.active_lease.is_none());
+        assert!(panel.curation_ui.active_lease_owner.is_none());
+
+        // Give server a brief moment to finish writing 204 and confirm no extra renew fires.
+        thread::sleep(Duration::from_millis(80));
+        panel.sync_curation_ui(&mut cx, &snap);
+        drop(srv_guard);
+
+        let log = req_log.lock().unwrap().clone();
+        assert_eq!(log, vec!["POST", "DELETE"], "unexpected HTTP sequence: {log:?}");
     }
 }
