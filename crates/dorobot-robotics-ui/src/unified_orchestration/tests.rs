@@ -14,6 +14,7 @@ use dorobot_sim_protocol::{
     read_frame, write_frame, DsimFrame, TAG_IMAGE, TAG_JOINT_COMMAND, TAG_JOINT_STATE,
 };
 use serde_json::{json, Value};
+use std::sync::mpsc;
 use std::{
     fs,
     io::{Read, Write},
@@ -79,6 +80,10 @@ fn s3_unified_orch_error_contract_table() {
         (
             UnifiedOrchError::EstopLatched,
             (423, "E_ESTOP_LATCHED", false),
+        ),
+        (
+            UnifiedOrchError::StopUnconfirmed("unconfirmed".into()),
+            (503, "E_STOP_UNCONFIRMED", true),
         ),
         (UnifiedOrchError::Cancelled, (499, "E_CANCELLED", true)),
         (
@@ -6001,6 +6006,1035 @@ fn red_green_pr156_external_arp_noop_abort_paths() {
     dorobot_studio_core::whole_body::clear_host_estop();
     svc.shutdown();
     stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[derive(Default)]
+struct DsimBarrierHooks {
+    fail_estop: AtomicBool,
+    pause_barriers: Mutex<std::collections::VecDeque<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    estop_barrier: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    rearm_barrier: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    reset_barrier: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+}
+
+struct BarrierDsimGuard {
+    stop: Arc<AtomicBool>,
+    unblock: Vec<mpsc::Sender<()>>,
+    ctrl_thread: Option<thread::JoinHandle<()>>,
+    data_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for BarrierDsimGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        for tx in self.unblock.drain(..) {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.ctrl_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.data_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_barrier_mock_dsim(
+    backend_id: &'static str,
+) -> (
+    u16,
+    u16,
+    Arc<Mutex<Vec<String>>>,
+    Arc<DsimBarrierHooks>,
+    BarrierDsimGuard,
+) {
+    let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+    let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let data_port = data_listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+    let phase = Arc::new(Mutex::new("ready".to_string()));
+    let ack = Arc::new(Mutex::new(0u64));
+    let hooks = Arc::new(DsimBarrierHooks::default());
+
+    let spec = profile_control_spec("unitree_g1_23dof_dex1").unwrap();
+    let jnames: Vec<String> = spec.joint_names.iter().map(|s| s.to_string()).collect();
+
+    let stop_c = Arc::clone(&stop);
+    let actions_c = Arc::clone(&actions);
+    let phase_c = Arc::clone(&phase);
+    let ack_c = Arc::clone(&ack);
+    let hooks_c = Arc::clone(&hooks);
+    let ctrl_thread = thread::spawn(move || {
+        ctrl_listener.set_nonblocking(true).unwrap();
+        while !stop_c.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = ctrl_listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            // Explicitly restore blocking mode on accepted sockets (Linux/Windows accept parity).
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break raw.windows(4).position(|w| w == b"\r\n\r\n"),
+                    Ok(n) => {
+                        raw.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos);
+                        }
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let mut req_body = String::new();
+            let mut first = String::new();
+            if let Some(pos) = header_end {
+                let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
+                first = head.lines().next().unwrap_or("").to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let target = (pos + 4).saturating_add(content_len);
+                while raw.len() < target {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                req_body =
+                    String::from_utf8_lossy(&raw[(pos + 4)..raw.len().min(target)]).into_owned();
+            }
+            let body = if first.starts_with("GET /capabilities ") {
+                json!({
+                    "protocol_version": 1,
+                    "backend_id": backend_id,
+                    "robot_id": "unitree_g1_23dof_dex1",
+                    "joint_names": jnames,
+                    "cameras": [],
+                    "transports": ["tcp-framed"],
+                    "capabilities": {"reset": true, "pause_step": true, "record_episode": true, "export_lerobot_v3": false, "remote_host": true, "estop": true},
+                    "data_port": data_port
+                })
+            } else if first.starts_with("POST ") {
+                let action = serde_json::from_str::<Value>(&req_body)
+                    .ok()
+                    .and_then(|v| v.get("action").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                let barrier = match action.as_str() {
+                    "pause" => hooks_c
+                        .pause_barriers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front(),
+                    "estop" => hooks_c.estop_barrier.lock().unwrap_or_else(|e| e.into_inner()).take(),
+                    "rearm" => hooks_c.rearm_barrier.lock().unwrap_or_else(|e| e.into_inner()).take(),
+                    "reset" => hooks_c.reset_barrier.lock().unwrap_or_else(|e| e.into_inner()).take(),
+                    _ => None,
+                };
+                if let Some((entered_tx, release_rx)) = barrier {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(4));
+                }
+                actions_c.lock().unwrap_or_else(|e| e.into_inner()).push(action.clone());
+                let mut a = ack_c.lock().unwrap_or_else(|e| e.into_inner());
+                *a += 1;
+                if action == "estop" && hooks_c.fail_estop.load(Ordering::Acquire) {
+                    let cur_phase = phase_c.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    json!({
+                        "ok": false,
+                        "code": "ESTOP_REJECTED",
+                        "reason": "injected stop failure",
+                        "snapshot": {
+                            "version": 1,
+                            "phase": cur_phase,
+                            "message": "stop failed",
+                            "ack": *a,
+                            "control_epoch": 2,
+                            "reset_id": 1,
+                            "sim_tick": 0,
+                            "paused": false,
+                            "estop_latched": false,
+                            "recorded_frames": 0,
+                            "saved_episodes": 0,
+                            "task_success": false
+                        }
+                    })
+                } else {
+                    let mut ph = phase_c.lock().unwrap_or_else(|e| e.into_inner());
+                    if action == "estop" {
+                        *ph = "estopped".into();
+                    } else if action == "rearm" || action == "reset" {
+                        *ph = "ready".into();
+                    }
+                    let estop_latched = *ph == "estopped";
+                    let cur_phase = ph.clone();
+                    drop(ph);
+                    json!({
+                        "ok": true,
+                        "code": "OK",
+                        "snapshot": {
+                            "version": 1,
+                            "phase": cur_phase,
+                            "message": "ok",
+                            "ack": *a,
+                            "control_epoch": 2,
+                            "reset_id": 1,
+                            "sim_tick": 0,
+                            "paused": false,
+                            "estop_latched": estop_latched,
+                            "recorded_frames": 0,
+                            "saved_episodes": 0,
+                            "task_success": false
+                        }
+                    })
+                }
+            } else {
+                let cur_phase = phase_c.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let estop_latched = cur_phase == "estopped";
+                let a = *ack_c.lock().unwrap_or_else(|e| e.into_inner());
+                json!({
+                    "version": 1,
+                    "phase": cur_phase,
+                    "message": "status",
+                    "ack": a,
+                    "control_epoch": 1,
+                    "reset_id": 0,
+                    "sim_tick": 0,
+                    "paused": false,
+                    "estop_latched": estop_latched,
+                    "recorded_frames": 0,
+                    "saved_episodes": 0,
+                    "task_success": false
+                })
+            };
+            let s = body.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                s.len(),
+                s
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let stop_d = Arc::clone(&stop);
+    let data_thread = thread::spawn(move || {
+        data_listener.set_nonblocking(true).unwrap();
+        let mut kept_streams = Vec::new();
+        while !stop_d.load(Ordering::Acquire) {
+            match data_listener.accept() {
+                Ok((stream, _)) => kept_streams.push(stream),
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    });
+    let guard = BarrierDsimGuard {
+        stop,
+        unblock: Vec::new(),
+        ctrl_thread: Some(ctrl_thread),
+        data_thread: Some(data_thread),
+    };
+    (ctrl_port, data_port, actions, hooks, guard)
+}
+
+#[test]
+fn red_green_pr159_duplicate_rearm_with_same_host_epoch_runs_backend_rpc_once() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ctrl_port, data_port, dsim_actions, dsim_hooks, mut dsim_guard) =
+        spawn_barrier_mock_dsim("mock-dsim-pr159");
+    let (ws_url, zenoh_ep, ops, _vv, arp_stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("unitree_g1_23dof_dex1");
+    let mut svc = UnifiedOrchService::new();
+    hooks
+        .svc_rx_counter
+        .lock()
+        .unwrap()
+        .replace(svc.robot_state_rx_counter());
+    svc.dispatch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: Some(format!("127.0.0.1:{ctrl_port},{data_port}")),
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-pr159-dup".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "unitree_g1_23dof_dex1".into(),
+    });
+    wait_for(&mut svc, Duration::from_secs(6), "pr159-dup connected", |s| {
+        s.dsim_connected && s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // 1. Trigger host + backend E-STOP and wait for confirmed estop on both DSIM and ARP.
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("pr159_dup_rearm");
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "pr159-dup estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    let dsim_rearm_before = dsim_actions.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|a| a.as_str() == "rearm").count();
+    let dsim_reset_before = dsim_actions.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|a| a.as_str() == "reset").count();
+    let arp_rearm_before = ops.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|o| o.as_str() == "rearm").count();
+
+    // 2. Queue TWO RearmWithHostEpoch { expected_epoch: e1 } back-to-back.
+    //    Both must succeed, yet backend DSIM/ARP rearm RPCs must execute exactly ONCE.
+    let rx_a = svc.dispatch_with_reply(UnifiedOrchIntent::RearmWithHostEpoch {
+        expected_epoch: e1,
+    });
+    let rx_b = svc.dispatch_with_reply(UnifiedOrchIntent::RearmWithHostEpoch {
+        expected_epoch: e1,
+    });
+    let res_a = rx_a.recv_timeout(Duration::from_secs(4)).expect("reply A");
+    let res_b = rx_b.recv_timeout(Duration::from_secs(4)).expect("reply B");
+    assert!(res_a.is_ok(), "first rearm must succeed: {res_a:?}");
+    assert!(res_b.is_ok(), "duplicate same-epoch rearm must return idempotent Ok: {res_b:?}");
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+    assert_eq!(
+        dsim_actions.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|a| a.as_str() == "rearm").count() - dsim_rearm_before,
+        1,
+        "DSIM rearm RPC must run exactly once for duplicate same-epoch requests"
+    );
+    assert_eq!(
+        dsim_actions.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|a| a.as_str() == "reset").count() - dsim_reset_before,
+        1,
+        "DSIM reset RPC must run exactly once for duplicate same-epoch requests"
+    );
+    assert_eq!(
+        ops.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|o| o.as_str() == "rearm").count() - arp_rearm_before,
+        1,
+        "ARP rearm RPC must run exactly once for duplicate same-epoch requests"
+    );
+
+    // 2b. Two-phase pause barrier so `SendDsimControl("pause")` #2 and the duplicate
+    //     `RearmWithHostEpoch` are popped into the SAME worker batch: the remote ESTOPPED
+    //     frame is published strictly AFTER batch 1's tick() and BEFORE Verify/Rearm runs.
+    let (p1_entered_tx, p1_entered_rx) = mpsc::channel();
+    let (p1_release_tx, p1_release_rx) = mpsc::channel();
+    let (p2_entered_tx, p2_entered_rx) = mpsc::channel();
+    let (p2_release_tx, p2_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(p1_release_tx.clone());
+    dsim_guard.unblock.push(p2_release_tx.clone());
+    {
+        let mut q = dsim_hooks.pause_barriers.lock().unwrap();
+        q.push_back((p1_entered_tx, p1_release_rx));
+        q.push_back((p2_entered_tx, p2_release_rx));
+    }
+    svc.dispatch(UnifiedOrchIntent::SendDsimControl("pause".into()));
+    p1_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must pause inside DSIM pause RPC #1");
+    // Queue pause #2 and duplicate RearmWithHostEpoch together while batch 1 is blocked.
+    svc.dispatch(UnifiedOrchIntent::SendDsimControl("pause".into()));
+    let rx_remote_estop = svc.dispatch_with_reply(UnifiedOrchIntent::RearmWithHostEpoch {
+        expected_epoch: e1,
+    });
+    let _ = p1_release_tx.send(());
+    p2_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must enter DSIM pause RPC #2 in the same batch as rearm");
+    let rx_cnt = hooks.svc_rx_counter.lock().unwrap().clone();
+    let before_rx = rx_cnt.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
+    let ns = hooks.mono_ns.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
+    publish_robot_state_estop(
+        &z_sess,
+        "unitree_g1_23dof_dex1",
+        "mock-ext-boot",
+        ns,
+        "pr159-dup-remote-estop",
+        true,
+    );
+    wait_rx_counter(&rx_cnt, before_rx + 1);
+    let _ = p2_release_tx.send(());
+    let res_remote_estop = rx_remote_estop
+        .recv_timeout(Duration::from_secs(4))
+        .expect("remote estop reply");
+    assert!(
+        matches!(res_remote_estop, Err(UnifiedOrchError::EstopLatched)),
+        "queued remote ESTOPPED frame must block idempotent rearm skip: {res_remote_estop:?}"
+    );
+    let snap_after_remote = wait_for(&mut svc, Duration::from_secs(4), "pr159-dup remote estopped", |s| {
+        s.arp_state == ArpState::Estopped
+    });
+    assert_eq!(snap_after_remote.arp_state, ArpState::Estopped);
+    assert_eq!(
+        dsim_actions.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|a| a.as_str() == "rearm").count() - dsim_rearm_before,
+        1
+    );
+    assert_eq!(
+        ops.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|o| o.as_str() == "rearm").count() - arp_rearm_before,
+        1
+    );
+
+    // 3a. Fail-closed: when host latch is cleared at newer epoch e2 != e1, stale e1 MUST be rejected.
+    let e2 = dorobot_studio_core::whole_body::trigger_host_estop("pr159_dup_newer");
+    assert!(dorobot_studio_core::whole_body::clear_host_estop_if_epoch(e2));
+    let res_stale = svc
+        .dispatch_with_reply(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e1 })
+        .recv_timeout(Duration::from_secs(4))
+        .expect("stale reply");
+    assert!(
+        matches!(res_stale, Err(UnifiedOrchError::EstopLatched)),
+        "mismatched cleared epoch must fail closed: {res_stale:?}"
+    );
+    assert_eq!(
+        dsim_actions.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|a| a.as_str() == "rearm").count() - dsim_rearm_before,
+        1
+    );
+    assert_eq!(
+        ops.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|o| o.as_str() == "rearm").count() - arp_rearm_before,
+        1
+    );
+
+    // 3b. Fail-closed: when host latch is cleared at e2 but backend is still Estopped,
+    //     RearmWithHostEpoch { expected_epoch: e2 } MUST be rejected without sending rearm RPCs.
+    svc.dispatch(UnifiedOrchIntent::TriggerEstop);
+    wait_for(&mut svc, Duration::from_secs(4), "pr159-dup backend-only estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+    let res_backend_estop = svc
+        .dispatch_with_reply(UnifiedOrchIntent::RearmWithHostEpoch { expected_epoch: e2 })
+        .recv_timeout(Duration::from_secs(4))
+        .expect("backend estop reply");
+    assert!(
+        matches!(res_backend_estop, Err(UnifiedOrchError::EstopLatched)),
+        "backend-still-estopped must fail closed even when host latch is clear: {res_backend_estop:?}"
+    );
+    assert_eq!(
+        dsim_actions.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|a| a.as_str() == "rearm").count() - dsim_rearm_before,
+        1
+    );
+    assert_eq!(
+        ops.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|o| o.as_str() == "rearm").count() - arp_rearm_before,
+        1
+    );
+
+    dorobot_studio_core::whole_body::clear_host_estop();
+    svc.shutdown();
+    arp_stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_pr159_entrypoint_post_clear_retry_skips_redundant_rearm_and_allows_backend_only_estop() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ctrl_port, data_port, dsim_actions, dsim_hooks, mut dsim_guard) =
+        spawn_barrier_mock_dsim("mock-dsim-pr159-entry");
+    let (ws_url, zenoh_ep, ops, _vv, arp_stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("unitree_g1_23dof_dex1");
+    let rt = crate::plugin_runtime::PluginRuntimeHandle::isolated_live();
+    let shared = match &rt {
+        crate::plugin_runtime::PluginRuntimeHandle::Live(inner) => {
+            let g = inner.lock().unwrap();
+            hooks
+                .svc_rx_counter
+                .lock()
+                .unwrap()
+                .replace(g.unified_orch.robot_state_rx_counter());
+            g.unified_orch.shared_snapshot()
+        }
+        #[cfg(test)]
+        _ => unreachable!(),
+    };
+    let wait_shared = |label: &str, pred: fn(&UnifiedOrchSnapshot) -> bool| {
+        let dl = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < dl {
+            let snap = shared.read().unwrap().clone();
+            if pred(&snap) {
+                return snap;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {label}: {:?}", shared.read().unwrap());
+    };
+    let wait_ticket = |ticket: &crate::HostRearmTicket| {
+        let dl = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < dl {
+            if let Some(res) = ticket.try_result() {
+                return res;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for HostRearmTicket");
+    };
+    let count_dsim = |action: &str| {
+        dsim_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|a| a.as_str() == action)
+            .count()
+    };
+    let count_arp = |op: &str| {
+        ops.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|o| o.as_str() == op)
+            .count()
+    };
+
+    rt.dispatch_orch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: Some(format!("127.0.0.1:{ctrl_port},{data_port}")),
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-pr159-entry".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "unitree_g1_23dof_dex1".into(),
+    });
+    wait_shared("entrypoint connected", |s| {
+        s.dsim_connected && s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // 1. Trigger host + backend estop, rearm through production entrypoint.
+    let e1 = dorobot_studio_core::whole_body::trigger_host_estop("pr159_entry_rearm");
+    rt.dispatch_orch(UnifiedOrchIntent::TriggerEstop);
+    wait_shared("entrypoint estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    let dsim_rearm_before = count_dsim("rearm");
+    let dsim_reset_before = count_dsim("reset");
+    let arp_rearm_before = count_arp("rearm");
+
+    let ticket1 = rt
+        .request_tracked_host_rearm(e1)
+        .expect("first rearm request succeeds")
+        .expect("active estopped backend must return ticket");
+    assert_eq!(wait_ticket(&ticket1), Ok(()));
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 1);
+    assert_eq!(count_dsim("reset") - dsim_reset_before, 1);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 1);
+
+    // 2. Post-clear retry through production entrypoint MUST route through worker
+    //    (VerifyAlreadyCleared), return Ok(()), and emit zero extra rearm/reset RPCs.
+    let ticket_verify = rt
+        .request_tracked_host_rearm(e1)
+        .expect("second post-clear rearm request should queue worker verification")
+        .expect("active session must verify via worker instead of UI short-circuit");
+    assert_eq!(wait_ticket(&ticket_verify), Ok(()));
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 1);
+    assert_eq!(count_dsim("reset") - dsim_reset_before, 1);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 1);
+
+    // 3. P1 #1 reproducer A: TriggerEstop paused inside DSIM stop RPC (`estop_pending` already
+    //    false, published snapshot still shows Connected/ready/stop_confirmed=true). Production
+    //    entrypoint MUST wait for worker and report E_STOP_UNCONFIRMED (never Ok(None)).
+    dsim_hooks.fail_estop.store(true, Ordering::Release);
+    hooks.fail_estop_vendor.store(true, Ordering::Release);
+    let (estop_entered_tx, estop_entered_rx) = mpsc::channel();
+    let (estop_release_tx, estop_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(estop_release_tx.clone());
+    *dsim_hooks.estop_barrier.lock().unwrap() = Some((estop_entered_tx, estop_release_rx));
+    rt.dispatch_orch(UnifiedOrchIntent::TriggerEstop);
+    estop_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must pause inside DSIM estop RPC");
+    let ticket_estop_race = rt
+        .request_tracked_host_rearm(e1)
+        .expect("race rearm should queue behind in-flight stop RPC")
+        .expect("must NOT return Ok(None) while stop RPC is in flight");
+    assert_eq!(
+        ticket_estop_race.try_result(),
+        None,
+        "verification must stay pending until paused stop RPC finishes"
+    );
+    let _ = estop_release_tx.send(());
+    let estop_race_err = wait_ticket(&ticket_estop_race)
+        .expect_err("failed in-flight stop must reject rearm verification");
+    assert!(
+        estop_race_err.contains("E_STOP_UNCONFIRMED"),
+        "expected E_STOP_UNCONFIRMED, got: {estop_race_err}"
+    );
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 1);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 1);
+
+    // Recover cleanly back to Connected (counts -> 2).
+    dsim_hooks.fail_estop.store(false, Ordering::Release);
+    hooks.fail_estop_vendor.store(false, Ordering::Release);
+    rt.dispatch_orch(UnifiedOrchIntent::TriggerEstop);
+    wait_shared("entrypoint recovered estop", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    let ticket_rec = rt
+        .request_tracked_host_rearm(e1)
+        .expect("recover rearm succeeds")
+        .expect("recover rearm ticket");
+    assert_eq!(wait_ticket(&ticket_rec), Ok(()));
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 2);
+    assert_eq!(count_dsim("reset") - dsim_reset_before, 2);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 2);
+
+    // 4. P1 #1 reproducer B: two-phase pause barrier puts pause #2 and VerifyAlreadyCleared
+    //    in the SAME worker batch so tick() cannot run between publishing the remote ESTOPPED
+    //    frame and VerifyAlreadyCleared draining robot_state_sub.
+    let (p1_entered_tx, p1_entered_rx) = mpsc::channel();
+    let (p1_release_tx, p1_release_rx) = mpsc::channel();
+    let (p2_entered_tx, p2_entered_rx) = mpsc::channel();
+    let (p2_release_tx, p2_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(p1_release_tx.clone());
+    dsim_guard.unblock.push(p2_release_tx.clone());
+    {
+        let mut q = dsim_hooks.pause_barriers.lock().unwrap();
+        q.push_back((p1_entered_tx, p1_release_rx));
+        q.push_back((p2_entered_tx, p2_release_rx));
+    }
+    rt.dispatch_orch(UnifiedOrchIntent::SendDsimControl("pause".into()));
+    p1_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must pause inside DSIM pause RPC #1");
+    rt.dispatch_orch(UnifiedOrchIntent::SendDsimControl("pause".into()));
+    let ticket_remote = rt
+        .request_tracked_host_rearm(e1)
+        .expect("remote-estop verify queues in same batch as pause #2")
+        .expect("must return ticket to inspect inbox in worker");
+    let _ = p1_release_tx.send(());
+    p2_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must enter DSIM pause RPC #2 in the same batch as verify");
+    let rx_cnt = hooks.svc_rx_counter.lock().unwrap().clone();
+    let before_rx = rx_cnt.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
+    let ns = hooks.mono_ns.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
+    publish_robot_state_estop(
+        &z_sess,
+        "unitree_g1_23dof_dex1",
+        "mock-ext-boot",
+        ns,
+        "pr159-entry-remote-estop",
+        true,
+    );
+    wait_rx_counter(&rx_cnt, before_rx + 1);
+    let _ = p2_release_tx.send(());
+    let remote_err = wait_ticket(&ticket_remote)
+        .expect_err("queued remote ESTOPPED frame must fail VerifyAlreadyCleared");
+    assert!(
+        remote_err.contains("E_ESTOP_LATCHED"),
+        "expected E_ESTOP_LATCHED, got: {remote_err}"
+    );
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 2);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 2);
+
+    // 5. P2 #1: two concurrent backend-only rearms via production entrypoint while 1st rearm RPC
+    //    is paused MUST both succeed while executing DSIM rearm/reset and ARP rearm only ONCE.
+    rt.dispatch_orch(UnifiedOrchIntent::TriggerEstop);
+    wait_shared("entrypoint backend-only estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+    let (rearm_entered_tx, rearm_entered_rx) = mpsc::channel();
+    let (rearm_release_tx, rearm_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(rearm_release_tx.clone());
+    *dsim_hooks.rearm_barrier.lock().unwrap() = Some((rearm_entered_tx, rearm_release_rx));
+    let t_bo1 = rt
+        .request_tracked_host_rearm(e1)
+        .expect("backend-only rearm 1 succeeds")
+        .expect("backend-only estop must dispatch ticket 1");
+    rearm_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must pause inside first backend-only rearm RPC");
+    let t_bo2 = rt
+        .request_tracked_host_rearm(e1)
+        .expect("backend-only rearm 2 succeeds")
+        .expect("backend-only estop must dispatch ticket 2");
+    let _ = rearm_release_tx.send(());
+    assert_eq!(wait_ticket(&t_bo1), Ok(()));
+    assert_eq!(wait_ticket(&t_bo2), Ok(()));
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 3);
+    assert_eq!(count_dsim("reset") - dsim_reset_before, 3);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 3);
+
+    // 6. P1 #1 (stale backend-only rearm queued behind a new remote ESTOPPED frame):
+    //    t_a and t_b capture the same backend_estop_epoch; after t_a succeeds and a new
+    //    remote ESTOPPED arrives before t_b runs, t_b MUST return E_ESTOP_LATCHED with zero
+    //    extra rearm RPCs (never clearing the new remote E-STOP).
+    rt.dispatch_orch(UnifiedOrchIntent::TriggerEstop);
+    wait_shared("entrypoint step6 estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+    let (r6_entered_tx, r6_entered_rx) = mpsc::channel();
+    let (r6_release_tx, r6_release_rx) = mpsc::channel();
+    let (p6_entered_tx, p6_entered_rx) = mpsc::channel();
+    let (p6_release_tx, p6_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(r6_release_tx.clone());
+    dsim_guard.unblock.push(p6_release_tx.clone());
+    *dsim_hooks.rearm_barrier.lock().unwrap() = Some((r6_entered_tx, r6_release_rx));
+    dsim_hooks
+        .pause_barriers
+        .lock()
+        .unwrap()
+        .push_back((p6_entered_tx, p6_release_rx));
+    let t_a = rt
+        .request_tracked_host_rearm(e1)
+        .expect("step6 rearm a")
+        .expect("step6 ticket a");
+    r6_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must pause inside step6 rearm a");
+    rt.dispatch_orch(UnifiedOrchIntent::SendDsimControl("pause".into()));
+    let t_b = rt
+        .request_tracked_host_rearm(e1)
+        .expect("step6 rearm b")
+        .expect("step6 ticket b");
+    let _ = r6_release_tx.send(());
+    p6_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker must enter pause between t_a and t_b");
+    let rx_cnt6 = hooks.svc_rx_counter.lock().unwrap().clone();
+    let before_rx6 = rx_cnt6.as_ref().map_or(0, |c| c.load(Ordering::Acquire));
+    let ns6 = hooks.mono_ns.fetch_add(1_000_000, Ordering::SeqCst) + 1_000_000;
+    publish_robot_state_estop(
+        &z_sess,
+        "unitree_g1_23dof_dex1",
+        "mock-ext-boot",
+        ns6,
+        "pr159-step6-new-remote-estop",
+        true,
+    );
+    wait_rx_counter(&rx_cnt6, before_rx6 + 1);
+    let _ = p6_release_tx.send(());
+    assert_eq!(wait_ticket(&t_a), Ok(()));
+    let tb_err = wait_ticket(&t_b)
+        .expect_err("stale backend-only rearm must NOT clear a newer remote E-STOP");
+    assert!(
+        tb_err.contains("E_ESTOP_LATCHED"),
+        "expected E_ESTOP_LATCHED for stale t_b, got: {tb_err}"
+    );
+    wait_shared("step6 stays estopped", |s| s.arp_state == ArpState::Estopped);
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 4);
+    assert_eq!(count_dsim("reset") - dsim_reset_before, 4);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 4);
+
+    // 7. P2 #1: once e2 is triggered and cleared (!host_latched, host_epoch == e2 > e1),
+    //    stale expected_epoch e1 MUST be rejected unconditionally at the production entrypoint
+    //    both while backend is Estopped and after backend recovers.
+    let e2 = dorobot_studio_core::whole_body::trigger_host_estop("pr159_step7_newer");
+    assert!(dorobot_studio_core::whole_body::clear_host_estop_if_epoch(e2));
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+    let stale_while_estopped = match rt.request_tracked_host_rearm(e1) {
+        Ok(t) => panic!("stale e1 while backend estopped must fail closed, got ticket: {}", t.is_some()),
+        Err(e) => e,
+    };
+    assert!(
+        stale_while_estopped.contains("E_ESTOP_LATCHED"),
+        "expected E_ESTOP_LATCHED, got: {stale_while_estopped}"
+    );
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 4);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 4);
+
+    let t_rec_e2 = rt
+        .request_tracked_host_rearm(e2)
+        .expect("current e2 should recover backend")
+        .expect("backend estopped ticket");
+    assert_eq!(wait_ticket(&t_rec_e2), Ok(()));
+    assert_eq!(count_dsim("rearm") - dsim_rearm_before, 5);
+    assert_eq!(count_arp("rearm") - arp_rearm_before, 5);
+
+    let stale_while_clear = match rt.request_tracked_host_rearm(e1) {
+        Ok(t) => panic!("stale e1 while backend clear must fail closed, got ticket: {}", t.is_some()),
+        Err(e) => e,
+    };
+    assert!(
+        stale_while_clear.contains("E_ESTOP_LATCHED"),
+        "expected E_ESTOP_LATCHED, got: {stale_while_clear}"
+    );
+
+    dorobot_studio_core::whole_body::clear_host_estop();
+    if let crate::plugin_runtime::PluginRuntimeHandle::Live(inner) = &rt {
+        inner.lock().unwrap().unified_orch.shutdown();
+    }
+    arp_stop.store(true, Ordering::Release);
+    let _ = ws_thread.join();
+    drop(z_sess);
+}
+
+#[test]
+fn red_green_pr159_in_rpc_relatch_and_mid_rpc_estop_block_redundant_rearm() {
+    let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let (ctrl_port, data_port, dsim_actions, dsim_hooks, mut dsim_guard) =
+        spawn_barrier_mock_dsim("mock-dsim-pr159-mid-rpc");
+    let (ws_url, zenoh_ep, ops, _vv, arp_stop, ws_thread, z_sess, hooks) =
+        spawn_mock_external_arp_zenoh_with_hooks("unitree_g1_23dof_dex1");
+    let rt = crate::plugin_runtime::PluginRuntimeHandle::isolated_live();
+    let shared = match &rt {
+        crate::plugin_runtime::PluginRuntimeHandle::Live(inner) => {
+            let g = inner.lock().unwrap();
+            hooks
+                .svc_rx_counter
+                .lock()
+                .unwrap()
+                .replace(g.unified_orch.robot_state_rx_counter());
+            g.unified_orch.shared_snapshot()
+        }
+        #[cfg(test)]
+        _ => unreachable!(),
+    };
+    let wait_shared = |label: &str, pred: fn(&UnifiedOrchSnapshot) -> bool| {
+        let dl = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < dl {
+            let snap = shared.read().unwrap().clone();
+            if pred(&snap) {
+                return snap;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {label}: {:?}", shared.read().unwrap());
+    };
+    let wait_ticket = |ticket: &crate::HostRearmTicket| {
+        let dl = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < dl {
+            if let Some(res) = ticket.try_result() {
+                return res;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for HostRearmTicket");
+    };
+    let count_dsim = |action: &str| {
+        dsim_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|a| a.as_str() == action)
+            .count()
+    };
+    let count_arp = |op: &str| {
+        ops.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|o| o.as_str() == op)
+            .count()
+    };
+
+    rt.dispatch_orch(UnifiedOrchIntent::ConnectExternal {
+        dsim_endpoint: Some(format!("127.0.0.1:{ctrl_port},{data_port}")),
+        arp_ws_url: Some(ws_url),
+        arp_token: Some("tok-pr159-mid-rpc".into()),
+        zenoh_endpoint: Some(zenoh_ep),
+        robot_id: "unitree_g1_23dof_dex1".into(),
+    });
+    wait_shared("mid-rpc connected", |s| {
+        s.dsim_connected && s.arp_state == ArpState::TeleopEnabled
+    });
+
+    // Case A (P1 #1 - BackendOnlyIfEstopped): in-RPC remote E-STOP re-latch inside ARP rearm RPC
+    // MUST bump backend_estop_epoch so a queued 2nd ticket fails closed with zero extra rearm RPCs.
+    let e0 = dorobot_studio_core::whole_body::host_estop_epoch();
+    rt.dispatch_orch(UnifiedOrchIntent::TriggerEstop);
+    wait_shared("case A estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    assert!(!dorobot_studio_core::whole_body::is_host_estop_latched());
+    let dsim_rearm_a = count_dsim("rearm");
+    let dsim_reset_a = count_dsim("reset");
+    let arp_rearm_a = count_arp("rearm");
+    let (ra_entered_tx, ra_entered_rx) = mpsc::channel();
+    let (ra_release_tx, ra_release_rx) = mpsc::channel();
+    let (pa_entered_tx, pa_entered_rx) = mpsc::channel();
+    let (pa_release_tx, pa_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(ra_release_tx.clone());
+    dsim_guard.unblock.push(pa_release_tx.clone());
+    *dsim_hooks.rearm_barrier.lock().unwrap() = Some((ra_entered_tx, ra_release_rx));
+    dsim_hooks
+        .pause_barriers
+        .lock()
+        .unwrap()
+        .push_back((pa_entered_tx, pa_release_rx));
+    hooks
+        .publish_idle_then_estop_on_rearm
+        .store(true, Ordering::Release);
+    let ta1 = rt
+        .request_tracked_host_rearm(e0)
+        .expect("case A t1")
+        .expect("case A ticket 1");
+    ra_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("case A worker must pause inside DSIM rearm");
+    rt.dispatch_orch(UnifiedOrchIntent::SendDsimControl("pause".into()));
+    let ta2 = rt
+        .request_tracked_host_rearm(e0)
+        .expect("case A t2")
+        .expect("case A ticket 2");
+    let _ = ra_release_tx.send(());
+    pa_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("case A worker must pause between t1 and t2");
+    hooks
+        .publish_idle_then_estop_on_rearm
+        .store(false, Ordering::Release);
+    let _ = pa_release_tx.send(());
+    let ta1_err = wait_ticket(&ta1).expect_err("case A t1 must fail on in-RPC re-latch");
+    let ta2_err = wait_ticket(&ta2).expect_err("case A t2 must fail closed on stale backend epoch");
+    assert!(ta1_err.contains("E_ESTOP_LATCHED"), "got ta1={ta1_err}");
+    assert!(ta2_err.contains("E_ESTOP_LATCHED"), "got ta2={ta2_err}");
+    wait_shared("case A stays estopped", |s| s.arp_state == ArpState::Estopped);
+    assert_eq!(count_dsim("rearm") - dsim_rearm_a, 1);
+    assert_eq!(count_dsim("reset") - dsim_reset_a, 1);
+    assert_eq!(count_arp("rearm") - arp_rearm_a, 1);
+
+    // Case B (P1 #1 - HostEpoch): same in-RPC remote E-STOP re-latch MUST reject queued 2nd
+    // HostEpoch ticket with zero extra rearm RPCs and keep the host latch engaged.
+    let e_h = dorobot_studio_core::whole_body::trigger_host_estop("pr159_case_b_host");
+    rt.dispatch_orch(UnifiedOrchIntent::TriggerEstop);
+    wait_shared("case B estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    let dsim_rearm_b = count_dsim("rearm");
+    let dsim_reset_b = count_dsim("reset");
+    let arp_rearm_b = count_arp("rearm");
+    let (rb_entered_tx, rb_entered_rx) = mpsc::channel();
+    let (rb_release_tx, rb_release_rx) = mpsc::channel();
+    let (pb_entered_tx, pb_entered_rx) = mpsc::channel();
+    let (pb_release_tx, pb_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(rb_release_tx.clone());
+    dsim_guard.unblock.push(pb_release_tx.clone());
+    *dsim_hooks.rearm_barrier.lock().unwrap() = Some((rb_entered_tx, rb_release_rx));
+    dsim_hooks
+        .pause_barriers
+        .lock()
+        .unwrap()
+        .push_back((pb_entered_tx, pb_release_rx));
+    hooks
+        .publish_idle_then_estop_on_rearm
+        .store(true, Ordering::Release);
+    let tb1 = rt
+        .request_tracked_host_rearm(e_h)
+        .expect("case B t1")
+        .expect("case B ticket 1");
+    rb_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("case B worker must pause inside DSIM rearm");
+    rt.dispatch_orch(UnifiedOrchIntent::SendDsimControl("pause".into()));
+    let tb2 = rt
+        .request_tracked_host_rearm(e_h)
+        .expect("case B t2")
+        .expect("case B ticket 2");
+    let _ = rb_release_tx.send(());
+    pb_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("case B worker must pause between t1 and t2");
+    hooks
+        .publish_idle_then_estop_on_rearm
+        .store(false, Ordering::Release);
+    let _ = pb_release_tx.send(());
+    let tb1_err = wait_ticket(&tb1).expect_err("case B t1 must fail on in-RPC re-latch");
+    let tb2_err = wait_ticket(&tb2).expect_err("case B t2 must fail closed on stale backend epoch");
+    assert!(tb1_err.contains("E_ESTOP_LATCHED"), "got tb1={tb1_err}");
+    assert!(tb2_err.contains("E_ESTOP_LATCHED"), "got tb2={tb2_err}");
+    assert!(
+        dorobot_studio_core::whole_body::is_host_estop_latched(),
+        "host latch must stay set after in-RPC re-latch"
+    );
+    wait_shared("case B stays estopped", |s| s.arp_state == ArpState::Estopped);
+    assert_eq!(count_dsim("rearm") - dsim_rearm_b, 1);
+    assert_eq!(count_dsim("reset") - dsim_reset_b, 1);
+    assert_eq!(count_arp("rearm") - arp_rearm_b, 1);
+    assert!(dorobot_studio_core::whole_body::clear_host_estop_if_epoch(e_h));
+
+    // Case C1 (P1 #2 - TriggerEstop during DSIM Rearm): MUST abort before DSIM Reset and ARP rearm.
+    rt.dispatch_orch(UnifiedOrchIntent::TriggerEstop);
+    wait_shared("case C1 estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.stop_confirmed && s.dsim_phase == "estopped"
+    });
+    let dsim_rearm_c1 = count_dsim("rearm");
+    let dsim_reset_c1 = count_dsim("reset");
+    let arp_rearm_c1 = count_arp("rearm");
+    let (rc1_entered_tx, rc1_entered_rx) = mpsc::channel();
+    let (rc1_release_tx, rc1_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(rc1_release_tx.clone());
+    *dsim_hooks.rearm_barrier.lock().unwrap() = Some((rc1_entered_tx, rc1_release_rx));
+    let tc1 = rt
+        .request_tracked_host_rearm(e_h)
+        .expect("case C1 rearm")
+        .expect("case C1 ticket");
+    rc1_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("case C1 worker must pause inside DSIM rearm");
+    let c1_estop_rx = match &rt {
+        crate::plugin_runtime::PluginRuntimeHandle::Live(inner) => inner
+            .lock()
+            .unwrap()
+            .unified_orch
+            .dispatch_with_reply(UnifiedOrchIntent::TriggerEstop),
+        #[cfg(test)]
+        _ => unreachable!(),
+    };
+    let _ = rc1_release_tx.send(());
+    let tc1_err = wait_ticket(&tc1).expect_err("case C1 must abort on mid-RPC E-STOP");
+    assert!(tc1_err.contains("E_ESTOP_LATCHED"), "got tc1={tc1_err}");
+    let _ = c1_estop_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("case C1 queued TriggerEstop must finish before Case C2 starts");
+    wait_shared("case C1 stays estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.dsim_phase == "estopped" && s.stop_confirmed
+    });
+    assert_eq!(count_dsim("rearm") - dsim_rearm_c1, 1);
+    assert_eq!(
+        count_dsim("reset") - dsim_reset_c1,
+        0,
+        "DSIM Reset must NOT be sent after TriggerEstop arrived during DSIM Rearm"
+    );
+    assert_eq!(
+        count_arp("rearm") - arp_rearm_c1,
+        0,
+        "ARP rearm must NOT be sent after TriggerEstop arrived during DSIM Rearm"
+    );
+
+    // Case C2 (P1 #2 - TriggerEstop during DSIM Reset): MUST abort before ARP rearm.
+    let dsim_rearm_c2 = count_dsim("rearm");
+    let dsim_reset_c2 = count_dsim("reset");
+    let arp_rearm_c2 = count_arp("rearm");
+    let (rc2_entered_tx, rc2_entered_rx) = mpsc::channel();
+    let (rc2_release_tx, rc2_release_rx) = mpsc::channel();
+    dsim_guard.unblock.push(rc2_release_tx.clone());
+    *dsim_hooks.reset_barrier.lock().unwrap() = Some((rc2_entered_tx, rc2_release_rx));
+    let tc2 = rt
+        .request_tracked_host_rearm(e_h)
+        .expect("case C2 rearm")
+        .expect("case C2 ticket");
+    rc2_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("case C2 worker must pause inside DSIM reset");
+    let c2_estop_rx = match &rt {
+        crate::plugin_runtime::PluginRuntimeHandle::Live(inner) => inner
+            .lock()
+            .unwrap()
+            .unified_orch
+            .dispatch_with_reply(UnifiedOrchIntent::TriggerEstop),
+        #[cfg(test)]
+        _ => unreachable!(),
+    };
+    let _ = rc2_release_tx.send(());
+    let tc2_err = wait_ticket(&tc2).expect_err("case C2 must abort on mid-RPC E-STOP");
+    assert!(tc2_err.contains("E_ESTOP_LATCHED"), "got tc2={tc2_err}");
+    let _ = c2_estop_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("case C2 queued TriggerEstop must finish");
+    wait_shared("case C2 stays estopped", |s| {
+        s.arp_state == ArpState::Estopped && s.dsim_phase == "estopped" && s.stop_confirmed
+    });
+    assert_eq!(count_dsim("rearm") - dsim_rearm_c2, 1);
+    assert_eq!(count_dsim("reset") - dsim_reset_c2, 1);
+    assert_eq!(
+        count_arp("rearm") - arp_rearm_c2,
+        0,
+        "ARP rearm must NOT be sent after TriggerEstop arrived during DSIM Reset"
+    );
+
+    dorobot_studio_core::whole_body::clear_host_estop();
+    if let crate::plugin_runtime::PluginRuntimeHandle::Live(inner) = &rt {
+        inner.lock().unwrap().unified_orch.shutdown();
+    }
+    arp_stop.store(true, Ordering::Release);
     let _ = ws_thread.join();
     drop(z_sess);
 }

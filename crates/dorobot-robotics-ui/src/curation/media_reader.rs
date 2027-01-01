@@ -331,25 +331,17 @@ fn build_ffmpeg_extract_args(path: &Path, seek_s: f64) -> Vec<std::ffi::OsString
     ]
 }
 
-fn run_png_extract_command(
-    cmd: &mut Command,
+fn run_png_extract_child(
+    child: &mut std::process::Child,
     timeout: Duration,
     cancel: &AtomicBool,
     max_bytes: Option<usize>,
 ) -> Result<Vec<u8>, FrameExtractError> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(FrameExtractError::Cancelled);
-    }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| FrameExtractError::SpawnFailed(e.to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| FrameExtractError::SpawnFailed("missing stdout pipe".into()))?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(FrameExtractError::SpawnFailed("missing stdout pipe".into()));
+    };
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(cap) = max_bytes {
@@ -400,6 +392,24 @@ fn run_png_extract_command(
         return Err(FrameExtractError::InvalidPng);
     }
     Ok(bytes)
+}
+
+fn run_png_extract_command(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, FrameExtractError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(FrameExtractError::Cancelled);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| FrameExtractError::SpawnFailed(e.to_string()))?;
+    run_png_extract_child(&mut child, timeout, cancel, max_bytes)
 }
 
 pub(crate) fn extract_mp4_frame_png_detailed(
@@ -1205,7 +1215,6 @@ mod tests {
     #[test]
     #[ignore = "subprocess helper invoked by run_png_extract_command lifecycle tests"]
     fn helper_child_proc() {
-        use std::io::Write;
         let mode = std::env::var("DOROBOT_MEDIA_READER_TEST_CHILD").unwrap_or_default();
         match mode.as_str() {
             "hang" => {
@@ -1216,19 +1225,25 @@ mod tests {
                 thread::sleep(Duration::from_secs(15));
             }
             "nonzero" => std::process::exit(7),
-            "bad_png" => {
-                let mut out = std::io::stdout().lock();
-                let _ = out.write_all(b"not-a-png");
-                let _ = out.flush();
-            }
-            "oversize" => {
-                let mut out = std::io::stdout().lock();
-                let payload = vec![0x55u8; 4096];
-                let _ = out.write_all(&payload);
-                let _ = out.flush();
-            }
             _ => {}
         }
+    }
+
+    fn raw_file_command(dir: &Path, filename: &str) -> Command {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/D", "/C", "type", filename]);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("cat");
+            c.arg(filename);
+            c
+        };
+        cmd.current_dir(dir);
+        cmd
     }
 
     fn helper_command(mode: &str, ready_file: Option<&Path>) -> Command {
@@ -1302,52 +1317,105 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_nz, FrameExtractError::NonZeroExit(Some(7)));
 
-        // 4. Invalid PNG output (test runner prints header/non-PNG bytes).
-        let mut cmd_bad = helper_command("bad_png", None);
-        let err_bad = run_png_extract_command(
-            &mut cmd_bad,
-            Duration::from_secs(5),
-            &AtomicBool::new(false),
-            Some(MAX_PREVIEW_FRAME_PNG_BYTES),
-        )
-        .unwrap_err();
-        assert_eq!(err_bad, FrameExtractError::InvalidPng);
+        // 4. Raw stdout PNG validation with exact positive/negative controls (no libtest preamble).
+        let mut valid_128 = PNG_MAGIC.to_vec();
+        valid_128.resize(128, 0x33);
+        fs::write(tmp.path().join("valid128.bin"), &valid_128).unwrap();
+        assert_eq!(
+            run_png_extract_command(
+                &mut raw_file_command(tmp.path(), "valid128.bin"),
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+                Some(128),
+            )
+            .expect("exact 128B valid PNG must pass at cap=128"),
+            valid_128
+        );
+        let mut bad_magic = valid_128.clone();
+        bad_magic[7] ^= 0x01;
+        fs::write(tmp.path().join("badmagic.bin"), &bad_magic).unwrap();
+        assert_eq!(
+            run_png_extract_command(
+                &mut raw_file_command(tmp.path(), "badmagic.bin"),
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+                Some(128),
+            )
+            .unwrap_err(),
+            FrameExtractError::InvalidPng
+        );
 
-        // 5. Output exceeding byte cap fails closed with OutputTooLarge.
-        let mut cmd_big = helper_command("oversize", None);
-        let err_big = run_png_extract_command(
-            &mut cmd_big,
-            Duration::from_secs(5),
-            &AtomicBool::new(false),
-            Some(128),
-        )
-        .unwrap_err();
-        assert_eq!(err_big, FrameExtractError::OutputTooLarge(128));
+        // 5. Raw stdout exact oversize boundary (129B fails at cap=128, passes at cap=129).
+        let mut valid_129 = PNG_MAGIC.to_vec();
+        valid_129.resize(129, 0x44);
+        fs::write(tmp.path().join("valid129.bin"), &valid_129).unwrap();
+        assert_eq!(
+            run_png_extract_command(
+                &mut raw_file_command(tmp.path(), "valid129.bin"),
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+                Some(128),
+            )
+            .unwrap_err(),
+            FrameExtractError::OutputTooLarge(128)
+        );
+        assert_eq!(
+            run_png_extract_command(
+                &mut raw_file_command(tmp.path(), "valid129.bin"),
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+                Some(129),
+            )
+            .expect("exact 129B valid PNG must pass at cap=129"),
+            valid_129
+        );
 
         // 6. Valid PNG bytes piped raw on stdout succeed cleanly.
         let png_bytes = b"\x89PNG\r\n\x1a\nvalid-png-payload".to_vec();
         let png_path = tmp.path().join("frame.png");
         fs::write(&png_path, &png_bytes).unwrap();
-        #[cfg(windows)]
-        let mut cmd_ok = {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "type"]).arg(&png_path);
-            c
-        };
-        #[cfg(unix)]
-        let mut cmd_ok = {
-            let mut c = Command::new("cat");
-            c.arg(&png_path);
-            c
-        };
         let ok = run_png_extract_command(
-            &mut cmd_ok,
+            &mut raw_file_command(tmp.path(), "frame.png"),
             Duration::from_secs(5),
             &AtomicBool::new(false),
             Some(1024),
         )
         .expect("valid png pipe must succeed");
         assert_eq!(ok, png_bytes);
+
+        // 6b. Missing stdout pipe must kill and reap the spawned child before returning SpawnFailed.
+        struct ChildReapGuard(std::process::Child);
+        impl Drop for ChildReapGuard {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        let mut cmd_no_stdout = helper_command("hang", None);
+        let mut child_no_stdout = ChildReapGuard(
+            cmd_no_stdout
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn hang child without stdout pipe"),
+        );
+        let t_ns = Instant::now();
+        let err_ns = run_png_extract_child(
+            &mut child_no_stdout.0,
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+            Some(1024),
+        )
+        .unwrap_err();
+        assert!(matches!(err_ns, FrameExtractError::SpawnFailed(_)), "got: {err_ns:?}");
+        assert!(t_ns.elapsed() < Duration::from_secs(3), "missing stdout did not kill/reap promptly: {:?}", t_ns.elapsed());
+        assert!(
+            child_no_stdout.0.try_wait().expect("try_wait").is_some(),
+            "missing stdout child must already be killed and reaped when run_png_extract_child returns"
+        );
 
         // 7. Bounded external PNG reader rejects oversized files and respects cancel flag.
         let huge = tmp.path().join("frame-000000.png");
