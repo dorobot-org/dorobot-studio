@@ -7482,6 +7482,7 @@ fn red_green_pr159_isolated_live_rearm_reads_worker_shared_snapshot_without_poll
 #[test]
 fn red_green_pr159_workspace_sync_preserves_pending_rearm_error_and_user_notice() {
     let _estop_guard = crate::HostEstopTestGuard::acquire();
+    let _global_guard = crate::RealTeleopTestGuard::acquire();
     struct SyncTestBackend {
         inner: MockBackend,
         snapshot: RoboticsSnapshot,
